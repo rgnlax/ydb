@@ -5,7 +5,9 @@
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/protos/pqdata_transaction.pb.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
+#include <ydb/core/scheme/scheme_tablecell.h>
 #include <library/cpp/iterator/iterate_keys.h>
+#include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -181,6 +183,71 @@ void AppendPQTabletConfigDelta(
         auto& partition = *config.AddAllPartitions();
         FillPartition(partition, partitionInfo, ui64(tabletId));
     }
+}
+
+bool IsKeyRangeHeartbeatsStream(const TPathId& streamPathId, const TOperationContext& context) {
+    const auto it = context.SS->CdcStreams.find(streamPathId);
+    if (it == context.SS->CdcStreams.end()) {
+        return false;
+    }
+
+    const auto& stream = it->second->AlterData ? it->second->AlterData : it->second;
+    return stream->HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange;
+}
+
+TSerializedCellVec MakeFullKeyBound(const TString& bound, size_t keySize) {
+    TVector<TCell> cells;
+    Y_ABORT_UNLESS(TSerializedCellVec::TryParseCells(bound, cells));
+    cells.resize(keySize);
+    return TSerializedCellVec(cells);
+}
+
+std::pair<size_t, size_t> FindSourcesInPartition(
+    const TVector<TSerializedCellVec>& sourceBounds,
+    const TMaybe<TTopicTabletInfo::TKeyRange>& partitionRange,
+    TConstArrayRef<NScheme::TTypeInfo> keyTypes)
+{
+    const auto less = [&](const TSerializedCellVec& lhs, const TSerializedCellVec& rhs) {
+        return CompareTypedCellVectors(lhs.GetCells().data(), rhs.GetCells().data(), keyTypes.data(), keyTypes.size()) < 0;
+    };
+
+    size_t first = 0;
+    if (partitionRange && partitionRange->FromBound) {
+        const auto fromBound = MakeFullKeyBound(*partitionRange->FromBound, keyTypes.size());
+        const auto it = std::upper_bound(sourceBounds.begin(), sourceBounds.end(), fromBound, less);
+        first = std::distance(sourceBounds.begin(), it);
+    }
+
+    size_t last = sourceBounds.size();
+    if (partitionRange && partitionRange->ToBound) {
+        const auto toBound = MakeFullKeyBound(*partitionRange->ToBound, keyTypes.size());
+        const auto it = std::lower_bound(sourceBounds.begin(), sourceBounds.end(), toBound, less);
+        last = std::distance(sourceBounds.begin(), it);
+    }
+
+    return {first, last};
+}
+
+TBootstrapConfigWrapper SelectTabletSources(
+    const NKikimrPQ::TBootstrapConfig& bootstrapConfig,
+    const TVector<TSerializedCellVec>& sourceBounds,
+    const TTopicTabletInfo& pqShard,
+    TConstArrayRef<NScheme::TTypeInfo> keyTypes)
+{
+    TVector<size_t> sources;
+    for (const auto& partition : pqShard.Partitions) {
+        const auto [first, last] = FindSourcesInPartition(sourceBounds, partition->KeyRange, keyTypes);
+        for (size_t i = first; i <= last; ++i) {
+            sources.push_back(i);
+        }
+    }
+    SortUnique(sources);
+
+    TBootstrapConfigWrapper tabletBootstrapConfig;
+    for (const size_t i : sources) {
+        *tabletBootstrapConfig.AddExplicitMessageGroups() = bootstrapConfig.GetExplicitMessageGroups(i);
+    }
+    return tabletBootstrapConfig;
 }
 
 // Serializes the invariant config part once per pass (proto fill is
@@ -434,7 +501,10 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
     TString databasePath = TPath::Init(context.SS->RootPathId(), context.SS).PathString();
     auto topicPath = TPath::Init(txState->TargetPathId, context.SS);
 
+    const auto& keyTypes = (pqGroup->AlterData ? pqGroup->AlterData : pqGroup)->KeySchema;
     std::optional<TBootstrapConfigWrapper> bootstrapConfig;
+    TVector<TSerializedCellVec> sourceBounds;
+    bool keyRangeHeartbeats = false;
     if (txState->TxType == TTxState::TxCreatePQGroup && topicPath.Parent().IsCdcStream()) {
         bootstrapConfig.emplace();
 
@@ -444,6 +514,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
         Y_ABORT_UNLESS(context.SS->Tables.contains(tablePath.Base()->PathId));
         auto table = context.SS->Tables.at(tablePath.Base()->PathId);
 
+        keyRangeHeartbeats = IsKeyRangeHeartbeatsStream(topicPath.Parent().Base()->PathId, context);
         const auto& partitions = table->GetPartitions();
 
         for (ui32 i = 0; i < partitions.size(); ++i) {
@@ -455,13 +526,23 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
             auto& mg = *bootstrapConfig->AddExplicitMessageGroups();
             mg.SetId(NPQ::NSourceIdEncoding::EncodeSimple(ToString(shard.TabletID)));
 
-            if (i != partitions.size() - 1) {
-                mg.MutableKeyRange()->SetToBound(cur->EndOfRange);
-            }
+            if (keyRangeHeartbeats) {
+                if (i > 0) {
+                    mg.MutableKeyRange()->SetFromBound(sourceBounds.back().GetBuffer());
+                }
+                if (i + 1 < partitions.size()) {
+                    sourceBounds.push_back(MakeFullKeyBound(cur->EndOfRange, keyTypes.size()));
+                    mg.MutableKeyRange()->SetToBound(sourceBounds.back().GetBuffer());
+                }
+            } else {
+                if (i != partitions.size() - 1) {
+                    mg.MutableKeyRange()->SetToBound(cur->EndOfRange);
+                }
 
-            if (i) {
-                const auto* prev = partitions.at(i - 1);
-                mg.MutableKeyRange()->SetFromBound(prev->EndOfRange);
+                if (i) {
+                    const auto* prev = partitions.at(i - 1);
+                    mg.MutableKeyRange()->SetFromBound(prev->EndOfRange);
+                }
             }
         }
     }
@@ -480,7 +561,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
         monitoringProjectId));
 
     std::optional<TRcBuf> bootstrapPart;
-    if (bootstrapConfig) {
+    if (bootstrapConfig && !keyRangeHeartbeats) {
         bootstrapPart = bootstrapConfig->GetPreSerializedProposeTransaction(); // refcount share
     }
 
@@ -497,11 +578,16 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
                 {"partitionsCount", pqShard->Partitions.size()},
             );
 
+            std::optional<TRcBuf> tabletBootstrapPart = bootstrapPart;
+            if (keyRangeHeartbeats) {
+                tabletBootstrapPart = SelectTabletSources(*bootstrapConfig, sourceBounds, *pqShard, keyTypes).GetPreSerializedProposeTransaction();
+            }
+
             auto fragments = MakePQProposeTransactionFragments(OperationId.GetTxId(),
                                                     configCommonPart,
                                                     *pqGroup,
                                                     *pqShard,
-                                                    bootstrapPart,
+                                                    tabletBootstrapPart,
                                                     txState->TxType,
                                                     context);
 

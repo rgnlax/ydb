@@ -1187,6 +1187,7 @@ enum ECdcStreamFormat {
 enum ECdcStreamHeartbeatMode {
     reserved 1;
     ECdcStreamHeartbeatModeDirect = 0;
+    ECdcStreamHeartbeatModeKeyRange = 2;
 }
 
 message TCdcStreamScanProgress {
