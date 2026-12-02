@@ -867,12 +867,12 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         UNIT_ASSERT_VALUES_EQUAL(params.PartitionPerTablet, 2);
     }
 
-    Y_UNIT_TEST(ShouldPartitionTopicByKeyWhenKeyRangeHeartbeats) {
+    Y_UNIT_TEST(ShouldPartitionTopicByKeyWhenKeyRangePartitioning) {
         // given
         const ui64 maxShardsInPath = TSchemeLimits{}.MaxShardsInPath;
         const auto stream = GlobalReplicationStream(true, true);
         TFeatureFlags featureFlags;
-        featureFlags.SetEnableCdcKeyRangeHeartbeats(true);
+        featureFlags.SetEnableCdcKeyRangePartitioning(true);
 
         // when
         const auto params = NCdc::MakeCdcPqPartParams(stream, 50'000, maxShardsInPath, featureFlags);
@@ -1592,6 +1592,215 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
+<<<<<<< HEAD
+=======
+    Y_UNIT_TEST(PartitioningModeCannotBeSetInRequest) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        for (const char* setting : TVector<const char*>{
+            "PartitioningMode: ECdcStreamPartitioningModeKeyRange",
+            "PartitioningMode: ECdcStreamPartitioningModeDirect",
+            "AggregatorTabletId: 72075186224037888",
+        }) {
+            TestCreateCdcStream(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                TableName: "Table"
+                StreamDescription {
+                  Name: "Stream"
+                  Mode: ECdcStreamModeKeysOnly
+                  Format: ECdcStreamFormatProto
+                  ResolvedTimestampsIntervalMs: 1000
+                  %s
+                }
+            )", setting), {{NKikimrScheme::StatusPreconditionFailed, "PartitioningMode and AggregatorTabletId"}});
+        }
+
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST_FLAG(DropRestoredCdcAggregator, dropTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        const ui64 schemeShard = TTestTxConfig::SchemeShard;
+        const auto emptyDomain = DescribePath(runtime, "/MyRoot").GetPathDescription().GetDomainDescription();
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto tableDomain = DescribePath(runtime, "/MyRoot").GetPathDescription().GetDomainDescription();
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeKeysOnly
+              Format: ECdcStreamFormatProto
+              ResolvedTimestampsIntervalMs: 1000
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+            NLs::StreamHasAggregatorTabletId(false),
+        });
+
+        RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
+
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+            NLs::StreamHasAggregatorTabletId(false),
+        });
+
+        const auto streamSelf = DescribePrivatePath(runtime, "/MyRoot/Table/Stream").GetPathDescription().GetSelf();
+        const auto nextShard = LocalMiniKQL(runtime, schemeShard, Sprintf(R"(
+            (
+                (let key '('('Id (Uint64 '%lu))))
+                (return (AsList (SetResult 'NextShard (SelectRow 'SysParams key '('Value)))))
+            )
+        )", Schema::SysParam_NextShardIdx));
+        const TString nextShardValue = NClient::TValue::Create(nextShard)["NextShard"]["Value"];
+        const ui64 aggregatorShardIdx = FromString<ui64>(nextShardValue);
+
+        const auto hiveState = env.GetHiveState();
+        const ui64 dataShard = GetTableShards(runtime, schemeShard, "/MyRoot/Table").front();
+        const auto& channels = hiveState->Tablets.at(hiveState->TabletIdToOwner.at(dataShard)).BoundChannels;
+        UNIT_ASSERT(!channels.empty());
+        auto request = MakeHolder<TEvHive::TEvCreateTablet>(
+            schemeShard, aggregatorShardIdx, TTabletTypes::CdcAggregator, channels);
+        request->Record.SetTabletBootMode(NKikimrHive::TABLET_BOOT_MODE_EXTERNAL);
+        request->Record.MutableObjectDomain()->SetSchemeShard(tableDomain.GetDomainKey().GetSchemeShard());
+        request->Record.MutableObjectDomain()->SetPathId(tableDomain.GetDomainKey().GetPathId());
+        const auto sender = runtime.AllocateEdgeActor();
+        ForwardToTablet(runtime, TTestTxConfig::Hive, sender, request.Release());
+        TAutoPtr<IEventHandle> handle;
+        auto reply = runtime.GrabEdgeEvent<TEvHive::TEvCreateTabletReply>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), NKikimrProto::OK);
+        const ui64 aggregatorTabletId = reply->Record.GetTabletID();
+        const auto aggregatorOwner = std::make_pair(schemeShard, aggregatorShardIdx);
+        UNIT_ASSERT(hiveState->TabletIdToOwner.at(aggregatorTabletId) == aggregatorOwner);
+        UNIT_ASSERT_VALUES_EQUAL(hiveState->Tablets.at(aggregatorOwner).Type, TTabletTypes::CdcAggregator);
+        UNIT_ASSERT(!hiveState->Tablets.at(aggregatorOwner).BootstrapperActorId);
+
+        TString channelWrites;
+        for (ui32 channelId = 0; channelId < channels.size(); ++channelId) {
+            const auto& channel = channels[channelId];
+            channelWrites += Sprintf(R"(
+                (UpdateRow 'ChannelsBinding
+                    '('('ShardId (Uint64 '%lu)) '('ChannelId (Uint32 '%u)))
+                    '('('PoolName (Utf8 '"%s")) '('Binding (String 'x"%s"))))
+            )", aggregatorShardIdx, channelId, EscapeC(channel.GetStoragePoolName()).c_str(),
+                HexEncode(channel.SerializeAsString()).c_str());
+        }
+        LocalMiniKQL(runtime, schemeShard, Sprintf(R"(
+            (
+                (let streamKey '('('OwnerPathId (Uint64 '%lu)) '('LocalPathId (Uint64 '%lu))))
+                (let streamValue '('('PartitioningMode (Uint32 '%u))))
+                (let shardKey '('('ShardIdx (Uint64 '%lu))))
+                (let shardValue '(
+                    '('TabletId (Uint64 '%lu)) '('OwnerPathId (Uint64 '%lu))
+                    '('PathId (Uint64 '%lu)) '('LastTxId (Uint64 '%lu))
+                    '('TabletType (Uint32 '%u))))
+                (let nextKey '('('Id (Uint64 '%lu))))
+                (let nextValue '('('Value (Utf8 '"%lu"))))
+                (return (AsList
+                    (UpdateRow 'CdcStream streamKey streamValue)
+                    (UpdateRow 'Shards shardKey shardValue)
+                    (UpdateRow 'SysParams nextKey nextValue)
+                    %s
+                ))
+            )
+        )", streamSelf.GetSchemeshardId(), streamSelf.GetPathId(),
+            static_cast<ui32>(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+            aggregatorShardIdx, aggregatorTabletId, streamSelf.GetSchemeshardId(), streamSelf.GetPathId(), txId,
+            static_cast<ui32>(TTabletTypes::CdcAggregator), Schema::SysParam_NextShardIdx,
+            aggregatorShardIdx + 1, channelWrites.c_str()));
+
+        for (ui32 channelId = 0; channelId < channels.size(); ++channelId) {
+            const auto persistedChannel = LocalMiniKQL(runtime, schemeShard, Sprintf(R"(
+                (
+                    (let key '('('ShardId (Uint64 '%lu)) '('ChannelId (Uint32 '%u))))
+                    (return (AsList (SetResult 'Channel
+                        (SelectRow 'ChannelsBinding key '('Binding)))))
+                )
+            )", aggregatorShardIdx, channelId));
+            const TString persistedBinding = NClient::TValue::Create(persistedChannel)["Channel"]["Binding"];
+            UNIT_ASSERT_VALUES_EQUAL(persistedBinding, channels[channelId].SerializeAsString());
+        }
+
+        RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
+
+        const auto recovered = DescribePrivatePath(runtime, "/MyRoot/Table/Stream");
+        TestDescribeResult(recovered, {
+            NLs::StreamState(NKikimrSchemeOp::ECdcStreamStateReady),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+            NLs::StreamHasAggregatorTabletId(true),
+        });
+        UNIT_ASSERT_VALUES_EQUAL(recovered.GetPathDescription().GetCdcStreamDescription().GetAggregatorTabletId(), aggregatorTabletId);
+        UNIT_ASSERT(CheckLocalRowExists(runtime, schemeShard, "Shards", "ShardIdx", aggregatorShardIdx));
+
+        TSet<ui64> tabletIds;
+        TSet<ui64> shardIds;
+        for (const auto& [owner, tablet] : hiveState->Tablets) {
+            if (dropTable || tablet.Type != TTabletTypes::DataShard) {
+                UNIT_ASSERT_VALUES_EQUAL(owner.first, schemeShard);
+                tabletIds.insert(tablet.TabletId);
+                shardIds.insert(owner.second);
+            }
+        }
+        UNIT_ASSERT(tabletIds.contains(aggregatorTabletId));
+        if (dropTable) {
+            TestDropTable(runtime, ++txId, "/MyRoot", "Table");
+        } else {
+            TestDropCdcStream(runtime, ++txId, "/MyRoot", R"(
+                TableName: "Table"
+                StreamName: "Stream"
+            )");
+        }
+        env.TestWaitNotification(runtime, txId);
+        env.TestWaitTabletDeletion(runtime, tabletIds);
+        env.TestWaitShardDeletion(runtime, shardIds);
+
+        const auto& expectedDomain = dropTable ? emptyDomain : tableDomain;
+        const auto checkCleanup = [&] {
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {dropTable ? NLs::PathNotExist : NLs::PathExist});
+            TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
+            TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl"), {NLs::PathNotExist});
+            TestDescribeResult(DescribePath(runtime, "/MyRoot"), {
+                NLs::PathsInsideDomain(expectedDomain.GetPathsInside()),
+                NLs::ShardsInsideDomain(expectedDomain.GetShardsInside()),
+                NLs::PQGroupsInsideDomain(expectedDomain.GetPQGroupsInside()),
+                NLs::PQPartitionsInsideDomain(expectedDomain.GetPQPartitionsInside()),
+            });
+            for (ui64 shardIdx : shardIds) {
+                UNIT_ASSERT(!hiveState->Tablets.contains({schemeShard, shardIdx}));
+                UNIT_ASSERT(!CheckLocalRowExists(runtime, schemeShard, "Shards", "ShardIdx", shardIdx));
+                UNIT_ASSERT(!CheckLocalRowExists(runtime, schemeShard, "ShardsToDelete", "ShardIdx", shardIdx));
+            }
+            for (ui64 tabletId : tabletIds) {
+                UNIT_ASSERT(!hiveState->TabletIdToOwner.contains(tabletId));
+            }
+        };
+        checkCleanup();
+        RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
+        checkCleanup();
+    }
+
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
     void CreateSourceTable(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId) {
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -1639,12 +1848,12 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
-    Y_UNIT_TEST(ShouldUseKeyRangeHeartbeatsWhenReplicationSupportsKeyRange) {
+    Y_UNIT_TEST(ShouldUseKeyRangePartitioningWhenReplicationSupportsKeyRange) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
 
@@ -1654,7 +1863,12 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+<<<<<<< HEAD
             NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
+=======
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
+            NLs::StreamHasAggregatorTabletId(false),
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
         });
     }
 
@@ -1663,7 +1877,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
 
@@ -1673,7 +1887,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
         });
         const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
         const auto& config = topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
@@ -1683,12 +1897,12 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         UNIT_ASSERT(config.GetSplitByPartitionKey());
     }
 
-    Y_UNIT_TEST(ShouldPassDataShardKeyRangesInBootstrapWhenKeyRangeHeartbeats) {
+    Y_UNIT_TEST(ShouldPassDataShardKeyRangesInBootstrapWhenKeyRangePartitioning) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -1730,12 +1944,12 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         }
     }
 
-    Y_UNIT_TEST(ShouldPassEachPqTabletOnlyDataShardsOfItsPartitionsWhenKeyRangeHeartbeats) {
+    Y_UNIT_TEST(ShouldPassEachPqTabletOnlyDataShardsOfItsPartitionsWhenKeyRangePartitioning) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -1778,7 +1992,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -1910,7 +2124,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
 
@@ -1944,7 +2158,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
 
@@ -1962,7 +2176,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 2);
 
@@ -1991,7 +2205,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 2);
         const auto boundary = GetStreamTopicPartitionToBound(runtime, 0);
@@ -2010,7 +2224,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 2);
         const auto boundary = GetStreamTopicPartitionToBound(runtime, 0);
@@ -2029,7 +2243,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
         const auto minimalKey = TSerializedCellVec::Serialize(TVector<TCell>(1));
@@ -2048,7 +2262,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 3);
         const auto rightBoundary = GetStreamTopicPartitionToBound(runtime, 1);
@@ -2080,7 +2294,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateReplicationStream(runtime, env, txId, 1, GlobalReplicationStream(false, true));
 
@@ -2102,7 +2316,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 3);
         AlterStreamTopic(runtime, txId, [](auto& alter) {
@@ -2136,7 +2350,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
 
@@ -2155,7 +2369,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
         const auto before = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl")
@@ -2180,7 +2394,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
 
@@ -2202,7 +2416,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateKeyRangeStream(runtime, env, txId, 1);
         const auto before = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl")
@@ -2335,12 +2549,12 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         UNIT_ASSERT_VALUES_EQUAL(described.GetPathDescription().GetPersQueueGroup().PartitionsSize(), 2);
     }
 
-    Y_UNIT_TEST(ShouldKeepKeyRangeHeartbeatsWhenSchemeShardReboots) {
+    Y_UNIT_TEST(ShouldKeepKeyRangePartitioningWhenSchemeShardReboots) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
         TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, true).DebugString());
@@ -2351,11 +2565,11 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
         });
     }
 
-    Y_UNIT_TEST(ShouldUseDirectHeartbeatsWhenKeyRangeFlagDisabled) {
+    Y_UNIT_TEST(ShouldUseDirectPartitioningWhenKeyRangeFlagDisabled) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
@@ -2368,18 +2582,41 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
         });
         const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
         UNIT_ASSERT(!topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().HasSplitByPartitionKey());
     }
 
+<<<<<<< HEAD
     Y_UNIT_TEST(ShouldUseDirectHeartbeatsWhenReplicationDoesNotSupportKeyRange) {
+=======
+    Y_UNIT_TEST(ShouldUseDirectPartitioningWhenCdcAggregatorFlagEnabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        runtime.GetAppData().FeatureFlags.SetEnableCdcAggregator(true);
+        ui64 txId = 100;
+        CreateSourceTable(runtime, env, txId);
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, true).DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
+            NLs::StreamHasAggregatorTabletId(false),
+        });
+    }
+
+    Y_UNIT_TEST(ShouldUseDirectPartitioningWhenReplicationDoesNotSupportKeyRange) {
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
 
@@ -2389,16 +2626,16 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
         });
     }
 
-    Y_UNIT_TEST(ShouldUseDirectHeartbeatsWhenResolvedTimestampsDisabled) {
+    Y_UNIT_TEST(ShouldUseDirectPartitioningWhenResolvedTimestampsDisabled) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
         auto stream = GlobalReplicationStream(false, true);
@@ -2410,16 +2647,16 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
         });
     }
 
-    Y_UNIT_TEST(ShouldUseDirectHeartbeatsWhenReplicationStreamHasSchemaChanges) {
+    Y_UNIT_TEST(ShouldUseDirectPartitioningWhenReplicationStreamHasSchemaChanges) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
         auto stream = GlobalReplicationStream(false, true);
@@ -2431,18 +2668,18 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
         });
         const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl");
         UNIT_ASSERT(!topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
     }
 
-    Y_UNIT_TEST_FLAG(ShouldRejectTopicPartitioningWhenKeyRangeHeartbeats, topicAutoPartitioning) {
+    Y_UNIT_TEST_FLAG(ShouldRejectTopicPartitioningWhenKeyRangePartitioning, topicAutoPartitioning) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
         auto stream = GlobalReplicationStream(false, true);
@@ -2455,18 +2692,18 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // when
         TestCreateCdcStream(runtime, ++txId, "/MyRoot", stream.DebugString(),
-            {{NKikimrScheme::StatusInvalidParameter, "key range heartbeats"}});
+            {{NKikimrScheme::StatusInvalidParameter, "key range partitioning"}});
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {NLs::PathNotExist});
     }
 
-    Y_UNIT_TEST(ShouldUseKeyRangeHeartbeatsWhenRotatedStreamSupportsKeyRange) {
+    Y_UNIT_TEST(ShouldUseKeyRangePartitioningWhenRotatedStreamSupportsKeyRange) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
         TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, false).DebugString());
@@ -2479,10 +2716,10 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect),
         });
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/RotatedStream"), {
-            NLs::StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange),
+            NLs::StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange),
         });
         const auto topic = DescribePrivatePath(runtime, "/MyRoot/Table/RotatedStream/streamImpl");
         UNIT_ASSERT(topic.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig().GetSplitByPartitionKey());
@@ -2493,7 +2730,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
         TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, false).DebugString());
@@ -2503,7 +2740,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
 
         // when
         RotateCdcStream(runtime, env, txId, rotatedStream, false,
-            {{NKikimrScheme::StatusInvalidParameter, "SplitByPartitionKey must match the key range heartbeat mode"}});
+            {{NKikimrScheme::StatusInvalidParameter, "SplitByPartitionKey must match the key range partitioning mode"}});
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/RotatedStream"), {NLs::PathNotExist});
@@ -2517,7 +2754,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
@@ -2542,12 +2779,12 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         });
     }
 
-    Y_UNIT_TEST(ShouldRejectTopicPartitioningWhenRotatedStreamUsesKeyRangeHeartbeats) {
+    Y_UNIT_TEST(ShouldRejectTopicPartitioningWhenRotatedStreamUsesKeyRangePartitioning) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions()
             .EnableProtoSourceIdInfo(true)
-            .EnableCdcKeyRangeHeartbeats(true));
+            .EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
         CreateSourceTable(runtime, env, txId);
         TestCreateCdcStream(runtime, ++txId, "/MyRoot", GlobalReplicationStream(false, false).DebugString());
@@ -2557,7 +2794,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         rotatedStream.SetTopicPartitions(4);
 
         // when
-        RotateCdcStream(runtime, env, txId, rotatedStream, true, {{NKikimrScheme::StatusInvalidParameter, "key range heartbeats"}});
+        RotateCdcStream(runtime, env, txId, rotatedStream, true, {{NKikimrScheme::StatusInvalidParameter, "key range partitioning"}});
 
         // then
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/RotatedStream"), {NLs::PathNotExist});

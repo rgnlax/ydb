@@ -29,6 +29,24 @@ namespace NKikimr::NDataShard {
 using namespace NPQ;
 using ESenderType = TEvChangeExchange::ESenderType;
 
+<<<<<<< HEAD
+=======
+static THolder<IChangeRecordSerializer> CreateCdcStreamSerializer(const TUserTable::TCdcStream& stream, ui64 shardId) {
+    return THolder<IChangeRecordSerializer>(CreateChangeRecordSerializer({
+        .StreamFormat = stream.Format,
+        .StreamMode = stream.Mode,
+        .AwsRegion = stream.AwsRegion.GetOrElse(AppData()->AwsCompatibilityConfig.GetAwsRegion()),
+        .VirtualTimestamps = stream.VirtualTimestamps,
+        .ShardId = shardId,
+        .UserSIDs = stream.UserSIDs,
+        .TraceIds = stream.TraceIds,
+        .Compression = stream.Compression,
+        .CompressionLevel = stream.CompressionLevel,
+        .WriteRowKeys = stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
+    }));
+}
+
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 namespace {
 
 TVector<ui64> MakeIntersectingPartitionIds(const TVector<TKeyDesc::TPartitionInfo>& partitions,
@@ -611,8 +629,8 @@ class TCdcChangeSenderMain
             return;
         }
 
-        if (Stream.HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange && !entry.PQGroupInfo->Schema) {
-            return LogCritAndRetry("Empty schema for key range heartbeats");
+        if (Stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange && !entry.PQGroupInfo->Schema) {
+            return LogCritAndRetry("Empty schema for key range partitioning");
         }
 
         const auto topicVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
@@ -642,8 +660,8 @@ class TCdcChangeSenderMain
         Y_ENSURE(entry.PQGroupInfo->Partitioning);
         KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
 
-        const bool shouldUseKeyRangeHeartbeats = ShouldUseKeyRangeHeartbeats(Stream.HeartbeatMode, entry.PQGroupInfo->Schema);
-        if (shouldUseKeyRangeHeartbeats) {
+        const bool shouldUseKeyRangePartitioning = ShouldUseKeyRangePartitioning(Stream.PartitioningMode, entry.PQGroupInfo->Schema);
+        if (shouldUseKeyRangePartitioning) {
             SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
         } else if (topicAutoPartitioning) {
             Y_ENSURE(entry.PQGroupInfo->PartitionChooser);
@@ -654,7 +672,7 @@ class TCdcChangeSenderMain
             SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
         }
 
-        CreateSenders(shouldUseKeyRangeHeartbeats
+        CreateSenders(shouldUseKeyRangePartitioning
             ? MakeIntersectingPartitionIds(KeyDesc->GetPartitions(), ShardKeyRange, entry.PQGroupInfo->Schema)
             : NChangeExchange::MakePartitionIds(KeyDesc->GetPartitions()));
         Become(&TThis::StateMain);
@@ -746,6 +764,10 @@ public:
     explicit TCdcChangeSenderMain(
             const TDataShardId& dataShard,
             const TPathId& streamPathId,
+<<<<<<< HEAD
+=======
+            const TUserTable::TCdcStream&,
+>>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
             const TSerializedTableRange& shardKeyRange)
         : TActorBootstrapped()
         , TChangeSender(this, this, this, this, dataShard.ActorId)
