@@ -48,9 +48,13 @@ inline size_t CountTablePartitions(MainTestCase& testCase) {
         NYdb::NTable::TDescribeTableSettings().WithKeyShardBoundary(true)).GetKeyRanges().size();
 }
 
-inline std::pair<ui64, ui64> ReadCountAndChecksum(MainTestCase& testCase, const std::string& table) {
+inline size_t CountColumns(MainTestCase& testCase, const std::string& table) {
+    return DescribeTable(testCase, table).GetColumns().size();
+}
+
+inline std::pair<ui64, ui64> ReadCountAndSum(MainTestCase& testCase, const std::string& table, const TString& expression) {
     auto result = testCase.ExecuteQuery(Sprintf(
-        "SELECT COUNT(*) AS count, SUM(Key %% 1000003ul) AS sum FROM `%s`;", table.data()), false);
+        "SELECT COUNT(*) AS count, SUM(%s) AS sum FROM `%s`;", expression.data(), table.data()), false);
     if (!result.IsSuccess()) {
         return {Max<ui64>(), Max<ui64>()};
     }
@@ -59,12 +63,16 @@ inline std::pair<ui64, ui64> ReadCountAndChecksum(MainTestCase& testCase, const 
     return {parser.ColumnParser("count").GetUint64(), parser.ColumnParser("sum").GetOptionalUint64().value_or(0)};
 }
 
-inline void UpsertTransaction(MainTestCase& testCase, size_t rows) {
+inline std::pair<ui64, ui64> ReadCountAndChecksum(MainTestCase& testCase, const std::string& table) {
+    return ReadCountAndSum(testCase, table, "Key % 1000003ul");
+}
+
+inline void UpsertTransaction(MainTestCase& testCase, size_t rows, bool withExtra = false) {
     TStringBuilder query;
     query << "$value = ListConcat(ListReplicate(\"x\", 20000));\n";
-    query << "UPSERT INTO `" << testCase.SourceTableName << "` (Key, Value) VALUES ";
+    query << "UPSERT INTO `" << testCase.SourceTableName << "` (Key, Value" << (withExtra ? ", Extra" : "") << ") VALUES ";
     for (size_t i = 0; i < rows; ++i) {
-        query << (i ? ", " : "") << "(" << RandomNumber<ui64>() << "ul, $value)";
+        query << (i ? ", " : "") << "(" << RandomNumber<ui64>() << "ul, $value" << (withExtra ? ", 1ul" : "") << ")";
     }
     query << ";";
     auto result = testCase.ExecuteQuery(query);
