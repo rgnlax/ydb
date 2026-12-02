@@ -10,6 +10,7 @@
 #include <ydb/library/kll_median/dynamic_sketch.h>
 
 #include <deque>
+#include <map>
 #include <random>
 
 namespace NKikimr::NPQ {
@@ -23,6 +24,7 @@ struct TBasicPartitioningKeysManager {
     void Add(TKey key, ui64 weight, TInstant now);
     TKey GetMedianKey();
     TKey GetMedianKey(TInstant now);
+    std::map<TKey, ui64> SumWeightsByKey(TInstant now);
     bool MoreThanOneKey(TInstant since);
     void Merge(const TBasicPartitioningKeysManager& other);
     void RemoveOldSketches(TInstant now);
@@ -118,6 +120,21 @@ TKey TBasicPartitioningKeysManager<TKey>::GetMedianKey(TInstant now) {
     }
 
     return NKll::GetQuantile(keysWithWeights, 0.5);
+}
+
+template <class TKey>
+std::map<TKey, ui64> TBasicPartitioningKeysManager<TKey>::SumWeightsByKey(TInstant now) {
+    RemoveOldSketches(now);
+
+    std::map<TKey, ui64> keyToWeight;
+    for (const auto& sketch : Sketches) {
+        for (const auto& level : sketch.Sketch.GetLevels()) {
+            for (const auto& key : level.Items) {
+                keyToWeight[key] += level.Weight;
+            }
+        }
+    }
+    return keyToWeight;
 }
 
 template <class TKey>

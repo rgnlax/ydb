@@ -11,6 +11,7 @@
 
 #include <util/generic/utility.h>
 
+#include <map>
 #include <optional>
 
 namespace NKikimr::NPQ {
@@ -23,6 +24,23 @@ TPartitionKeyRange GetPartitionKeyRange(const NKikimrPQ::TPQTabletConfig& config
     const auto* partition = GetPartitionConfig(config, partitionId);
     AFL_ENSURE(partition)("partition_id", partitionId);
     return TPartitionKeyRange::Parse(partition->GetKeyRange());
+}
+
+std::optional<TKeyRangePartitionKey> FindBalancedSplitKey(const std::map<TKeyRangePartitionKey, ui64>& keyToWeight) {
+    ui64 weightAfter = 0;
+    for (const auto& [key, weight] : keyToWeight) {
+        weightAfter += weight;
+    }
+
+    ui64 weightBefore = 0;
+    for (const auto& [key, weight] : keyToWeight) {
+        weightAfter -= weight;
+        if (weightBefore >= weightAfter) {
+            return key;
+        }
+        weightBefore += weight;
+    }
+    return std::nullopt;
 }
 
 class TKeyRangeAutopartitioningManager : public IAutopartitioningManager {
@@ -105,11 +123,11 @@ private:
         if (!WrittenKeys->MoreThanOneKey(now - GetWindow(Config))) {
             return std::nullopt;
         }
-        const auto median = WrittenKeys->GetMedianKey(now);
-        if (median.Key.GetCells().empty() || !median.IsStrictlyInside(Range)) {
+        const auto splitKey = FindBalancedSplitKey(WrittenKeys->SumWeightsByKey(now));
+        if (!splitKey || !splitKey->IsStrictlyInside(Range)) {
             return std::nullopt;
         }
-        return median.Key.GetBuffer();
+        return splitKey->Key.GetBuffer();
     }
 
     void RecreateWindows() {

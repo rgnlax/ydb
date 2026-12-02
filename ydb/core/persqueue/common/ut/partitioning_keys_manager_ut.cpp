@@ -97,6 +97,23 @@ Y_UNIT_TEST(ShouldReturnEmptyMedianKeyWhenWindowExpires) {
     UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(median), 0u);
 }
 
+Y_UNIT_TEST(ShouldSumWeightsByKeyWhenKeyIsAddedSeveralTimes) {
+    // given
+    TPartitioningKeysManager m(1, TDuration::Seconds(4));
+    const TInstant t0 = TInstant::Now();
+    m.Add(42, 32, t0);
+    m.Add(42, 64, t0);
+    m.Add(90, 16, t0);
+
+    // when
+    const auto keyToWeight = m.SumWeightsByKey(t0 + TDuration::Seconds(1));
+
+    // then
+    UNIT_ASSERT_VALUES_EQUAL(keyToWeight.size(), 2u);
+    UNIT_ASSERT_VALUES_EQUAL(keyToWeight.at(42), 96u);
+    UNIT_ASSERT_VALUES_EQUAL(keyToWeight.at(90), 16u);
+}
+
 } // Y_UNIT_TEST_SUITE(TPartitioningKeysManagerCommonTest)
 
 } // namespace NKikimr::NPQ
