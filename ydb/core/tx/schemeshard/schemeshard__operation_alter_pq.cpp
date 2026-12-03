@@ -732,10 +732,20 @@ public:
         NKikimrPQ::TPQTabletConfig tabletConfig = topic->GetTabletConfig();
         NKikimrPQ::TPQTabletConfig newTabletConfig = tabletConfig;
 
+        const auto streamPath = path.Parent();
+        const bool cdcTopic = streamPath.IsCdcStream();
         TTopicInfo::TPtr alterData = ParseParams(context, &newTabletConfig, topic, alter, errStr);
 
         if (!alterData) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+            return result;
+        }
+
+        if (cdcTopic && alter.MergeSize() && tabletConfig.GetSplitByPartitionKey()
+            && context.SS->CdcStreams.at(streamPath.Base()->PathId)->SchemaChanges)
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "Partitions of a key range CDC topic with schema changes cannot be merged");
             return result;
         }
 
