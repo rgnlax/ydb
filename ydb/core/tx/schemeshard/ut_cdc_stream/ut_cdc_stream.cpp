@@ -3349,7 +3349,12 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
             return ev->Get()->Record.GetTxId() == siblingStreamTxId;
         });
         AsyncCreateCdcStream(runtime, siblingStreamTxId, "/MyRoot/Table/Index", makeStreamScheme(siblingImplTable));
-        runtime.WaitFor("sibling stream planned", [&] { return !siblingSchemaChanged.empty(); });
+        runtime.WaitFor("sibling schema changed", [&] { return !siblingSchemaChanged.empty(); });
+        const TString siblingStream = "/MyRoot/Table/Index/" + siblingImplTable + "/Stream";
+        for (size_t attempt = 0; !DescribePrivatePath(runtime, siblingStream).GetPathDescription().GetSelf().GetCreateStep(); ++attempt) {
+            UNIT_ASSERT_C(attempt < 100, "SchemeShard has not processed the sibling stream plan step");
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        }
 
         // when
         TestCreateCdcStream(runtime, ++txId, "/MyRoot/Table/Index", makeStreamScheme(implTable),
