@@ -291,6 +291,12 @@ public:
             return result;
         }
 
+        if (newStreamDesc.HasHeartbeatMode()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "HeartbeatMode is assigned by SchemeShard and cannot be set in a request");
+            return result;
+        }
+
         if (!newStreamDesc.GetAwsRegion().empty()) {
             switch (newStreamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
