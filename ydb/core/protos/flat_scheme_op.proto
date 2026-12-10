@@ -1184,10 +1184,10 @@ enum ECdcStreamFormat {
     ECdcStreamFormatDebeziumJson = 4;
 }
 
-enum ECdcStreamHeartbeatMode {
+enum ECdcStreamPartitioningMode {
     reserved 1;
-    ECdcStreamHeartbeatModeDirect = 0;
-    ECdcStreamHeartbeatModeKeyRange = 2;
+    ECdcStreamPartitioningModeDirect = 0;
+    ECdcStreamPartitioningModeKeyRange = 2;
 }
 
 message TCdcStreamScanProgress {
@@ -1212,7 +1212,7 @@ message TCdcStreamDescription {
     optional bool SchemaChanges = 12;
     optional bool UserSIDs = 13;
     optional bool TraceIds = 14;
-    optional ECdcStreamHeartbeatMode HeartbeatMode = 17;
+    optional ECdcStreamPartitioningMode PartitioningMode = 17;
 }
 
 message TCreateCdcStream {

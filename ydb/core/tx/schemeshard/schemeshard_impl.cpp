@@ -2319,7 +2319,7 @@ void TSchemeShard::PersistCdcStream(NIceDb::TNiceDb& db, const TPathId& pathId) 
         NIceDb::TUpdate<Schema::CdcStream::State>(alterData->State),
         NIceDb::TUpdate<Schema::CdcStream::UserSIDs>(alterData->UserSIDs),
         NIceDb::TUpdate<Schema::CdcStream::TraceIds>(alterData->TraceIds),
-        NIceDb::TUpdate<Schema::CdcStream::HeartbeatMode>(alterData->HeartbeatMode)
+        NIceDb::TUpdate<Schema::CdcStream::PartitioningMode>(alterData->PartitioningMode)
     );
 
     db.Table<Schema::CdcStreamAlterData>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
@@ -2349,7 +2349,7 @@ void TSchemeShard::PersistCdcStreamAlterData(NIceDb::TNiceDb& db, const TPathId&
         NIceDb::TUpdate<Schema::CdcStreamAlterData::State>(alterData->State),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::UserSIDs>(alterData->UserSIDs),
         NIceDb::TUpdate<Schema::CdcStreamAlterData::TraceIds>(alterData->TraceIds),
-        NIceDb::TUpdate<Schema::CdcStreamAlterData::HeartbeatMode>(alterData->HeartbeatMode)
+        NIceDb::TUpdate<Schema::CdcStreamAlterData::PartitioningMode>(alterData->PartitioningMode)
     );
 }
 

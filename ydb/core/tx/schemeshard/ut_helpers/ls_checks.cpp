@@ -1103,9 +1103,9 @@ TCheckFunc StreamInitialScanProgress(ui32 total, ui32 completed) {
     };
 }
 
-TCheckFunc StreamHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatMode mode) {
+TCheckFunc StreamPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningMode mode) {
     return [=] (const NKikimrScheme::TEvDescribeSchemeResult& record) {
-        UNIT_ASSERT_VALUES_EQUAL(record.GetPathDescription().GetCdcStreamDescription().GetHeartbeatMode(), mode);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetPathDescription().GetCdcStreamDescription().GetPartitioningMode(), mode);
     };
 }
 

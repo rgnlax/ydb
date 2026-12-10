@@ -36,8 +36,8 @@ bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDe
     return false;
 }
 
-bool ShouldUseKeyRangeHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TFeatureFlags& featureFlags) {
-    return featureFlags.GetEnableCdcKeyRangeHeartbeats()
+bool ShouldUseKeyRangePartitioning(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TFeatureFlags& featureFlags) {
+    return featureFlags.GetEnableCdcKeyRangePartitioning()
         && streamDesc.GetResolvedTimestampsIntervalMs() > 0
         && !streamDesc.GetSchemaChanges()
         && IsReplicationSupport(streamDesc, "supports_key_range_autopartitioning");
@@ -261,9 +261,9 @@ public:
             return result;
         }
 
-        if (streamDesc.HasHeartbeatMode()) {
+        if (streamDesc.HasPartitioningMode()) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "HeartbeatMode is assigned by SchemeShard and cannot be set in a request");
+                "PartitioningMode is assigned by SchemeShard and cannot be set in a request");
             return result;
         }
 
@@ -337,9 +337,9 @@ public:
             return result;
         }
 
-        const auto [heartbeatMode, heartbeatModeError] = ChooseHeartbeatMode(op, AppData()->FeatureFlags);
-        if (!heartbeatMode) {
-            result->SetError(NKikimrScheme::StatusInvalidParameter, heartbeatModeError);
+        const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(op, AppData()->FeatureFlags);
+        if (!partitioningMode) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, partitioningModeError);
             return result;
         }
 
@@ -380,7 +380,7 @@ public:
 
         context.SS->CdcStreams.Set(pathId, stream);
 
-        stream->AlterData->HeartbeatMode = *heartbeatMode;
+        stream->AlterData->PartitioningMode = *partitioningMode;
 
         streamPath.DomainInfo()->IncPathsInside(context.SS);
         IncAliveChildrenSafeWithUndo(OperationId, tablePath, context); // for correct discard of ChildrenExist prop
@@ -701,20 +701,20 @@ void DoCreateLock(
 
 } // anonymous
 
-std::pair<std::optional<NKikimrSchemeOp::ECdcStreamHeartbeatMode>, TString> ChooseHeartbeatMode(
+std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> ChoosePartitioningMode(
     const NKikimrSchemeOp::TCreateCdcStream& op,
     const TFeatureFlags& featureFlags)
 {
-    if (!ShouldUseKeyRangeHeartbeats(op.GetStreamDescription(), featureFlags)) {
-        return {NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect, TString()};
+    if (!ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
+        return {NKikimrSchemeOp::ECdcStreamPartitioningModeDirect, TString()};
     }
 
     if (op.HasTopicPartitions() || op.GetTopicAutoPartitioning()) {
         return {std::nullopt,
-            "TopicPartitions and TopicAutoPartitioning are not supported for CDC streams with key range heartbeats"};
+            "TopicPartitions and TopicAutoPartitioning are not supported for CDC streams with key range partitioning"};
     }
 
-    return {NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange, TString()};
+    return {NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange, TString()};
 }
 
 TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op, ui64 tablePartitionCount,
@@ -725,7 +725,7 @@ TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op
     const ui64 minPartitionCountLimit = maxPartitionCountLimit / 4;
 
     // Start a key range CDC topic with one partition per table shard and let it split up to the path shard limit
-    if (ShouldUseKeyRangeHeartbeats(op.GetStreamDescription(), featureFlags)) {
+    if (ShouldUseKeyRangePartitioning(op.GetStreamDescription(), featureFlags)) {
         const auto totalGroupCount = static_cast<ui32>(tablePartitionCount);
         return TCdcPqPartParams{
             .TotalGroupCount = totalGroupCount,

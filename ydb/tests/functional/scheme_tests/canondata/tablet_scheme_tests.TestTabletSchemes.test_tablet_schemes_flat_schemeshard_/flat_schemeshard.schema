@@ -7398,7 +7398,7 @@
             },
             {
                 "ColumnId": 15,
-                "ColumnName": "HeartbeatMode",
+                "ColumnName": "PartitioningMode",
                 "ColumnType": "Uint32"
             }
         ],
@@ -7509,7 +7509,7 @@
             },
             {
                 "ColumnId": 15,
-                "ColumnName": "HeartbeatMode",
+                "ColumnName": "PartitioningMode",
                 "ColumnType": "Uint32"
             }
         ],

@@ -185,14 +185,14 @@ void AppendPQTabletConfigDelta(
     }
 }
 
-bool IsKeyRangeHeartbeatsStream(const TPathId& streamPathId, const TOperationContext& context) {
+bool IsKeyRangePartitioningStream(const TPathId& streamPathId, const TOperationContext& context) {
     const auto it = context.SS->CdcStreams.find(streamPathId);
     if (it == context.SS->CdcStreams.end()) {
         return false;
     }
 
     const auto& stream = it->second->AlterData ? it->second->AlterData : it->second;
-    return stream->HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange;
+    return stream->PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange;
 }
 
 TSerializedCellVec MakeFullKeyBound(const TString& bound, size_t keySize) {
@@ -504,7 +504,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
     const auto& keyTypes = (pqGroup->AlterData ? pqGroup->AlterData : pqGroup)->KeySchema;
     std::optional<TBootstrapConfigWrapper> bootstrapConfig;
     TVector<TSerializedCellVec> sourceBounds;
-    bool keyRangeHeartbeats = false;
+    bool keyRangePartitioning = false;
     if (txState->TxType == TTxState::TxCreatePQGroup && topicPath.Parent().IsCdcStream()) {
         bootstrapConfig.emplace();
 
@@ -514,7 +514,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
         Y_ABORT_UNLESS(context.SS->Tables.contains(tablePath.Base()->PathId));
         auto table = context.SS->Tables.at(tablePath.Base()->PathId);
 
-        keyRangeHeartbeats = IsKeyRangeHeartbeatsStream(topicPath.Parent().Base()->PathId, context);
+        keyRangePartitioning = IsKeyRangePartitioningStream(topicPath.Parent().Base()->PathId, context);
         const auto& partitions = table->GetPartitions();
 
         for (ui32 i = 0; i < partitions.size(); ++i) {
@@ -526,7 +526,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
             auto& mg = *bootstrapConfig->AddExplicitMessageGroups();
             mg.SetId(NPQ::NSourceIdEncoding::EncodeSimple(ToString(shard.TabletID)));
 
-            if (keyRangeHeartbeats) {
+            if (keyRangePartitioning) {
                 if (i > 0) {
                     mg.MutableKeyRange()->SetFromBound(sourceBounds.back().GetBuffer());
                 }
@@ -561,7 +561,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
         monitoringProjectId));
 
     std::optional<TRcBuf> bootstrapPart;
-    if (bootstrapConfig && !keyRangeHeartbeats) {
+    if (bootstrapConfig && !keyRangePartitioning) {
         bootstrapPart = bootstrapConfig->GetPreSerializedProposeTransaction(); // refcount share
     }
 
@@ -579,7 +579,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
             );
 
             std::optional<TRcBuf> tabletBootstrapPart = bootstrapPart;
-            if (keyRangeHeartbeats) {
+            if (keyRangePartitioning) {
                 tabletBootstrapPart = SelectTabletSources(*bootstrapConfig, sourceBounds, *pqShard, keyTypes).GetPreSerializedProposeTransaction();
             }
 

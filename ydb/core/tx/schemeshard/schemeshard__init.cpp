@@ -3535,7 +3535,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     .WithState(rowset.GetValue<Schema::CdcStream::State>())
                     .WithUserSIDs(rowset.GetValueOrDefault<Schema::CdcStream::UserSIDs>(false))
                     .WithTraceIds(rowset.GetValueOrDefault<Schema::CdcStream::TraceIds>(false))
-                    .WithHeartbeatMode(rowset.GetValueOrDefault<Schema::CdcStream::HeartbeatMode>(NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect));
+                    .WithPartitioningMode(rowset.GetValueOrDefault<Schema::CdcStream::PartitioningMode>(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect));
 
                 Y_VERIFY_S(Self->PathsById.contains(pathId), "Path doesn't exist, pathId: " << pathId);
                 auto path = Self->PathsById.at(pathId);
@@ -3583,7 +3583,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     .WithState(rowset.GetValue<Schema::CdcStreamAlterData::State>())
                     .WithUserSIDs(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::UserSIDs>(false))
                     .WithTraceIds(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::TraceIds>(false))
-                    .WithHeartbeatMode(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::HeartbeatMode>(NKikimrSchemeOp::ECdcStreamHeartbeatModeDirect));
+                    .WithPartitioningMode(rowset.GetValueOrDefault<Schema::CdcStreamAlterData::PartitioningMode>(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect));
 
                 Y_VERIFY_S(Self->PathsById.contains(pathId), "Path doesn't exist, pathId: " << pathId);
                 auto path = Self->PathsById.at(pathId);

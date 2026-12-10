@@ -5553,7 +5553,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         }
     }
 
-    auto ForceKeyRangeHeartbeatMode(TTestActorRuntime& runtime) {
+    auto ForceKeyRangePartitioningMode(TTestActorRuntime& runtime) {
         return runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([](auto& ev) {
             if (!ev->Get()->Request) {
                 return;
@@ -5563,7 +5563,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
                     continue;
                 }
                 auto info = MakeIntrusive<NSchemeCache::TSchemeCacheNavigate::TCdcStreamInfo>(*entry.CdcStreamInfo);
-                info->Description.SetHeartbeatMode(NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange);
+                info->Description.SetPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange);
                 entry.CdcStreamInfo = info;
             }
         });
@@ -5575,7 +5575,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         });
     }
 
-    Y_UNIT_TEST(ShouldDeliverChangesAndHeartbeatsOnlyToOwnPartitionWhenKeyRangeHeartbeats) {
+    Y_UNIT_TEST(ShouldDeliverChangesAndHeartbeatsOnlyToOwnPartitionWhenKeyRangePartitioning) {
         // given
         TPortManager portManager;
         TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
@@ -5600,7 +5600,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
             }
         });
 
-        auto forceKeyRangeHeartbeatMode = ForceKeyRangeHeartbeatMode(runtime);
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
         WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
             WithResolvedTimestamps(TDuration::Seconds(3), Updates(NKikimrSchemeOp::ECdcStreamFormatJson))));
 
@@ -5630,7 +5630,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT_VALUES_UNEQUAL(*partitionToHeartbeatSources[0].begin(), *partitionToHeartbeatSources[1].begin());
     }
 
-    Y_UNIT_TEST(ShouldDeliverChangesOnlyToOwnPartitionWhenKeyRangeHeartbeatsUseCompositeKey) {
+    Y_UNIT_TEST(ShouldDeliverChangesOnlyToOwnPartitionWhenKeyRangePartitioningUseCompositeKey) {
         // given
         TPortManager portManager;
         TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
@@ -5651,7 +5651,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
                 {"value", "Uint32", false, false},
             }));
 
-        auto forceKeyRangeHeartbeatMode = ForceKeyRangeHeartbeatMode(runtime);
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
         WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
             WithResolvedTimestamps(TDuration::Seconds(3), Updates(NKikimrSchemeOp::ECdcStreamFormatJson))));
 
@@ -5688,7 +5688,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         return TSerializedCellVec::Serialize(cells);
     }
 
-    Y_UNIT_TEST(ShouldPassRowKeyToTopicWhenKeyRangeHeartbeats) {
+    Y_UNIT_TEST(ShouldPassRowKeyToTopicWhenKeyRangePartitioning) {
         // given
         TPortManager portManager;
         TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
@@ -5717,7 +5717,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
             }
         });
 
-        auto forceKeyRangeHeartbeatMode = ForceKeyRangeHeartbeatMode(runtime);
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
         WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
             WithResolvedTimestamps(TDuration::Seconds(3), Updates(NKikimrSchemeOp::ECdcStreamFormatJson))));
 
@@ -5759,7 +5759,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         return NKikimrPQ::TMessageGroupInfo::EState_Name(GetSourceState(runtime, sender, partitionId, dataShardId));
     }
 
-    Y_UNIT_TEST(ShouldRegisterSplitChildrenOnlyInPartitionsOfTheirRangeWhenKeyRangeHeartbeats) {
+    Y_UNIT_TEST(ShouldRegisterSplitChildrenOnlyInPartitionsOfTheirRangeWhenKeyRangePartitioning) {
         // given
         TPortManager portManager;
         TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
@@ -5774,7 +5774,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         InitRoot(server, edgeActor);
         CreateShardedTable(server, edgeActor, "/Root", "Table", TShardedTableOptions().Shards(2));
 
-        auto forceKeyRangeHeartbeatMode = ForceKeyRangeHeartbeatMode(runtime);
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
         WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
             Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
 
@@ -5803,7 +5803,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         }
     }
 
-    Y_UNIT_TEST(ShouldRegisterMergeChildOnlyByParentOfEachPartitionWhenKeyRangeHeartbeats) {
+    Y_UNIT_TEST(ShouldRegisterMergeChildOnlyByParentOfEachPartitionWhenKeyRangePartitioning) {
         // given
         TPortManager portManager;
         TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
@@ -5823,7 +5823,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT_VALUES_EQUAL(initialShards.size(), 1);
         WaitTxNotification(server, edgeActor, AsyncSplitTable(server, edgeActor, "/Root/Table", initialShards.at(0), 2147483648u));
 
-        auto forceKeyRangeHeartbeatMode = ForceKeyRangeHeartbeatMode(runtime);
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
         WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
             Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
 
@@ -5866,7 +5866,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT(!childRegisteredWithoutKeyRange);
     }
 
-    Y_UNIT_TEST(ShouldDeliverChangesAfterPartitionWriterFailsWhenKeyRangeHeartbeats) {
+    Y_UNIT_TEST(ShouldDeliverChangesAfterPartitionWriterFailsWhenKeyRangePartitioning) {
         // given
         TPortManager portManager;
         TServer::TPtr server = new TServer(TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
@@ -5881,7 +5881,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         InitRoot(server, edgeActor);
         CreateShardedTable(server, edgeActor, "/Root", "Table", TShardedTableOptions());
 
-        auto forceKeyRangeHeartbeatMode = ForceKeyRangeHeartbeatMode(runtime);
+        auto forceKeyRangePartitioningMode = ForceKeyRangePartitioningMode(runtime);
         WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
             Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
 
