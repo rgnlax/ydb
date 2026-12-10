@@ -1,10 +1,6 @@
 #include "defs.h"
-<<<<<<< HEAD
-=======
 #include "change_exchange_impl.h"
 #include "change_record.h"
-#include "change_record_cdc_serializer.h"
->>>>>>> b01e020cea9 (fix(cdc): account for broadcast bodies until delivery completes (#62303))
 #include "datashard_distributed_erase.h"
 #include "datashard_impl.h"
 #include "datashard_ut_common_kqp.h"
