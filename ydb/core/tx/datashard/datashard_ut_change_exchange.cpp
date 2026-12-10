@@ -5505,6 +5505,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         UNIT_ASSERT(!runtime.GrabEdgeEventRethrow<TExchange::TEvRequestRecords>(edge, TDuration::Seconds(1)));
 
         fixture.DisconnectStalledPartition();
+        // The replacement replays both retained bodies and frees the budget for the third.
         supplyBody(3);
         TVector<ui64> removed;
         while (removed.size() < 3) {
@@ -5540,6 +5541,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
             UNIT_ASSERT(!request->Get()->Records.empty());
             TVector<NChangeExchange::IChangeRecord::TPtr> records;
             for (const auto& info : request->Get()->Records) {
+                // Reconnected partitions must replay retained records without refetching.
                 UNIT_ASSERT_VALUES_EQUAL(info.Order, ++supplied);
                 UNIT_ASSERT_VALUES_EQUAL(info.BodySize, 0);
                 records.push_back(TChangeRecordBuilder(TChangeRecord::EKind::CdcHeartbeat)
