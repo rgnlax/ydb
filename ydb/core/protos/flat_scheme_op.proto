@@ -1184,20 +1184,9 @@ enum ECdcStreamFormat {
     ECdcStreamFormatDebeziumJson = 4;
 }
 
-<<<<<<< HEAD
-enum ECdcStreamHeartbeatMode {
-    ECdcStreamHeartbeatModeDirect = 0;
-    ECdcStreamHeartbeatModeKeyRange = 2;
-=======
-enum ECdcStreamCompression {
-    ECdcStreamCompressionNone = 0;
-    ECdcStreamCompressionZstd = 1;
-}
-
 enum ECdcStreamPartitioningMode {
     ECdcStreamPartitioningModeDirect = 0;
     ECdcStreamPartitioningModeKeyRange = 2;
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 }
 
 message TCdcStreamScanProgress {
@@ -1222,14 +1211,7 @@ message TCdcStreamDescription {
     optional bool SchemaChanges = 12;
     optional bool UserSIDs = 13;
     optional bool TraceIds = 14;
-<<<<<<< HEAD
-    optional ECdcStreamHeartbeatMode HeartbeatMode = 17;
-=======
-    optional ECdcStreamCompression Compression = 15 [default = ECdcStreamCompressionNone];
-    optional int32 CompressionLevel = 16;
     optional ECdcStreamPartitioningMode PartitioningMode = 17;
-    optional fixed64 AggregatorTabletId = 18;
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 }
 
 message TCreateCdcStream {

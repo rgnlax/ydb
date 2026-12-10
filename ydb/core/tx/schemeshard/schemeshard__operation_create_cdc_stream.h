@@ -48,22 +48,6 @@ std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> C
     const NKikimrSchemeOp::TCreateCdcStream& op,
     const TFeatureFlags& featureFlags);
 
-<<<<<<< HEAD
-=======
-class TConfigureParts: public TSubOperationState {
-public:
-    virtual const char* Name() const override final { return "TConfigureParts"; }
-
-    explicit TConfigureParts(TOperationId id);
-
-    bool ProgressState(TOperationContext& context) override;
-
-private:
-    const TOperationId OperationId;
-
-}; // TConfigureParts
-
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 struct TCdcPqPartParams {
     ui32 TotalGroupCount = 0;
     ui32 PartitionPerTablet = 2;

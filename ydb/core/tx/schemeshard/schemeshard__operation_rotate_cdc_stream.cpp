@@ -291,42 +291,9 @@ public:
             return result;
         }
 
-<<<<<<< HEAD
-        if (newStreamDesc.HasHeartbeatMode()) {
+        if (newStreamDesc.HasPartitioningMode()) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "HeartbeatMode is assigned by SchemeShard and cannot be set in a request");
-=======
-        switch (newStreamDesc.GetCompression()) {
-        case NKikimrSchemeOp::ECdcStreamCompressionNone:
-            if (newStreamDesc.HasCompressionLevel()) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "COMPRESSION_LEVEL requires ZSTD compression");
-                return result;
-            }
-            break;
-        case NKikimrSchemeOp::ECdcStreamCompressionZstd:
-            if (newStreamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "ZSTD compression is supported only for JSON changefeed formats");
-                return result;
-            }
-            if (newStreamDesc.HasCompressionLevel()
-                    && (newStreamDesc.GetCompressionLevel() < 1 || newStreamDesc.GetCompressionLevel() > 22)) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "ZSTD compression level must be in range [1, 22]");
-                return result;
-            }
-            break;
-        default:
-            result->SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
-                << "Invalid compression codec: " << static_cast<ui32>(newStreamDesc.GetCompression()));
-            return result;
-        }
-
-        if (newStreamDesc.HasPartitioningMode() || newStreamDesc.HasAggregatorTabletId()) {
-            result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "PartitioningMode and AggregatorTabletId are assigned by SchemeShard and cannot be set in a request");
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
+                "PartitioningMode is assigned by SchemeShard and cannot be set in a request");
             return result;
         }
 

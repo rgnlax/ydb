@@ -29,24 +29,6 @@ namespace NKikimr::NDataShard {
 using namespace NPQ;
 using ESenderType = TEvChangeExchange::ESenderType;
 
-<<<<<<< HEAD
-=======
-static THolder<IChangeRecordSerializer> CreateCdcStreamSerializer(const TUserTable::TCdcStream& stream, ui64 shardId) {
-    return THolder<IChangeRecordSerializer>(CreateChangeRecordSerializer({
-        .StreamFormat = stream.Format,
-        .StreamMode = stream.Mode,
-        .AwsRegion = stream.AwsRegion.GetOrElse(AppData()->AwsCompatibilityConfig.GetAwsRegion()),
-        .VirtualTimestamps = stream.VirtualTimestamps,
-        .ShardId = shardId,
-        .UserSIDs = stream.UserSIDs,
-        .TraceIds = stream.TraceIds,
-        .Compression = stream.Compression,
-        .CompressionLevel = stream.CompressionLevel,
-        .WriteRowKeys = stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
-    }));
-}
-
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 namespace {
 
 TVector<ui64> MakeIntersectingPartitionIds(const TVector<TKeyDesc::TPartitionInfo>& partitions,
@@ -339,7 +321,7 @@ public:
             .ShardId = DataShard.TabletId,
             .UserSIDs = stream.UserSIDs,
             .TraceIds = stream.TraceIds,
-            .WriteRowKeys = stream.HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange,
+            .WriteRowKeys = stream.PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange,
         }))
     {
     }
@@ -764,10 +746,6 @@ public:
     explicit TCdcChangeSenderMain(
             const TDataShardId& dataShard,
             const TPathId& streamPathId,
-<<<<<<< HEAD
-=======
-            const TUserTable::TCdcStream&,
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
             const TSerializedTableRange& shardKeyRange)
         : TActorBootstrapped()
         , TChangeSender(this, this, this, this, dataShard.ActorId)

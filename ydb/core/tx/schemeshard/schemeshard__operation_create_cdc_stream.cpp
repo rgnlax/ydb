@@ -261,42 +261,9 @@ public:
             return result;
         }
 
-<<<<<<< HEAD
-        if (streamDesc.HasHeartbeatMode()) {
+        if (streamDesc.HasPartitioningMode()) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "HeartbeatMode is assigned by SchemeShard and cannot be set in a request");
-=======
-        switch (streamDesc.GetCompression()) {
-        case NKikimrSchemeOp::ECdcStreamCompressionNone:
-            if (streamDesc.HasCompressionLevel()) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "COMPRESSION_LEVEL requires ZSTD compression");
-                return result;
-            }
-            break;
-        case NKikimrSchemeOp::ECdcStreamCompressionZstd:
-            if (streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "ZSTD compression is supported only for JSON changefeed formats");
-                return result;
-            }
-            if (streamDesc.HasCompressionLevel()
-                    && (streamDesc.GetCompressionLevel() < 1 || streamDesc.GetCompressionLevel() > 22)) {
-                result->SetError(NKikimrScheme::StatusInvalidParameter,
-                    "ZSTD compression level must be in range [1, 22]");
-                return result;
-            }
-            break;
-        default:
-            result->SetError(NKikimrScheme::StatusInvalidParameter, TStringBuilder()
-                << "Invalid compression codec: " << static_cast<ui32>(streamDesc.GetCompression()));
-            return result;
-        }
-
-        if (streamDesc.HasPartitioningMode() || streamDesc.HasAggregatorTabletId()) {
-            result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                "PartitioningMode and AggregatorTabletId are assigned by SchemeShard and cannot be set in a request");
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
+                "PartitioningMode is assigned by SchemeShard and cannot be set in a request");
             return result;
         }
 
@@ -1041,29 +1008,6 @@ bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcSt
 
 } // anonymous
 
-<<<<<<< HEAD
-=======
-TConfigureParts::TConfigureParts(TOperationId id)
-    : OperationId(id)
-{
-    IgnoreMessages({
-        TEvHive::TEvCreateTabletReply::EventType,
-    });
-}
-
-bool TConfigureParts::ProgressState(TOperationContext& context) {
-    YDB_LOG_INFO_CTX(context.Ctx, "");
-
-    const auto* txState = context.SS->FindTx(OperationId);
-    Y_ABORT_UNLESS(txState);
-    Y_ABORT_UNLESS(txState->TxType == TTxState::TxCreateCdcStream || txState->TxType == TTxState::TxRotateCdcStream);
-
-    NIceDb::TNiceDb db(context.GetDB());
-    context.SS->ChangeTxState(db, OperationId, TTxState::Propose);
-    return true;
-}
-
->>>>>>> 9f765f354fa (refactor cdc : rename CDC stream heartbeat mode to partitioning mode (#61339))
 std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TOperationContext& context,
     const TOperationId& opId,
