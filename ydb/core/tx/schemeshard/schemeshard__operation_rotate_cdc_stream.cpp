@@ -1,6 +1,7 @@
 #include "schemeshard__operation_rotate_cdc_stream.h"
 
 #include "schemeshard__operation_common.h"
+#include "schemeshard__operation_create_cdc_stream.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_cdc_stream_common.h"
 
