@@ -261,6 +261,12 @@ public:
             return result;
         }
 
+        if (streamDesc.HasHeartbeatMode()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                "HeartbeatMode is assigned by SchemeShard and cannot be set in a request");
+            return result;
+        }
+
         if (!streamDesc.GetAwsRegion().empty()) {
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatDynamoDBStreamsJson:
@@ -331,23 +337,12 @@ public:
             return result;
         }
 
-<<<<<<< HEAD
-=======
         const auto [heartbeatMode, heartbeatModeError] = ChooseHeartbeatMode(op, AppData()->FeatureFlags);
         if (!heartbeatMode) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, heartbeatModeError);
             return result;
         }
 
-        TMaybe<TChannelsBindings> aggregatorChannels;
-        if (ShouldAggregateHeartbeats(streamDesc)) {
-            aggregatorChannels = CheckCdcAggregatorCanBeCreated(op, streamPath, context, result);
-            if (!aggregatorChannels) {
-                return result;
-            }
-        }
-
->>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
         auto stream = TCdcStreamInfo::Create(streamDesc);
         Y_ABORT_UNLESS(stream);
 
@@ -385,15 +380,8 @@ public:
 
         context.SS->CdcStreams.Set(pathId, stream);
 
-<<<<<<< HEAD
-=======
         stream->AlterData->HeartbeatMode = *heartbeatMode;
 
-        if (aggregatorChannels) {
-            PlanCdcAggregatorCreation(OperationId, streamPath, *aggregatorChannels, context);
-        }
-
->>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
         streamPath.DomainInfo()->IncPathsInside(context.SS);
         IncAliveChildrenSafeWithUndo(OperationId, tablePath, context); // for correct discard of ChildrenExist prop
 
@@ -1020,92 +1008,6 @@ bool FillBoundaries(const TTableInfo& table, const NKikimrSchemeOp::TCreateCdcSt
 
 } // anonymous
 
-<<<<<<< HEAD
-=======
-bool ShouldAggregateHeartbeats(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc) {
-    return AppData()->FeatureFlags.GetEnableCdcAggregator()
-        // DataShards emit heartbeats only with a resolved timestamps interval, otherwise there is nothing to aggregate
-        && streamDesc.GetResolvedTimestampsIntervalMs() > 0
-        && !ShouldUseKeyRangeHeartbeats(streamDesc, AppData()->FeatureFlags);
-}
-
-TMaybe<TChannelsBindings> CheckCdcAggregatorCanBeCreated(
-        const NKikimrSchemeOp::TCreateCdcStream& op,
-        const TPath& streamPath,
-        TOperationContext& context,
-        const THolder<TProposeResponse>& result)
-{
-    const auto checks = streamPath.Check();
-    checks.ShardsLimit(1);
-
-    if (!checks) {
-        result->SetError(checks.GetStatus(), checks.GetError());
-        return Nothing();
-    }
-
-    if (op.GetTopicAutoPartitioning()) {
-        result->SetError(NKikimrScheme::StatusInvalidParameter,
-            "RESOLVED_TIMESTAMPS with topic autopartitioning are not supported when CDC heartbeats are aggregated");
-        return Nothing();
-    }
-
-    TChannelsBindings channelsBindings;
-    if (!context.SS->ResolveTabletChannels(0, streamPath.GetPathIdForDomain(), channelsBindings)) {
-        result->SetError(NKikimrScheme::StatusInvalidParameter,
-            "Unable to construct channel binding for CDC aggregator with the storage pool");
-        return Nothing();
-    }
-
-    return channelsBindings;
-}
-
-void PlanCdcAggregatorCreation(
-        const TOperationId& opId,
-        const TPath& streamPath,
-        const TChannelsBindings& channelsBindings,
-        TProposeContext& context)
-{
-    auto* txState = context.SS->FindTx(opId);
-    Y_ABORT_UNLESS(txState);
-    const auto& stream = context.SS->CdcStreams.at(streamPath.Base()->PathId);
-
-    const auto shardIdx = context.SS->RegisterShardInfo(
-        TShardInfo::CdcAggregatorInfo(opId.GetTxId(), streamPath.Base()->PathId)
-            .WithBindedChannels(channelsBindings));
-    context.MemChanges.GrabNewShard(context.SS, shardIdx);
-    context.DbChanges.PersistShard(shardIdx);
-
-    stream->AlterData->HeartbeatMode = NKikimrSchemeOp::ECdcStreamHeartbeatModeAggregated;
-    stream->AlterData->AggregatorShardIdx = shardIdx;
-
-    txState->Shards.emplace_back(shardIdx, ETabletType::CdcAggregator, TTxState::CreateParts);
-    txState->State = TTxState::CreateParts;
-
-    streamPath.Base()->IncShardsInside();
-    streamPath.DomainInfo()->AddInternalShards(*txState, context.SS);
-}
-
-TConfigureParts::TConfigureParts(TOperationId id)
-    : OperationId(id)
-{
-    IgnoreMessages({
-        TEvHive::TEvCreateTabletReply::EventType,
-    });
-}
-
-bool TConfigureParts::ProgressState(TOperationContext& context) {
-    YDB_LOG_INFO_CTX(context.Ctx, "");
-
-    const auto* txState = context.SS->FindTx(OperationId);
-    Y_ABORT_UNLESS(txState);
-    Y_ABORT_UNLESS(txState->TxType == TTxState::TxCreateCdcStream || txState->TxType == TTxState::TxRotateCdcStream);
-
-    NIceDb::TNiceDb db(context.GetDB());
-    context.SS->ChangeTxState(db, OperationId, TTxState::Propose);
-    return true;
-}
-
->>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
 std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TOperationContext& context,
     const TOperationId& opId,

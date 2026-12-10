@@ -8271,14 +8271,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(enableDataShardDirectPartImport);
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
         runtime.GetAppData().FeatureFlags.SetEnableChangefeedsImport(true);
-<<<<<<< HEAD
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangeHeartbeats(keyRangeHeartbeats);
         runtime.SetLogPriority(NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
         runtime.SetLogPriority(NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
-=======
-        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangeHeartbeats(keyRangeHeartbeats);
-        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::EXPORT, NActors::NLog::PRI_TRACE);
-        TTestEnv::SetVerboseLogPriority(runtime, NKikimrServices::IMPORT, NActors::NLog::PRI_TRACE);
->>>>>>> 487440ad49e (feat schemeshard : create key range CDC topics for replication streams (#60824))
         ui64 txId = 100;
 
         TestCreateTable(runtime, ++txId, "/MyRoot", R"(
