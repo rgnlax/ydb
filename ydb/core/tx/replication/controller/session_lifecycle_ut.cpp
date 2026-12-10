@@ -82,11 +82,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         TWorkerId Worker{0, 0, 0};
         const bool Transfer;
 
-<<<<<<< HEAD
-        explicit TSetup(ui32 nodeCount = 2, bool secret = false, bool transfer = false)
-=======
-        explicit TSetup(ui32 nodeCount = 2, bool transfer = false, bool secret = false, bool global = false)
->>>>>>> e56b2735586 (feat replication : continue GLOBAL commit after a CDC topic partition split (#60923))
+        explicit TSetup(ui32 nodeCount = 2, bool secret = false, bool transfer = false, bool global = false)
             : Env(true, ERuntimeMode::Simulated, nodeCount)
             , Transfer(transfer)
         {
