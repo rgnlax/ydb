@@ -122,7 +122,7 @@ public:
     TCdcJson(TCdcJson&&) = default;
     TCdcJson(const TCdcJson&) = delete;
 
-    void SetRawJson(const NJson::TJsonValue& node, TStringBuf json) {
+    void RegisterRawJsonForNode(const NJson::TJsonValue& node, TStringBuf json) {
         auto singleLine = NFormats::CompactRawJsonString(json);
         Y_ENSURE(singleLine, "Invalid Json column in change record");
         RawJsonByNode[&node] = std::move(*singleLine);
@@ -335,7 +335,7 @@ protected:
 
             const auto& column = it->second;
             if (message && column.Type.GetTypeId() == NScheme::NTypeIds::Json && !cell.IsNull()) {
-                message->SetRawJson(value[column.Name], cell.AsBuf());
+                message->RegisterRawJsonForNode(value[column.Name], cell.AsBuf());
                 continue;
             }
 
