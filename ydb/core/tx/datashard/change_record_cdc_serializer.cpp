@@ -122,6 +122,12 @@ public:
     TCdcJson(TCdcJson&&) = default;
     TCdcJson(const TCdcJson&) = delete;
 
+    void SetRawJson(const NJson::TJsonValue& node, TStringBuf json) {
+        auto compact = NFormats::CompactJson(json);
+        Y_ENSURE(compact, "Invalid Json column in change record");
+        RawJsonByNode[&node] = std::move(*compact);
+    }
+
     TString Print(const NJson::TJsonValue& node, const NJson::TJsonWriterConfig& config) const {
         TStringStream str;
         NJson::TJsonWriter writer(&str, config, true);
@@ -131,15 +137,12 @@ public:
     }
 
     NJson::TJsonValue Json;
-    NFormats::TRawJsonValues RawJson;
 
 private:
     void Write(NJson::TJsonWriter& writer, const NJson::TJsonValue& value) const {
-        if (RawJson.TryWrite(writer, value)) {
-            return;
-        }
-
-        if (value.IsMap()) {
+        if (const auto* rawJson = RawJsonByNode.FindPtr(&value)) {
+            writer.UnsafeWrite(*rawJson);
+        } else if (value.IsMap()) {
             writer.OpenMap();
             for (const auto& [key, item] : value.GetMap()) {
                 writer.WriteKey(key);
@@ -159,6 +162,8 @@ private:
             writer.Write(value);
         }
     }
+
+    THashMap<const NJson::TJsonValue*, TString> RawJsonByNode;
 
 }; // TCdcJson
 
@@ -315,7 +320,7 @@ protected:
 
     static void SerializeJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& value,
         const NKikimrChangeExchange::TDataChange::TSerializedCells& in,
-        NJson::TJsonValue* ysonValues = nullptr, NFormats::TRawJsonValues* rawJson = nullptr)
+        NJson::TJsonValue* ysonValues = nullptr, TCdcJson* message = nullptr)
     {
         TSerializedCellVec cells;
         Y_ENSURE(TSerializedCellVec::TryParse(in.GetData(), cells));
@@ -329,8 +334,8 @@ protected:
             Y_ENSURE(it != schema->Columns.end());
 
             const auto& column = it->second;
-            if (rawJson && column.Type.GetTypeId() == NScheme::NTypeIds::Json && !cell.IsNull()) {
-                rawJson->Set(value[column.Name], cell.AsBuf());
+            if (message && column.Type.GetTypeId() == NScheme::NTypeIds::Json && !cell.IsNull()) {
+                message->SetRawJson(value[column.Name], cell.AsBuf());
                 continue;
             }
 
@@ -427,23 +432,24 @@ protected:
 }; // TJsonSerializer
 
 class TYdbJsonSerializer: public TJsonSerializer {
-    static void SerializeYdbJsonValue(TUserTable::TCPtr schema, NJson::TJsonValue& json, TStringBuf section,
-        const NKikimrChangeExchange::TDataChange::TSerializedCells& in, NFormats::TRawJsonValues& rawJson)
+    static void SerializeYdbJsonValue(TUserTable::TCPtr schema, TCdcJson& message, TStringBuf section,
+        const NKikimrChangeExchange::TDataChange::TSerializedCells& in)
     {
         NJson::TJsonValue ysonValues;
-        SerializeJsonValue(schema, json[section], in, &ysonValues, &rawJson);
+        SerializeJsonValue(schema, message.Json[section], in, &ysonValues, &message);
         if (ysonValues.IsDefined()) {
             // Keep the legacy JSON representation for existing CDC consumers.
             // Its projection loses YSON attributes and types; replication uses
             // these exact bytes instead. SQL NULL has no entry, unlike YSON #.
-            json["yson"][section] = std::move(ysonValues);
+            message.Json["yson"][section] = std::move(ysonValues);
         }
     }
 
 protected:
-    void SerializeDataChange(NJson::TJsonValue& json, const TChangeRecord& record, NFormats::TRawJsonValues& rawJson) {
+    void SerializeDataChange(TCdcJson& message, const TChangeRecord& record) {
         Y_ENSURE(record.GetSchema());
         const auto& body = record.GetDataChange();
+        auto& json = message.Json;
 
         if (record.GetKind() == TChangeRecord::EKind::CdcDataChange) {
             SerializeJsonKey(record.GetSchema(), json["key"], body.GetKey());
@@ -453,11 +459,11 @@ protected:
         }
 
         if (body.HasOldImage()) {
-            SerializeYdbJsonValue(record.GetSchema(), json, "oldImage", body.GetOldImage(), rawJson);
+            SerializeYdbJsonValue(record.GetSchema(), message, "oldImage", body.GetOldImage());
         }
 
         if (body.HasNewImage()) {
-            SerializeYdbJsonValue(record.GetSchema(), json, "newImage", body.GetNewImage(), rawJson);
+            SerializeYdbJsonValue(record.GetSchema(), message, "newImage", body.GetNewImage());
         }
 
         auto userCtx = record.GetUserCtx();
@@ -475,13 +481,13 @@ protected:
         case NKikimrChangeExchange::TDataChange::kUpsert:
             json["update"].SetType(NJson::JSON_MAP);
             if (!hasAnyImage) {
-                SerializeYdbJsonValue(record.GetSchema(), json, "update", body.GetUpsert(), rawJson);
+                SerializeYdbJsonValue(record.GetSchema(), message, "update", body.GetUpsert());
             }
             break;
         case NKikimrChangeExchange::TDataChange::kReset:
             json["reset"].SetType(NJson::JSON_MAP);
             if (!hasAnyImage) {
-                SerializeYdbJsonValue(record.GetSchema(), json, "reset", body.GetReset(), rawJson);
+                SerializeYdbJsonValue(record.GetSchema(), message, "reset", body.GetReset());
             }
             break;
         case NKikimrChangeExchange::TDataChange::kErase:
@@ -596,7 +602,7 @@ protected:
         switch (record.GetKind()) {
         case TChangeRecord::EKind::AsyncIndex:
         case TChangeRecord::EKind::CdcDataChange:
-            SerializeDataChange(message.Json, record, message.RawJson);
+            SerializeDataChange(message, record);
             break;
         case TChangeRecord::EKind::CdcSchemaChange:
             SerializeSchemaChange(message.Json, record);
@@ -789,12 +795,12 @@ protected:
         valueJson["payload"].SetType(NJson::JSON_MAP);
 
         if (body.HasOldImage()) {
-            SerializeJsonValue(record.GetSchema(), valueJson["payload"]["before"], body.GetOldImage(), nullptr, &message.RawJson);
+            SerializeJsonValue(record.GetSchema(), valueJson["payload"]["before"], body.GetOldImage(), nullptr, &message);
             ExtendJson(valueJson["payload"]["before"], keyJson["payload"]);
         }
 
         if (body.HasNewImage()) {
-            SerializeJsonValue(record.GetSchema(), valueJson["payload"]["after"], body.GetNewImage(), nullptr, &message.RawJson);
+            SerializeJsonValue(record.GetSchema(), valueJson["payload"]["after"], body.GetNewImage(), nullptr, &message);
             ExtendJson(valueJson["payload"]["after"], keyJson["payload"]);
         }
 

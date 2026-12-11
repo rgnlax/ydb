@@ -7,8 +7,6 @@
 
 #include <util/generic/yexception.h>
 
-#include <optional>
-
 namespace NKikimr::NFormats {
 
 namespace {
@@ -24,13 +22,13 @@ public:
     }
 };
 
-class TSectionReader: public rapidjson::BaseReaderHandler<rapidjson::UTF8<>, TSectionReader> {
+class TMemberTextReader: public rapidjson::BaseReaderHandler<rapidjson::UTF8<>, TMemberTextReader> {
 public:
-    TSectionReader(const NJson::TStringBufStreamWrapper& input, TStringBuf section,
-            const std::function<bool(TStringBuf)>& isRaw)
+    TMemberTextReader(const NJson::TStringBufStreamWrapper& input, TStringBuf section,
+            const std::function<bool(TStringBuf)>& isSelected)
         : Input(input)
         , Section(section)
-        , IsRaw(isRaw)
+        , IsSelected(isSelected)
     {
     }
 
@@ -42,7 +40,7 @@ public:
         const TStringBuf key(value, length);
         if (Depth == 1) {
             InSection = key == Section;
-        } else if (Depth == 2 && InSection && IsRaw(key)) {
+        } else if (Depth == 2 && InSection && IsSelected(key)) {
             Name = TString(key);
             Begin = Input.Tell();
         }
@@ -69,13 +67,13 @@ public:
         return OnValueEnd();
     }
 
-    THashMap<TString, TString> Values;
+    THashMap<TString, TString> TextsByName;
 
 private:
     bool OnValueEnd() {
         if (Begin && Depth == 2) {
             const auto text = Input.Data.SubStr(*Begin, Input.Tell() - *Begin);
-            Values[Name] = TString(text.Tail(text.find_first_not_of(" \t\n\r:")));
+            TextsByName[Name] = TString(text.Tail(text.find_first_not_of(" \t\n\r:")));
             Begin.reset();
         }
         return true;
@@ -83,7 +81,7 @@ private:
 
     const NJson::TStringBufStreamWrapper& Input;
     const TStringBuf Section;
-    const std::function<bool(TStringBuf)>& IsRaw;
+    const std::function<bool(TStringBuf)>& IsSelected;
     size_t Depth = 0;
     bool InSection = false;
     TString Name;
@@ -92,33 +90,26 @@ private:
 
 } // namespace
 
-void TRawJsonValues::Set(const NJson::TJsonValue& node, TStringBuf json) {
+std::optional<TString> CompactJson(TStringBuf json) {
     NJson::TStringBufStreamWrapper input(json);
     rapidjson::StringBuffer output;
     TCompactWriter writer(output);
     rapidjson::Reader reader;
-    Y_ENSURE(reader.Parse<ParseFlags>(input, writer), "Invalid Json value");
-    Values[&node] = TString(output.GetString(), output.GetSize());
-}
-
-bool TRawJsonValues::TryWrite(NJson::TJsonWriter& writer, const NJson::TJsonValue& node) const {
-    const auto* json = Values.FindPtr(&node);
-    if (!json) {
-        return false;
+    if (!reader.Parse<ParseFlags>(input, writer)) {
+        return std::nullopt;
     }
 
-    writer.UnsafeWrite(*json);
-    return true;
+    return TString(output.GetString(), output.GetSize());
 }
 
-THashMap<TString, TString> TRawJsonValues::Read(TStringBuf json, TStringBuf section,
-    const std::function<bool(TStringBuf)>& isRaw)
+THashMap<TString, TString> ReadMemberTexts(TStringBuf json, TStringBuf section,
+    const std::function<bool(TStringBuf)>& isSelected)
 {
     NJson::TStringBufStreamWrapper input(json);
-    TSectionReader handler(input, section, isRaw);
+    TMemberTextReader handler(input, section, isSelected);
     rapidjson::Reader reader;
     Y_ENSURE(reader.Parse<ParseFlags>(input, handler), "Invalid Json message");
-    return std::move(handler.Values);
+    return std::move(handler.TextsByName);
 }
 
 } // namespace NKikimr::NFormats

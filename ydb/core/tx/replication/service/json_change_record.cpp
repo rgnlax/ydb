@@ -244,7 +244,7 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells, TStri
 {
     tags.reserve(value.size());
     cells.reserve(value.size());
-    std::optional<THashMap<TString, TString>> jsonValues;
+    std::optional<THashMap<TString, TString>> jsonTextsByColumn;
 
     for (const auto& [column, value] : value) {
         auto it = schema->ValueColumns.find(column);
@@ -260,13 +260,13 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells, TStri
         }
 
         if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && !value.IsNull()) {
-            if (!jsonValues) {
-                jsonValues = NFormats::TRawJsonValues::Read(body, section, [&](TStringBuf name) {
+            if (!jsonTextsByColumn) {
+                jsonTextsByColumn = NFormats::ReadMemberTexts(body, section, [&](TStringBuf name) {
                     const auto* info = schema->ValueColumns.FindPtr(name);
                     return info && info->Type.GetTypeId() == NScheme::NTypeIds::Json;
                 });
             }
-            const auto& text = jsonValues->at(column);
+            const auto& text = jsonTextsByColumn->at(column);
             cells.emplace_back(pool.Append(text.data(), text.size()), text.size());
             continue;
         }
