@@ -28,10 +28,11 @@ bool IsSupportedSetting(TStringBuf setting) {
         || setting == "cacheMode";
 }
 
-class TSchemaKeyParser: public NJson::TParserCallbacks {
+class TChangeRecordParser: public NFormats::TJsonParserWithRawValues {
 public:
-    explicit TSchemaKeyParser(NJson::TJsonValue& value)
-        : TParserCallbacks(value)
+    TChangeRecordParser(NJson::TJsonValue& value, const TLightweightSchema* schema)
+        : TJsonParserWithRawValues(value)
+        , Schema(schema)
     {
     }
 
@@ -60,6 +61,15 @@ public:
             return false;
         }
 
+        if (ValuesStack.size() == 1) {
+            InRow = Schema && (key == "update" || key == "reset");
+        } else if (InRow && ValuesStack.size() == 2) {
+            const auto* column = Schema->ValueColumns.FindPtr(key);
+            if (column && column->Type.GetTypeId() == NScheme::NTypeIds::Json) {
+                ReadNextValueAsText();
+            }
+        }
+
         return TParserCallbacks::OnMapKey(key);
     }
 
@@ -76,6 +86,8 @@ public:
     TString MapKind;
 
 private:
+    const TLightweightSchema* Schema;
+    bool InRow = false;
     TVector<const NJson::TJsonValue*> SchemaMaps;
 };
 
@@ -119,9 +131,9 @@ static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) 
     return true;
 }
 
-bool TChangeRecordBuilder::ParseJsonBody(TStringBuf body, NJson::TJsonValue& json, TString& error) {
-    TSchemaKeyParser parser(json);
-    if (NFormats::ReadJsonWithFullPrecision(body, parser)) {
+bool TChangeRecordBuilder::ParseJsonBody(TStringBuf body, const TLightweightSchema* schema, NJson::TJsonValue& json, TString& error) {
+    TChangeRecordParser parser(json, schema);
+    if (NFormats::ReadJsonWithRawValues(body, parser)) {
         return ValidateYsonMetadata(json, error);
     }
 
@@ -252,6 +264,12 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
             // accepted this record. An absent entry uses the legacy format.
             const auto bytes = Base64StrictDecode(ysonValues[column].GetString());
             cells.emplace_back(pool.Append(bytes.data(), bytes.size()), bytes.size());
+            continue;
+        }
+
+        if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && value.IsString()) {
+            const auto& text = value.GetString();
+            cells.emplace_back(pool.Append(text.data(), text.size()), text.size());
             continue;
         }
 
