@@ -90,7 +90,7 @@ private:
 
 } // namespace
 
-std::optional<TString> CompactJson(TStringBuf json) {
+std::optional<TString> ToSingleLineJsonString(TStringBuf json) {
     NJson::TStringBufStreamWrapper input(json);
     rapidjson::StringBuffer output;
     TCompactWriter writer(output);

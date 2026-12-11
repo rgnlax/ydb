@@ -8,7 +8,7 @@
 
 namespace NKikimr::NFormats {
 
-std::optional<TString> CompactJson(TStringBuf json);
+std::optional<TString> ToSingleLineJsonString(TStringBuf json);
 
 THashMap<TString, TString> ReadMemberTexts(TStringBuf json, TStringBuf section,
     const std::function<bool(TStringBuf)>& isSelected);
