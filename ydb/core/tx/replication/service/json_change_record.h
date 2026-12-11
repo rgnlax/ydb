@@ -66,20 +66,19 @@ public:
         return static_cast<TSelf&>(*this);
     }
 
-    template <typename T>
-    TSelf& WithBody(T&& body) {
-        auto* record = GetRecord();
-        record->JsonParsed = ParseJsonBody(body, record->JsonBody, record->JsonError);
-        return static_cast<TBase*>(this)->WithBody(std::forward<T>(body));
-    }
-
     TSelf& WithSchema(TLightweightSchema::TCPtr schema) {
         GetRecord()->Schema = schema;
         return static_cast<TSelf&>(*this);
     }
 
+    TIntrusivePtr<TChangeRecord> Build() {
+        auto record = TBase::Build();
+        record->JsonParsed = ParseJsonBody(record->GetBody(), record->Schema.Get(), record->JsonBody, record->JsonError);
+        return record;
+    }
+
 private:
-    static bool ParseJsonBody(TStringBuf body, NJson::TJsonValue& json, TString& error);
+    static bool ParseJsonBody(TStringBuf body, const TLightweightSchema* schema, NJson::TJsonValue& json, TString& error);
 
 }; // TChangeRecordBuilder
 

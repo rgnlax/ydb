@@ -2,7 +2,6 @@
 
 #include <ydb/core/io_formats/cell_maker/cell_maker.h>
 #include <ydb/core/io_formats/json/json.h>
-#include <ydb/core/io_formats/json/raw_json.h>
 #include <ydb/core/protos/base.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
@@ -29,10 +28,11 @@ bool IsSupportedSetting(TStringBuf setting) {
         || setting == "cacheMode";
 }
 
-class TSchemaKeyParser: public NJson::TParserCallbacks {
+class TChangeRecordParser: public NFormats::TJsonParserWithRawValues {
 public:
-    explicit TSchemaKeyParser(NJson::TJsonValue& value)
-        : TParserCallbacks(value)
+    TChangeRecordParser(NJson::TJsonValue& value, const TLightweightSchema* schema)
+        : TJsonParserWithRawValues(value)
+        , Schema(schema)
     {
     }
 
@@ -61,6 +61,15 @@ public:
             return false;
         }
 
+        if (ValuesStack.size() == 1) {
+            InRow = Schema && (key == "update" || key == "reset");
+        } else if (InRow && ValuesStack.size() == 2) {
+            const auto* column = Schema->ValueColumns.FindPtr(key);
+            if (column && column->Type.GetTypeId() == NScheme::NTypeIds::Json) {
+                ReadNextValueAsText();
+            }
+        }
+
         return TParserCallbacks::OnMapKey(key);
     }
 
@@ -77,6 +86,8 @@ public:
     TString MapKind;
 
 private:
+    const TLightweightSchema* Schema;
+    bool InRow = false;
     TVector<const NJson::TJsonValue*> SchemaMaps;
 };
 
@@ -120,9 +131,9 @@ static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) 
     return true;
 }
 
-bool TChangeRecordBuilder::ParseJsonBody(TStringBuf body, NJson::TJsonValue& json, TString& error) {
-    TSchemaKeyParser parser(json);
-    if (NFormats::ReadJsonWithFullPrecision(body, parser)) {
+bool TChangeRecordBuilder::ParseJsonBody(TStringBuf body, const TLightweightSchema* schema, NJson::TJsonValue& json, TString& error) {
+    TChangeRecordParser parser(json, schema);
+    if (NFormats::ReadJsonWithRawValues(body, parser)) {
         return ValidateYsonMetadata(json, error);
     }
 
@@ -236,7 +247,7 @@ static bool TransformKey(T& to,
     return true;
 }
 
-static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells, TStringBuf body, TStringBuf section,
+static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
         const NJson::TJsonValue::TMapType& value, const NJson::TJsonValue& ysonValues,
         TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
 {
@@ -256,10 +267,9 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells, TStri
             continue;
         }
 
-        if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && !value.IsNull()) {
-            const auto text = NFormats::ExtractRawJsonString(body, section, column);
-            Y_ABORT_UNLESS(text);
-            cells.emplace_back(pool.Append(text->data(), text->size()), text->size());
+        if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && value.IsString()) {
+            const auto& text = value.GetString();
+            cells.emplace_back(pool.Append(text.data(), text.size()), text.size());
             continue;
         }
 
@@ -271,13 +281,13 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells, TStri
     return true;
 }
 
-static bool TransformValue(NKikimrTxDataShard::TEvApplyReplicationChanges::TUpdates& to, TStringBuf body, TStringBuf section,
+static bool TransformValue(NKikimrTxDataShard::TEvApplyReplicationChanges::TUpdates& to,
         const NJson::TJsonValue::TMapType& from, const NJson::TJsonValue& ysonValues,
         TLightweightSchema::TCPtr schema, TMemoryPool& pool, TString& error)
 {
     TVector<NTable::TTag> tags;
     TVector<TCell> cells;
-    if (!ParseValue(tags, cells, body, section, from, ysonValues, schema, pool, error)) {
+    if (!ParseValue(tags, cells, from, ysonValues, schema, pool, error)) {
         return false;
     }
 
@@ -304,10 +314,10 @@ void TChangeRecord::Serialize(NKikimrTxDataShard::TEvApplyReplicationChanges_TCh
     }
 
     if (JsonBody.Has("update") && JsonBody["update"].IsMap()) {
-        auto res = TransformValue(*record.MutableUpsert(), GetBody(), "update", JsonBody["update"].GetMap(), JsonBody["yson"]["update"], Schema, pool, error);
+        auto res = TransformValue(*record.MutableUpsert(), JsonBody["update"].GetMap(), JsonBody["yson"]["update"], Schema, pool, error);
         Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
     } else if (JsonBody.Has("reset") && JsonBody["reset"].IsMap()) {
-        auto res = TransformValue(*record.MutableReset(), GetBody(), "reset", JsonBody["reset"].GetMap(), JsonBody["yson"]["reset"], Schema, pool, error);
+        auto res = TransformValue(*record.MutableReset(), JsonBody["reset"].GetMap(), JsonBody["yson"]["reset"], Schema, pool, error);
         Y_ABORT_UNLESS(res, "Cannot transform value: %s", error.c_str());
     } else if (JsonBody.Has("erase")) {
         record.MutableErase();

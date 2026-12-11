@@ -4,7 +4,6 @@
 
 #include <ydb/core/change_exchange/visitor.h>
 #include <ydb/core/io_formats/json/json.h>
-#include <ydb/core/io_formats/json/raw_json.h>
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
@@ -123,9 +122,13 @@ public:
     TCdcJson(const TCdcJson&) = delete;
 
     void RegisterRawJsonForNode(const NJson::TJsonValue& node, TStringBuf json) {
-        auto singleLine = NFormats::CompactRawJsonString(json);
-        Y_ENSURE(singleLine, "Invalid Json column in change record");
-        RawJsonByNode[&node] = std::move(*singleLine);
+        auto [it, inserted] = CompactRawJsonBySource.try_emplace(json);
+        if (inserted) {
+            auto singleLine = NFormats::CompactRawJsonString(json);
+            Y_ENSURE(singleLine, "Invalid Json column in change record");
+            it->second = std::move(*singleLine);
+        }
+        RawJsonByNode[&node] = &it->second;
     }
 
     TString ToJsonString(const NJson::TJsonValue& node, const NJson::TJsonWriterConfig& config) const {
@@ -141,7 +144,7 @@ public:
 private:
     void Write(NJson::TJsonWriter& writer, const NJson::TJsonValue& value) const {
         if (const auto* rawJson = RawJsonByNode.FindPtr(&value)) {
-            writer.UnsafeWrite(*rawJson);
+            writer.UnsafeWrite(**rawJson);
         } else if (value.IsMap()) {
             writer.OpenMap();
             for (const auto& [key, item] : value.GetMap()) {
@@ -163,7 +166,8 @@ private:
         }
     }
 
-    THashMap<const NJson::TJsonValue*, TString> RawJsonByNode;
+    THashMap<TString, TString> CompactRawJsonBySource;
+    THashMap<const NJson::TJsonValue*, const TString*> RawJsonByNode;
 
 }; // TCdcJson
 
