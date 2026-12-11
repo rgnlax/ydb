@@ -1,7 +1,6 @@
 #pragma once
 
 #include <ydb/core/io_formats/json/json.h>
-#include <ydb/core/scheme/scheme_tablecell.h>
 
 #include <library/cpp/json/json_value.h>
 #include <library/cpp/json/json_writer.h>
@@ -13,24 +12,24 @@ namespace NKikimr::NDataShard {
 
 class TRawJsonValues {
 public:
-    void Set(const NJson::TJsonValue& node, const TCell& cell) {
-        NJson::TJsonCallbacks validator;
-        Y_ENSURE(NFormats::ReadJsonWithFullPrecision(cell.AsBuf(), validator), "Invalid Json column in change record");
-        Values[&node] = cell;
+    void Set(const NJson::TJsonValue& node, TStringBuf json) {
+        auto compact = NFormats::CompactJson(json);
+        Y_ENSURE(compact, "Invalid Json column in change record");
+        Values[&node] = std::move(*compact);
     }
 
     bool TryWrite(NJson::TJsonWriter& writer, const NJson::TJsonValue& node) const {
-        const auto* cell = Values.FindPtr(&node);
-        if (!cell) {
+        const auto* json = Values.FindPtr(&node);
+        if (!json) {
             return false;
         }
 
-        writer.UnsafeWrite(cell->AsBuf());
+        writer.UnsafeWrite(*json);
         return true;
     }
 
 private:
-    THashMap<const NJson::TJsonValue*, TCell> Values;
+    THashMap<const NJson::TJsonValue*, TString> Values;
 };
 
 } // namespace NKikimr::NDataShard

@@ -271,20 +271,20 @@ protected:
         const NKikimrChangeExchange::TDataChange::TSerializedCells& in,
         NJson::TJsonValue* ysonValues = nullptr, TRawJsonValues* rawJson = nullptr)
     {
-        TVector<TCell> cells;
-        Y_ENSURE(TSerializedCellVec::TryParseCells(in.GetData(), cells));
-        Y_ENSURE(in.TagsSize() == cells.size());
+        TSerializedCellVec cells;
+        Y_ENSURE(TSerializedCellVec::TryParse(in.GetData(), cells));
+        Y_ENSURE(in.TagsSize() == cells.GetCells().size());
 
         for (ui32 i = 0; i < in.TagsSize(); ++i) {
             const auto tag = in.GetTags(i);
-            const auto& cell = cells[i];
+            const auto& cell = cells.GetCells().at(i);
 
             auto it = schema->Columns.find(tag);
             Y_ENSURE(it != schema->Columns.end());
 
             const auto& column = it->second;
             if (rawJson && column.Type.GetTypeId() == NScheme::NTypeIds::Json && !cell.IsNull()) {
-                rawJson->Set(value[column.Name], cell);
+                rawJson->Set(value[column.Name], cell.AsBuf());
                 continue;
             }
 
