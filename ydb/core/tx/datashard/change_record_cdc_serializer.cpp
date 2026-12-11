@@ -128,7 +128,7 @@ public:
         RawJsonByNode[&node] = std::move(*singleLine);
     }
 
-    TString Print(const NJson::TJsonValue& node, const NJson::TJsonWriterConfig& config) const {
+    TString ToJsonString(const NJson::TJsonValue& node, const NJson::TJsonWriterConfig& config) const {
         TStringStream str;
         NJson::TJsonWriter writer(&str, config, true);
         Write(writer, node);
@@ -388,9 +388,9 @@ protected:
     void FillDataChunk(NKikimrPQClient::TDataChunk& data, const TChangeRecord& record) override {
         const auto message = SerializeToJson(record);
         if (record.GetKind() == TChangeRecord::EKind::CdcHeartbeat) {
-            data.SetData(message.Print(message.Json, JsonConfig));
+            data.SetData(message.ToJsonString(message.Json, JsonConfig));
         } else {
-            SetJsonData(data, message.Print(message.Json, JsonConfig));
+            SetJsonData(data, message.ToJsonString(message.Json, JsonConfig));
         }
     }
 
@@ -423,7 +423,7 @@ public:
             json["order"] = record.GetOrder();
         }
 
-        return message.Print(json, JsonConfig);
+        return message.ToJsonString(json, JsonConfig);
     }
 
 protected:
@@ -853,9 +853,9 @@ protected:
         {
             auto& messageMeta = *data.AddMessageMeta();
             messageMeta.set_key("__key");
-            messageMeta.set_value(message.Print(message.Json["key"], JsonConfig));
+            messageMeta.set_value(message.ToJsonString(message.Json["key"], JsonConfig));
         }
-        SetJsonData(data, message.Print(message.Json["value"], JsonConfig));
+        SetJsonData(data, message.ToJsonString(message.Json["value"], JsonConfig));
     }
 
 public:
