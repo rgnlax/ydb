@@ -1,8 +1,6 @@
 #include "json.h"
 
 #include <contrib/libs/rapidjson/include/rapidjson/reader.h>
-#include <contrib/libs/rapidjson/include/rapidjson/stringbuffer.h>
-#include <contrib/libs/rapidjson/include/rapidjson/writer.h>
 #include <library/cpp/json/rapidjson_helpers.h>
 
 #include <limits>
@@ -84,40 +82,14 @@ private:
     NJson::TJsonCallbacks& Callbacks;
 };
 
-class TCompactJsonWriter: public rapidjson::Writer<rapidjson::StringBuffer> {
-public:
-    using rapidjson::Writer<rapidjson::StringBuffer>::Writer;
-
-    bool RawNumber(const char* value, rapidjson::SizeType length, bool) {
-        return RawValue(value, length, rapidjson::kNumberType);
-    }
-};
-
 } // namespace
 
 bool ReadJsonWithFullPrecision(TStringBuf body, NJson::TJsonCallbacks& parser) {
     NJson::TStringBufStreamWrapper input(body);
-    return ReadJsonWithFullPrecision(input, parser);
-}
-
-bool ReadJsonWithFullPrecision(NJson::TStringBufStreamWrapper& input, NJson::TJsonCallbacks& parser) {
     TRapidJsonCallbacks callbacks(parser);
     rapidjson::Reader reader;
     constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseFullPrecisionFlag;
     return reader.Parse<flags>(input, callbacks) && parser.OnEnd();
-}
-
-std::optional<TString> CompactJson(TStringBuf json) {
-    NJson::TStringBufStreamWrapper input(json);
-    rapidjson::StringBuffer output;
-    TCompactJsonWriter writer(output);
-    rapidjson::Reader reader;
-    constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseNumbersAsStringsFlag;
-    if (!reader.Parse<flags>(input, writer)) {
-        return std::nullopt;
-    }
-
-    return TString(output.GetString(), output.GetSize());
 }
 
 NJson::TJsonWriterConfig DefaultJsonWriterConfig() {
