@@ -123,7 +123,7 @@ public:
     TCdcJson(const TCdcJson&) = delete;
 
     void SetRawJson(const NJson::TJsonValue& node, TStringBuf json) {
-        auto singleLine = NFormats::ToSingleLineJsonString(json);
+        auto singleLine = NFormats::CompactRawJsonString(json);
         Y_ENSURE(singleLine, "Invalid Json column in change record");
         RawJsonByNode[&node] = std::move(*singleLine);
     }

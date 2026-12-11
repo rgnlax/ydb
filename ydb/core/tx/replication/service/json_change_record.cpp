@@ -18,8 +18,6 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
 
-#include <optional>
-
 namespace NKikimr::NReplication::NService {
 
 namespace {
@@ -244,7 +242,6 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells, TStri
 {
     tags.reserve(value.size());
     cells.reserve(value.size());
-    std::optional<THashMap<TString, TString>> jsonTextsByColumn;
 
     for (const auto& [column, value] : value) {
         auto it = schema->ValueColumns.find(column);
@@ -260,14 +257,9 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells, TStri
         }
 
         if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && !value.IsNull()) {
-            if (!jsonTextsByColumn) {
-                jsonTextsByColumn = NFormats::ReadMemberTexts(body, section, [&](TStringBuf name) {
-                    const auto* info = schema->ValueColumns.FindPtr(name);
-                    return info && info->Type.GetTypeId() == NScheme::NTypeIds::Json;
-                });
-            }
-            const auto& text = jsonTextsByColumn->at(column);
-            cells.emplace_back(pool.Append(text.data(), text.size()), text.size());
+            const auto text = NFormats::ExtractRawJsonString(body, section, column);
+            Y_ABORT_UNLESS(text);
+            cells.emplace_back(pool.Append(text->data(), text->size()), text->size());
             continue;
         }
 
