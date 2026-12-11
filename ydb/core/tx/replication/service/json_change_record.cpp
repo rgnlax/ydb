@@ -17,6 +17,8 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/vector.h>
 
+#include <optional>
+
 namespace NKikimr::NReplication::NService {
 
 namespace {
@@ -28,14 +30,59 @@ bool IsSupportedSetting(TStringBuf setting) {
         || setting == "cacheMode";
 }
 
-class TSchemaKeyParser: public NJson::TParserCallbacks {
+class TChangeRecordParser: public NJson::TParserCallbacks {
 public:
-    explicit TSchemaKeyParser(NJson::TJsonValue& value)
+    TChangeRecordParser(NJson::TJsonValue& value, const TLightweightSchema* schema,
+            const NJson::TStringBufStreamWrapper& input)
         : TParserCallbacks(value)
+        , Schema(schema)
+        , Input(input)
     {
     }
 
+    bool OnNull() override {
+        return JsonColumnBegin ? OnJsonColumnScalar(true) : TParserCallbacks::OnNull();
+    }
+
+    bool OnBoolean(bool value) override {
+        return JsonColumnBegin ? OnJsonColumnScalar(false) : TParserCallbacks::OnBoolean(value);
+    }
+
+    bool OnInteger(long long value) override {
+        return JsonColumnBegin ? OnJsonColumnScalar(false) : TParserCallbacks::OnInteger(value);
+    }
+
+    bool OnUInteger(unsigned long long value) override {
+        return JsonColumnBegin ? OnJsonColumnScalar(false) : TParserCallbacks::OnUInteger(value);
+    }
+
+    bool OnDouble(double value) override {
+        return JsonColumnBegin ? OnJsonColumnScalar(false) : TParserCallbacks::OnDouble(value);
+    }
+
+    bool OnString(const TStringBuf& value) override {
+        return JsonColumnBegin ? OnJsonColumnScalar(false) : TParserCallbacks::OnString(value);
+    }
+
+    bool OnOpenArray() override {
+        if (JsonColumnBegin) {
+            ++JsonColumnDepth;
+            return true;
+        }
+
+        return TParserCallbacks::OnOpenArray();
+    }
+
+    bool OnCloseArray() override {
+        return JsonColumnBegin ? OnJsonColumnClose() : TParserCallbacks::OnCloseArray();
+    }
+
     bool OnOpenMap() override {
+        if (JsonColumnBegin) {
+            ++JsonColumnDepth;
+            return true;
+        }
+
         const bool isSchemaMap = CurrentState == AFTER_MAP_KEY && (Key == "columnFamilies" || Key == "indexes");
         const TString mapKind = isSchemaMap ? Key : TString();
         if (!TParserCallbacks::OnOpenMap()) {
@@ -51,6 +98,10 @@ public:
     }
 
     bool OnMapKey(const TStringBuf& key) override {
+        if (JsonColumnBegin) {
+            return true;
+        }
+
         if (!SchemaMaps.empty() && ValuesStack.back()->Has(key)) {
             if (SchemaMaps.back() == ValuesStack.back()) {
                 DuplicateName = key;
@@ -60,10 +111,23 @@ public:
             return false;
         }
 
+        if (ValuesStack.size() == 1) {
+            InRow = Schema && (key == "update" || key == "reset");
+        } else if (InRow && ValuesStack.size() == 2) {
+            const auto* column = Schema->ValueColumns.FindPtr(key);
+            if (column && column->Type.GetTypeId() == NScheme::NTypeIds::Json) {
+                JsonColumnBegin = Input.Tell();
+            }
+        }
+
         return TParserCallbacks::OnMapKey(key);
     }
 
     bool OnCloseMap() override {
+        if (JsonColumnBegin) {
+            return OnJsonColumnClose();
+        }
+
         if (!SchemaMaps.empty() && SchemaMaps.back() == ValuesStack.back()) {
             SchemaMaps.pop_back();
         }
@@ -76,6 +140,37 @@ public:
     TString MapKind;
 
 private:
+    bool OnJsonColumnScalar(bool isNull) {
+        if (JsonColumnDepth) {
+            return true;
+        }
+
+        return OnJsonColumnEnd(isNull);
+    }
+
+    bool OnJsonColumnClose() {
+        if (--JsonColumnDepth) {
+            return true;
+        }
+
+        return OnJsonColumnEnd(false);
+    }
+
+    bool OnJsonColumnEnd(bool isNull) {
+        auto text = Input.Data.SubStr(*JsonColumnBegin, Input.Tell() - *JsonColumnBegin);
+        JsonColumnBegin.reset();
+        if (isNull) {
+            return TParserCallbacks::OnNull();
+        }
+
+        return TParserCallbacks::OnString(text.Tail(text.find_first_not_of(" \t\n\r:")));
+    }
+
+    const TLightweightSchema* Schema;
+    const NJson::TStringBufStreamWrapper& Input;
+    bool InRow = false;
+    std::optional<size_t> JsonColumnBegin;
+    size_t JsonColumnDepth = 0;
     TVector<const NJson::TJsonValue*> SchemaMaps;
 };
 
@@ -119,9 +214,10 @@ static bool ValidateYsonMetadata(const NJson::TJsonValue& json, TString& error) 
     return true;
 }
 
-bool TChangeRecordBuilder::ParseJsonBody(TStringBuf body, NJson::TJsonValue& json, TString& error) {
-    TSchemaKeyParser parser(json);
-    if (NFormats::ReadJsonWithFullPrecision(body, parser)) {
+bool TChangeRecordBuilder::ParseJsonBody(TStringBuf body, const TLightweightSchema* schema, NJson::TJsonValue& json, TString& error) {
+    NJson::TStringBufStreamWrapper input(body);
+    TChangeRecordParser parser(json, schema, input);
+    if (NFormats::ReadJsonWithFullPrecision(input, parser)) {
         return ValidateYsonMetadata(json, error);
     }
 
@@ -252,6 +348,12 @@ static bool ParseValue(TVector<NTable::TTag>& tags, TVector<TCell>& cells,
             // accepted this record. An absent entry uses the legacy format.
             const auto bytes = Base64StrictDecode(ysonValues[column].GetString());
             cells.emplace_back(pool.Append(bytes.data(), bytes.size()), bytes.size());
+            continue;
+        }
+
+        if (it->second.Type.GetTypeId() == NScheme::NTypeIds::Json && value.IsString()) {
+            const auto& text = value.GetString();
+            cells.emplace_back(pool.Append(text.data(), text.size()), text.size());
             continue;
         }
 

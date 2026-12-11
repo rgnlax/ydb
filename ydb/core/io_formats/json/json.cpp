@@ -86,6 +86,10 @@ private:
 
 bool ReadJsonWithFullPrecision(TStringBuf body, NJson::TJsonCallbacks& parser) {
     NJson::TStringBufStreamWrapper input(body);
+    return ReadJsonWithFullPrecision(input, parser);
+}
+
+bool ReadJsonWithFullPrecision(NJson::TStringBufStreamWrapper& input, NJson::TJsonCallbacks& parser) {
     TRapidJsonCallbacks callbacks(parser);
     rapidjson::Reader reader;
     constexpr auto flags = rapidjson::kParseValidateEncodingFlag | rapidjson::kParseFullPrecisionFlag;
