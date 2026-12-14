@@ -1,6 +1,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_common_external_table.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <utility>
@@ -75,6 +76,24 @@ public:
         }
 
         NIceDb::TNiceDb db(context.GetDB());
+        const auto& table = *context.SS->ExternalTables.at(pathId);
+        if (table.SourceType == "ObjectStorage" && table.Content.empty() && table.Location.find_first_of("@?#") == TString::npos
+            && dataSourcePathPtr->ParentPathId == pathPtr->ParentPathId && context.SS->AreSchemeObjectEventsEnabledFor(path))
+        {
+            NKikimrSchemeObjectEvents::TExternalTableAltered change;
+            change.SetLocation(table.Location);
+            change.SetDataSource(dataSourcePathPtr->Name);
+            for (const auto& [id, column] : table.Columns) {
+                if (!column.IsDropped()) {
+                    auto& item = *change.AddColumns();
+                    item.SetId(id);
+                    item.SetName(column.Name);
+                    item.SetType(NScheme::TypeName(column.PType, column.PTypeMod));
+                    item.SetNotNull(column.NotNull);
+                }
+            }
+            PublishSchemeObjectEvent(context, db, path, table.AlterVersion, std::move(change));
+        }
 
         IncParentDirAlterVersionWithRepublish(OperationId, path, context);
 

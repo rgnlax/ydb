@@ -153,12 +153,51 @@ message TBackupCollectionDropped {
     optional string Name = 1;
 }
 
+message TExternalDataSourceCreated {
+    optional string Location = 1;
+}
+
+message TExternalDataSourceAltered {
+    optional string Location = 1;
+}
+
+message TExternalDataSourceDropped {
+}
+
+message TColumn {
+    optional uint32 Id = 1;
+    optional string Name = 2;
+    optional string Type = 3;
+    optional bool NotNull = 4;
+}
+
+message TExternalTableCreated {
+    optional string Location = 1;
+    optional string DataSource = 2;
+    repeated TColumn Columns = 3;
+}
+
+message TExternalTableAltered {
+    optional string Location = 1;
+    optional string DataSource = 2;
+    repeated TColumn Columns = 3;
+}
+
+message TExternalTableDropped {
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TExternalDataSourceCreated ExternalDataSourceCreated = 126;
+        TExternalDataSourceAltered ExternalDataSourceAltered = 127;
+        TExternalDataSourceDropped ExternalDataSourceDropped = 128;
+        TExternalTableCreated ExternalTableCreated = 129;
+        TExternalTableAltered ExternalTableAltered = 130;
+        TExternalTableDropped ExternalTableDropped = 131;
         TResourcePoolCreated ResourcePoolCreated = 119;
         TResourcePoolAltered ResourcePoolAltered = 120;
         TResourcePoolDropped ResourcePoolDropped = 121;
