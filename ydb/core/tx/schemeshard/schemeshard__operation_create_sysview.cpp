@@ -59,7 +59,7 @@ public:
             NKikimrSchemeObjectEvents::TSysViewCreated change;
             change.SetName(path.LeafName());
             change.SetType(static_cast<i32>(context.SS->SysViews.at(pathId)->Type));
-            PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change));
+            PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change), pathId);
         }
 
         IncParentDirAlterVersionWithRepublish(OperationId, path, context);

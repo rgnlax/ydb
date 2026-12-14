@@ -219,7 +219,7 @@ public:
         if (context.SS->AreSchemeObjectEventsEnabledFor(database)) {
             NKikimrSchemeObjectEvents::TBackupCollectionDropped change;
             change.SetName(TPath::Init(pathId, context.SS).LeafName());
-            PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change));
+            PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change), pathId);
         }
         context.SS->PersistRemoveBackupCollection(db, pathId);
 

@@ -36,7 +36,10 @@ NKikimrSchemeObjectEvents::TEvent MakeEvent(ui64 seqNo, const TString& path) {
     NKikimrSchemeObjectEvents::TEvent event;
     event.SetProducerId(ProducerId);
     event.SetSeqNo(seqNo);
-    event.MutableEntity()->MutablePath()->SetPath(path);
+    auto& entity = *event.MutableEntity()->MutablePath();
+    entity.SetPath(path);
+    entity.MutablePathId()->SetOwnerId(ProducerId);
+    entity.MutablePathId()->SetLocalId(path == "/Root/src/dir" ? 11 : 10);
     return event;
 }
 
@@ -270,6 +273,30 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "alive"u);)");
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "row after event error");
         UNIT_ASSERT(!env.HasAce("/Root/dst", "marker@as"));
+    }
+
+    Y_UNIT_TEST(UnmatchedDropCannotRemoveLocalDirectory) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        env.ExecuteSchemeQuery(R"(CREATE TABLE `/Root/dst/dir/child` (id Uint64, PRIMARY KEY(id));)");
+        env.ExecuteSchemeQuery(R"(DROP TABLE `/Root/dst/dir/child`;)");
+        UNIT_ASSERT(env.Exists("/Root/dst/dir"));
+
+        // when
+        auto event = MakeEvent(1, "/Root/src/dir");
+        event.MutableDirectoryDropped();
+        env.WriteEvent(event);
+
+        // then
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return AnyOf(report.GetTargets(), [](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                    && TStringBuf(target.GetIssues(0).message()).Contains("unowned destination path");
+            });
+        }, "unowned directory rejected");
+        UNIT_ASSERT(env.Exists("/Root/dst/dir"));
     }
 
     Y_UNIT_TEST(DirectoryOwnerAndAttributesFollowSource) {

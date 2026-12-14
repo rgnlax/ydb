@@ -27,6 +27,7 @@ using namespace NSchemeShard;
 namespace {
 
 using TProducersTable = TControllerSchema::SchemeObjectEventProducers;
+using TPathsTable = TControllerSchema::SchemeObjectEventPaths;
 
 class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApplier> {
     void AllocateTxId() {
@@ -50,8 +51,21 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         DescribeDst();
     }
 
+    TString ObjectPath() const {
+        if (Event.HasResourcePoolDropped()) {
+            return DstPath + "/.metadata/workload_manager/pools/" + Event.GetResourcePoolDropped().GetName();
+        }
+        if (Event.HasBackupCollectionDropped()) {
+            return DstPath + "/.backups/collections/" + Event.GetBackupCollectionDropped().GetName();
+        }
+        if (Event.HasSysViewDropped()) {
+            return DstPath + "/.sys/" + Event.GetSysViewDropped().GetName();
+        }
+        return DstPath;
+    }
+
     void DescribeDst() {
-        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvDescribeScheme(DstPath), SchemeShardId, true));
+        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvDescribeScheme(ObjectPath()), SchemeShardId, true));
         Become(&TThis::StateDescribeDst);
     }
 
@@ -70,18 +84,63 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusSuccess:
         case NKikimrScheme::StatusPathDoesNotExist:
-            return Propose(record.GetPathDescription());
+            return Propose(record.GetPathDescription(), record.GetStatus() == NKikimrScheme::StatusSuccess);
         default:
             return Fail(record.GetStatus(), record.GetReason());
         }
     }
 
-    void Propose(const NKikimrSchemeOp::TPathDescription& dst) {
+    void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
         auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
         auto& tx = *ev->Record.AddTransaction();
         tx = Handler.BuildOperation(Event, DstPath, dst);
         tx.SetInternal(true);
         OperationType = tx.GetOperationType();
+        switch (OperationType) {
+        case NKikimrSchemeOp::ESchemeOpMkDir:
+        case NKikimrSchemeOp::ESchemeOpCreateTable:
+        case NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup:
+        case NKikimrSchemeOp::ESchemeOpCreateView:
+        case NKikimrSchemeOp::ESchemeOpCreateSequence:
+        case NKikimrSchemeOp::ESchemeOpCreateSecret:
+        case NKikimrSchemeOp::ESchemeOpCreateExternalDataSource:
+        case NKikimrSchemeOp::ESchemeOpCreateExternalTable:
+        case NKikimrSchemeOp::ESchemeOpCreateStreamingQuery:
+        case NKikimrSchemeOp::ESchemeOpCreateKesus:
+        case NKikimrSchemeOp::ESchemeOpCreateBackupCollection:
+        case NKikimrSchemeOp::ESchemeOpCreateResourcePool:
+        case NKikimrSchemeOp::ESchemeOpCreateSysView:
+            tx.SetFailOnExist(true);
+            CreatingPath = true;
+            break;
+        case NKikimrSchemeOp::ESchemeOpRmDir:
+        case NKikimrSchemeOp::ESchemeOpDropTable:
+        case NKikimrSchemeOp::ESchemeOpDropPersQueueGroup:
+        case NKikimrSchemeOp::ESchemeOpDropView:
+        case NKikimrSchemeOp::ESchemeOpDropSequence:
+        case NKikimrSchemeOp::ESchemeOpDropSecret:
+        case NKikimrSchemeOp::ESchemeOpDropExternalDataSource:
+        case NKikimrSchemeOp::ESchemeOpDropExternalTable:
+        case NKikimrSchemeOp::ESchemeOpDropStreamingQuery:
+        case NKikimrSchemeOp::ESchemeOpDropKesus:
+        case NKikimrSchemeOp::ESchemeOpDropBackupCollection:
+        case NKikimrSchemeOp::ESchemeOpDropResourcePool:
+        case NKikimrSchemeOp::ESchemeOpDropSysView:
+            ChangedPathId = 0;
+            if (!exists) {
+                return Reply(NKikimrScheme::StatusSuccess);
+            }
+            if (!ExpectedPathId || dst.GetSelf().GetPathId() != ExpectedPathId
+                || dst.GetSelf().GetSchemeshardId() != SchemeShardId)
+            {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                    << "Refusing to drop an unowned destination path " << ObjectPath());
+            }
+            tx.AddApplyIf()->SetPathId(ExpectedPathId);
+            break;
+        default:
+            break;
+        }
 
         Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
         Become(&TThis::StateExecute);
@@ -104,6 +163,12 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return;
         }
 
+        if (CreatingPath && record.GetStatus() == NKikimrScheme::StatusAccepted) {
+            if (!record.GetPathId()) {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, "Create did not return a path id");
+            }
+            ChangedPathId = record.GetPathId();
+        }
         if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
             Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(TxId), SchemeShardId));
             return;
@@ -184,7 +249,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void Reply(NKikimrScheme::EStatus status, const TString& error = {}) {
-        Send(Parent, new TEvPrivate::TEvSchemeObjectEventApplied(ReplicationId, TargetId, status, error));
+        auto reply = MakeHolder<TEvPrivate::TEvSchemeObjectEventApplied>(ReplicationId, TargetId, status, error);
+        reply->ChangedPathId = ChangedPathId;
+        Send(Parent, reply.Release());
         PassAway();
     }
 
@@ -201,7 +268,8 @@ public:
     }
 
     explicit TSchemeObjectEventApplier(const TActorId& parent, ui64 schemeShardId, ui64 rid, ui64 tid,
-            const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath, const ISchemeObjectEventHandler& handler)
+            const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath, const ISchemeObjectEventHandler& handler,
+            ui64 expectedPathId)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
@@ -209,6 +277,7 @@ public:
         , Event(event)
         , DstPath(dstPath)
         , Handler(handler)
+        , ExpectedPathId(expectedPathId)
         , LogPrefix(CreateActorLogPrefix("SchemeObjectEventApplier", ReplicationId, TargetId))
     {
     }
@@ -235,6 +304,9 @@ private:
     const NKikimrSchemeObjectEvents::TEvent Event;
     const TString DstPath;
     const ISchemeObjectEventHandler& Handler;
+    const ui64 ExpectedPathId;
+    bool CreatingPath = false;
+    std::optional<ui64> ChangedPathId;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     ui64 TxId = 0;
@@ -316,10 +388,23 @@ bool TSchemeObjectEventDispatcher::Load(NIceDb::TNiceDb& db) {
         }
     }
 
+    auto paths = db.Table<TPathsTable>().Select();
+    if (!paths.IsReady()) {
+        return false;
+    }
+    while (!paths.EndOfSet()) {
+        const auto key = std::make_tuple(paths.GetValue<TPathsTable::ReplicationId>(), paths.GetValue<TPathsTable::TargetId>(),
+            paths.GetValue<TPathsTable::ProducerId>(), paths.GetValue<TPathsTable::SrcPathId>());
+        CreatedPaths[key] = paths.GetValue<TPathsTable::DstPathId>();
+        if (!paths.Next()) {
+            return false;
+        }
+    }
     return true;
 }
 
 void TSchemeObjectEventDispatcher::Clear() {
+    CreatedPaths.clear();
     LastSeqNo.clear();
     InFlight.clear();
 }
@@ -385,6 +470,7 @@ void TSchemeObjectEventDispatcher::Begin(const TWorkerId& worker, ui64 offset,
         .Offset = offset,
         .ProducerId = event.GetProducerId(),
         .SeqNo = event.GetSeqNo(),
+        .SrcPathId = event.GetEntity().GetPath().GetPathId().GetLocalId(),
         .DstPath = dstPath,
     });
 }
@@ -397,8 +483,10 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
         return;
     }
 
+    const auto key = std::make_tuple(replication.GetId(), targetId, it->second.ProducerId, it->second.SrcPathId);
+    const auto* expected = CreatedPaths.FindPtr(key);
     it->second.Applier = ctx.Register(new TSchemeObjectEventApplier(ctx.SelfID, replication.GetSchemeShardId(),
-        replication.GetId(), targetId, event, it->second.DstPath, handler));
+        replication.GetId(), targetId, event, it->second.DstPath, handler, expected ? *expected : 0));
 }
 
 std::optional<TSchemeObjectEventDispatcher::TInFlight> TSchemeObjectEventDispatcher::Finish(
@@ -422,7 +510,26 @@ void TSchemeObjectEventDispatcher::PersistApplied(NIceDb::TNiceDb& db, ui64 repl
         NIceDb::TUpdate<TProducersTable::LastSeqNo>(seqNo));
 }
 
+void TSchemeObjectEventDispatcher::SavePath(NIceDb::TNiceDb& db, const TInFlight& request, ui64 dstPathId) {
+    const auto rid = request.Worker.ReplicationId();
+    const auto tid = request.Worker.TargetId();
+    const auto key = std::make_tuple(rid, tid, request.ProducerId, request.SrcPathId);
+    if (dstPathId) {
+        CreatedPaths[key] = dstPathId;
+        db.Table<TPathsTable>().Key(rid, tid, request.ProducerId, request.SrcPathId)
+            .Update<TPathsTable::DstPathId>(dstPathId);
+    } else {
+        CreatedPaths.erase(key);
+        db.Table<TPathsTable>().Key(rid, tid, request.ProducerId, request.SrcPathId).Delete();
+    }
+}
+
 void TSchemeObjectEventDispatcher::RemoveTarget(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId) {
+    auto path = CreatedPaths.lower_bound(std::make_tuple(replicationId, targetId, ui64(0), ui64(0)));
+    while (path != CreatedPaths.end() && std::get<0>(path->first) == replicationId && std::get<1>(path->first) == targetId) {
+        db.Table<TPathsTable>().Key(replicationId, targetId, std::get<2>(path->first), std::get<3>(path->first)).Delete();
+        path = CreatedPaths.erase(path);
+    }
     auto it = LastSeqNo.lower_bound(std::make_tuple(replicationId, targetId, ui64(0)));
     while (it != LastSeqNo.end() && std::get<0>(it->first) == replicationId && std::get<1>(it->first) == targetId) {
         db.Table<TProducersTable>().Key(replicationId, targetId, std::get<2>(it->first)).Delete();

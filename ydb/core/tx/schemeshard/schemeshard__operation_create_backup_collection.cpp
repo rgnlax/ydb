@@ -69,7 +69,7 @@ public:
                 }
             }
             if (change.TablesSize() == description.GetExplicitEntryList().EntriesSize()) {
-                PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change));
+                PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change), pathId);
             }
         }
 
