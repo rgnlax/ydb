@@ -395,7 +395,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
         ui64 txId = 100;
         TBlockEventEnqueue enqueue(runtime);
-        TBlockEvents<TEvents::TEvNodePublished> replies(runtime);
         TBlockEvents<TEvents::TEvDelivered> delivered(runtime);
         CreateEventsTopic(runtime, env, txId);
         TestCreateKesus(runtime, ++txId, "/MyRoot", R"(Name: "Coord")");
@@ -407,26 +406,26 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         auto check = [&]() {
             auto request = MakeHolder<TEvents::TEvCheckNodePublished>();
             request->Record.CopyFrom(pathId);
-            runtime.Send(new IEventHandle(enqueue.back()->Sender, runtime.AllocateEdgeActor(), request.Release()));
-            env.SimulateSleep(runtime, TDuration::MilliSeconds(100));
+            const auto edge = runtime.AllocateEdgeActor();
+            runtime.Send(new IEventHandle(enqueue.back()->Sender, edge, request.Release()));
+            return runtime.GrabEdgeEvent<TEvents::TEvNodePublished>(edge, TDuration::MilliSeconds(100));
         };
         UNIT_ASSERT(!enqueue.empty());
-        check();
-        UNIT_ASSERT(replies.empty());
+        UNIT_ASSERT(!check());
 
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         CreateRootDir(runtime, env, txId, "AfterReboot");
         UNIT_ASSERT(enqueue.size() >= 2);
-        check();
-        UNIT_ASSERT(replies.empty());
+        UNIT_ASSERT(!check());
 
         delivered.Stop();
         runtime.Send(new IEventHandle(enqueue.back()->Sender, runtime.AllocateEdgeActor(),
             new TEvents::TEvDelivered(TVector<ui64>{events.front().GetSeqNo()})));
         env.SimulateSleep(runtime, TDuration::Seconds(1));
-        check();
-        UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetLocalId(), pathId.GetLocalId());
+        UNIT_ASSERT_VALUES_EQUAL(ReadEventsOutbox(runtime).size(), 1);
+        const auto reply = check();
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetLocalId(), pathId.GetLocalId());
     }
 
     Y_UNIT_TEST(DeliveredRecordsLeaveOutbox) {
