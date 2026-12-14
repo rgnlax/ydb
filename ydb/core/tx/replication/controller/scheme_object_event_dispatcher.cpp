@@ -219,13 +219,22 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrSchemeOp::ESchemeOpCreateView:
         case NKikimrSchemeOp::ESchemeOpCreateSequence:
         case NKikimrSchemeOp::ESchemeOpCreateSecret:
-        case NKikimrSchemeOp::ESchemeOpCreateExternalDataSource:
-        case NKikimrSchemeOp::ESchemeOpCreateExternalTable:
         case NKikimrSchemeOp::ESchemeOpCreateStreamingQuery:
         case NKikimrSchemeOp::ESchemeOpCreateKesus:
         case NKikimrSchemeOp::ESchemeOpCreateBackupCollection:
         case NKikimrSchemeOp::ESchemeOpCreateResourcePool:
         case NKikimrSchemeOp::ESchemeOpCreateSysView:
+        case NKikimrSchemeOp::ESchemeOpCreateExternalDataSource:
+        case NKikimrSchemeOp::ESchemeOpCreateExternalTable:
+            if (tx.GetReplaceIfExists()) {
+                if (!exists || !ExpectedPathId || dst.GetSelf().GetPathId() != ExpectedPathId
+                    || dst.GetSelf().GetSchemeshardId() != SchemeShardId)
+                {
+                    return Fail(NKikimrScheme::StatusPreconditionFailed, "Refusing to replace an unowned destination path");
+                }
+                tx.AddApplyIf()->SetPathId(ExpectedPathId);
+                break;
+            }
             tx.SetFailOnExist(OperationType != NKikimrSchemeOp::ESchemeOpMkDir);
             CreatingPath = true;
             break;
@@ -598,6 +607,12 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     auto dstPath = MapToDst(replication, event);
     if (!dstPath) {
         return {.Action = EAction::Skip};
+    }
+
+    if (event.HasChangefeedCreated()
+        && event.GetChangefeedCreated().GetPartitioningMode() != NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
+    {
+        return {.Action = EAction::Fail, .Error = "Unsupported partitioning of a user changefeed"};
     }
 
     if (event.HasTransferAltered() || event.HasTransferDropped()

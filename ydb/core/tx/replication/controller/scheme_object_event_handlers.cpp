@@ -436,7 +436,7 @@ public:
     {
         NKikimrSchemeOp::TModifyScheme tx;
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateBackupCollection);
-        tx.SetWorkingDir(dstPath);
+        tx.SetWorkingDir(dstPath + "/.backups/collections");
         const auto& change = event.GetBackupCollectionCreated();
         auto& collection = *tx.MutableCreateBackupCollection();
         collection.SetName(change.GetName());
@@ -463,7 +463,7 @@ public:
     {
         NKikimrSchemeOp::TModifyScheme tx;
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropBackupCollection);
-        tx.SetWorkingDir(dstPath);
+        tx.SetWorkingDir(dstPath + "/.backups/collections");
         tx.MutableDropBackupCollection()->SetName(event.GetBackupCollectionDropped().GetName());
         return tx;
     }
@@ -490,7 +490,8 @@ public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
-        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterExternalDataSource, dstPath);
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateExternalDataSource, dstPath);
+        tx.SetReplaceIfExists(true);
         const auto& change = event.GetExternalDataSourceAltered();
         auto& description = *tx.MutableCreateExternalDataSource();
         description.SetName(TString(ExtractBase(dstPath)));
@@ -540,7 +541,8 @@ public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
-        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterExternalTable, dstPath);
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateExternalTable, dstPath);
+        tx.SetReplaceIfExists(true);
         const auto& change = event.GetExternalTableAltered();
         auto& description = *tx.MutableCreateExternalTable();
         description.SetName(TString(ExtractBase(dstPath)));
@@ -708,7 +710,6 @@ public:
         stream.SetSchemaChanges(change.GetSchemaChanges());
         stream.SetUserSIDs(change.GetUserSIDs());
         stream.SetTraceIds(change.GetTraceIds());
-        stream.SetPartitioningMode(change.GetPartitioningMode());
         return tx;
     }
 };
