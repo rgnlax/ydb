@@ -1,6 +1,7 @@
 #include "logging.h"
 #include "private_events.h"
 #include "target_discoverer.h"
+#include "target_scheme_object_events.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
@@ -138,6 +139,10 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
 
+        if (ev->Cookie == EventsTopicCookie) {
+            return HandleEventsTopic(ev->Get()->Result);
+        }
+
         auto it = Pending.find(ev->Cookie);
         if (it == Pending.end()) {
             YDB_LOG_WARN("Unknown describe path response",
@@ -213,6 +218,34 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         }
 
         Pending.erase(it);
+        MaybeReply();
+    }
+
+    void DescribeEventsTopic() {
+        EventsTopicPending = true;
+        Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(EventsTopicPath, {}), 0, EventsTopicCookie);
+    }
+
+    void HandleEventsTopic(const NYdb::NScheme::TDescribePathResult& result) {
+        if (result.IsSuccess()) {
+            if (EqualToOneOf(result.GetEntry().Type, NYdb::NScheme::ESchemeEntryType::Topic,
+                NYdb::NScheme::ESchemeEntryType::PqGroup))
+            {
+                ToAdd.emplace_back(TReplication::ETargetKind::SchemeObjectEvents,
+                    std::make_shared<TTargetSchemeObjectEvents::TSchemeObjectEventsConfig>(EventsTopicPath, TString()));
+            }
+        } else if (IsRetryableError(result, Backoff)) {
+            ScheduleRetry();
+            EventsTopicRetry = true;
+            return;
+        } else {
+            YDB_LOG_INFO("Scheme object events are not replicated",
+                {"path", EventsTopicPath},
+                {"status", result.GetStatus()},
+                {"issues", result.GetIssues().ToOneLineString()});
+        }
+
+        EventsTopicPending = false;
         MaybeReply();
     }
 
@@ -323,7 +356,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
     }
 
     void MaybeReply() {
-        if (Pending || Listings) {
+        if (Pending || Listings || EventsTopicPending) {
             return;
         }
 
@@ -405,7 +438,7 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
     }
 
     void ScheduleRetry() {
-        if (DescribeRetries.empty() && ListingRetries.empty()) {
+        if (DescribeRetries.empty() && ListingRetries.empty() && !EventsTopicRetry) {
             Schedule(Backoff.Next(), new TEvents::TEvWakeup);
         }
     }
@@ -431,6 +464,10 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
 
         DescribeRetries.clear();
         ListingRetries.clear();
+
+        if (std::exchange(EventsTopicRetry, false)) {
+            DescribeEventsTopic();
+        }
     }
 
     bool IsReplication() const {
@@ -447,11 +484,12 @@ public:
     }
 
     explicit TTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
-        const NKikimrReplication::TReplicationConfig& config)
+        const NKikimrReplication::TReplicationConfig& config, const TString& eventsTopicPath)
         : Parent(parent)
         , ReplicationId(rid)
         , YdbProxy(proxy)
         , Config(config)
+        , EventsTopicPath(eventsTopicPath)
         , LogPrefix(CreateActorLogPrefix("TargetDiscoverer", ReplicationId))
         , Backoff(5)
     {
@@ -471,6 +509,9 @@ public:
         YDB_LOG_CREATE_CONTEXT(LogPrefix);
         for (ui32 i = 0; i < Paths.size(); ++i) {
             DescribePath(i);
+        }
+        if (EventsTopicPath) {
+            DescribeEventsTopic();
         }
 
         Become(&TThis::StateWork);
@@ -494,6 +535,7 @@ private:
     const ui64 ReplicationId;
     const TActorId YdbProxy;
     const NKikimrReplication::TReplicationConfig Config;
+    const TString EventsTopicPath;
     TVector<std::pair<TString, TString>> Paths;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
@@ -506,6 +548,9 @@ private:
     THashSet<ui64> ListingRetries;
     TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ToAdd;
     TVector<TEvPrivate::TEvDiscoveryTargetsResult::TFailedEntry> Failed;
+    bool EventsTopicPending = false;
+    bool EventsTopicRetry = false;
+    static constexpr ui64 EventsTopicCookie = Max<ui64>();
 
     TBackoff Backoff;
 
@@ -514,7 +559,13 @@ private:
 IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
     const NKikimrReplication::TReplicationConfig& config)
 {
-    return new TTargetDiscoverer(parent, rid, proxy, config);
+    return CreateTargetDiscoverer(parent, rid, proxy, config, TString());
+}
+
+IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
+    const NKikimrReplication::TReplicationConfig& config, const TString& eventsTopicPath)
+{
+    return new TTargetDiscoverer(parent, rid, proxy, config, eventsTopicPath);
 }
 
 }

@@ -1,4 +1,5 @@
 #include "controller_impl.h"
+#include "target_scheme_object_events.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
@@ -199,6 +200,9 @@ class TController::TTxInit: public TTxBase {
                 break;
             case TReplication::ETargetKind::Topic:
                 config = std::make_shared<TTargetTopic::TTopicConfig>(srcPath, dstPath);
+                break;
+            case TReplication::ETargetKind::SchemeObjectEvents:
+                config = std::make_shared<TTargetSchemeObjectEvents::TSchemeObjectEventsConfig>(srcPath, dstPath);
                 break;
             }
 

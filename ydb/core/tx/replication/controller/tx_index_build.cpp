@@ -83,6 +83,9 @@ TVector<TString> TController::GetCommitTablePaths(const TRowVersion& version) co
         if (target->GetDstState() == TReplication::EDstState::Removing) {
             continue;
         }
+        if (target->GetKind() == TReplication::ETargetKind::SchemeObjectEvents) {
+            continue;
+        }
 
         const auto it = IndexBuilds.find({replication->GetId(), target->GetId()});
         if (it != IndexBuilds.end() && !IsJoinedIndexBuild(it->second, version)) {

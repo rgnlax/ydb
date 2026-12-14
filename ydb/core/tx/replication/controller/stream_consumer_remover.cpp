@@ -107,6 +107,7 @@ public:
         switch (Kind) {
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::IndexTable:
+        case TReplication::ETargetKind::SchemeObjectEvents:
             Y_ABORT("Unreachable");
         case TReplication::ETargetKind::Transfer:
         case TReplication::ETargetKind::Topic:

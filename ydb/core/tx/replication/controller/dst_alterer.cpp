@@ -208,6 +208,7 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
             tx.SetInternal(true);
             break;
         case TReplication::ETargetKind::Transfer:
+        case TReplication::ETargetKind::SchemeObjectEvents:
             break;
         }
 
@@ -411,6 +412,7 @@ public:
                     return AllocateTxId();
                 case TReplication::ETargetKind::Topic:
                 case TReplication::ETargetKind::Transfer:
+                case TReplication::ETargetKind::SchemeObjectEvents:
                     return Success();
                 }
             }

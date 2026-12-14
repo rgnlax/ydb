@@ -41,6 +41,7 @@ public:
         IndexTable,
         Transfer,
         Topic,
+        SchemeObjectEvents,
     };
 
     enum class EDstState: ui8 {

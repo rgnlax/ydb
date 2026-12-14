@@ -97,6 +97,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             break;
         case TReplication::ETargetKind::Transfer:
         case TReplication::ETargetKind::Topic:
+        case TReplication::ETargetKind::SchemeObjectEvents:
             return CreateConsumer();
         }
 
@@ -159,6 +160,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             if (Kind == TReplication::ETargetKind::Topic) {
                 consumer.Important(true);
                 settings.BeginAlterAttributes().Add("_ydb_replication_consumer", SrcConsumerName);
+            }
+            if (Kind == TReplication::ETargetKind::SchemeObjectEvents) {
+                consumer.Important(true);
             }
             if (IsOwnedChangefeed()) {
                 consumer.Important(ConsumerImportant).AvailabilityPeriod(ConsumerAvailabilityPeriod);
