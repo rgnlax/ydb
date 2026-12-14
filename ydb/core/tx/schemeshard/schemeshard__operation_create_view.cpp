@@ -2,6 +2,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard__scheme_object_events.h"
+#include <ydb/core/protos/yql_translation_settings.pb.h>
 #include "schemeshard_impl.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD

@@ -1,7 +1,10 @@
 #include "scheme_object_event_handlers.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/protos/subdomains.pb.h>
+#include <ydb/core/protos/yql_translation_settings.pb.h>
 #include <ydb/library/aclib/aclib.h>
 
 #include <util/generic/hash_set.h>
