@@ -946,6 +946,12 @@ class TWorker: public TActorBootstrapped<TWorker> {
         Send(ev->Forward(Writer));
     }
 
+    void Handle(TEvService::TEvSchemeObjectEventResult::TPtr& ev) {
+        YDB_LOG_DEBUG("Handle",
+            {"ev", ev->Get()->ToString()});
+        Send(ev->Forward(Writer));
+    }
+
     template <typename TEventPtr>
     void Forward(TEventPtr& ev) {
         YDB_LOG_DEBUG("Handle",
@@ -1122,6 +1128,8 @@ public:
             hFunc(TEvService::TEvIndexBuildProgress, Handle);
             hFunc(TEvService::TEvIndexBuildProgressResult, Handle);
             hFunc(TEvService::TEvSchemaChangeResult, Handle);
+            hFunc(TEvService::TEvSchemeObjectEventReport, Forward);
+            hFunc(TEvService::TEvSchemeObjectEventResult, Handle);
             hFunc(TEvents::TEvWakeup, HandleWakeup);
             sFunc(TEvents::TEvPoison, PassAway);
         }

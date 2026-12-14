@@ -1,9 +1,12 @@
 #include "public_events.h"
 
+#include <ydb/core/scheme_object_events/protos/events.pb.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
+#include <ydb/core/tx/replication/ut_helpers/write_topic.h>
+#include <ydb/library/aclib/aclib.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -20,11 +23,35 @@ namespace NKikimr::NReplication::NController {
 namespace {
 
 const TString EventsTopicPath = "/Root/.metadata/scheme_object_events";
+constexpr ui64 ProducerId = 72075186224037888;
 
-NTestHelpers::TFeatureFlags MakeFeatureFlags(bool schemeObjectEvents) {
+NTestHelpers::TFeatureFlags MakeFeatureFlags(bool schemeObjectEvents, bool strictAclCheck = false) {
     NTestHelpers::TFeatureFlags flags;
     flags.FeatureFlags.SetEnableSchemeObjectEvents(schemeObjectEvents);
+    flags.FeatureFlags.SetEnableStrictAclCheck(strictAclCheck);
     return flags;
+}
+
+NKikimrSchemeObjectEvents::TEvent MakeEvent(ui64 seqNo, const TString& path) {
+    NKikimrSchemeObjectEvents::TEvent event;
+    event.SetProducerId(ProducerId);
+    event.SetSeqNo(seqNo);
+    event.MutableEntity()->MutablePath()->SetPath(path);
+    return event;
+}
+
+NKikimrSchemeObjectEvents::TEvent MakeGrantsAltered(ui64 seqNo, const TString& path, const TString& sid) {
+    auto event = MakeEvent(seqNo, path);
+    auto& change = *event.MutableGrantsAltered();
+
+    NACLib::TDiffACL diff;
+    diff.AddAccess(NACLib::EAccessType::Allow, NACLib::SelectRow, sid);
+    change.MutableDiff()->CopyFrom(diff);
+
+    NACLib::TACL acl;
+    acl.AddAccess(NACLib::EAccessType::Allow, NACLib::SelectRow, sid);
+    change.MutableAcl()->CopyFrom(acl);
+    return event;
 }
 
 template <typename TPredicate>
@@ -121,6 +148,25 @@ public:
         return result->Get()->Record;
     }
 
+    bool Exists(const TString& path) {
+        return Env.GetDescription(path).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
+    }
+
+    NKikimrSchemeOp::TDirEntry DescribeSelf(const TString& path) {
+        return Env.GetDescription(path).GetPathDescription().GetSelf();
+    }
+
+    bool HasAce(const TString& path, const TString& sid) {
+        NACLib::TACL acl(DescribeSelf(path).GetACL());
+        return acl.HasAccess(sid);
+    }
+
+    void WriteEvent(const NKikimrSchemeObjectEvents::TEvent& event) {
+        const TString data = event.SerializeAsString();
+        UNIT_ASSERT(NTestHelpers::WriteTopic(Env, EventsTopicPath, std::string_view(data.data(), data.size()),
+            NYdb::NTopic::ECodec::RAW));
+    }
+
 private:
     NTestHelpers::TEnv<> Env;
     NYdb::NTable::TTableClient TableClient;
@@ -173,6 +219,22 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
 
         // then
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "globally committed row");
+    }
+
+    Y_UNIT_TEST(GrantsAlteredReplacesDestinationAcl) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+
+        // when
+        env.WriteEvent(MakeGrantsAltered(1, "/Root/src/table", "user1@as"));
+        env.WriteEvent(MakeGrantsAltered(1, "/Root/src/table", "user2@as"));
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "marker@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "grants on the replication root");
+        UNIT_ASSERT(env.HasAce("/Root/dst/table", "user1@as"));
+        UNIT_ASSERT(!env.HasAce("/Root/dst/table", "user2@as"));
     }
 }
 

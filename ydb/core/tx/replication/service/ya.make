@@ -26,6 +26,7 @@ PEERDIR(
 SRCS(
     base_table_writer.cpp
     json_change_record.cpp
+    scheme_object_events_writer.cpp
     service.cpp
     table_writer.cpp
     topic_reader.cpp

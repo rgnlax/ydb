@@ -1,0 +1,63 @@
+#pragma once
+
+#include "replication.h"
+
+#include <ydb/core/scheme_object_events/protos/events.pb.h>
+#include <ydb/core/tablet_flat/flat_cxx_database.h>
+#include <ydb/core/tx/replication/common/worker_id.h>
+
+#include <util/generic/map.h>
+
+#include <optional>
+#include <tuple>
+
+namespace NKikimr::NReplication::NController {
+
+class ISchemeObjectEventHandler;
+
+class TSchemeObjectEventDispatcher {
+public:
+    enum class EAction {
+        Acknowledge,
+        Wait,
+        Skip,
+        Apply,
+        Fail,
+    };
+
+    struct TDecision {
+        EAction Action = EAction::Fail;
+        TString DstPath;
+        const ISchemeObjectEventHandler* Handler = nullptr;
+        TString Error;
+    };
+
+    struct TInFlight {
+        TWorkerId Worker;
+        ui64 Offset = 0;
+        ui64 ProducerId = 0;
+        ui64 SeqNo = 0;
+        TString DstPath;
+        TActorId Applier;
+    };
+
+    bool Load(NIceDb::TNiceDb& db);
+    void Clear();
+    void Shutdown(const TActorContext& ctx);
+
+    TDecision Decide(const TReplication& replication, ui64 targetId, const NKikimrSchemeObjectEvents::TEvent& event) const;
+    void Begin(const TWorkerId& worker, ui64 offset, const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath);
+    void Start(const TReplication& replication, ui64 targetId, const NKikimrSchemeObjectEvents::TEvent& event,
+        const ISchemeObjectEventHandler& handler, const TActorContext& ctx);
+    std::optional<TInFlight> Finish(ui64 replicationId, ui64 targetId, const TActorId& applier);
+
+    void PersistApplied(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId, ui64 producerId, ui64 seqNo);
+    void RemoveTarget(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId);
+
+private:
+    TMap<std::tuple<ui64, ui64, ui64>, ui64> LastSeqNo;
+    TMap<std::pair<ui64, ui64>, TInFlight> InFlight;
+
+}; // TSchemeObjectEventDispatcher
+
+}

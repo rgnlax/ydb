@@ -10,6 +10,7 @@
 #include "replication.h"
 #include "schema.h"
 #include "schema_sync.h"
+#include "scheme_object_event_dispatcher.h"
 #include "session_info.h"
 #include "sys_params.h"
 #include "worker_lag_expiry_queue.h"
@@ -209,6 +210,8 @@ private:
     void Handle(TEvService::TEvIndexBuildProgress::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvService::TEvSchemaChangeReport::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvService::TEvSourceOffsetReport::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvService::TEvSchemeObjectEventReport::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvSchemeObjectEventApplied::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvRetryCommit::TPtr& ev, const TActorContext& ctx);
@@ -233,6 +236,10 @@ private:
     void ReplaySchemaChangeRecovery(ui32 nodeId, const TWorkerId& id);
     void SendSchemaChangeResult(const TWorkerId& id, const NKikimrReplication::TSchemaChange& schema,
         ui64 offset, bool applied, bool completed, const TActorContext& ctx);
+    void SendSchemeObjectEventResult(const TWorkerId& id, ui64 offset, const TActorContext& ctx);
+    void FailSchemeObjectEventsTarget(NIceDb::TNiceDb& db, ui64 replicationId, TReplication::ITarget& target,
+        const TString& error);
+    void StopTargetWorkers(ui64 replicationId, const TReplication::ITarget& target);
     void StopWorker(ui32 nodeId, const TWorkerId& id);
     void RemoveWorker(const TWorkerId& id, const TActorContext& ctx);
     bool MaybeRemoveWorker(const TWorkerId& id, const TActorContext& ctx);
@@ -304,6 +311,8 @@ private:
     class TTxSchemaChangeDstAlterTxId;
     class TTxSchemaChangeDstAlterResult;
     class TTxResumeDeferredAlter;
+    class TTxSchemeObjectEventReport;
+    class TTxSchemeObjectEventApplied;
 
     // tx runners
     void RunTxInitSchema(const TActorContext& ctx);
@@ -338,6 +347,8 @@ private:
     void RunTxSchemaChangeDstAlterTxId(TEvPrivate::TEvSchemaChangeDstAlterTxId::TPtr& ev, const TActorContext& ctx);
     void RunTxSchemaChangeDstAlterResult(TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev, const TActorContext& ctx);
     void RunTxResumeDeferredAlter(TEvPrivate::TEvResumeDeferredAlter::TPtr& ev, const TActorContext& ctx);
+    void RunTxSchemeObjectEventReport(TEvService::TEvSchemeObjectEventReport::TPtr& ev, const TActorContext& ctx);
+    void RunTxSchemeObjectEventApplied(TEvPrivate::TEvSchemeObjectEventApplied::TPtr& ev, const TActorContext& ctx);
 
     void Handle(NChecksum::TEvSnapshot::TPtr& ev, const TActorContext& ctx);
     void Handle(NChecksum::TEvResult::TPtr& ev, const TActorContext& ctx);
@@ -457,6 +468,7 @@ private:
     bool ChecksumTimerScheduled = false;
 
     THashSet<ui64> DeferredAlters;
+    TSchemeObjectEventDispatcher SchemeObjectEventDispatcher;
     THashSet<TWorkerId> BootQueue;
     THashSet<std::pair<TWorkerId, ui32>> StopQueue;
     THashSet<TWorkerId> RemoveQueue;

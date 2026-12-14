@@ -53,6 +53,8 @@ SRCS(
     replication.cpp
     schema_sync.cpp
     schema_sync_reporter.cpp
+    scheme_object_event_dispatcher.cpp
+    scheme_object_event_handlers.cpp
     resource_id_resolver.cpp
     dst_schema_changer.cpp
     secret_resolver.cpp
@@ -88,6 +90,7 @@ SRCS(
     tx_checksum.cpp
     tx_schema_change.cpp
     tx_schema_sync_round.cpp
+    tx_scheme_object_event.cpp
     tx_init_schema.cpp
     tx_resolve_resource_id_result.cpp
     tx_resolve_secret_result.cpp

@@ -76,7 +76,8 @@ THolder<TEvService::TEvRunWorker> MakeRunWorkerEv(
         case TReplication::ETargetKind::Topic:
             Y_ABORT("Topic targets are workerless");
         case TReplication::ETargetKind::SchemeObjectEvents:
-            Y_ABORT("Scheme object events targets are workerless");
+            command.MutableSchemeObjectEventsWriter();
+            break;
         case TReplication::ETargetKind::Transfer: {
             auto p = std::dynamic_pointer_cast<const TTargetTransfer::TTransferConfig>(config);
             auto& writerSettings = *command.MutableTransferWriter();

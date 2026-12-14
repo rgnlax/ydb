@@ -281,7 +281,7 @@ void TTargetBase::Progress(const TActorContext& ctx) {
         }
         break;
     case EDstState::Ready:
-        if (Kind == ETargetKind::Topic || Kind == ETargetKind::SchemeObjectEvents) {
+        if (Kind == ETargetKind::Topic) {
             break;
         }
         if (WorkerRegistar && WorkerRegistarProxy != Replication->GetYdbProxy()) {

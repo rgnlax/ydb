@@ -53,6 +53,7 @@ struct TEvPrivate {
         EvRetryCommit,
         EvSchemaRoundResult,
         EvRunSchemaSyncRound,
+        EvSchemeObjectEventApplied,
 
         EvEnd,
     };
@@ -253,6 +254,12 @@ struct TEvPrivate {
 
     struct TEvAlterDstResult: public TGenericSchemeResult<TEvAlterDstResult, EvAlterDstResult> {
         explicit TEvAlterDstResult(ui64 rid, ui64 tid,
+            NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
+        TString ToString() const override;
+    };
+
+    struct TEvSchemeObjectEventApplied: public TGenericSchemeResult<TEvSchemeObjectEventApplied, EvSchemeObjectEventApplied> {
+        explicit TEvSchemeObjectEventApplied(ui64 rid, ui64 tid,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
         TString ToString() const override;
     };
