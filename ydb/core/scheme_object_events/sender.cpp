@@ -1,6 +1,7 @@
 #include "sender.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
@@ -26,11 +27,13 @@ constexpr TDuration RetryInterval = TDuration::Seconds(1);
 
 class TEventSender: public TActorBootstrapped<TEventSender> {
 public:
-    TEventSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records)
+    TEventSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records,
+        TPathId waitForNode)
         : Owner(owner)
         , ProducerId(producerId)
         , SourceId(ToString(producerId))
         , TopicPath(topicPath)
+        , WaitForNode(waitForNode)
     {
         for (auto& record : records) {
             Pending.emplace(record.SeqNo, std::move(record.Body));
@@ -45,6 +48,7 @@ public:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvSchemeObjectEvents::TEvEnqueue, Handle);
+            hFunc(TEvSchemeObjectEvents::TEvNodePublished, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(TEvPartitionWriter::TEvInitResult, Handle);
             IgnoreFunc(TEvPartitionWriter::TEvWriteAccepted);
@@ -70,9 +74,26 @@ private:
         }
     }
 
+    void Handle(TEvSchemeObjectEvents::TEvNodePublished::TPtr& ev) {
+        if (WaitForNode && TPathId::FromProto(ev->Get()->Record) == WaitForNode) {
+            WaitForNode = {};
+            Resolve();
+        }
+    }
+
     void Resolve() {
         RetryScheduled = false;
         if (Pending.empty() || Writer || Resolving) {
+            return;
+        }
+
+        if (WaitForNode) {
+            auto check = MakeHolder<TEvSchemeObjectEvents::TEvCheckNodePublished>();
+            WaitForNode.ToProto(check->Record);
+            Send(MakePipePerNodeCacheID(EPipePerNodeCache::Leader),
+                new TEvPipeCache::TEvForward(check.Release(), WaitForNode.OwnerId, false));
+            RetryScheduled = true;
+            Schedule(RetryInterval, new TEvents::TEvWakeup());
             return;
         }
 
@@ -234,6 +255,7 @@ private:
     const ui64 ProducerId;
     const TString SourceId;
     const TString TopicPath;
+    TPathId WaitForNode;
 
     TMap<ui64, TString> Pending;
     TVector<ui64> InFlight;
@@ -249,8 +271,10 @@ private:
 
 }
 
-IActor* CreateEventSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records) {
-    return new TEventSender(owner, producerId, topicPath, std::move(records));
+IActor* CreateEventSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records,
+    TPathId waitForNode)
+{
+    return new TEventSender(owner, producerId, topicPath, std::move(records), waitForNode);
 }
 
 }

@@ -90,7 +90,8 @@ void TKesusTablet::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDeliver
 
 void TKesusTablet::StartEventSender(TVector<NSchemeObjectEvents::TOutboxRecord> records) {
     if (!EventSender && EventTopic && AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
-        EventSender = Register(NSchemeObjectEvents::CreateEventSender(SelfId(), TabletID(), EventTopic, std::move(records)));
+        EventSender = Register(NSchemeObjectEvents::CreateEventSender(SelfId(), TabletID(), EventTopic,
+            std::move(records), TPathId(SchemeShardId, NodePathId)));
     }
 }
 

@@ -19,10 +19,15 @@ struct TEvSchemeObjectEvents {
     enum EEv {
         EvEnqueue = EventSpaceBegin(TKikimrEvents::ES_SCHEME_OBJECT_EVENTS),
         EvDelivered,
+        EvCheckNodePublished,
+        EvNodePublished,
         EvEnd,
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_SCHEME_OBJECT_EVENTS));
+
+    struct TEvCheckNodePublished: TEventPB<TEvCheckNodePublished, NKikimrProto::TPathID, EvCheckNodePublished> {};
+    struct TEvNodePublished: TEventPB<TEvNodePublished, NKikimrProto::TPathID, EvNodePublished> {};
 
     struct TEvEnqueue: public TEventLocal<TEvEnqueue, EvEnqueue> {
         TVector<TOutboxRecord> Records;

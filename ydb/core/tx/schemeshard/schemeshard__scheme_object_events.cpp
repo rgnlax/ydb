@@ -80,6 +80,13 @@ void TSchemeShard::StartSchemeObjectEventSender(const TActorContext& ctx, TVecto
         {"schemeshard", TabletID()},
     );
 
+    for (const auto& record : records) {
+        NKikimrSchemeObjectEvents::TEvent event;
+        Y_ABORT_UNLESS(event.ParseFromString(record.Body));
+        if (event.HasCoordinationNodeCreated()) {
+            PendingCoordinationNodes.emplace(record.SeqNo, event.GetEntity().GetPath().GetPathId().GetLocalId());
+        }
+    }
     SchemeObjectEventSender = Register(NSchemeObjectEvents::CreateEventSender(SelfId(), TabletID(), topicPath, std::move(records)));
 }
 
@@ -118,11 +125,30 @@ struct TSchemeShard::TTxRemoveDeliveredSchemeObjectEvents: public TTransactionBa
     }
 
     void Complete(const TActorContext&) override {
+        for (const auto seqNo : SeqNos) {
+            Self->PendingCoordinationNodes.erase(seqNo);
+        }
     }
 };
 
 NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxRemoveDeliveredSchemeObjectEvents(TVector<ui64>&& seqNos) {
     return new TTxRemoveDeliveredSchemeObjectEvents(this, std::move(seqNos));
+}
+
+void TSchemeShard::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvCheckNodePublished::TPtr& ev, const TActorContext& ctx) {
+    const auto pathId = TPathId::FromProto(ev->Get()->Record);
+    const auto path = PathsById.find(pathId);
+    if (path == PathsById.end() || !path->second->IsKesus() || !path->second->IsCreateFinished() || path->second->Dropped()) {
+        return;
+    }
+    for (const auto& [_, pending] : PendingCoordinationNodes) {
+        if (pending == pathId.LocalPathId) {
+            return;
+        }
+    }
+    auto response = MakeHolder<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvNodePublished>();
+    pathId.ToProto(response->Record);
+    ctx.Send(ev->Sender, response.Release());
 }
 
 void TSchemeShard::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered::TPtr& ev, const TActorContext& ctx) {

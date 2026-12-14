@@ -369,6 +369,46 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT(blockedEnqueue.empty());
     }
 
+    Y_UNIT_TEST(CoordinationNodePublicationPrecedesResourcesAfterReboot) {
+        using TEvents = NSchemeObjectEvents::TEvSchemeObjectEvents;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        TBlockEvents<TEvents::TEvNodePublished> replies(runtime);
+        TBlockEvents<TEvents::TEvDelivered> delivered(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateKesus(runtime, ++txId, "/MyRoot", R"(Name: "Coord")");
+        env.TestWaitNotification(runtime, txId);
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
+        UNIT_ASSERT(events.front().HasCoordinationNodeCreated());
+        const auto pathId = events.front().GetEntity().GetPath().GetPathId();
+        auto check = [&]() {
+            auto request = MakeHolder<TEvents::TEvCheckNodePublished>();
+            request->Record.CopyFrom(pathId);
+            runtime.Send(new IEventHandle(enqueue.back()->Sender, runtime.AllocateEdgeActor(), request.Release()));
+            env.SimulateSleep(runtime, TDuration::MilliSeconds(100));
+        };
+        UNIT_ASSERT(!enqueue.empty());
+        check();
+        UNIT_ASSERT(replies.empty());
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        CreateRootDir(runtime, env, txId, "AfterReboot");
+        UNIT_ASSERT(enqueue.size() >= 2);
+        check();
+        UNIT_ASSERT(replies.empty());
+
+        delivered.Stop();
+        runtime.Send(new IEventHandle(enqueue.back()->Sender, runtime.AllocateEdgeActor(),
+            new TEvents::TEvDelivered(TVector<ui64>{events.front().GetSeqNo()})));
+        env.SimulateSleep(runtime, TDuration::Seconds(1));
+        check();
+        UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetLocalId(), pathId.GetLocalId());
+    }
+
     Y_UNIT_TEST(DeliveredRecordsLeaveOutbox) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
