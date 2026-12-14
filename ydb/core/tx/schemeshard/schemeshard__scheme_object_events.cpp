@@ -1,0 +1,104 @@
+#include "schemeshard__scheme_object_events.h"
+
+#include <ydb/core/base/path.h>
+#include <ydb/core/scheme_object_events/sender.h>
+#include <ydb/core/sys_view/common/path.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
+
+namespace NKikimr::NSchemeShard {
+
+using namespace NTabletFlatExecutor;
+
+namespace {
+
+constexpr TStringBuf MetadataDirName = ".metadata";
+
+bool IsInsideDirectory(TStringBuf path, TStringBuf directory) {
+    return path.SkipPrefix(directory) && (path.empty() || path.StartsWith('/'));
+}
+
+}
+
+NKikimrSchemeObjectEvents::TGrantsAltered MakeGrantsAltered(const TString& diffAcl, const TString& acl) {
+    NKikimrSchemeObjectEvents::TGrantsAltered change;
+    Y_ABORT_UNLESS(change.MutableDiff()->ParseFromString(diffAcl));
+    Y_ABORT_UNLESS(change.MutableAcl()->ParseFromString(acl));
+    return change;
+}
+
+bool TSchemeShard::LoadSchemeObjectEvents(NIceDb::TNiceDb& db, TVector<NSchemeObjectEvents::TOutboxRecord>& records) {
+    ui64 nextSeqNo = 0;
+    if (!NSchemeObjectEvents::TOutboxDb<Schema>(db).Load(nextSeqNo, records)) {
+        return false;
+    }
+
+    SchemeObjectEventsOutbox.Init(TabletID(), nextSeqNo);
+    return true;
+}
+
+void TSchemeShard::StartSchemeObjectEventSender(const TActorContext& ctx, TVector<NSchemeObjectEvents::TOutboxRecord>&& records) {
+    if (!AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
+        return;
+    }
+
+    const TString topicPath = NSchemeObjectEvents::MakeEventsTopicPath(CanonizePath(RootPathElements));
+
+    YDB_LOG_NOTICE_CTX(ctx, "Start scheme object event sender",
+        {"topic", topicPath},
+        {"records", records.size()},
+        {"schemeshard", TabletID()},
+    );
+
+    SchemeObjectEventSender = Register(NSchemeObjectEvents::CreateEventSender(SelfId(), TabletID(), topicPath, std::move(records)));
+}
+
+bool TSchemeShard::AreSchemeObjectEventsEnabledFor(const TPath& path) {
+    if (!SchemeObjectEventSender || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
+        return false;
+    }
+
+    const TString database = CanonizePath(RootPathElements);
+    const TString pathString = path.PathString();
+    if (IsInsideDirectory(pathString, TStringBuilder() << database << "/" << MetadataDirName)
+        || IsInsideDirectory(pathString, TStringBuilder() << database << "/" << NSysView::SysPathName))
+    {
+        return false;
+    }
+
+    const TPath topic = TPath::Resolve(NSchemeObjectEvents::MakeEventsTopicPath(database), this);
+    return topic.IsResolved()
+        && !topic.IsDeleted()
+        && !topic.IsUnderDeleting()
+        && topic.Base()->IsPQGroup();
+}
+
+struct TSchemeShard::TTxRemoveDeliveredSchemeObjectEvents: public TTransactionBase<TSchemeShard> {
+    const TVector<ui64> SeqNos;
+
+    TTxRemoveDeliveredSchemeObjectEvents(TSelf* self, TVector<ui64>&& seqNos)
+        : TBase(self)
+        , SeqNos(std::move(seqNos))
+    {}
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        NIceDb::TNiceDb db(txc.DB);
+        NSchemeObjectEvents::TOutboxDb<Schema>(db).RemoveRecords(SeqNos);
+        return true;
+    }
+
+    void Complete(const TActorContext&) override {
+    }
+};
+
+NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxRemoveDeliveredSchemeObjectEvents(TVector<ui64>&& seqNos) {
+    return new TTxRemoveDeliveredSchemeObjectEvents(this, std::move(seqNos));
+}
+
+void TSchemeShard::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered::TPtr& ev, const TActorContext& ctx) {
+    Execute(CreateTxRemoveDeliveredSchemeObjectEvents(std::move(ev->Get()->SeqNos)), ctx);
+}
+
+}
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

@@ -414,6 +414,7 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
     ResumeIncrementalBackups(opts.IncrementalBackupIds, ctx);
     ResumeFullBackups(opts.FullBackupIds, ctx);
     ResumeStreamingQueriesOperations(opts.StreamingQueriesOperations);
+    StartSchemeObjectEventSender(ctx, std::move(opts.SchemeObjectEventRecords));
 
     ParentDomainLink.SendSync(ctx);
 
@@ -5934,6 +5935,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     if (IndexShadowDataRepairerId) {
         ctx.Send(IndexShadowDataRepairerId, new TEvents::TEvPoisonPill());
     }
+    if (SchemeObjectEventSender) {
+        ctx.Send(SchemeObjectEventSender, new TEvents::TEvPoisonPill());
+    }
     for (TActorId schemeUploader : RunningExportSchemeUploaders) {
         ctx.Send(schemeUploader, new TEvents::TEvPoisonPill());
     }
@@ -6262,6 +6266,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);
+        HFuncTraced(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered, Handle);
 
         HFuncTraced(TEvBlockStore::TEvUpdateVolumeConfigResponse, Handle);
         HFuncTraced(TEvFileStore::TEvUpdateConfigResponse, Handle);
