@@ -114,6 +114,14 @@ public:
                 << ": " << status.GetStatus()
                 << ", " << status.GetIssues().ToOneLineString());
 
+            if (target->GetKind() == TReplication::ETargetKind::SchemeObjectEvents) {
+                NIceDb::TNiceDb db(txc.DB);
+                db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());
+                const TString issue = target->GetIssue();
+                Self->FailSchemeObjectEventsTarget(db, rid, *target, issue);
+                return true;
+            }
+
             if (auto* object = Self->FindSchemaObject(*Replication, *target)) {
                 NIceDb::TNiceDb db(txc.DB);
                 db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(target->GetStreamState());

@@ -61,7 +61,10 @@ public:
             for (const auto& target : Ev->Get()->ToAdd) {
                 const auto tid = Self->PersistNewTarget(db, *Replication, target);
                 if (target.Kind == TReplication::ETargetKind::SchemeObjectEvents && target.DiscoveryIssue) {
-                    Self->FailSchemeObjectEventsTarget(db, rid, *Replication->FindTarget(tid), target.DiscoveryIssue);
+                    auto& events = *Replication->FindTarget(tid);
+                    events.SetStreamState(TReplication::EStreamState::Error);
+                    db.Table<Schema::SrcStreams>().Key(rid, tid).Update<Schema::SrcStreams::State>(events.GetStreamState());
+                    Self->FailSchemeObjectEventsTarget(db, rid, events, target.DiscoveryIssue);
                 }
                 YDB_LOG_NOTICE_CTX(ctx, "Add target",
                     {"rid", rid},
