@@ -9,6 +9,8 @@
 
 namespace NKikimr::NSchemeObjectEvents {
 
+TString MakeEventsTopicPath(const TString& database);
+
 enum class EVersionAxis: ui8 {
     Acl,
     Owner,

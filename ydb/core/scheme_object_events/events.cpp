@@ -1,6 +1,12 @@
 #include "events.h"
 
+#include <util/string/builder.h>
+
 namespace NKikimr::NSchemeObjectEvents {
+
+TString MakeEventsTopicPath(const TString& database) {
+    return TStringBuilder() << database << "/.metadata/scheme_object_events";
+}
 
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key) {
     auto& path = *entity.MutablePath();

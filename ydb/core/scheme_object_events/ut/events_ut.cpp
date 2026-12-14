@@ -1,5 +1,4 @@
 #include <ydb/core/scheme_object_events/events.h>
-#include <ydb/core/scheme_object_events/sender.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 

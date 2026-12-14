@@ -249,10 +249,6 @@ private:
 
 }
 
-TString MakeEventsTopicPath(const TString& database) {
-    return TStringBuilder() << database << "/.metadata/scheme_object_events";
-}
-
 IActor* CreateEventSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records) {
     return new TEventSender(owner, producerId, topicPath, std::move(records));
 }
