@@ -313,7 +313,9 @@ TLoginProvider::TBasicResponse TLoginProvider::RemoveGroupMembership(const TRemo
         group.Members.erase(request.Member);
     }
 
-    ChildToParentIndex[request.Member].erase(request.Group);
+    if (auto parents = ChildToParentIndex.find(request.Member); parents != ChildToParentIndex.end()) {
+        parents->second.erase(request.Group);
+    }
 
     return response;
 }
@@ -348,7 +350,6 @@ TLoginProvider::TRenameGroupResponse TLoginProvider::RenameGroup(const TRenameGr
     }
 
     if (auto parents = ChildToParentIndex.extract(request.Group)) {
-        parents.key() = request.NewName;
         for (const TString& parent : parents.mapped()) {
             auto itGroup = Sids.find(parent);
             if (itGroup != Sids.end()) {
@@ -357,7 +358,7 @@ TLoginProvider::TRenameGroupResponse TLoginProvider::RenameGroup(const TRenameGr
                 itGroup->second.Members.insert(request.NewName);
             }
         }
-        ChildToParentIndex.insert(std::move(parents));
+        ChildToParentIndex.insert_or_assign(request.NewName, std::move(parents.mapped()));
     }
 
     return response;
