@@ -2,6 +2,7 @@
 
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_cdc_stream_common.h"
 
 #include <ydb/library/actors/core/log.h>
@@ -59,6 +60,11 @@ public:
 
         context.SS->PersistCdcStream(db, pathId);
         context.SS->CdcStreams.at(pathId)->FinishAlter();
+        if (!path->AsyncReplication.IsDefined() && stream->State == NKikimrSchemeOp::ECdcStreamStateDisabled) {
+            NKikimrSchemeObjectEvents::TChangefeedAltered change;
+            change.SetName(path->Name);
+            PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change), pathId);
+        }
 
         context.SS->ClearDescribePathCaches(path);
         context.OnComplete.PublishToSchemeBoard(OperationId, pathId);

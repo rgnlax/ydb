@@ -133,6 +133,9 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         if (Ev->Get()->IsSuccess()) {
+            if (const auto& changed = Ev->Get()->ChangedPathId) {
+                Self->SchemeObjectEventDispatcher.SavePath(db, *InFlight, *changed);
+            }
             Self->SchemeObjectEventDispatcher.PersistApplied(db, rid, tid, InFlight->ProducerId, InFlight->SeqNo);
             return true;
         }
@@ -209,6 +212,7 @@ void TController::FailSchemeObjectEventsTarget(NIceDb::TNiceDb& db, ui64 replica
         {"tid", target.GetId()},
         {"error", error});
 
+    SchemeObjectEventDispatcher.Cancel(replicationId, target.GetId());
     target.SetDstState(TReplication::EDstState::Error);
     target.SetIssue(error);
     db.Table<Schema::Targets>().Key(replicationId, target.GetId()).Update(

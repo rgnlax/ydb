@@ -5,13 +5,22 @@
 
 #include <util/generic/string.h>
 
+#include <variant>
+
 namespace NKikimr::NReplication::NController {
+
+using TObjectOperation = std::variant<NKikimrSchemeOp::TModifyScheme, NKikimrKesus::TEvAddQuoterResource,
+    NKikimrKesus::TEvUpdateQuoterResource, NKikimrKesus::TEvDeleteQuoterResource>;
 
 class ISchemeObjectEventHandler {
 public:
     virtual ~ISchemeObjectEventHandler() = default;
 
-    virtual NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    virtual bool RequiresDatabaseRoot() const {
+        return false;
+    }
+
+    virtual TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const = 0;
 };
 

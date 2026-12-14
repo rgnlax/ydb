@@ -1,4 +1,5 @@
 #include "schemeshard__operation_common.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/library/actors/core/event_pb.h>
@@ -41,6 +42,17 @@ public:
         const TPathId& pathId = txState->TargetPathId;
         const TPath& path = TPath::Init(pathId, context.SS);
         NIceDb::TNiceDb db(context.GetDB());
+        if (context.SS->AreSchemeObjectEventsEnabledFor(path)) {
+            const auto& query = *context.SS->StreamingQueries.at(pathId);
+            const auto& properties = query.Properties.GetProperties();
+            const auto run = properties.find("run");
+            const auto text = properties.find("query_text");
+            if (run != properties.end() && run->second == "false" && text != properties.end()) {
+                NKikimrSchemeObjectEvents::TStreamingQueryAltered change;
+                change.SetQueryText(text->second);
+                PublishSchemeObjectEvent(context, db, path, query.AlterVersion, std::move(change));
+            }
+        }
 
         IncParentDirAlterVersionWithRepublish(OperationId, path, context);
 

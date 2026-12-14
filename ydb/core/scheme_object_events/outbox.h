@@ -1,14 +1,16 @@
 #pragma once
 
-#include "events.h"
-
 #include <ydb/core/base/events.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/library/actors/core/event_local.h>
 
 #include <util/generic/vector.h>
 
 namespace NKikimr::NSchemeObjectEvents {
+
+template <class TChange>
+struct TEventTraits;
 
 struct TOutboxRecord {
     ui64 SeqNo = 0;
@@ -19,10 +21,15 @@ struct TEvSchemeObjectEvents {
     enum EEv {
         EvEnqueue = EventSpaceBegin(TKikimrEvents::ES_SCHEME_OBJECT_EVENTS),
         EvDelivered,
+        EvCheckNodePublished,
+        EvNodePublished,
         EvEnd,
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_SCHEME_OBJECT_EVENTS));
+
+    struct TEvCheckNodePublished: TEventPB<TEvCheckNodePublished, NKikimrProto::TPathID, EvCheckNodePublished> {};
+    struct TEvNodePublished: TEventPB<TEvNodePublished, NKikimrProto::TPathID, EvNodePublished> {};
 
     struct TEvEnqueue: public TEventLocal<TEvEnqueue, EvEnqueue> {
         TVector<TOutboxRecord> Records;
@@ -108,6 +115,10 @@ public:
         return Initialized;
     }
 
+    ui64 GetNextSeqNo() const {
+        return NextSeqNo;
+    }
+
     ui64 GetProducerId() const {
         return ProducerId;
     }
@@ -116,7 +127,7 @@ public:
     TOutboxRecord Publish(NIceDb::TNiceDb& db, const typename TEventTraits<TChange>::TKey& key, ui64 version, TChange change) {
         Y_ENSURE(Initialized);
 
-        auto event = MakeEvent<TChange>(key, version, std::move(change));
+        auto event = MakeEvent(key, version, std::move(change));
         event.SetProducerId(ProducerId);
         event.SetSeqNo(NextSeqNo++);
 

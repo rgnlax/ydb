@@ -1,6 +1,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
+#include "schemeshard__replication_events.h"
 
 #include <ydb/core/tx/replication/controller/public_events.h>
 #include <ydb/library/actors/core/log.h>
@@ -193,6 +194,15 @@ public:
         Y_ABORT_UNLESS(!path->Dropped());
         path->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
+        const auto object = TPath::Init(pathId, context.SS);
+        if (context.SS->AreSchemeObjectEventsEnabledFor(object))
+        {
+            if (path->IsTransfer()) {
+                PublishSchemeObjectEvent(context, db, object, ui64(step), NKikimrSchemeObjectEvents::TTransferDropped());
+            } else {
+                PublishSchemeObjectEvent(context, db, object, ui64(step), NKikimrSchemeObjectEvents::TAsyncReplicationDropped());
+            }
+        }
         context.SS->PersistReplicationRemove(db, pathId);
 
         context.SS->TabletCounters->Simple()[COUNTER_USER_ATTRIBUTES_COUNT].Add(-path->UserAttrs->Size());

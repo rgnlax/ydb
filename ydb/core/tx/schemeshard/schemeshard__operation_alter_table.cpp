@@ -1,5 +1,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__table_events.h"
+#include <ydb/core/base/table_index.h>
 #include "schemeshard_impl.h"
 
 #include "index/index_utils.h"
@@ -638,7 +640,50 @@ public:
                 context.OnComplete.PublishToSchemeBoard(OperationId, streamId);
             }
         }
-        table->FinishAlter();
+        const auto tablePath = TPath::Init(pathId, context.SS);
+        if (!table->IsBackup && !table->IsRestore && !table->IsTemporary && !table->IsAsyncReplica()
+            && IsUserTablePath(tablePath) && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
+        {
+            NKikimrSchemeObjectEvents::TTableAltered change;
+            for (const auto& [id, column] : table->AlterData->Columns) {
+                const auto* old = table->Columns.FindPtr(id);
+                if (old && !column.IsDropped() && old->Family != column.Family) {
+                    (*change.MutableChangedFamilies())[column.Name] = column.Family;
+                }
+            }
+            const auto previous = table->TableDescription;
+            table->FinishAlter();
+            PublishTableAltered(context, db, tablePath, *table, previous, std::move(change));
+        } else if (parentIndex != context.SS->Indexes.end() && parentIndex->second->State == NKikimrSchemeOp::EIndexStateReady
+            && !disablesShadowData && tablePath.LeafName() == NTableIndex::ImplTable
+            && !table->IsAsyncReplica() && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
+        {
+            const auto previous = table->TableDescription.GetPartitionConfig();
+            table->FinishAlter();
+            const auto& current = table->TableDescription.GetPartitionConfig();
+            NKikimrSchemeObjectEvents::TIndexAltered change;
+            if (previous.GetPartitioningPolicy().SerializeAsString() != current.GetPartitioningPolicy().SerializeAsString()) {
+                change.MutablePartitioningPolicy()->CopyFrom(current.GetPartitioningPolicy());
+            }
+            if (previous.GetFollowerCount() != current.GetFollowerCount()
+                || previous.FollowerGroupsSize() != current.FollowerGroupsSize()
+                || !std::equal(previous.GetFollowerGroups().begin(), previous.GetFollowerGroups().end(),
+                    current.GetFollowerGroups().begin(), [](const auto& lhs, const auto& rhs) {
+                        return lhs.SerializeAsString() == rhs.SerializeAsString();
+                    }))
+            {
+                if (current.FollowerGroupsSize()) {
+                    change.MutableFollowerGroups()->CopyFrom(current.GetFollowerGroups());
+                } else {
+                    change.SetFollowerCount(current.GetFollowerCount());
+                }
+            }
+            if (change.ByteSizeLong()) {
+                PublishSchemeObjectEvent(context, db, tablePath, table->AlterVersion, std::move(change));
+            }
+        } else {
+            table->FinishAlter();
+        }
 
         if (disablesShadowData && hasReadyUniqueIndex) {
             // Republish the index's Children listing with the implementation table's new schema version.
@@ -1029,6 +1074,11 @@ public:
         // CDC schema records contain the resulting column name/type/key
         // snapshot, but cannot reproduce defaults or NOT NULL transitions.
         if (hasSchemaReplicationStream) {
+            if (alterData->KeyColumnIds.size() > table->KeyColumnIds.size()) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Cannot change the primary key of a replicated table");
+                return result;
+            }
             for (const auto& column : alter.GetColumns()) {
                 const bool altersExistingColumn = table->GetColumnIdByNameSlow(column.GetName())
                     != TTableInfo::InvalidColumnId;

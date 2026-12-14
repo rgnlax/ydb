@@ -28,6 +28,9 @@ message TEvSetConfig {
     Ydb.Coordination.Config Config = 2;
     uint64 Version = 3;
     string Path = 4;
+    string SchemeObjectEventsTopic = 5;
+    uint64 SchemeShardId = 6;
+    uint64 NodePathId = 7;
 }
 
 message TEvSetConfigResult {
@@ -420,6 +423,8 @@ message TEvDescribeQuoterResourcesResult {
 
 message TEvAddQuoterResource {
     TStreamingQuoterResource Resource = 3;
+    uint64 EventProducerId = 4;
+    uint64 EventSeqNo = 5;
 }
 
 message TEvAddQuoterResourceResult {
@@ -429,6 +434,7 @@ message TEvAddQuoterResourceResult {
 
 message TEvUpdateQuoterResource {
     TStreamingQuoterResource Resource = 3;
+    bool PreserveAccountingConfig = 4;
 }
 
 message TEvUpdateQuoterResourceResult {

@@ -1,5 +1,7 @@
+#include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/scheme_object_events/outbox.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/replication/controller/scheme_object_event_handlers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/lib/value/value.h>
@@ -118,6 +120,128 @@ void RunPublishingOperations(TTestActorRuntime& runtime, TTestEnv& env, ui64& tx
 }
 
 Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
+
+    Y_UNIT_TEST(SecretEventPreservesLocalValue) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret27" Value: "test-initial")");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret27" Value: "test-source")");
+        env.TestWaitNotification(runtime, txId);
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2);
+        UNIT_ASSERT(events.front().HasSecretCreated());
+        UNIT_ASSERT(events.back().HasSecretAltered());
+        for (const auto& event : events) {
+            const TString body = event.SerializeAsString();
+            UNIT_ASSERT(!body.Contains("test-initial") && !body.Contains("test-source"));
+        }
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret27" Value: "test-local")");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        const auto* handler = NReplication::NController::FindSchemeObjectEventHandler(events.back().GetChangeCase());
+        UNIT_ASSERT(handler);
+        auto request = MakeHolder<TEvTx>(++txId, TTestTxConfig::SchemeShard);
+        auto& tx = *request->Record.AddTransaction();
+        tx = std::get<NKikimrSchemeOp::TModifyScheme>(handler->BuildOperation(events.back(), "/MyRoot/secret27", {}));
+        tx.SetInternal(true);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request.Release());
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusAccepted}});
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        NKikimrSchemeOp::TDescribeOptions options;
+        options.SetReturnSecretValue(true);
+        const auto result = DescribePath(runtime, "/MyRoot/secret27", options);
+        const auto& secret = result.GetPathDescription().GetSecretDescription();
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetVersion(), 3);
+        UNIT_ASSERT(secret.GetValue() == "test-local");
+    }
+
+    Y_UNIT_TEST(ReplaySystemViewLifecycleThroughSchemeShard) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateSysView(runtime, ++txId, "/MyRoot/.sys", R"(Name: "sys27" Type: 1)");
+        env.TestWaitNotification(runtime, txId);
+        const auto created = DescribePath(runtime, "/MyRoot/.sys/sys27");
+        TestDropSysView(runtime, ++txId, "/MyRoot/.sys", "sys27");
+        env.TestWaitNotification(runtime, txId);
+        TestLs(runtime, "/MyRoot/.sys/sys27", false, NLs::PathNotExist);
+
+        // when
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2);
+        UNIT_ASSERT(events.front().HasSysViewCreated());
+        UNIT_ASSERT(events.back().HasSysViewDropped());
+        const auto replay = [&](const auto& event) {
+            const auto* handler = NReplication::NController::FindSchemeObjectEventHandler(event.GetChangeCase());
+            UNIT_ASSERT(handler);
+            auto request = MakeHolder<TEvTx>(++txId, TTestTxConfig::SchemeShard);
+            auto& tx = *request->Record.AddTransaction();
+            tx = std::get<NKikimrSchemeOp::TModifyScheme>(handler->BuildOperation(event, "/MyRoot", {}));
+            tx.SetInternal(true);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request.Release());
+            TestModificationResults(runtime, txId, {{NKikimrScheme::StatusAccepted}});
+            env.TestWaitNotification(runtime, txId);
+        };
+
+        // then
+        replay(events.front());
+        const auto restored = DescribePath(runtime, "/MyRoot/.sys/sys27");
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetPathDescription().GetSysViewDescription().GetType(),
+            created.GetPathDescription().GetSysViewDescription().GetType());
+        replay(events.back());
+        TestLs(runtime, "/MyRoot/.sys/sys27", false, NLs::PathNotExist);
+    }
+
+    Y_UNIT_TEST(LoginEventsOnlyContainPrincipalMetadata) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        const auto hashes = MakeTestPasswordHashes("outbox-test-only");
+
+        // when
+        CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", "reader27", hashes.HashedPassword);
+        ChangeIsEnabledUser(runtime, ++txId, "/MyRoot", "reader27", false);
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "team27");
+        AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "reader27", "team27");
+        AlterLoginRemoveGroupMembership(runtime, ++txId, "/MyRoot", "reader27", "team27");
+        CreateAlterLoginRemoveGroup(runtime, ++txId, "/MyRoot", "team27");
+        CreateAlterLoginRemoveUser(runtime, ++txId, "/MyRoot", "reader27");
+
+        // then
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(events[0].GetUserCreated().GetUser(), "reader27");
+        UNIT_ASSERT(events[0].GetUserCreated().GetCanLogin());
+        UNIT_ASSERT_VALUES_EQUAL(events[1].GetUserAltered().GetUser(), "reader27");
+        UNIT_ASSERT(!events[1].GetUserAltered().GetCanLogin());
+        UNIT_ASSERT_VALUES_EQUAL(events[2].GetGroupCreated().GetGroup(), "team27");
+        UNIT_ASSERT_VALUES_EQUAL(events[3].GetGroupAltered().GetMember(), "reader27");
+        UNIT_ASSERT(events[3].GetGroupAltered().GetAdd());
+        UNIT_ASSERT_VALUES_EQUAL(events[4].GetGroupAltered().GetMember(), "reader27");
+        UNIT_ASSERT(!events[4].GetGroupAltered().GetAdd());
+        UNIT_ASSERT_VALUES_EQUAL(events[5].GetGroupDropped().GetGroup(), "team27");
+        UNIT_ASSERT_VALUES_EQUAL(events[6].GetUserDropped().GetUser(), "reader27");
+        for (const auto& event : events) {
+            UNIT_ASSERT_VALUES_EQUAL(event.GetEntity().GetPath().GetPath(), "/MyRoot");
+            const TString body = event.SerializeAsString();
+            UNIT_ASSERT(!body.Contains(hashes.HashedPassword));
+            UNIT_ASSERT(!body.Contains("outbox-test-only"));
+        }
+    }
 
     Y_UNIT_TEST(GrantPublishesDiffAclAndVersion) {
         TTestBasicRuntime runtime;
@@ -244,6 +368,64 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         // then
         UNIT_ASSERT(ReadEventsOutbox(runtime).empty());
         UNIT_ASSERT(blockedEnqueue.empty());
+    }
+
+    Y_UNIT_TEST(CoordinationNodeCreatedBeforeTopicDoesNotStartPublishingOnAlter) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        TestCreateKesus(runtime, ++txId, "/MyRoot", R"(Name: "OldCoord")");
+        env.TestWaitNotification(runtime, txId);
+        CreateEventsTopic(runtime, env, txId);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TestAlterKesus(runtime, ++txId, "/MyRoot", R"(Name: "OldCoord" Config { session_grace_period_millis: 2300 })");
+        env.TestWaitNotification(runtime, txId);
+        TestDropKesus(runtime, ++txId, "/MyRoot", "OldCoord");
+        env.TestWaitNotification(runtime, txId);
+
+        UNIT_ASSERT(ReadEventsOutbox(runtime).empty());
+        UNIT_ASSERT(enqueue.empty());
+    }
+
+    Y_UNIT_TEST(CoordinationNodePublicationPrecedesResourcesAfterReboot) {
+        using TEvents = NSchemeObjectEvents::TEvSchemeObjectEvents;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        TBlockEvents<TEvents::TEvDelivered> delivered(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateKesus(runtime, ++txId, "/MyRoot", R"(Name: "Coord")");
+        env.TestWaitNotification(runtime, txId);
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
+        UNIT_ASSERT(events.front().HasCoordinationNodeCreated());
+        const auto pathId = events.front().GetEntity().GetPath().GetPathId();
+        auto check = [&]() {
+            auto request = MakeHolder<TEvents::TEvCheckNodePublished>();
+            request->Record.CopyFrom(pathId);
+            const auto edge = runtime.AllocateEdgeActor();
+            runtime.Send(new IEventHandle(enqueue.back()->Sender, edge, request.Release()));
+            return runtime.GrabEdgeEvent<TEvents::TEvNodePublished>(edge, TDuration::MilliSeconds(100));
+        };
+        UNIT_ASSERT(!enqueue.empty());
+        UNIT_ASSERT(!check());
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        CreateRootDir(runtime, env, txId, "AfterReboot");
+        UNIT_ASSERT(enqueue.size() >= 2);
+        UNIT_ASSERT(!check());
+
+        delivered.Stop();
+        runtime.Send(new IEventHandle(enqueue.back()->Sender, runtime.AllocateEdgeActor(),
+            new TEvents::TEvDelivered(TVector<ui64>{events.front().GetSeqNo()})));
+        env.SimulateSleep(runtime, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(ReadEventsOutbox(runtime).size(), 1);
+        const auto reply = check();
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetLocalId(), pathId.GetLocalId());
     }
 
     Y_UNIT_TEST(DeliveredRecordsLeaveOutbox) {

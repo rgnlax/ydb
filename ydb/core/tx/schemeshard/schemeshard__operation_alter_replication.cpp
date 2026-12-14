@@ -1,6 +1,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
+#include "schemeshard__replication_events.h"
 
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/tx/replication/controller/public_events.h>
@@ -250,6 +251,23 @@ public:
         context.SS->Replications.Set(pathId, alterData);
         context.SS->PersistReplicationAlterRemove(db, pathId);
         context.SS->PersistReplication(db, pathId, *alterData);
+        const auto object = TPath::Init(pathId, context.SS);
+        const auto& state = alterData->Description.GetState();
+        if (context.SS->AreSchemeObjectEventsEnabledFor(object)) {
+            const bool unsupported = !(state.HasStandBy() || state.HasPaused())
+                || replication->Description.GetConfig().SerializeAsString() != alterData->Description.GetConfig().SerializeAsString();
+            if (path->IsTransfer()) {
+                NKikimrSchemeObjectEvents::TTransferAltered change;
+                change.SetUnsupportedConfig(unsupported);
+                change.SetPaused(state.HasPaused());
+                PublishSchemeObjectEvent(context, db, object, alterData->AlterVersion, std::move(change));
+            } else {
+                NKikimrSchemeObjectEvents::TAsyncReplicationAltered change;
+                change.SetUnsupportedConfig(unsupported);
+                change.SetPaused(state.HasPaused());
+                PublishSchemeObjectEvent(context, db, object, alterData->AlterVersion, std::move(change));
+            }
+        }
 
         context.SS->ClearDescribePathCaches(path);
         context.OnComplete.PublishToSchemeBoard(OperationId, pathId);

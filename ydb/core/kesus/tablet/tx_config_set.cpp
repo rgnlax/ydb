@@ -86,6 +86,12 @@ struct TKesusTablet::TTxConfigSet : public TTxBase {
             Self->QuoterResources.EnableDetailedCountersMode(Self->RateLimiterCountersMode == Ydb::Coordination::RATE_LIMITER_COUNTERS_MODE_DETAILED);
         }
 
+        Self->EventTopic = Record.GetSchemeObjectEventsTopic();
+        Self->SchemeShardId = Record.GetSchemeShardId();
+        Self->NodePathId = Record.GetNodePathId();
+        Self->PersistSysParam(db, Schema::SysParam_EventTopic, Self->EventTopic);
+        Self->PersistSysParam(db, Schema::SysParam_SchemeShardId, ToString(Self->SchemeShardId));
+        Self->PersistSysParam(db, Schema::SysParam_NodePathId, ToString(Self->NodePathId));
         Self->ConfigVersion = newVersion;
         Self->PersistSysParam(db, Schema::SysParam_ConfigVersion, ToString(Self->ConfigVersion));
 
@@ -99,6 +105,7 @@ struct TKesusTablet::TTxConfigSet : public TTxBase {
             {"cookie", Cookie},
             {"status", Reply->Record.GetError().GetStatus()});
 
+        Self->StartEventSender({});
         ctx.Send(Sender, Reply.Release(), 0, Cookie);
     }
 };

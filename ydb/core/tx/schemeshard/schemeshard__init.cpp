@@ -1228,7 +1228,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
     }
 
     typedef std::tuple<TPathId, TString, ui64> TKesusInfosRec;
-    typedef TDeque<TKesusInfosRec> TKesusInfosRows;
+    using TKesusInfosRows = TDeque<std::tuple<TPathId, TString, ui64, ui64>>;
 
     template <typename SchemaTable, typename TRowSet>
     static TKesusInfosRec MakeKesusInfosRec(const TPathId& pathId, TRowSet& rowSet) {
@@ -1246,7 +1246,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
             while (!rowSet.EndOfSet()) {
                 const auto pathId = Self->MakeLocalId(rowSet.GetValue<Schema::KesusInfos::PathId>());
-                kesusInfosData.push_back(MakeKesusInfosRec<Schema::KesusInfos>(pathId, rowSet));
+                kesusInfosData.push_back(std::tuple_cat(MakeKesusInfosRec<Schema::KesusInfos>(pathId, rowSet),
+                    std::make_tuple(rowSet.GetValueOrDefault<Schema::KesusInfos::CreationEventSeqNo>(0))));
 
                 if (!rowSet.Next()) {
                     return false;
@@ -1263,7 +1264,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     rowSet.GetValue<Schema::MigratedKesusInfos::OwnerPathId>(),
                     rowSet.GetValue<Schema::MigratedKesusInfos::LocalPathId>()
                 );
-                kesusInfosData.push_back(MakeKesusInfosRec<Schema::MigratedKesusInfos>(pathId, rowSet));
+                kesusInfosData.push_back(std::tuple_cat(MakeKesusInfosRec<Schema::MigratedKesusInfos>(pathId, rowSet),
+                    std::make_tuple(ui64{0})));
 
                 if (!rowSet.Next()) {
                     return false;
@@ -3895,6 +3897,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     bool parseOk = ParseFromStringNoSizeLimit(kesus->Config, config);
                     Y_ABORT_UNLESS(parseOk);
                     kesus->Version = version;
+                    kesus->CreationEventSeqNo = std::get<3>(rec);
                 }
                 Self->KesusInfos.Set(pathId, kesus);
 
@@ -4694,6 +4697,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             while (!rowset.EndOfSet()) {
                 auto& sid = *securityState.AddSids();
                 sid.SetName(rowset.GetValue<Schema::LoginSids::SidName>());
+                if (const auto owner = rowset.GetValueOrDefault<Schema::LoginSids::ReplicationOwner>()) {
+                    Self->LoginReplicationOwners[sid.GetName()] = owner;
+                }
                 sid.SetType(rowset.GetValue<Schema::LoginSids::SidType>());
                 sid.SetPasswordHashes(rowset.GetValue<Schema::LoginSids::PasswordHashes>());
                 sid.SetCreatedAt(rowset.GetValueOrDefault<Schema::LoginSids::CreatedAt>());

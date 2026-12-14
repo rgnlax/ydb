@@ -1,6 +1,7 @@
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/library/actors/core/log.h>
@@ -92,6 +93,8 @@ public:
         context.SS->Secrets.Set(secretPathId, alterData);
         context.SS->PersistSecretAlterRemove(db, secretPathId);
         context.SS->PersistSecret(db, secretPathId, *alterData);
+        PublishSchemeObjectEvent(context, db, TPath::Init(secretPathId, context.SS), alterData->AlterVersion,
+            NKikimrSchemeObjectEvents::TSecretCreated());
 
         Y_ABORT_UNLESS(context.SS->PathsById.contains(secretPath->ParentPathId));
         auto parentPath = context.SS->PathsById.at(secretPath->ParentPathId);

@@ -1,4 +1,5 @@
 #include "schemeshard__operation_common.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard__operation_common_resource_pool.h"
 #include "schemeshard_impl.h"
 
@@ -33,6 +34,14 @@ public:
         const TPathElement::TPtr pathPtr = context.SS->PathsById.at(pathId);
 
         NIceDb::TNiceDb db(context.GetDB());
+        const auto database = TPath::Init(context.SS->GetCurrentSubDomainPathId(), context.SS);
+        if (context.SS->AreSchemeObjectEventsEnabledFor(database)) {
+            NKikimrSchemeObjectEvents::TResourcePoolAltered change;
+            const auto& pool = *context.SS->ResourcePools.at(pathId);
+            change.SetName(path.LeafName());
+            *change.MutableProperties() = pool.Properties.GetProperties();
+            PublishSchemeObjectEvent(context, db, database, pool.AlterVersion, std::move(change), pathId);
+        }
 
         IncParentDirAlterVersionWithRepublish(OperationId, path, context);
         context.SS->ClearDescribePathCaches(pathPtr);

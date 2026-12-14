@@ -6267,6 +6267,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);
         HFuncTraced(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered, Handle);
+        HFuncTraced(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvCheckNodePublished, Handle);
 
         HFuncTraced(TEvBlockStore::TEvUpdateVolumeConfigResponse, Handle);
         HFuncTraced(TEvFileStore::TEvUpdateConfigResponse, Handle);

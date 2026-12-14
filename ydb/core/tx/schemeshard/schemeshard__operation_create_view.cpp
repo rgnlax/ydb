@@ -1,6 +1,8 @@
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
+#include <ydb/core/protos/yql_translation_settings.pb.h>
 #include "schemeshard_impl.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -51,6 +53,25 @@ public:
 
         path.Base()->StepCreated = step;
         context.SS->PersistCreateStep(db, pathId, step);
+        if (context.SS->AreSchemeObjectEventsEnabledFor(path)) {
+            const auto& view = *context.SS->Views.at(pathId);
+            NKikimrSchemeObjectEvents::TViewCreated change;
+            change.SetQueryText(view.QueryText);
+            if (view.CapturedContext.HasPathPrefix()) {
+                change.SetPathPrefix(view.CapturedContext.GetPathPrefix());
+            }
+            if (view.CapturedContext.HasSyntaxVersion()) {
+                change.SetSyntaxVersion(view.CapturedContext.GetSyntaxVersion());
+            }
+            if (view.CapturedContext.HasAnsiLexer()) {
+                change.SetAnsiLexer(view.CapturedContext.GetAnsiLexer());
+            }
+            if (view.CapturedContext.HasPgParser()) {
+                change.SetPgParser(view.CapturedContext.GetPgParser());
+            }
+            change.MutablePragmas()->CopyFrom(view.CapturedContext.GetPragmas());
+            PublishSchemeObjectEvent(context, db, path, ui64(step), std::move(change));
+        }
 
         IncParentDirAlterVersionWithRepublish(OperationId, path, context);
 

@@ -8,6 +8,7 @@ namespace NKesus {
 struct TKesusTablet::TTxQuoterResourceUpdate : public TTxBase {
     const TActorId Sender;
     const ui64 Cookie;
+    NSchemeObjectEvents::TOutboxRecord Event;
     NKikimrKesus::TEvUpdateQuoterResource Record;
 
     THolder<TEvKesus::TEvUpdateQuoterResourceResult> Reply;
@@ -48,6 +49,13 @@ struct TKesusTablet::TTxQuoterResourceUpdate : public TTxBase {
                     "No resource found.");
             return true;
         }
+        if (Record.GetPreserveAccountingConfig()) {
+            if (resource->GetProps().HasAccountingConfig()) {
+                Record.MutableResource()->MutableAccountingConfig()->CopyFrom(resource->GetProps().GetAccountingConfig());
+            } else {
+                Record.MutableResource()->ClearAccountingConfig();
+            }
+        }
         TString errorMessage;
         if (!resource->Update(resourceDesc, errorMessage)) {
             Reply = MakeHolder<TEvKesus::TEvUpdateQuoterResourceResult>(
@@ -66,6 +74,11 @@ struct TKesusTablet::TTxQuoterResourceUpdate : public TTxBase {
             {"resourceId", resource->GetResourceId()},
             {"resourcePath", resource->GetPath()});
 
+        NKikimrSchemeObjectEvents::TRateLimiterResourceAltered change;
+        change.SetName(resource->GetPath());
+        change.SetResourceId(resource->GetResourceId());
+        change.MutableSettings()->CopyFrom(resource->GetProps().GetHierarchicalDRRResourceConfig());
+        Event = Self->PublishResource(db, std::move(change));
         ReplyOk(resource->GetResourceId());
 
         if (Self->QuoterTickProcessorQueue.Empty()) { // Ticks are not scheduled, so update all sessions with new props now.
@@ -81,6 +94,7 @@ struct TKesusTablet::TTxQuoterResourceUpdate : public TTxBase {
             {"sender", Sender},
             {"cookie", Cookie});
 
+        Self->EnqueueResource(ctx, std::move(Event));
         Y_ABORT_UNLESS(Reply);
         ctx.Send(Sender, std::move(Reply), 0, Cookie);
     }

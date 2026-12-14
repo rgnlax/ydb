@@ -1,6 +1,7 @@
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/subdomain.h>
@@ -147,6 +148,11 @@ public:
             auto event = MakeHolder<NKesus::TEvKesus::TEvSetConfig>(ui64(OperationId.GetTxId()), kesus->Config, kesus->Version);
             event->Record.MutableConfig()->set_path(kesusPath.PathString()); // TODO: remove legacy field eventually
             event->Record.SetPath(kesusPath.PathString());
+            if (context.SS->AreSchemeObjectEventsEnabledFor(kesusPath)) {
+                event->Record.SetSchemeObjectEventsTopic(NSchemeObjectEvents::MakeEventsTopicPath(CanonizePath(context.SS->RootPathElements)));
+                event->Record.SetSchemeShardId(context.SS->TabletID());
+                event->Record.SetNodePathId(kesusPath.Base()->PathId.LocalPathId);
+            }
 
             context.OnComplete.BindMsgToPipe(OperationId, tabletId, shardIdx, event.Release());
 
@@ -201,6 +207,14 @@ public:
         // so we bump version to be sure that actual description pass over caches correctly
         ++kesus->Version;
         context.SS->PersistKesusVersion(db, pathId, kesus);
+        NKikimrSchemeObjectEvents::TCoordinationNodeCreated change;
+        change.MutableConfig()->CopyFrom(kesus->Config);
+        change.MutableConfig()->clear_path();
+        if (const auto seqNo = PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), kesus->Version, std::move(change))) {
+            kesus->CreationEventSeqNo = seqNo;
+            db.Table<Schema::KesusInfos>().Key(pathId.LocalPathId).Update<Schema::KesusInfos::CreationEventSeqNo>(seqNo);
+            context.SS->PendingCoordinationNodeCreates.insert(seqNo);
+        }
 
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
         ++parentDir->DirAlterVersion;

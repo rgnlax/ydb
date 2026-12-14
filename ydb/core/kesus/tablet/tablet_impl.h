@@ -8,6 +8,8 @@
 #include "semaphore_limits.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/scheme_object_events/events.h>
+#include <ydb/core/scheme_object_events/sender.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/protos/counters_kesus.pb.h>
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
@@ -292,6 +294,26 @@ private:
 
 private:
     TString KesusPath;
+    TString EventTopic;
+    ui64 SchemeShardId = 0;
+    ui64 NodePathId = 0;
+    TActorId EventSender;
+    NSchemeObjectEvents::TOutbox EventOutbox;
+    struct TTxRemoveDelivered;
+    void StartEventSender(TVector<NSchemeObjectEvents::TOutboxRecord> records);
+    void StopEventSender(const TActorContext& ctx);
+    void Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered::TPtr& ev);
+
+    template <class TChange>
+    NSchemeObjectEvents::TOutboxRecord PublishResource(NIceDb::TNiceDb& db, TChange change) {
+        if (!EventSender || !EventTopic || !SchemeShardId || !NodePathId) {
+            return {};
+        }
+        return EventOutbox.Publish<Schema>(db,
+            NSchemeObjectEvents::TPathKey{TPathId(SchemeShardId, NodePathId), KesusPath},
+            EventOutbox.GetNextSeqNo(), std::move(change));
+    }
+    void EnqueueResource(const TActorContext& ctx, NSchemeObjectEvents::TOutboxRecord record);
     ui64 ConfigVersion;
     ui64 NextSessionId;
     ui64 NextSemaphoreId;

@@ -1,4 +1,5 @@
 #include "schemeshard__op_traits.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_common_resource_pool.h"
 #include "schemeshard_impl.h"
@@ -37,6 +38,14 @@ public:
 
         path->StepCreated = step;
         context.SS->PersistCreateStep(db, pathId, step);
+        const auto database = TPath::Init(context.SS->GetCurrentSubDomainPathId(), context.SS);
+        if (context.SS->AreSchemeObjectEventsEnabledFor(database)) {
+            NKikimrSchemeObjectEvents::TResourcePoolCreated change;
+            const auto& pool = *context.SS->ResourcePools.at(pathId);
+            change.SetName(path.LeafName());
+            *change.MutableProperties() = pool.Properties.GetProperties();
+            PublishSchemeObjectEvent(context, db, database, pool.AlterVersion, std::move(change), pathId);
+        }
 
         context.SS->TabletCounters->Simple()[COUNTER_RESOURCE_POOL_COUNT].Add(1);
 

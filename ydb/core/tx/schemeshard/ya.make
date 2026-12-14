@@ -253,6 +253,8 @@ SRCS(
     schemeshard__storage_space.cpp
     schemeshard__sync_update_tenants.cpp
     schemeshard_database_freeze.cpp
+    schemeshard__table_events.cpp
+    schemeshard__table_events.h
     schemeshard__table_partitions_format.cpp
     schemeshard__table_stats.cpp
     schemeshard__table_stats_histogram.cpp
@@ -371,6 +373,7 @@ GENERATE_ENUM_SERIALIZATION(operation_queue_timer.h)
 GENERATE_ENUM_SERIALIZATION_WITH_HEADER(schemeshard__monitoring.h)  # for ESweepAlert
 
 PEERDIR(
+    contrib/libs/openssl
     contrib/libs/protobuf
     contrib/libs/zstd
     library/cpp/deprecated/enum_codegen
@@ -379,6 +382,7 @@ PEERDIR(
     library/cpp/json
     library/cpp/protobuf/json
     library/cpp/regex/pcre
+    library/cpp/string_utils/base64
     ydb/core/actorlib_impl
     ydb/core/audit
     ydb/core/base

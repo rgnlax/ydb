@@ -64,6 +64,7 @@ struct TEvPrivate {
         struct TAddEntry {
             TReplication::ETargetKind Kind;
             TReplication::ITarget::IConfig::TPtr Config;
+            TString DiscoveryIssue;
 
             explicit TAddEntry(TReplication::ETargetKind kind, const TReplication::ITarget::IConfig::TPtr& config);
         };
@@ -259,6 +260,8 @@ struct TEvPrivate {
     };
 
     struct TEvSchemeObjectEventApplied: public TGenericSchemeResult<TEvSchemeObjectEventApplied, EvSchemeObjectEventApplied> {
+        std::optional<ui64> ChangedPathId;
+
         explicit TEvSchemeObjectEventApplied(ui64 rid, ui64 tid,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
         TString ToString() const override;

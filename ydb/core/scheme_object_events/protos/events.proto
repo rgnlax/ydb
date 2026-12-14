@@ -1,5 +1,12 @@
+import "ydb/core/protos/compaction.proto";
+import "ydb/core/protos/kesus.proto";
+import "ydb/core/protos/flat_scheme_op.proto";
+import "ydb/core/protos/follower_group.proto";
+import "ydb/core/protos/pqconfig.proto";
+import "ydb/core/protos/table_metrics_settings.proto";
 import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/library/aclib/protos/acl/acl.proto";
+import "ydb/public/api/protos/ydb_coordination.proto";
 
 package NKikimrSchemeObjectEvents;
 option java_package = "ru.yandex.kikimr.proto";
@@ -41,12 +48,391 @@ message TDirectoryCreated {
 message TDirectoryDropped {
 }
 
+message TUserCreated {
+    optional string User = 1;
+    optional bool CanLogin = 2;
+}
+
+message TUserAltered {
+    optional string User = 1;
+    optional bool CanLogin = 2;
+}
+
+message TUserDropped {
+    optional string User = 1;
+}
+
+message TGroupCreated {
+    optional string Group = 1;
+}
+
+message TGroupAltered {
+    optional string Group = 1;
+    optional string Member = 2;
+    optional bool Add = 3;
+}
+
+message TGroupDropped {
+    optional string Group = 1;
+}
+
+message TViewCreated {
+    optional string QueryText = 1;
+    optional string PathPrefix = 2;
+    optional uint32 SyntaxVersion = 3;
+    optional bool AnsiLexer = 4;
+    optional bool PgParser = 5;
+    repeated string Pragmas = 6;
+}
+
+message TViewDropped {
+}
+
+message TSequenceCreated {
+    optional sint64 MinValue = 1;
+    optional sint64 MaxValue = 2;
+    optional sint64 StartValue = 3;
+    optional uint64 Cache = 4;
+    optional sint64 Increment = 5;
+    optional bool Cycle = 6;
+    optional string DataType = 7;
+    optional sint64 NextValue = 8;
+    optional bool NextUsed = 9;
+}
+
+message TSequenceAltered {
+    optional sint64 MinValue = 1;
+    optional sint64 MaxValue = 2;
+    optional sint64 StartValue = 3;
+    optional uint64 Cache = 4;
+    optional sint64 Increment = 5;
+    optional bool Cycle = 6;
+    optional string DataType = 7;
+    optional sint64 NextValue = 8;
+    optional bool NextUsed = 9;
+}
+
+message TSequenceDropped {
+}
+
+message TCoordinationNodeCreated {
+    optional Ydb.Coordination.Config Config = 1;
+}
+
+message TCoordinationNodeAltered {
+    optional Ydb.Coordination.Config Config = 1;
+}
+
+message TCoordinationNodeDropped {
+}
+
+message TResourcePoolCreated {
+    optional string Name = 1;
+    map<string, string> Properties = 2;
+}
+
+message TResourcePoolAltered {
+    optional string Name = 1;
+    map<string, string> Properties = 2;
+}
+
+message TResourcePoolDropped {
+    optional string Name = 1;
+}
+
+message TSysViewCreated {
+    optional string Name = 1;
+    optional int32 Type = 2;
+}
+
+message TSysViewDropped {
+    optional string Name = 1;
+}
+
+message TBackupCollectionCreated {
+    optional string Name = 1;
+    optional bool Database = 2;
+    repeated string Tables = 3;
+}
+
+message TBackupCollectionDropped {
+    optional string Name = 1;
+}
+
+message TExternalDataSourceCreated {
+    optional string Location = 1;
+}
+
+message TExternalDataSourceAltered {
+    optional string Location = 1;
+}
+
+message TExternalDataSourceDropped {
+}
+
+message TColumn {
+    optional uint32 Id = 1;
+    optional string Name = 2;
+    optional string Type = 3;
+    optional bool NotNull = 4;
+    optional uint32 Family = 5;
+}
+
+message TExternalTableCreated {
+    optional string Location = 1;
+    optional string DataSource = 2;
+    repeated TColumn Columns = 3;
+}
+
+message TExternalTableAltered {
+    optional string Location = 1;
+    optional string DataSource = 2;
+    repeated TColumn Columns = 3;
+}
+
+message TExternalTableDropped {
+}
+
+message TTableSettings {
+    optional NKikimrSchemeOp.TPartitioningPolicy PartitioningPolicy = 1;
+    optional NKikimrSchemeOp.TTTLSettings TTLSettings = 2;
+    optional bool EnableFilterByKey = 3;
+    optional uint64 FollowerCount = 4;
+    optional uint32 CrossDataCenterFollowerCount = 5;
+    repeated NKikimrHive.TFollowerGroup FollowerGroups = 6;
+    repeated NKikimrSchemeOp.TFamilyDescription ColumnFamilies = 7;
+    optional NKikimrCompaction.TCompactionPolicy CompactionPolicy = 8;
+    optional NKikimrSchemeOp.TTableDetailedMetricsSettings DetailedMetricsSettings = 9;
+}
+
+message TTableCreated {
+    repeated TColumn Columns = 1;
+    repeated string Keys = 2;
+    optional TTableSettings Settings = 3;
+}
+
+message TTableAltered {
+    optional TTableSettings Settings = 1;
+    repeated TColumn Added = 2;
+    repeated string Dropped = 3;
+    map<string, uint32> ChangedFamilies = 4;
+}
+
+message TTableDropped {
+}
+
+message TStatisticsCreated {
+    optional NKikimrSchemeOp.TMultiColumnStatisticsDescription Statistics = 1;
+}
+
+message TStatisticsDropped {
+    optional string Name = 1;
+}
+
+message TChangefeedCreated {
+    optional string Name = 1;
+    optional NKikimrSchemeOp.ECdcStreamMode Mode = 2;
+    optional NKikimrSchemeOp.ECdcStreamFormat Format = 3;
+    optional bool VirtualTimestamps = 4;
+    optional uint64 ResolvedTimestampsIntervalMs = 5;
+    optional bool SchemaChanges = 6;
+    optional bool UserSIDs = 7;
+    optional bool TraceIds = 8;
+    optional NKikimrSchemeOp.ECdcStreamPartitioningMode PartitioningMode = 9;
+}
+
+message TChangefeedAltered {
+    optional string Name = 1;
+}
+
+message TChangefeedDropped {
+    optional string Name = 1;
+}
+
+message TTopicSettings {
+    optional uint32 Partitions = 1;
+    optional uint32 PartitionsPerTablet = 2;
+    optional NKikimrPQ.TPQTabletConfig.TPartitionStrategy Strategy = 3;
+    optional NKikimrPQ.TPQTabletConfig.TCodecs Codecs = 4;
+    repeated NKikimrPQ.TPQTabletConfig.TConsumer Consumers = 5;
+    optional int32 MaxCountInPartition = 6;
+    optional int64 MaxSizeInPartition = 7;
+    optional int32 LifetimeSeconds = 8;
+    optional uint64 StorageLimitBytes = 9;
+    optional uint32 SourceIdLifetimeSeconds = 10;
+    optional uint64 SourceIdMaxCounts = 11;
+    optional uint64 WriteSpeedInBytesPerSecond = 12;
+    optional uint64 BurstSize = 13;
+    optional uint64 WriteSpeedInMessagesPerSecond = 14;
+    optional uint64 BurstSizeInMessages = 15;
+    optional bool RequireAuthRead = 16;
+    optional bool RequireAuthWrite = 17;
+    optional uint64 FormatVersion = 18;
+    optional NKikimrPQ.TPQTabletConfig.EMeteringMode MeteringMode = 19;
+    optional bool ContentBasedDeduplication = 20;
+    optional uint32 MetricsLevel = 21;
+    optional bool LocalDC = 22;
+}
+
+message TTopicCreated {
+    optional TTopicSettings Settings = 1;
+}
+
+message TTopicAltered {
+    optional TTopicSettings Settings = 1;
+}
+
+message TTopicDropped {
+}
+
+message TSecretCreated {
+}
+
+message TSecretAltered {
+}
+
+message TSecretDropped {
+}
+
+message TStreamingQueryCreated {
+    optional string QueryText = 1;
+}
+
+message TStreamingQueryAltered {
+    optional string QueryText = 1;
+}
+
+message TStreamingQueryDropped {
+}
+
+message TGroupRenamed {
+    optional string Group = 1;
+    optional string NewName = 2;
+}
+
+message TIndexAltered {
+    optional NKikimrSchemeOp.TPartitioningPolicy PartitioningPolicy = 1;
+    repeated NKikimrHive.TFollowerGroup FollowerGroups = 2;
+    optional uint64 FollowerCount = 3;
+}
+
+message TDatabaseAltered {
+    optional NKikimrSchemeOp.TTableDetailedMetricsSettings.EMetricsLevel TablesMetricsLevel = 1;
+}
+
+message TTransferCreated {
+    optional string Endpoint = 1;
+    optional string Database = 2;
+    optional string Source = 3;
+    optional string Destination = 4;
+    optional string TransformLambda = 5;
+    optional uint64 BatchSizeBytes = 6;
+    optional uint64 FlushIntervalMilliSeconds = 7;
+    optional uint64 OutputId = 8;
+}
+
+message TTransferAltered {
+    optional bool Paused = 1;
+    optional bool UnsupportedConfig = 2;
+}
+
+message TTransferDropped {
+}
+
+message TAsyncReplicationCreated {
+    optional string Endpoint = 1;
+    optional string Database = 2;
+    optional string Source = 3;
+    optional string Destination = 4;
+}
+
+message TAsyncReplicationAltered {
+    optional bool Paused = 1;
+    optional bool UnsupportedConfig = 2;
+}
+
+message TAsyncReplicationDropped {
+}
+
+message TRateLimiterResourceCreated {
+    optional uint64 ResourceId = 1;
+    optional string Name = 2;
+    optional NKikimrKesus.THierarchicalDRRResourceConfig Settings = 3;
+}
+
+message TRateLimiterResourceAltered {
+    optional uint64 ResourceId = 1;
+    optional string Name = 2;
+    optional NKikimrKesus.THierarchicalDRRResourceConfig Settings = 3;
+}
+
+message TRateLimiterResourceDropped {
+    optional uint64 ResourceId = 1;
+    optional string Name = 2;
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TRateLimiterResourceCreated RateLimiterResourceCreated = 158;
+        TRateLimiterResourceAltered RateLimiterResourceAltered = 159;
+        TRateLimiterResourceDropped RateLimiterResourceDropped = 160;
+        TTransferCreated TransferCreated = 152;
+        TTransferAltered TransferAltered = 153;
+        TTransferDropped TransferDropped = 154;
+        TAsyncReplicationCreated AsyncReplicationCreated = 155;
+        TAsyncReplicationAltered AsyncReplicationAltered = 156;
+        TAsyncReplicationDropped AsyncReplicationDropped = 157;
+        TIndexAltered IndexAltered = 150;
+        TDatabaseAltered DatabaseAltered = 151;
+        TGroupRenamed GroupRenamed = 149;
+        TStreamingQueryCreated StreamingQueryCreated = 146;
+        TStreamingQueryAltered StreamingQueryAltered = 147;
+        TStreamingQueryDropped StreamingQueryDropped = 148;
+        TSecretCreated SecretCreated = 143;
+        TSecretAltered SecretAltered = 144;
+        TSecretDropped SecretDropped = 145;
+        TTopicCreated TopicCreated = 140;
+        TTopicAltered TopicAltered = 141;
+        TTopicDropped TopicDropped = 142;
+        TChangefeedCreated ChangefeedCreated = 137;
+        TChangefeedAltered ChangefeedAltered = 138;
+        TChangefeedDropped ChangefeedDropped = 139;
+        TTableCreated TableCreated = 132;
+        TTableAltered TableAltered = 133;
+        TTableDropped TableDropped = 134;
+        TStatisticsCreated StatisticsCreated = 135;
+        TStatisticsDropped StatisticsDropped = 136;
+        TExternalDataSourceCreated ExternalDataSourceCreated = 126;
+        TExternalDataSourceAltered ExternalDataSourceAltered = 127;
+        TExternalDataSourceDropped ExternalDataSourceDropped = 128;
+        TExternalTableCreated ExternalTableCreated = 129;
+        TExternalTableAltered ExternalTableAltered = 130;
+        TExternalTableDropped ExternalTableDropped = 131;
+        TResourcePoolCreated ResourcePoolCreated = 119;
+        TResourcePoolAltered ResourcePoolAltered = 120;
+        TResourcePoolDropped ResourcePoolDropped = 121;
+        TSysViewCreated SysViewCreated = 122;
+        TSysViewDropped SysViewDropped = 123;
+        TBackupCollectionCreated BackupCollectionCreated = 124;
+        TBackupCollectionDropped BackupCollectionDropped = 125;
+        TViewCreated ViewCreated = 111;
+        TViewDropped ViewDropped = 112;
+        TSequenceCreated SequenceCreated = 113;
+        TSequenceAltered SequenceAltered = 114;
+        TSequenceDropped SequenceDropped = 115;
+        TCoordinationNodeCreated CoordinationNodeCreated = 116;
+        TCoordinationNodeAltered CoordinationNodeAltered = 117;
+        TCoordinationNodeDropped CoordinationNodeDropped = 118;
+        TUserCreated UserCreated = 105;
+        TUserAltered UserAltered = 106;
+        TUserDropped UserDropped = 107;
+        TGroupCreated GroupCreated = 108;
+        TGroupAltered GroupAltered = 109;
+        TGroupDropped GroupDropped = 110;
         TGrantsAltered GrantsAltered = 100;
         TOwnerAltered OwnerAltered = 101;
         TUserAttributesAltered UserAttributesAltered = 102;
