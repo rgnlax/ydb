@@ -1,4 +1,5 @@
 #include "service.h"
+#include "scheme_object_events_writer.h"
 #include "table_writer.h"
 #include "topic_reader.h"
 #include "topic_reader_stats.h"
@@ -219,6 +220,7 @@ public:
     }
 
     void SetIndexBuildWorker(const TWorkerId& id) { IndexBuildWorkers.insert(id); }
+    void SetSchemeObjectEventsWorker(const TWorkerId& id) { SchemeObjectEventsWorkers.insert(id); }
 
     void Handle(const TActorContext& ctx, TEvService::TEvSourceOffsetReport::TPtr& ev) {
         if (!SupportsSourceOffsets) {
@@ -300,6 +302,7 @@ public:
         }
 
         IndexBuildWorkers.erase(id);
+        SchemeObjectEventsWorkers.erase(id);
         PendingIndexTxIds.erase(id);
         DataEnded.erase(id);
         RemoveWorkerHeartbeat(id);
@@ -315,6 +318,7 @@ public:
         SendWorkerStatus(ops, it->second, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED, std::forward<Args>(args)...);
 
         IndexBuildWorkers.erase(it->second);
+        SchemeObjectEventsWorkers.erase(it->second);
         PendingIndexTxIds.erase(it->second);
         DataEnded.erase(it->second);
         RemoveWorkerHeartbeat(it->second);
@@ -518,7 +522,7 @@ public:
         WorkersWithHeartbeat.insert(id);
         WorkersByHeartbeat[version].insert(id);
 
-        if (Workers.size() - IndexBuildWorkers.size() == WorkersWithHeartbeat.size()) {
+        if (Workers.size() - IndexBuildWorkers.size() - SchemeObjectEventsWorkers.size() == WorkersWithHeartbeat.size()) {
             while (!TxIds.empty() && TxIds.begin()->first <= WorkersByHeartbeat.begin()->first) {
                 TxIds.erase(TxIds.begin());
             }
@@ -539,6 +543,16 @@ public:
             ev->Get()->Record.MutableSchema()->ClearIndexes();
         }
 
+        ops->Send(ActorId, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
+    }
+
+    void Handle(IActorOps* ops, TEvService::TEvSchemeObjectEventReport::TPtr& ev) {
+        const auto id = GetWorkerId(ev->Sender);
+        if (!Workers.contains(id)) {
+            return;
+        }
+
+        id.Serialize(*ev->Get()->Record.MutableWorker());
         ops->Send(ActorId, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
     }
 
@@ -586,6 +600,7 @@ private:
     THashMap<TWorkerId, TMap<ui64, i64>> PendingStatsValues;
 
     THashSet<TWorkerId> IndexBuildWorkers;
+    THashSet<TWorkerId> SchemeObjectEventsWorkers;
     THashMap<TWorkerId, TSet<TRowVersion>> PendingIndexTxIds;
     THashMap<TWorkerId, NKikimrReplication::TEvWorkerDataEnd> DataEnded;
     TMap<TRowVersion, TVersionTxId> TxIds;
@@ -903,6 +918,11 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             reportStats = true;
             poolId = AppData()->BatchPoolId;
             writerFn = TransferWriterFn(cmd.GetDatabase(), writerSettings, transferWriterFactory);
+        } else if (cmd.HasSchemeObjectEventsWriter()) {
+            session.SetSchemeObjectEventsWorker(id);
+            writerFn = [] {
+                return CreateSchemeObjectEventsWriter();
+            };
         } else {
             Y_ABORT("Unsupported");
         }
@@ -910,7 +930,8 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             CreateWorker(
                 SelfId(),
                 ReaderFn(cmd.GetDatabase(), readerSettings, autoCommit, reportStats,
-                    cmd.HasLocalTableWriter() && AppData()->ReplicationConfig.GetEnableDataLossDetection()),
+                    (cmd.HasLocalTableWriter() || cmd.HasSchemeObjectEventsWriter())
+                        && AppData()->ReplicationConfig.GetEnableDataLossDetection()),
                 std::move(writerFn), cmd.GetTrackSourceOffsets(),
                 cmd.HasProcessedSourceOffset() ? TMaybe<ui64>(cmd.GetProcessedSourceOffset()) : Nothing()),
             poolId,
@@ -1063,6 +1084,37 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
     }
 
     void Handle(TEvService::TEvSchemaChangeResult::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+
+        const auto& record = ev->Get()->Record;
+        if (!record.HasWorker() || !record.HasController()) {
+            return;
+        }
+
+        const auto& controller = record.GetController();
+        const auto session = Sessions.find(controller.GetTabletId());
+        if (session != Sessions.end() && session->second.GetGeneration() == controller.GetGeneration()) {
+            const auto id = TWorkerId::Parse(record.GetWorker());
+            if (session->second.HasWorker(id)) {
+                Send(session->second.GetWorkerActorId(id), ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
+            }
+        }
+    }
+
+    void Handle(TEvService::TEvSchemeObjectEventReport::TPtr& ev) {
+        YDB_LOG_TRACE("Handle",
+            {"ev", ev->Get()->ToString()});
+
+        auto* session = SessionFromWorker(ev->Sender);
+        if (!session || !session->HasWorker(ev->Sender)) {
+            return;
+        }
+
+        session->Handle(this, ev);
+    }
+
+    void Handle(TEvService::TEvSchemeObjectEventResult::TPtr& ev) {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
 
@@ -1248,6 +1300,8 @@ public:
             hFunc(TEvService::TEvSourceOffsetReport, Handle);
             hFunc(TEvService::TEvIndexBuildProgressResult, Handle);
             hFunc(TEvService::TEvSchemaChangeResult, Handle);
+            hFunc(TEvService::TEvSchemeObjectEventReport, Handle);
+            hFunc(TEvService::TEvSchemeObjectEventResult, Handle);
             hFunc(TEvWorker::TEvDataEnd, Handle);
             hFunc(TEvWorker::TEvStatsWakeup, Handle)
             hFunc(TEvWorker::TEvGone, Handle);

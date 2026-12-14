@@ -109,6 +109,8 @@ STFUNC(TController::StateWork) {
         HFunc(TEvService::TEvIndexBuildProgress, Handle);
         HFunc(TEvService::TEvSchemaChangeReport, Handle);
         HFunc(TEvService::TEvSourceOffsetReport, Handle);
+        HFunc(TEvService::TEvSchemeObjectEventReport, Handle);
+        HFunc(TEvPrivate::TEvSchemeObjectEventApplied, Handle);
         HFunc(TEvTxAllocatorClient::TEvAllocateResult, Handle);
         HFunc(TEvTxUserProxy::TEvProposeTransactionStatus, Handle);
         HFunc(TEvPrivate::TEvRetryCommit, Handle);
@@ -138,6 +140,8 @@ void TController::Cleanup(const TActorContext& ctx) {
         Send(actorId, new TEvents::TEvPoison());
     }
     IndexReadyActors.clear();
+
+    SchemeObjectEventDispatcher.Shutdown(ctx);
 
     if (auto actorId = std::exchange(DiscoveryCache, {})) {
         Send(actorId, new TEvents::TEvPoison());
@@ -219,6 +223,7 @@ void TController::Reset() {
     SchemaBarriers.clear();
     ChecksumStates.clear();
     DeferredAlters.clear();
+    SchemeObjectEventDispatcher.Clear();
     WriteTxIdToCommitBackoff.clear();
     IndexBuilds.clear();
     IndexBuildProgress.clear();

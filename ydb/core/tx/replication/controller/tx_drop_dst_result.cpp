@@ -164,6 +164,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     const ui64 parkedBaseId = base && IsParkedTable(*base) ? base->GetId() : 0;
 
     DeleteProcessedSourceOffsets(rid, targetId, db);
+    SchemeObjectEventDispatcher.RemoveTarget(db, rid, targetId);
     DeleteCompletedSplitMergeWorkers(db, SplitMergeTransitions.ClearTarget(rid, targetId));
     db.Table<Schema::Targets>().Key(rid, targetId).Delete();
     db.Table<Schema::SrcStreams>().Key(rid, targetId).Delete();

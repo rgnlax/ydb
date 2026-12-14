@@ -75,4 +75,6 @@ enum ETxTypes {
     TXTYPE_SOURCE_OFFSET_REPORT = 26 [(TxTypeOpts) = {Name: "TxSourceOffsetReport"}];
     TXTYPE_SCHEMA_SYNC_ROUND_RESULT = 27 [(TxTypeOpts) = {Name: "TxSchemaSyncRoundResult"}];
     TXTYPE_CHECKSUM = 28 [(TxTypeOpts) = {Name: "TxChecksum"}];
+    TXTYPE_SCHEME_OBJECT_EVENT_REPORT = 29 [(TxTypeOpts) = {Name: "TxSchemeObjectEventReport"}];
+    TXTYPE_SCHEME_OBJECT_EVENT_APPLIED = 30 [(TxTypeOpts) = {Name: "TxSchemeObjectEventApplied"}];
 }

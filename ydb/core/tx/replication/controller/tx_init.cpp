@@ -499,6 +499,7 @@ class TController::TTxInit: public TTxBase {
             && LoadIndexBuildWorkers(db)
             && LoadProcessedSourceOffsets(db)
             && LoadChecksumResults(db)
+            && Self->SchemeObjectEventDispatcher.Load(db)
             && ForgetTransitionsOfLoadedWorkers(db)
             && MarkCatalogTargetsLate();
     }

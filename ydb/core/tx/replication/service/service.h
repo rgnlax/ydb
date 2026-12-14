@@ -32,6 +32,8 @@ struct TEvService {
         EvIndexBuildProgressResult,
         EvSourceOffsetReport,
         EvSourceOffsetResult,
+        EvSchemeObjectEventReport,
+        EvSchemeObjectEventResult,
 
         EvEnd,
     };
@@ -157,6 +159,18 @@ struct TEvService {
 
     struct TEvSchemaChangeResult: public TEventPB<TEvSchemaChangeResult, NKikimrReplication::TEvSchemaChangeResult, EvSchemaChangeResult> {
         TEvSchemaChangeResult() = default;
+    };
+
+    struct TEvSchemeObjectEventReport: public TEventPB<TEvSchemeObjectEventReport,
+        NKikimrReplication::TEvSchemeObjectEventReport, EvSchemeObjectEventReport>
+    {
+        TEvSchemeObjectEventReport() = default;
+    };
+
+    struct TEvSchemeObjectEventResult: public TEventPB<TEvSchemeObjectEventResult,
+        NKikimrReplication::TEvSchemeObjectEventResult, EvSchemeObjectEventResult>
+    {
+        TEvSchemeObjectEventResult() = default;
     };
 };
 

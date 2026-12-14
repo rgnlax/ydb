@@ -151,6 +151,16 @@ TString TEvPrivate::TEvAlterDstResult::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {" << ToStringBody() << " }";
 }
 
+TEvPrivate::TEvSchemeObjectEventApplied::TEvSchemeObjectEventApplied(
+        ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error)
+    : TBase(rid, tid, status, error)
+{
+}
+
+TString TEvPrivate::TEvSchemeObjectEventApplied::ToString() const {
+    return TStringBuilder() << ToStringHeader() << " {" << ToStringBody() << " }";
+}
+
 TEvPrivate::TEvSchemaChangeDstAlterResult::TEvSchemaChangeDstAlterResult(
         ui64 rid, ui64 tid, ui64 dstAlterTxId, NKikimrScheme::EStatus status, const TString& error)
     : TBase(rid, tid, status, error)

@@ -478,6 +478,9 @@ message TTransferWriterSettings {
     optional string DirectoryPath = 5;
 }
 
+message TSchemeObjectEventsWriterSettings {
+}
+
 message TRunWorkerCommand {
     oneof Reader {
         TRemoteTopicReaderSettings RemoteTopicReader = 1;
@@ -486,6 +489,7 @@ message TRunWorkerCommand {
     oneof Writer {
         TLocalTableWriterSettings LocalTableWriter = 2;
         TTransferWriterSettings TransferWriter = 4;
+        TSchemeObjectEventsWriterSettings SchemeObjectEventsWriter = 10;
     }
 
     optional TConsistencySettings ConsistencySettings = 3;
@@ -675,4 +679,16 @@ message TEvSchemaChangeResult {
     optional bool Applied = 4 [default = false];
     optional bool Completed = 5 [default = false];
     optional uint64 Offset = 6;
+}
+
+message TEvSchemeObjectEventReport {
+    optional TWorkerIdentity Worker = 1;
+    optional uint64 Offset = 2;
+    optional bytes Event = 3;
+}
+
+message TEvSchemeObjectEventResult {
+    optional TWorkerIdentity Worker = 1;
+    optional TControllerIdentity Controller = 2;
+    optional uint64 Offset = 3;
 }
