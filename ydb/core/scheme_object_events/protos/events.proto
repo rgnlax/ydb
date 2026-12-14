@@ -1,5 +1,6 @@
 import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/library/aclib/protos/acl/acl.proto";
+import "ydb/public/api/protos/ydb_coordination.proto";
 
 package NKikimrSchemeObjectEvents;
 option java_package = "ru.yandex.kikimr.proto";
@@ -69,12 +70,70 @@ message TGroupDropped {
     optional string Group = 1;
 }
 
+message TViewCreated {
+    optional string QueryText = 1;
+    optional string PathPrefix = 2;
+    optional uint32 SyntaxVersion = 3;
+    optional bool AnsiLexer = 4;
+    optional bool PgParser = 5;
+    repeated string Pragmas = 6;
+}
+
+message TViewDropped {
+}
+
+message TSequenceCreated {
+    optional sint64 MinValue = 1;
+    optional sint64 MaxValue = 2;
+    optional sint64 StartValue = 3;
+    optional uint64 Cache = 4;
+    optional sint64 Increment = 5;
+    optional bool Cycle = 6;
+    optional string DataType = 7;
+    optional sint64 NextValue = 8;
+    optional bool NextUsed = 9;
+}
+
+message TSequenceAltered {
+    optional sint64 MinValue = 1;
+    optional sint64 MaxValue = 2;
+    optional sint64 StartValue = 3;
+    optional uint64 Cache = 4;
+    optional sint64 Increment = 5;
+    optional bool Cycle = 6;
+    optional string DataType = 7;
+    optional sint64 NextValue = 8;
+    optional bool NextUsed = 9;
+}
+
+message TSequenceDropped {
+}
+
+message TCoordinationNodeCreated {
+    optional Ydb.Coordination.Config Config = 1;
+}
+
+message TCoordinationNodeAltered {
+    optional Ydb.Coordination.Config Config = 1;
+}
+
+message TCoordinationNodeDropped {
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TViewCreated ViewCreated = 111;
+        TViewDropped ViewDropped = 112;
+        TSequenceCreated SequenceCreated = 113;
+        TSequenceAltered SequenceAltered = 114;
+        TSequenceDropped SequenceDropped = 115;
+        TCoordinationNodeCreated CoordinationNodeCreated = 116;
+        TCoordinationNodeAltered CoordinationNodeAltered = 117;
+        TCoordinationNodeDropped CoordinationNodeDropped = 118;
         TUserCreated UserCreated = 105;
         TUserAltered UserAltered = 106;
         TUserDropped UserDropped = 107;

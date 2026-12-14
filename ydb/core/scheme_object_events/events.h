@@ -14,6 +14,7 @@ enum class EVersionAxis: ui8 {
     Owner,
     UserAttributes,
     Existence,
+    Settings,
     Security,
 };
 
@@ -121,6 +122,78 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TGroupDropped> {
     static constexpr EVersionAxis Axis = EVersionAxis::Security;
     static NKikimrSchemeObjectEvents::TGroupDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
         return *event.MutableGroupDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TViewCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TViewCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableViewCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TViewDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TViewDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableViewDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TSequenceCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TSequenceCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableSequenceCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TSequenceAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TSequenceAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableSequenceAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TSequenceDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TSequenceDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableSequenceDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TCoordinationNodeCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TCoordinationNodeCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableCoordinationNodeCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TCoordinationNodeAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TCoordinationNodeAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableCoordinationNodeAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TCoordinationNodeDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TCoordinationNodeDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableCoordinationNodeDropped();
     }
 };
 

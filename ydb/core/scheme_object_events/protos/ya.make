@@ -12,6 +12,7 @@ SRCS(
 PEERDIR(
     ydb/core/scheme/protos
     ydb/library/aclib/protos/acl
+    ydb/public/api/protos
 )
 
 EXCLUDE_TAGS(GO_PROTO)

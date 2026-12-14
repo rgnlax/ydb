@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/subdomain.h>
@@ -181,6 +182,23 @@ public:
         context.SS->Sequences.Set(pathId, alterData);
         context.SS->PersistSequenceAlterRemove(db, pathId);
         context.SS->PersistSequence(db, pathId, *alterData);
+        const auto sequencePath = TPath::Init(pathId, context.SS);
+        if (sequencePath.Parent().Base()->IsLikeDirectory() && context.SS->AreSchemeObjectEventsEnabledFor(sequencePath)) {
+            const auto& description = alterData->Description;
+            NKikimrSchemeObjectEvents::TSequenceAltered change;
+            change.SetMinValue(description.GetMinValue());
+            change.SetMaxValue(description.GetMaxValue());
+            change.SetStartValue(description.GetStartValue());
+            change.SetCache(description.GetCache());
+            change.SetIncrement(description.GetIncrement());
+            change.SetCycle(description.GetCycle());
+            change.SetDataType(description.GetDataType());
+            if (description.HasSetVal()) {
+                change.SetNextValue(description.GetSetVal().GetNextValue());
+                change.SetNextUsed(description.GetSetVal().GetNextUsed());
+            }
+            PublishSchemeObjectEvent(context, db, sequencePath, alterData->AlterVersion, std::move(change));
+        }
 
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
         if (parentDir->IsLikeDirectory()) {

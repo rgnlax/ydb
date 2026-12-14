@@ -32,6 +32,22 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TGroupAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kGroupDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TGroupDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kViewCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TViewCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kViewDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TViewDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kSequenceCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TSequenceCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kSequenceAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TSequenceAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kSequenceDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TSequenceDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kCoordinationNodeCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TCoordinationNodeCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kCoordinationNodeAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TCoordinationNodeAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kCoordinationNodeDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TCoordinationNodeDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::CHANGE_NOT_SET:
         return std::nullopt;
     }
