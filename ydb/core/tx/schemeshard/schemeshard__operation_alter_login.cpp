@@ -185,8 +185,18 @@ public:
                     if (response.Error) {
                         result->SetStatus(NKikimrScheme::StatusPreconditionFailed, response.Error);
                     } else {
+                        const auto& sid = context.SS->LoginProvider.Sids.at(newName);
                         db.Table<Schema::LoginSids>().Key(group).Delete();
+                        db.Table<Schema::LoginSids>().Key(newName).Update<Schema::LoginSids::SidType,
+                            Schema::LoginSids::CreatedAt>(sid.Type, ToMicroSeconds(sid.CreatedAt));
+                        for (const TString& member : sid.Members) {
+                            db.Table<Schema::LoginSidMembers>().Key(group, member == newName ? group : member).Delete();
+                            db.Table<Schema::LoginSidMembers>().Key(newName, member).Update();
+                        }
                         for (const TString& parent : response.TouchedGroups) {
+                            if (parent == newName) {
+                                continue;
+                            }
                             db.Table<Schema::LoginSidMembers>().Key(parent, group).Delete();
                             db.Table<Schema::LoginSidMembers>().Key(parent, newName).Update();
                         }
@@ -286,12 +296,16 @@ public:
             return canRemove;
         }
 
+        const auto members = context.SS->LoginProvider.Sids.at(group).Members;
         auto removeGroupResponse = context.SS->LoginProvider.RemoveGroup(group);
         if (removeGroupResponse.Error) {
             return removeGroupResponse;
         }
 
         db.Table<Schema::LoginSids>().Key(group).Delete();
+        for (const auto& member : members) {
+            db.Table<Schema::LoginSidMembers>().Key(group, member).Delete();
+        }
         for (const TString& parent : removeGroupResponse.TouchedGroups) {
             db.Table<Schema::LoginSidMembers>().Key(parent, group).Delete();
         }
