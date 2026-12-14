@@ -8,21 +8,21 @@
 
 #include <util/generic/vector.h>
 
-namespace NKikimr::NJournal {
+namespace NKikimr::NSchemeObjectEvents {
 
 struct TOutboxRecord {
     ui64 SeqNo = 0;
     TString Body;
 };
 
-struct TEvJournal {
+struct TEvSchemeObjectEvents {
     enum EEv {
-        EvEnqueue = EventSpaceBegin(TKikimrEvents::ES_DATABASE_JOURNAL),
+        EvEnqueue = EventSpaceBegin(TKikimrEvents::ES_SCHEME_OBJECT_EVENTS),
         EvDelivered,
         EvEnd,
     };
 
-    static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_DATABASE_JOURNAL));
+    static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_SCHEME_OBJECT_EVENTS));
 
     struct TEvEnqueue: public TEventLocal<TEvEnqueue, EvEnqueue> {
         TVector<TOutboxRecord> Records;
@@ -43,8 +43,8 @@ struct TEvJournal {
 
 template <class TSchema>
 class TOutboxDb {
-    using TOutboxTable = typename TSchema::JournalOutbox;
-    using TStateTable = typename TSchema::JournalOutboxState;
+    using TOutboxTable = typename TSchema::SchemeObjectEventsOutbox;
+    using TStateTable = typename TSchema::SchemeObjectEventsOutboxState;
 
     static constexpr ui32 StateRowId = 1;
 

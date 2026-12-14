@@ -13,20 +13,20 @@
 
 #include <util/generic/map.h>
 
-namespace NKikimr::NJournal {
+namespace NKikimr::NSchemeObjectEvents {
 
 namespace {
 
 using namespace NPQ;
 using TNavigate = NSchemeCache::TSchemeCacheNavigate;
 
-constexpr ui32 JournalPartitionId = 0;
+constexpr ui32 EventsPartitionId = 0;
 constexpr size_t MaxRecordsPerWrite = 100;
 constexpr TDuration RetryInterval = TDuration::Seconds(1);
 
-class TJournalSender: public TActorBootstrapped<TJournalSender> {
+class TEventSender: public TActorBootstrapped<TEventSender> {
 public:
-    TJournalSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records)
+    TEventSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records)
         : Owner(owner)
         , ProducerId(producerId)
         , SourceId(ToString(producerId))
@@ -44,7 +44,7 @@ public:
 
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvJournal::TEvEnqueue, Handle);
+            hFunc(TEvSchemeObjectEvents::TEvEnqueue, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(TEvPartitionWriter::TEvInitResult, Handle);
             IgnoreFunc(TEvPartitionWriter::TEvWriteAccepted);
@@ -56,7 +56,7 @@ public:
     }
 
 private:
-    void Handle(TEvJournal::TEvEnqueue::TPtr& ev) {
+    void Handle(TEvSchemeObjectEvents::TEvEnqueue::TPtr& ev) {
         for (auto& record : ev->Get()->Records) {
             if (record.SeqNo > MaxSeqNo) {
                 Pending.emplace(record.SeqNo, std::move(record.Body));
@@ -98,23 +98,23 @@ private:
 
         const auto& entry = result->ResultSet.front();
         if (entry.Status != TNavigate::EStatus::Ok || entry.Kind != TNavigate::KindTopic || !entry.PQGroupInfo) {
-            return Retry(TStringBuilder() << "journal topic is not available, status: " << static_cast<int>(entry.Status));
+            return Retry(TStringBuilder() << "events topic is not available, status: " << static_cast<int>(entry.Status));
         }
 
         for (const auto& partition : entry.PQGroupInfo->Description.GetPartitions()) {
-            if (partition.GetPartitionId() == JournalPartitionId) {
+            if (partition.GetPartitionId() == EventsPartitionId) {
                 PartitionTabletId = partition.GetTabletId();
                 return CreateWriter();
             }
         }
 
-        Retry("journal topic has no partition 0");
+        Retry("events topic has no partition 0");
     }
 
     void CreateWriter() {
         auto opts = TPartitionWriterOpts()
             .WithSourceId(SourceId);
-        Writer = RegisterWithSameMailbox(CreatePartitionWriter(SelfId(), PartitionTabletId, JournalPartitionId, opts));
+        Writer = RegisterWithSameMailbox(CreatePartitionWriter(SelfId(), PartitionTabletId, EventsPartitionId, opts));
     }
 
     void Handle(TEvPartitionWriter::TEvInitResult::TPtr& ev) {
@@ -133,7 +133,7 @@ private:
         }
 
         if (!alreadyWritten.empty()) {
-            Send(Owner, new TEvJournal::TEvDelivered(std::move(alreadyWritten)));
+            Send(Owner, new TEvSchemeObjectEvents::TEvDelivered(std::move(alreadyWritten)));
         }
 
         Write();
@@ -193,7 +193,7 @@ private:
             Pending.erase(seqNo);
         }
 
-        Send(Owner, new TEvJournal::TEvDelivered(std::move(InFlight)));
+        Send(Owner, new TEvSchemeObjectEvents::TEvDelivered(std::move(InFlight)));
         InFlight.clear();
 
         Write();
@@ -201,12 +201,12 @@ private:
 
     void Reconnect() {
         CloseWriter();
-        Retry("journal writer disconnected");
+        Retry("events writer disconnected");
     }
 
     void Retry(const TString& reason) {
         LOG_INFO_S(*TlsActivationContext, NKikimrServices::CHANGE_EXCHANGE,
-            "Journal sender of producer " << ProducerId << " retries: " << reason);
+            "Scheme object events sender of producer " << ProducerId << " retries: " << reason);
 
         if (!RetryScheduled) {
             RetryScheduled = true;
@@ -249,12 +249,12 @@ private:
 
 }
 
-TString MakeJournalPath(const TString& database) {
-    return TStringBuilder() << database << "/.metadata/journal";
+TString MakeEventsTopicPath(const TString& database) {
+    return TStringBuilder() << database << "/.metadata/scheme_object_events";
 }
 
-IActor* CreateJournalSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records) {
-    return new TJournalSender(owner, producerId, topicPath, std::move(records));
+IActor* CreateEventSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records) {
+    return new TEventSender(owner, producerId, topicPath, std::move(records));
 }
 
 }

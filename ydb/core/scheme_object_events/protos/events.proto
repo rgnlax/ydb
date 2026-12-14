@@ -1,7 +1,7 @@
 import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/library/aclib/protos/acl/acl.proto";
 
-package NKikimrJournal;
+package NKikimrSchemeObjectEvents;
 option java_package = "ru.yandex.kikimr.proto";
 
 message TPathEntity {

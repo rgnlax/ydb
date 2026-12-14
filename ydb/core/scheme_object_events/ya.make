@@ -7,7 +7,7 @@ SRCS(
 
 PEERDIR(
     ydb/core/base
-    ydb/core/journal/protos
+    ydb/core/scheme_object_events/protos
     ydb/core/persqueue/writer
     ydb/core/protos
     ydb/core/scheme

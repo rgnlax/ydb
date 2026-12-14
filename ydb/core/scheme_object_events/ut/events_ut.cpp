@@ -1,19 +1,19 @@
-#include <ydb/core/journal/events.h>
-#include <ydb/core/journal/sender.h>
+#include <ydb/core/scheme_object_events/events.h>
+#include <ydb/core/scheme_object_events/sender.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
-namespace NKikimr::NJournal {
+namespace NKikimr::NSchemeObjectEvents {
 
-Y_UNIT_TEST_SUITE(JournalEvents) {
+Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
 
     Y_UNIT_TEST(MakeEventFillsEntityVersionAndChange) {
-        NKikimrJournal::TGrantsAltered change;
+        NKikimrSchemeObjectEvents::TGrantsAltered change;
         auto& ace = *change.MutableDiff()->AddDiffACE();
         ace.SetDiffType(1);
         ace.MutableACE()->SetSID("user1@as");
 
-        const auto event = MakeEvent<NKikimrJournal::TGrantsAltered>(
+        const auto event = MakeEvent<NKikimrSchemeObjectEvents::TGrantsAltered>(
             TPathKey{TPathId(72075186224037888, 42), "/Root/src/orders"}, 4, change);
 
         UNIT_ASSERT_VALUES_EQUAL(event.GetEntity().GetPath().GetPathId().GetOwnerId(), 72075186224037888);
@@ -25,18 +25,18 @@ Y_UNIT_TEST_SUITE(JournalEvents) {
     }
 
     Y_UNIT_TEST(SerializedEventKeepsAllFields) {
-        NKikimrJournal::TUserAttributesAltered change;
+        NKikimrSchemeObjectEvents::TUserAttributesAltered change;
         auto& attr = *change.AddAttributes();
         attr.SetKey("team");
         attr.SetValue("replication");
         change.AddRemoved("old");
 
-        auto event = MakeEvent<NKikimrJournal::TUserAttributesAltered>(
+        auto event = MakeEvent<NKikimrSchemeObjectEvents::TUserAttributesAltered>(
             TPathKey{TPathId(1, 2), "/Root/src/dir"}, 7, change);
         event.SetProducerId(1);
         event.SetSeqNo(17);
 
-        NKikimrJournal::TEvent parsed;
+        NKikimrSchemeObjectEvents::TEvent parsed;
         UNIT_ASSERT(parsed.ParseFromString(event.SerializeAsString()));
 
         UNIT_ASSERT_VALUES_EQUAL(parsed.GetProducerId(), 1);
@@ -47,7 +47,7 @@ Y_UNIT_TEST_SUITE(JournalEvents) {
     }
 
     Y_UNIT_TEST(VersionAxisFollowsEventType) {
-        NKikimrJournal::TEvent event;
+        NKikimrSchemeObjectEvents::TEvent event;
         UNIT_ASSERT(!GetVersionAxis(event).has_value());
 
         event.MutableGrantsAltered();
@@ -66,8 +66,8 @@ Y_UNIT_TEST_SUITE(JournalEvents) {
         UNIT_ASSERT(GetVersionAxis(event) == EVersionAxis::Existence);
     }
 
-    Y_UNIT_TEST(JournalPathIsUnderMetadata) {
-        UNIT_ASSERT_VALUES_EQUAL(MakeJournalPath("/Root/src"), "/Root/src/.metadata/journal");
+    Y_UNIT_TEST(EventsTopicPathIsUnderMetadata) {
+        UNIT_ASSERT_VALUES_EQUAL(MakeEventsTopicPath("/Root/src"), "/Root/src/.metadata/scheme_object_events");
     }
 
 }

@@ -1,9 +1,9 @@
-UNITTEST_FOR(ydb/core/journal)
+UNITTEST_FOR(ydb/core/scheme_object_events)
 
 SIZE(SMALL)
 
 PEERDIR(
-    ydb/core/journal
+    ydb/core/scheme_object_events
     yql/essentials/public/udf/service/stub
     yql/essentials/sql/pg_dummy
 )
