@@ -30,6 +30,7 @@ RECURSE(
     http_proxy
     io_formats
     jaeger_tracing
+    journal
     kafka_proxy
     kesus
     keyvalue
