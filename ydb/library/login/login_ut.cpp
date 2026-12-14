@@ -475,6 +475,7 @@ Y_UNIT_TEST_SUITE(Login) {
         }
         {
             const auto createdAt = provider.Sids.at("group3").CreatedAt;
+            UNIT_ASSERT(provider.RemoveGroupMembership({.Group = "group1", .Member = "group33"}).Warning);
             UNIT_ASSERT(provider.RenameGroup({.Group = "group3", .NewName = "group1"}).Error);
             UNIT_ASSERT(provider.Sids.at("group3").Members.contains("group5"));
 
