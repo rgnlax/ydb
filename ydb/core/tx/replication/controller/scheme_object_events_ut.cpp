@@ -161,6 +161,15 @@ public:
         return acl.HasAccess(sid);
     }
 
+    std::optional<TString> FindUserAttribute(const TString& path, const TString& key) {
+        for (const auto& attr : Env.GetDescription(path).GetPathDescription().GetUserAttributes()) {
+            if (attr.GetKey() == key) {
+                return attr.GetValue();
+            }
+        }
+        return std::nullopt;
+    }
+
     void WriteEvent(const NKikimrSchemeObjectEvents::TEvent& event) {
         const TString data = event.SerializeAsString();
         UNIT_ASSERT(NTestHelpers::WriteTopic(Env, EventsTopicPath, std::string_view(data.data(), data.size()),
@@ -235,6 +244,46 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "grants on the replication root");
         UNIT_ASSERT(env.HasAce("/Root/dst/table", "user1@as"));
         UNIT_ASSERT(!env.HasAce("/Root/dst/table", "user2@as"));
+    }
+
+    Y_UNIT_TEST(DirectoryOwnerAndAttributesFollowSource) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+
+        // when
+        env.WriteEvent([] {
+            auto event = MakeEvent(1, "/Root/src/dir");
+            event.MutableDirectoryCreated();
+            return event;
+        }());
+        env.WriteEvent([] {
+            auto event = MakeEvent(2, "/Root/src/dir");
+            auto& attr = *event.MutableUserAttributesAltered()->AddAttributes();
+            attr.SetKey("team");
+            attr.SetValue("replication");
+            return event;
+        }());
+        env.WriteEvent([] {
+            auto event = MakeEvent(3, "/Root/src/table");
+            event.MutableOwnerAltered()->SetOwner("owner1@as");
+            return event;
+        }());
+
+        // then
+        WaitUntil([&] { return env.Exists("/Root/dst/dir"); }, "created directory");
+        WaitUntil([&] { return env.FindUserAttribute("/Root/dst/dir", "team") == "replication"; }, "user attribute");
+        WaitUntil([&] { return env.DescribeSelf("/Root/dst/table").GetOwner() == "owner1@as"; }, "new owner");
+
+        // when
+        env.WriteEvent([] {
+            auto event = MakeEvent(4, "/Root/src/dir");
+            event.MutableDirectoryDropped();
+            return event;
+        }());
+
+        // then
+        WaitUntil([&] { return !env.Exists("/Root/dst/dir"); }, "dropped directory");
     }
 }
 

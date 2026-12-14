@@ -8,6 +8,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -71,7 +72,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrScheme::StatusPathDoesNotExist:
             return Propose(record.GetPathDescription());
         default:
-            return Finish(record.GetStatus(), record.GetReason());
+            return Fail(record.GetStatus(), record.GetReason());
         }
     }
 
@@ -80,6 +81,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         auto& tx = *ev->Record.AddTransaction();
         tx = Handler.BuildOperation(Event, DstPath, dst);
         tx.SetInternal(true);
+        OperationType = tx.GetOperationType();
 
         Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
         Become(&TThis::StateExecute);
@@ -133,14 +135,22 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         }
     }
 
-    static bool IsAlreadyApplied(NKikimrScheme::EStatus status) {
+    static bool IsAlreadyApplied(NKikimrSchemeOp::EOperationType type, NKikimrScheme::EStatus status) {
+        if (type == NKikimrSchemeOp::ESchemeOpMkDir) {
+            return status == NKikimrScheme::StatusAlreadyExists;
+        }
         return status == NKikimrScheme::StatusPathDoesNotExist;
     }
 
     void Finish(NKikimrScheme::EStatus status, const TString& reason) {
-        if (status == NKikimrScheme::StatusSuccess || IsAlreadyApplied(status)) {
+        if (status == NKikimrScheme::StatusSuccess || IsAlreadyApplied(OperationType, status)) {
             return Reply(NKikimrScheme::StatusSuccess);
         }
+
+        Fail(status, reason);
+    }
+
+    void Fail(NKikimrScheme::EStatus status, const TString& reason) {
         if (IsRetryable(status)) {
             return Retry();
         }
@@ -221,6 +231,7 @@ private:
 
     ui64 TxId = 0;
     TActorId PipeCache;
+    NKikimrSchemeOp::EOperationType OperationType = NKikimrSchemeOp::ESchemeOpModifyACL;
     static constexpr auto RetryInterval = TDuration::Seconds(1);
 
 }; // TSchemeObjectEventApplier
