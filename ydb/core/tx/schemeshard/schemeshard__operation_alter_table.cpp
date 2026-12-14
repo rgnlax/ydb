@@ -1,6 +1,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard__table_events.h"
+#include <ydb/core/base/table_index.h>
 #include "schemeshard_impl.h"
 
 #include "index/index_utils.h"
@@ -653,6 +654,32 @@ public:
             const auto previous = table->TableDescription;
             table->FinishAlter();
             PublishTableAltered(context, db, tablePath, *table, previous, std::move(change));
+        } else if (tablePath.Parent().IsTableIndex() && tablePath.LeafName() == NTableIndex::ImplTable
+            && !table->IsAsyncReplica() && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
+        {
+            const auto previous = table->TableDescription.GetPartitionConfig();
+            table->FinishAlter();
+            const auto& current = table->TableDescription.GetPartitionConfig();
+            NKikimrSchemeObjectEvents::TIndexAltered change;
+            if (previous.GetPartitioningPolicy().SerializeAsString() != current.GetPartitioningPolicy().SerializeAsString()) {
+                change.MutablePartitioningPolicy()->CopyFrom(current.GetPartitioningPolicy());
+            }
+            if (previous.GetFollowerCount() != current.GetFollowerCount()
+                || previous.FollowerGroupsSize() != current.FollowerGroupsSize()
+                || !std::equal(previous.GetFollowerGroups().begin(), previous.GetFollowerGroups().end(),
+                    current.GetFollowerGroups().begin(), [](const auto& lhs, const auto& rhs) {
+                        return lhs.SerializeAsString() == rhs.SerializeAsString();
+                    }))
+            {
+                if (current.FollowerGroupsSize()) {
+                    change.MutableFollowerGroups()->CopyFrom(current.GetFollowerGroups());
+                } else {
+                    change.SetFollowerCount(current.GetFollowerCount());
+                }
+            }
+            if (change.ByteSizeLong()) {
+                PublishSchemeObjectEvent(context, db, tablePath, table->AlterVersion, std::move(change));
+            }
         } else {
             table->FinishAlter();
         }

@@ -97,12 +97,22 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
-        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
+        if (Event.HasDatabaseAltered()) {
+            const auto& domain = dst.GetDomainDescription().GetDomainKey();
+            if (!exists || !domain.GetSchemeShard() || !domain.GetPathId() || domain.GetSchemeShard() == SchemeShardId) {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, "Expected an external tenant database");
+            }
+            OperationShard = domain.GetSchemeShard();
+        }
+        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, OperationShard);
         auto& tx = *ev->Record.AddTransaction();
         tx = Handler.BuildOperation(Event, DstPath, dst);
         tx.SetInternal(true);
         OperationType = tx.GetOperationType();
         switch (OperationType) {
+        case NKikimrSchemeOp::ESchemeOpAlterExtSubDomain:
+            tx.AddApplyIf()->SetPathId(dst.GetDomainDescription().GetDomainKey().GetPathId());
+            break;
         case NKikimrSchemeOp::ESchemeOpAlterLogin:
             ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
             break;
@@ -161,7 +171,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Invalid source object identity");
             }
         }
-        Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
+        Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), OperationShard, true));
         Become(&TThis::StateExecute);
     }
 
@@ -197,7 +207,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void AwaitCompletion() {
-        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(TxId), SchemeShardId, true));
+        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(TxId), OperationShard, true));
         Become(&TThis::StateExecute);
     }
 
@@ -215,7 +225,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
-        if (ev->Get()->TabletId == SchemeShardId) {
+        if (ev->Get()->TabletId == SchemeShardId || ev->Get()->TabletId == OperationShard) {
             Retry();
         }
     }
@@ -289,6 +299,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     void PassAway() override {
         if (PipeCache) {
             Send(PipeCache, new TEvPipeCache::TEvUnlink(SchemeShardId));
+            if (OperationShard != SchemeShardId) {
+                Send(PipeCache, new TEvPipeCache::TEvUnlink(OperationShard));
+            }
         }
         TActorBootstrapped<TSchemeObjectEventApplier>::PassAway();
     }
@@ -331,6 +344,7 @@ public:
 private:
     const TActorId Parent;
     const ui64 SchemeShardId;
+    ui64 OperationShard = SchemeShardId;
     const ui64 ReplicationId;
     const ui64 TargetId;
     const NKikimrSchemeObjectEvents::TEvent Event;

@@ -476,6 +476,24 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TGroupRenamed> {
     }
 };
 
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TIndexAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TIndexAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableIndexAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TDatabaseAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TDatabaseAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableDatabaseAltered();
+    }
+};
+
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key);
 
 template <class TChange>

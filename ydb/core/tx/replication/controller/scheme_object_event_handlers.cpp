@@ -930,6 +930,41 @@ public:
     }
 };
 
+class TIndexAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTable, dstPath);
+        auto& table = *tx.MutableAlterTable();
+        table.SetName(TString(ExtractBase(dstPath)));
+        const auto& change = event.GetIndexAltered();
+        auto& config = *table.MutablePartitionConfig();
+        if (change.HasPartitioningPolicy()) {
+            config.MutablePartitioningPolicy()->CopyFrom(change.GetPartitioningPolicy());
+        }
+        if (change.FollowerGroupsSize()) {
+            config.MutableFollowerGroups()->CopyFrom(change.GetFollowerGroups());
+        } else if (change.HasFollowerCount()) {
+            config.SetFollowerCount(change.GetFollowerCount());
+        }
+        return tx;
+    }
+};
+
+class TDatabaseAlteredHandler: public TDatabaseEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterExtSubDomain, dstPath);
+        auto& domain = *tx.MutableSubDomain();
+        domain.SetName(TString(ExtractBase(dstPath)));
+        domain.SetTablesMetricsLevel(event.GetDatabaseAltered().GetTablesMetricsLevel());
+        return tx;
+    }
+};
+
 } // anonymous namespace
 
 const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::ChangeCase change) {
@@ -993,6 +1028,9 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TStreamingQueryDroppedHandler streamingQueryDropped;
 
     static const TGroupRenamedHandler groupRenamed;
+
+    static const TIndexAlteredHandler indexAltered;
+    static const TDatabaseAlteredHandler databaseAltered;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -1095,6 +1133,10 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &streamingQueryDropped;
     case NKikimrSchemeObjectEvents::TEvent::kGroupRenamed:
         return &groupRenamed;
+    case NKikimrSchemeObjectEvents::TEvent::kIndexAltered:
+        return &indexAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseAltered:
+        return &databaseAltered;
     default:
         return nullptr;
     }
