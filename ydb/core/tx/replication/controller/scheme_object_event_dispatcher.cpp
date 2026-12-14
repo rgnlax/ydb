@@ -172,7 +172,11 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
 
     void Handle(NKesus::TEvKesus::TEvDeleteQuoterResourceResult::TPtr& ev) {
         ChangedPathId = 0;
-        FinishResource(ev->Get()->Record.GetError());
+        const auto& error = ev->Get()->Record.GetError();
+        if (error.GetStatus() == Ydb::StatusIds::NOT_FOUND) {
+            return Reply(NKikimrScheme::StatusSuccess);
+        }
+        FinishResource(error);
     }
 
     void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
@@ -660,11 +664,16 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
     const ui64 lookupId = event.HasTransferCreated() ? event.GetTransferCreated().GetOutputId() : it->second.SrcPathId;
     const auto key = std::make_tuple(replication.GetId(), targetId, it->second.ProducerId, lookupId);
     const auto* expected = CreatedPaths.FindPtr(key);
-    const auto& node = event.GetEntity().GetPath().GetPathId();
-    const auto* expectedNode = CreatedPaths.FindPtr(std::make_tuple(replication.GetId(), targetId, node.GetOwnerId(), node.GetLocalId()));
+    ui64 expectedNodeId = 0;
+    if (ResourceId(event)) {
+        const auto& node = event.GetEntity().GetPath().GetPathId();
+        if (const auto* expectedNode = CreatedPaths.FindPtr(std::make_tuple(replication.GetId(), targetId, node.GetOwnerId(), node.GetLocalId()))) {
+            expectedNodeId = *expectedNode;
+        }
+    }
     it->second.Applier = ctx.Register(new TSchemeObjectEventApplier(ctx.SelfID, replication.GetSchemeShardId(),
         replication.GetId(), targetId, event, it->second.DstPath, handler, expected ? *expected : 0,
-        replication.GetPathId(), expectedNode ? *expectedNode : 0));
+        replication.GetPathId(), expectedNodeId));
 }
 
 std::optional<TSchemeObjectEventDispatcher::TInFlight> TSchemeObjectEventDispatcher::Finish(

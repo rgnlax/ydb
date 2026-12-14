@@ -40,8 +40,22 @@ struct TKesusTablet::TTxQuoterResourceAdd : public TTxBase {
             {"resourcePath", Record.GetResource().GetResourcePath()},
             {"config", Record.GetResource().GetHierarchicalDRRResourceConfig()});
 
+        NIceDb::TNiceDb db(txc.DB);
         const auto& resourceDesc = Record.GetResource();
         if (const TQuoterResourceTree* resource = Self->QuoterResources.FindPath(resourceDesc.GetResourcePath())) {
+            if (Record.GetEventProducerId() && Record.GetEventSeqNo()) {
+                using TTable = Schema::QuoterResources;
+                auto row = db.Table<TTable>().Key(resource->GetResourceId()).Select<TTable::EventProducerId, TTable::EventSeqNo>();
+                if (!row.IsReady()) {
+                    return false;
+                }
+                if (row.IsValid() && row.GetValueOrDefault<TTable::EventProducerId>(0) == Record.GetEventProducerId()
+                    && row.GetValueOrDefault<TTable::EventSeqNo>(0) == Record.GetEventSeqNo())
+                {
+                    ReplyOk(resource->GetResourceId());
+                    return true;
+                }
+            }
             if (NProtoBuf::IsEqual(resource->GetProps().GetHierarchicalDRRResourceConfig(), resourceDesc.GetHierarchicalDRRResourceConfig())) {
                 THolder<TEvKesus::TEvAddQuoterResourceResult> reply =
                     MakeHolder<TEvKesus::TEvAddQuoterResourceResult>(
@@ -69,11 +83,12 @@ struct TKesusTablet::TTxQuoterResourceAdd : public TTxBase {
         }
         ++Self->NextQuoterResourceId;
 
-        NIceDb::TNiceDb db(txc.DB);
         Self->PersistSysParam(db, Schema::SysParam_NextQuoterResourceId, ToString(Self->NextQuoterResourceId));
         db.Table<Schema::QuoterResources>().Key(resource->GetResourceId()).Update(
             NIceDb::TUpdate<Schema::QuoterResources::ParentId>(resource->GetParentId()),
-            NIceDb::TUpdate<Schema::QuoterResources::Props>(resource->GetProps()));
+            NIceDb::TUpdate<Schema::QuoterResources::Props>(resource->GetProps()),
+            NIceDb::TUpdate<Schema::QuoterResources::EventProducerId>(Record.GetEventProducerId()),
+            NIceDb::TUpdate<Schema::QuoterResources::EventSeqNo>(Record.GetEventSeqNo()));
 
         Self->TabletCounters->Simple()[COUNTER_QUOTER_RESOURCE_COUNT].Add(1);
         YDB_LOG_DEBUG_CTX(ctx, "Created new quoter resource",

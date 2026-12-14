@@ -56,8 +56,11 @@ struct TKesusSchema : NIceDb::Schema {
         struct ParentId : Column<2, NScheme::NTypeIds::Uint64> {};
         struct Props : Column<3, NScheme::NTypeIds::String> { using Type = NKikimrKesus::TStreamingQuoterResource; };
 
+        struct EventProducerId : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct EventSeqNo : Column<5, NScheme::NTypeIds::Uint64> {};
+
         using TKey = TableKey<Id>;
-        using TColumns = TableColumns<Id, ParentId, Props>;
+        using TColumns = TableColumns<Id, ParentId, Props, EventProducerId, EventSeqNo>;
     };
 
     struct SchemeObjectEventsOutbox : Table<6> {

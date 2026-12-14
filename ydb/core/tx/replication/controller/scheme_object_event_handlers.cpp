@@ -1076,6 +1076,8 @@ public:
         const TString&, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrKesus::TEvAddQuoterResource tx;
+        tx.SetEventProducerId(event.GetProducerId());
+        tx.SetEventSeqNo(event.GetSeqNo());
         const auto& change = event.GetRateLimiterResourceCreated();
         auto& resource = *tx.MutableResource();
         resource.SetResourcePath(change.GetName());
@@ -1090,6 +1092,7 @@ public:
         const TString&, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrKesus::TEvUpdateQuoterResource tx;
+        tx.SetPreserveAccountingConfig(true);
         const auto& change = event.GetRateLimiterResourceAltered();
         auto& resource = *tx.MutableResource();
         resource.SetResourcePath(change.GetName());
