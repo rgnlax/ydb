@@ -566,6 +566,121 @@ public:
     }
 };
 
+void AddColumn(NKikimrSchemeOp::TTableDescription& table, const NKikimrSchemeObjectEvents::TColumn& item) {
+    auto& column = *table.AddColumns();
+    column.SetName(item.GetName());
+    column.SetType(item.GetType());
+    column.SetNotNull(item.GetNotNull());
+    if (item.GetFamily()) {
+        column.SetFamily(item.GetFamily());
+    }
+}
+
+void ApplyTableSettings(NKikimrSchemeOp::TTableDescription& table, const NKikimrSchemeObjectEvents::TTableSettings& settings) {
+    if (settings.HasTTLSettings()) {
+        table.MutableTTLSettings()->CopyFrom(settings.GetTTLSettings());
+    }
+    if (settings.HasDetailedMetricsSettings()) {
+        table.MutableDetailedMetricsSettings()->CopyFrom(settings.GetDetailedMetricsSettings());
+    }
+    if (settings.HasPartitioningPolicy()) {
+        table.MutablePartitionConfig()->MutablePartitioningPolicy()->CopyFrom(settings.GetPartitioningPolicy());
+    }
+    if (settings.HasCompactionPolicy()) {
+        table.MutablePartitionConfig()->MutableCompactionPolicy()->CopyFrom(settings.GetCompactionPolicy());
+    }
+    if (settings.HasEnableFilterByKey()) {
+        table.MutablePartitionConfig()->SetEnableFilterByKey(settings.GetEnableFilterByKey());
+    }
+    if (settings.FollowerGroupsSize()) {
+        table.MutablePartitionConfig()->MutableFollowerGroups()->CopyFrom(settings.GetFollowerGroups());
+    } else if (settings.HasCrossDataCenterFollowerCount()) {
+        table.MutablePartitionConfig()->SetCrossDataCenterFollowerCount(settings.GetCrossDataCenterFollowerCount());
+    } else if (settings.HasFollowerCount()) {
+        table.MutablePartitionConfig()->SetFollowerCount(settings.GetFollowerCount());
+    }
+    if (settings.ColumnFamiliesSize()) {
+        table.MutablePartitionConfig()->MutableColumnFamilies()->CopyFrom(settings.GetColumnFamilies());
+    }
+}
+
+class TTableCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateTable, dstPath);
+        auto& table = *tx.MutableCreateTable();
+        table.SetName(TString(ExtractBase(dstPath)));
+        const auto& change = event.GetTableCreated();
+        for (const auto& column : change.GetColumns()) {
+            AddColumn(table, column);
+        }
+        table.MutableKeyColumnNames()->CopyFrom(change.GetKeys());
+        ApplyTableSettings(table, change.GetSettings());
+        return tx;
+    }
+};
+
+class TTableAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTable, dstPath);
+        auto& table = *tx.MutableAlterTable();
+        table.SetName(TString(ExtractBase(dstPath)));
+        const auto& change = event.GetTableAltered();
+        for (const auto& column : change.GetAdded()) {
+            AddColumn(table, column);
+        }
+        for (const auto& name : change.GetDropped()) {
+            table.AddDropColumns()->SetName(name);
+        }
+        ApplyTableSettings(table, change.GetSettings());
+        return tx;
+    }
+};
+
+class TTableDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropTable, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TStatisticsCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTable, dstPath);
+        auto& table = *tx.MutableAlterTable();
+        table.SetName(TString(ExtractBase(dstPath)));
+        auto& statistics = *table.AddMultiColumnStatistics();
+        statistics.CopyFrom(event.GetStatisticsCreated().GetStatistics());
+        statistics.ClearColumnIds();
+        return tx;
+    }
+};
+
+class TStatisticsDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTable, dstPath);
+        auto& table = *tx.MutableAlterTable();
+        table.SetName(TString(ExtractBase(dstPath)));
+        table.AddDropMultiColumnStatistics(event.GetStatisticsDropped().GetName());
+        return tx;
+    }
+};
+
 } // anonymous namespace
 
 const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::ChangeCase change) {
@@ -605,6 +720,12 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TExternalTableCreatedHandler externalTableCreated;
     static const TExternalTableAlteredHandler externalTableAltered;
     static const TExternalTableDroppedHandler externalTableDropped;
+
+    static const TTableCreatedHandler tableCreated;
+    static const TTableAlteredHandler tableAltered;
+    static const TTableDroppedHandler tableDropped;
+    static const TStatisticsCreatedHandler statisticsCreated;
+    static const TStatisticsDroppedHandler statisticsDropped;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -671,6 +792,16 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &externalTableAltered;
     case NKikimrSchemeObjectEvents::TEvent::kExternalTableDropped:
         return &externalTableDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kTableCreated:
+        return &tableCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kTableAltered:
+        return &tableAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kTableDropped:
+        return &tableDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kStatisticsCreated:
+        return &statisticsCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kStatisticsDropped:
+        return &statisticsDropped;
     default:
         return nullptr;
     }

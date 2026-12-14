@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__table_events.h"
 #include "schemeshard_impl.h"
 
 #include "index/index_utils.h"
@@ -638,7 +639,16 @@ public:
                 context.OnComplete.PublishToSchemeBoard(OperationId, streamId);
             }
         }
-        table->FinishAlter();
+        const auto tablePath = TPath::Init(pathId, context.SS);
+        if (!table->IsBackup && !table->IsRestore && !table->IsTemporary && !table->IsAsyncReplica()
+            && tablePath.Parent().Base()->IsLikeDirectory() && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
+        {
+            const auto previous = table->TableDescription;
+            table->FinishAlter();
+            PublishTableAltered(context, db, tablePath, *table, previous);
+        } else {
+            table->FinishAlter();
+        }
 
         if (disablesShadowData && hasReadyUniqueIndex) {
             // Republish the index's Children listing with the implementation table's new schema version.

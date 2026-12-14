@@ -314,6 +314,51 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TExternalTableDropped> {
     }
 };
 
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TTableCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TTableCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableTableCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TTableAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TTableAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableTableAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TTableDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TTableDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableTableDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TStatisticsCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TStatisticsCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableStatisticsCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TStatisticsDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TStatisticsDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableStatisticsDropped();
+    }
+};
+
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key);
 
 template <class TChange>
