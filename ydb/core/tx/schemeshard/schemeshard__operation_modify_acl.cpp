@@ -142,6 +142,7 @@ public:
                 context.OnComplete.PublishToSchemeBoard(OperationId, pathId);
             }
 
+            PublishSchemeObjectEvent(context, db, path, path.Base()->DirAlterVersion, MakeOwnerAltered(owner));
             affectedPaths.insert(pathIds.begin(), pathIds.end());
         }
 

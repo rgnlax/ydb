@@ -4,12 +4,15 @@
 #include "schemeshard_impl.h"
 #include "schemeshard_path.h"
 #include "schemeshard_schema.h"
+#include "user_attributes.h"
 
 #include <ydb/core/scheme_object_events/outbox.h>
 
 namespace NKikimr::NSchemeShard {
 
 NKikimrSchemeObjectEvents::TGrantsAltered MakeGrantsAltered(const TString& diffAcl, const TString& acl);
+NKikimrSchemeObjectEvents::TOwnerAltered MakeOwnerAltered(const TString& owner);
+NKikimrSchemeObjectEvents::TUserAttributesAltered MakeUserAttributesAltered(const TUserAttributes& previous, const TUserAttributes& current);
 
 template <class TChange>
 void PublishSchemeObjectEvent(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, ui64 version, TChange change) {

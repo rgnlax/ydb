@@ -1,6 +1,7 @@
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/sys_view/common/path.h>
@@ -46,6 +47,7 @@ public:
 
         path.Base()->StepCreated = step;
         context.SS->PersistCreateStep(db, pathId, step);
+        PublishSchemeObjectEvent(context, db, path, ui64(step), NKikimrSchemeObjectEvents::TDirectoryCreated());
 
         IncParentDirAlterVersionWithRepublish(OperationId, path, context);
 
