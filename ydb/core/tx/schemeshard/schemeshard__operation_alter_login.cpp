@@ -13,7 +13,8 @@
 #include <library/cpp/string_utils/base64/base64.h>
 #include <openssl/rand.h>
 
-#include <algorithm>
+#include <util/string/subst.h>
+
 #include <array>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -182,7 +183,7 @@ public:
                             break;
                         }
                         request.Password = Base64Encode(TStringBuf(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
-                        std::replace(request.Password.begin(), request.Password.end(), '/', '_');
+                        SubstGlobal(request.Password, '/', '_');
                     }
 
                     auto response = context.SS->LoginProvider.CreateUser(request);
