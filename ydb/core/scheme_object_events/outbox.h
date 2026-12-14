@@ -1,14 +1,16 @@
 #pragma once
 
-#include "events.h"
-
 #include <ydb/core/base/events.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/library/actors/core/event_local.h>
 
 #include <util/generic/vector.h>
 
 namespace NKikimr::NSchemeObjectEvents {
+
+template <class TChange>
+struct TEventTraits;
 
 struct TOutboxRecord {
     ui64 SeqNo = 0;
@@ -125,7 +127,7 @@ public:
     TOutboxRecord Publish(NIceDb::TNiceDb& db, const typename TEventTraits<TChange>::TKey& key, ui64 version, TChange change) {
         Y_ENSURE(Initialized);
 
-        auto event = MakeEvent<TChange>(key, version, std::move(change));
+        auto event = MakeEvent(key, version, std::move(change));
         event.SetProducerId(ProducerId);
         event.SetSeqNo(NextSeqNo++);
 

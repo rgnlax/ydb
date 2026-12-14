@@ -1,3 +1,4 @@
+#include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/scheme_object_events/outbox.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/replication/controller/scheme_object_event_handlers.h>

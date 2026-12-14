@@ -8,6 +8,7 @@
 #include "semaphore_limits.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/scheme_object_events/sender.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/protos/counters_kesus.pb.h>
