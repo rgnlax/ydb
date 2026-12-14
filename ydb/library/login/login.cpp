@@ -313,7 +313,9 @@ TLoginProvider::TBasicResponse TLoginProvider::RemoveGroupMembership(const TRemo
         group.Members.erase(request.Member);
     }
 
-    ChildToParentIndex[request.Member].erase(request.Group);
+    if (auto parents = ChildToParentIndex.find(request.Member); parents != ChildToParentIndex.end()) {
+        parents->second.erase(request.Group);
+    }
 
     return response;
 }
@@ -332,39 +334,32 @@ TLoginProvider::TRenameGroupResponse TLoginProvider::RenameGroup(const TRenameGr
         return response;
     }
 
-    auto itGroupCreate = Sids.emplace(request.NewName, TSidRecord{.Type = ESidType::GROUP});
-    if (!itGroupCreate.second) {
-        if (itGroupCreate.first->second.Type == ESidType::GROUP) {
-            response.Error = "Group already exists";
-        } else {
-            response.Error = "Account already exists";
-        }
+    if (auto existing = Sids.find(request.NewName); existing != Sids.end()) {
+        response.Error = existing->second.Type == ESidType::GROUP ? "Group already exists" : "Account already exists";
         return response;
     }
 
-    TSidRecord& group = itGroupCreate.first->second;
-    group.Name = request.NewName;
+    auto node = Sids.extract(itGroupModify);
+    node.key() = request.NewName;
+    node.mapped().Name = request.NewName;
+    const auto& group = Sids.insert(std::move(node)).position->second;
+    for (const TString& member : group.Members) {
+        auto& parents = ChildToParentIndex[member];
+        parents.erase(request.Group);
+        parents.insert(request.NewName);
+    }
 
-    auto itChildToParentIndex = ChildToParentIndex.find(request.Group);
-    if (itChildToParentIndex != ChildToParentIndex.end()) {
-        ChildToParentIndex[request.NewName] = itChildToParentIndex->second;
-        for (const TString& parent : ChildToParentIndex[request.NewName]) {
+    if (auto parents = ChildToParentIndex.extract(request.Group)) {
+        for (const TString& parent : parents.mapped()) {
             auto itGroup = Sids.find(parent);
             if (itGroup != Sids.end()) {
-                response.TouchedGroups.emplace_back(itGroup->first);
+                response.TouchedGroups.emplace_back(parent);
                 itGroup->second.Members.erase(request.Group);
                 itGroup->second.Members.insert(request.NewName);
             }
         }
-        ChildToParentIndex.erase(itChildToParentIndex);
+        ChildToParentIndex.insert_or_assign(request.NewName, std::move(parents.mapped()));
     }
-
-    for (const TString& member : itGroupModify->second.Members) {
-        ChildToParentIndex[member].erase(request.Group);
-        ChildToParentIndex[member].insert(request.NewName);
-    }
-
-    Sids.erase(itGroupModify);
 
     return response;
 }
