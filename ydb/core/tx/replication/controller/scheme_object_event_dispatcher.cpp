@@ -629,10 +629,13 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     }
 
     if (event.HasViewCreated() && !event.GetViewCreated().GetPathPrefix().empty()) {
-        const auto& prefix = event.GetViewCreated().GetPathPrefix();
-        const auto srcDatabase = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
-        if (CanonizePath(prefix) != CanonizePath(srcDatabase)) {
-            return {.Action = EAction::Fail, .Error = "View path prefix must match the source database"};
+        const auto prefix = CanonizePath(event.GetViewCreated().GetPathPrefix());
+        const auto srcDatabase = CanonizePath(GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase()));
+        const auto dstDatabase = CanonizePath(replication.GetDatabase());
+        if (prefix != srcDatabase || !AnyOf(replication.GetConfig().GetSpecific().GetTargets(), [&](const auto& root) {
+            return ToSourcePath(root.GetSrcPath(), srcDatabase) == srcDatabase && CanonizePath(root.GetDstPath()) == dstDatabase;
+        })) {
+            return {.Action = EAction::Fail, .Error = "View path prefix requires a database root mapping"};
         }
     }
 
