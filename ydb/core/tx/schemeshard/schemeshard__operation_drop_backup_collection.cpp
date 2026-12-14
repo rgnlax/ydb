@@ -1,6 +1,7 @@
 #include "schemeshard__backup_collection_common.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard__operation.h"
 #include "schemeshard_impl.h"
 
@@ -214,6 +215,12 @@ public:
         Y_ABORT_UNLESS(!pathPtr->Dropped());
         pathPtr->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
+        const auto database = TPath::Init(context.SS->GetCurrentSubDomainPathId(), context.SS);
+        if (context.SS->AreSchemeObjectEventsEnabledFor(database)) {
+            NKikimrSchemeObjectEvents::TBackupCollectionDropped change;
+            change.SetName(TPath::Init(pathId, context.SS).LeafName());
+            PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change));
+        }
         context.SS->PersistRemoveBackupCollection(db, pathId);
 
         auto domainInfo = context.SS->ResolveDomainInfo(pathId);

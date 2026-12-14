@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -50,6 +51,12 @@ public:
         Y_ABORT_UNLESS(!path->Dropped());
         path->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
+        const auto database = TPath::Init(context.SS->GetCurrentSubDomainPathId(), context.SS);
+        if (context.SS->AreSchemeObjectEventsEnabledFor(database)) {
+            NKikimrSchemeObjectEvents::TSysViewDropped change;
+            change.SetName(TPath::Init(pathId, context.SS).LeafName());
+            PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change));
+        }
         auto domainInfo = context.SS->ResolveDomainInfo(pathId);
         domainInfo->DecPathsInside(context.SS, 1, EPathCategory::System);
         DecAliveChildrenDirect(OperationId, parentDir, context); // for correct discard of ChildrenExist prop

@@ -120,12 +120,52 @@ message TCoordinationNodeAltered {
 message TCoordinationNodeDropped {
 }
 
+message TResourcePoolCreated {
+    optional string Name = 1;
+    map<string, string> Properties = 2;
+}
+
+message TResourcePoolAltered {
+    optional string Name = 1;
+    map<string, string> Properties = 2;
+}
+
+message TResourcePoolDropped {
+    optional string Name = 1;
+}
+
+message TSysViewCreated {
+    optional string Name = 1;
+    optional int32 Type = 2;
+}
+
+message TSysViewDropped {
+    optional string Name = 1;
+}
+
+message TBackupCollectionCreated {
+    optional string Name = 1;
+    optional bool Database = 2;
+    repeated string Tables = 3;
+}
+
+message TBackupCollectionDropped {
+    optional string Name = 1;
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TResourcePoolCreated ResourcePoolCreated = 119;
+        TResourcePoolAltered ResourcePoolAltered = 120;
+        TResourcePoolDropped ResourcePoolDropped = 121;
+        TSysViewCreated SysViewCreated = 122;
+        TSysViewDropped SysViewDropped = 123;
+        TBackupCollectionCreated BackupCollectionCreated = 124;
+        TBackupCollectionDropped BackupCollectionDropped = 125;
         TViewCreated ViewCreated = 111;
         TViewDropped ViewDropped = 112;
         TSequenceCreated SequenceCreated = 113;

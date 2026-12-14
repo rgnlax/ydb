@@ -197,6 +197,69 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TCoordinationNodeDropped> {
     }
 };
 
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TResourcePoolCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableResourcePoolCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TResourcePoolAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableResourcePoolAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TResourcePoolDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableResourcePoolDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TSysViewCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TSysViewCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableSysViewCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TSysViewDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TSysViewDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableSysViewDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TBackupCollectionCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TBackupCollectionCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableBackupCollectionCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TBackupCollectionDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TBackupCollectionDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableBackupCollectionDropped();
+    }
+};
+
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key);
 
 template <class TChange>
