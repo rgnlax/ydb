@@ -107,6 +107,107 @@ public:
     }
 };
 
+class TUserCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+        tx.SetWorkingDir(dstPath);
+        const auto& change = event.GetUserCreated();
+        auto& login = *tx.MutableAlterLogin()->MutableCreateUser();
+        login.SetUser(change.GetUser());
+        login.SetCanLogin(change.GetCanLogin());
+        return tx;
+    }
+};
+
+class TUserAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+        tx.SetWorkingDir(dstPath);
+        const auto& change = event.GetUserAltered();
+        auto& login = *tx.MutableAlterLogin()->MutableModifyUser();
+        login.SetUser(change.GetUser());
+        login.SetCanLogin(change.GetCanLogin());
+        return tx;
+    }
+};
+
+class TUserDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+        tx.SetWorkingDir(dstPath);
+        const auto& change = event.GetUserDropped();
+        auto& login = *tx.MutableAlterLogin()->MutableRemoveUser();
+        login.SetUser(change.GetUser());
+        login.SetMissingOk(true);
+        return tx;
+    }
+};
+
+class TGroupCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+        tx.SetWorkingDir(dstPath);
+        const auto& change = event.GetGroupCreated();
+        auto& login = *tx.MutableAlterLogin()->MutableCreateGroup();
+        login.SetGroup(change.GetGroup());
+        return tx;
+    }
+};
+
+class TGroupAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+        tx.SetWorkingDir(dstPath);
+        const auto& change = event.GetGroupAltered();
+        if (change.GetAdd()) {
+            auto& add = *tx.MutableAlterLogin()->MutableAddGroupMembership();
+            add.SetGroup(change.GetGroup());
+            add.SetMember(change.GetMember());
+        } else {
+            auto& remove = *tx.MutableAlterLogin()->MutableRemoveGroupMembership();
+            remove.SetGroup(change.GetGroup());
+            remove.SetMember(change.GetMember());
+        }
+        return tx;
+    }
+};
+
+class TGroupDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+        tx.SetWorkingDir(dstPath);
+        const auto& change = event.GetGroupDropped();
+        auto& login = *tx.MutableAlterLogin()->MutableRemoveGroup();
+        login.SetGroup(change.GetGroup());
+        login.SetMissingOk(true);
+        return tx;
+    }
+};
+
 } // anonymous namespace
 
 const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::ChangeCase change) {
@@ -115,6 +216,13 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TUserAttributesAlteredHandler userAttributesAltered;
     static const TDirectoryCreatedHandler directoryCreated;
     static const TDirectoryDroppedHandler directoryDropped;
+
+    static const TUserCreatedHandler userCreated;
+    static const TUserAlteredHandler userAltered;
+    static const TUserDroppedHandler userDropped;
+    static const TGroupCreatedHandler groupCreated;
+    static const TGroupAlteredHandler groupAltered;
+    static const TGroupDroppedHandler groupDropped;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -127,6 +235,18 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &directoryCreated;
     case NKikimrSchemeObjectEvents::TEvent::kDirectoryDropped:
         return &directoryDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kUserCreated:
+        return &userCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kUserAltered:
+        return &userAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kUserDropped:
+        return &userDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kGroupCreated:
+        return &groupCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kGroupAltered:
+        return &groupAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kGroupDropped:
+        return &groupDropped;
     default:
         return nullptr;
     }
