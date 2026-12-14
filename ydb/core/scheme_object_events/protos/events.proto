@@ -283,12 +283,24 @@ message TTopicAltered {
 message TTopicDropped {
 }
 
+message TSecretCreated {
+}
+
+message TSecretAltered {
+}
+
+message TSecretDropped {
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TSecretCreated SecretCreated = 143;
+        TSecretAltered SecretAltered = 144;
+        TSecretDropped SecretDropped = 145;
         TTopicCreated TopicCreated = 140;
         TTopicAltered TopicAltered = 141;
         TTopicDropped TopicDropped = 142;

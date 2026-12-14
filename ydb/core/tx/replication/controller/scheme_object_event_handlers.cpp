@@ -834,6 +834,41 @@ public:
     }
 };
 
+class TSecretCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateSecret, dstPath);
+        tx.SetFailOnExist(true);
+        tx.MutableCreateSecret()->SetName(TString(ExtractBase(dstPath)));
+        tx.MutableCreateSecret()->SetInheritPermissions(false);
+        return tx;
+    }
+};
+
+class TSecretAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterSecret, dstPath);
+        tx.MutableAlterSecret()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TSecretDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropSecret, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
 } // anonymous namespace
 
 const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::ChangeCase change) {
@@ -887,6 +922,10 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TTopicCreatedHandler topicCreated;
     static const TTopicAlteredHandler topicAltered;
     static const TTopicDroppedHandler topicDropped;
+
+    static const TSecretCreatedHandler secretCreated;
+    static const TSecretAlteredHandler secretAltered;
+    static const TSecretDroppedHandler secretDropped;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -975,6 +1014,12 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &topicAltered;
     case NKikimrSchemeObjectEvents::TEvent::kTopicDropped:
         return &topicDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kSecretCreated:
+        return &secretCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kSecretAltered:
+        return &secretAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kSecretDropped:
+        return &secretDropped;
     default:
         return nullptr;
     }
