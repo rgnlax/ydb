@@ -84,6 +84,12 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TStatisticsCreated>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kStatisticsDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TStatisticsDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kChangefeedCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TChangefeedCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kChangefeedAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TChangefeedAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kChangefeedDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TChangefeedDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::CHANGE_NOT_SET:
         return std::nullopt;
     }

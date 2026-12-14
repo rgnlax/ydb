@@ -681,6 +681,57 @@ public:
     }
 };
 
+class TChangefeedCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateCdcStream, dstPath);
+        auto& create = *tx.MutableCreateCdcStream();
+        create.SetTableName(TString(ExtractBase(dstPath)));
+        const auto& change = event.GetChangefeedCreated();
+        auto& stream = *create.MutableStreamDescription();
+        stream.SetName(change.GetName());
+        stream.SetState(NKikimrSchemeOp::ECdcStreamStateReady);
+        stream.SetMode(change.GetMode());
+        stream.SetFormat(change.GetFormat());
+        stream.SetVirtualTimestamps(change.GetVirtualTimestamps());
+        stream.SetResolvedTimestampsIntervalMs(change.GetResolvedTimestampsIntervalMs());
+        stream.SetSchemaChanges(change.GetSchemaChanges());
+        stream.SetUserSIDs(change.GetUserSIDs());
+        stream.SetTraceIds(change.GetTraceIds());
+        stream.SetPartitioningMode(change.GetPartitioningMode());
+        return tx;
+    }
+};
+
+class TChangefeedAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterCdcStream, dstPath);
+        auto& alter = *tx.MutableAlterCdcStream();
+        alter.SetTableName(TString(ExtractBase(dstPath)));
+        alter.SetStreamName(event.GetChangefeedAltered().GetName());
+        alter.MutableDisable();
+        return tx;
+    }
+};
+
+class TChangefeedDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropCdcStream, dstPath);
+        auto& drop = *tx.MutableDropCdcStream();
+        drop.SetTableName(TString(ExtractBase(dstPath)));
+        drop.AddStreamName(event.GetChangefeedDropped().GetName());
+        return tx;
+    }
+};
+
 } // anonymous namespace
 
 const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::ChangeCase change) {
@@ -726,6 +777,10 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TTableDroppedHandler tableDropped;
     static const TStatisticsCreatedHandler statisticsCreated;
     static const TStatisticsDroppedHandler statisticsDropped;
+
+    static const TChangefeedCreatedHandler changefeedCreated;
+    static const TChangefeedAlteredHandler changefeedAltered;
+    static const TChangefeedDroppedHandler changefeedDropped;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -802,6 +857,12 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &statisticsCreated;
     case NKikimrSchemeObjectEvents::TEvent::kStatisticsDropped:
         return &statisticsDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kChangefeedCreated:
+        return &changefeedCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kChangefeedAltered:
+        return &changefeedAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kChangefeedDropped:
+        return &changefeedDropped;
     default:
         return nullptr;
     }

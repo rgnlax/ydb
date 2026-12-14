@@ -359,6 +359,33 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TStatisticsDropped> {
     }
 };
 
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TChangefeedCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TChangefeedCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableChangefeedCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TChangefeedAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TChangefeedAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableChangefeedAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TChangefeedDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TChangefeedDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableChangefeedDropped();
+    }
+};
+
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key);
 
 template <class TChange>
