@@ -637,6 +637,11 @@ public:
         for (const auto& name : change.GetDropped()) {
             table.AddDropColumns()->SetName(name);
         }
+        for (const auto& [name, family] : change.GetChangedFamilies()) {
+            auto& moved = *table.AddColumns();
+            moved.SetName(name);
+            moved.SetFamily(family);
+        }
         ApplyTableSettings(table, change.GetSettings());
         return tx;
     }

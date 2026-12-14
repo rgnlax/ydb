@@ -104,15 +104,16 @@ void PublishTableCreated(TOperationContext& context, NIceDb::TNiceDb& db, const 
 }
 
 void PublishTableAltered(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table,
-        const NKikimrSchemeOp::TTableDescription& previous)
+        const NKikimrSchemeOp::TTableDescription& previous, NKikimrSchemeObjectEvents::TTableAltered change)
 {
     const auto& current = table.TableDescription;
-    NKikimrSchemeObjectEvents::TTableAltered change;
     auto settings = ChangedSettings(previous, current);
     if (settings.ByteSizeLong()) {
         *change.MutableSettings() = std::move(settings);
     }
-    if (!HasReplicationStream(context, path)) {
+    if (HasReplicationStream(context, path)) {
+        change.ClearChangedFamilies();
+    } else {
         for (const auto& [_, column] : table.Columns) {
             if (column.DeleteVersion == table.AlterVersion) {
                 change.AddDropped(column.Name);

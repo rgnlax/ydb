@@ -214,6 +214,7 @@ message TTableAltered {
     optional TTableSettings Settings = 1;
     repeated TColumn Added = 2;
     repeated string Dropped = 3;
+    map<string, uint32> ChangedFamilies = 4;
 }
 
 message TTableDropped {

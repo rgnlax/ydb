@@ -6,6 +6,6 @@ namespace NKikimr::NSchemeShard {
 
 void PublishTableCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table);
 void PublishTableAltered(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table,
-    const NKikimrSchemeOp::TTableDescription& previous);
+    const NKikimrSchemeOp::TTableDescription& previous, NKikimrSchemeObjectEvents::TTableAltered change);
 
 }

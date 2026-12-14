@@ -643,9 +643,16 @@ public:
         if (!table->IsBackup && !table->IsRestore && !table->IsTemporary && !table->IsAsyncReplica()
             && tablePath.Parent().Base()->IsLikeDirectory() && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
         {
+            NKikimrSchemeObjectEvents::TTableAltered change;
+            for (const auto& [id, column] : table->AlterData->Columns) {
+                const auto* old = table->Columns.FindPtr(id);
+                if (old && !column.IsDropped() && old->Family != column.Family) {
+                    (*change.MutableChangedFamilies())[column.Name] = column.Family;
+                }
+            }
             const auto previous = table->TableDescription;
             table->FinishAlter();
-            PublishTableAltered(context, db, tablePath, *table, previous);
+            PublishTableAltered(context, db, tablePath, *table, previous, std::move(change));
         } else {
             table->FinishAlter();
         }
