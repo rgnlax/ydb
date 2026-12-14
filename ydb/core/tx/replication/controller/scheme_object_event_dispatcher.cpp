@@ -139,7 +139,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         if (type == NKikimrSchemeOp::ESchemeOpMkDir) {
             return status == NKikimrScheme::StatusAlreadyExists;
         }
-        return status == NKikimrScheme::StatusPathDoesNotExist;
+        return type == NKikimrSchemeOp::ESchemeOpRmDir && status == NKikimrScheme::StatusPathDoesNotExist;
     }
 
     void Finish(NKikimrScheme::EStatus status, const TString& reason) {
@@ -151,6 +151,14 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void Fail(NKikimrScheme::EStatus status, const TString& reason) {
+        if (status == NKikimrScheme::StatusPathDoesNotExist
+            && (OperationType == NKikimrSchemeOp::ESchemeOpModifyACL || OperationType == NKikimrSchemeOp::ESchemeOpAlterUserAttributes)
+            && MissingPathRetries < MaxMissingPathRetries)
+        {
+            ++MissingPathRetries;
+            return Retry();
+        }
+
         if (IsRetryable(status)) {
             return Retry();
         }
@@ -232,6 +240,8 @@ private:
     ui64 TxId = 0;
     TActorId PipeCache;
     NKikimrSchemeOp::EOperationType OperationType = NKikimrSchemeOp::ESchemeOpModifyACL;
+    ui32 MissingPathRetries = 0;
+    static constexpr ui32 MaxMissingPathRetries = 15;
     static constexpr auto RetryInterval = TDuration::Seconds(1);
 
 }; // TSchemeObjectEventApplier

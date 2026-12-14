@@ -13,6 +13,7 @@ class TController::TTxWorkerError: public TTxBase {
     bool StopWorkers = false;
     bool RemoveStoppedWorker = false;
     bool HoldWorker = false;
+    bool StopEventsWorkers = false;
     static constexpr TDuration HeldRecheckDelay = TDuration::Seconds(5);
     bool StopReplicationWorkers = false;
 
@@ -60,6 +61,13 @@ public:
         }
 
         if (target->GetDstState() == TReplication::EDstState::Removing) {
+            return true;
+        }
+
+        if (target->GetKind() == TReplication::ETargetKind::SchemeObjectEvents) {
+            NIceDb::TNiceDb db(txc.DB);
+            Self->FailSchemeObjectEventsTarget(db, WorkerId.ReplicationId(), *target, Error);
+            StopEventsWorkers = true;
             return true;
         }
 
@@ -141,7 +149,7 @@ public:
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
-        if (HoldWorker) {
+        if (HoldWorker || StopEventsWorkers) {
             Self->BootQueue.erase(WorkerId);
             if (auto worker = Self->Workers.find(WorkerId); worker != Self->Workers.end() && worker->second.HasSession()) {
                 if (auto session = Self->Sessions.find(worker->second.GetSession()); session != Self->Sessions.end()) {
@@ -150,6 +158,12 @@ public:
                 worker->second.ClearSession();
             }
             if (auto replication = Self->Find(WorkerId.ReplicationId())) {
+                if (StopEventsWorkers) {
+                    if (const auto* target = replication->FindTarget(WorkerId.TargetId())) {
+                        Self->StopTargetWorkers(WorkerId.ReplicationId(), *target);
+                    }
+                    return;
+                }
                 replication->Progress(ctx);
                 if (replication->ScheduleHeldRecheck()) {
                     ctx.Schedule(HeldRecheckDelay, new TEvPrivate::TEvRunSchemaSyncRound(WorkerId.ReplicationId(), true));

@@ -238,11 +238,13 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             ScheduleRetry();
             EventsTopicRetry = true;
             return;
-        } else {
+        } else if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
             YDB_LOG_INFO("Scheme object events are not replicated",
                 {"path", EventsTopicPath},
                 {"status", result.GetStatus()},
                 {"issues", result.GetIssues().ToOneLineString()});
+        } else {
+            Failed.emplace_back(EventsTopicPath, result);
         }
 
         EventsTopicPending = false;

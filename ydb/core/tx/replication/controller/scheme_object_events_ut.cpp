@@ -162,7 +162,8 @@ public:
     }
 
     std::optional<TString> FindUserAttribute(const TString& path, const TString& key) {
-        for (const auto& attr : Env.GetDescription(path).GetPathDescription().GetUserAttributes()) {
+        const auto description = Env.GetDescription(path);
+        for (const auto& attr : description.GetPathDescription().GetUserAttributes()) {
             if (attr.GetKey() == key) {
                 return attr.GetValue();
             }
@@ -244,6 +245,26 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "grants on the replication root");
         UNIT_ASSERT(env.HasAce("/Root/dst/table", "user1@as"));
         UNIT_ASSERT(!env.HasAce("/Root/dst/table", "user2@as"));
+    }
+
+    Y_UNIT_TEST(MissingGrantDestinationFailsOnlyEventsTarget) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+
+        // when
+        env.WriteEvent(MakeGrantsAltered(1, "/Root/src/missing", "user1@as"));
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "marker@as"));
+
+        // then
+        WaitUntil([&] {
+            UNIT_ASSERT(!env.HasAce("/Root/dst", "marker@as"));
+            const auto report = env.DescribeReplication();
+            UNIT_ASSERT(report.GetState().HasStandBy());
+            return AnyOf(report.GetTargets(), [](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize() > 0;
+            });
+        }, "missing path reported on the events target");
     }
 
     Y_UNIT_TEST(DirectoryOwnerAndAttributesFollowSource) {
