@@ -256,9 +256,9 @@ bool HasInternalName(const TString& path) {
     });
 }
 
-std::optional<TString> MapToDst(const TReplication& replication, const TString& srcPath) {
+std::optional<TString> MapToDst(const TReplication& replication, const NKikimrSchemeObjectEvents::TEvent& event) {
     const auto database = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
-    const auto path = ToSourcePath(srcPath, database);
+    const auto path = ToSourcePath(event.GetEntity().GetPath().GetPath(), database);
     if (HasInternalName(path)) {
         return std::nullopt;
     }
@@ -267,6 +267,16 @@ std::optional<TString> MapToDst(const TReplication& replication, const TString& 
         if (target->GetKind() != TReplication::ETargetKind::SchemeObjectEvents
             && ToSourcePath(target->GetSrcPath(), database) == path)
         {
+            if (target->GetKind() == TReplication::ETargetKind::Table
+                && (event.HasTableCreated() || event.HasTableDropped()))
+            {
+                return std::nullopt;
+            }
+            if (target->GetKind() == TReplication::ETargetKind::Topic
+                && (event.HasTopicCreated() || event.HasTopicAltered() || event.HasTopicDropped()))
+            {
+                return std::nullopt;
+            }
             return target->GetDstPath();
         }
     }
@@ -350,15 +360,17 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
             << " has no path"};
     }
 
-    auto dstPath = MapToDst(replication, event.GetEntity().GetPath().GetPath());
+    auto dstPath = MapToDst(replication, event);
     if (!dstPath) {
         return {.Action = EAction::Skip};
     }
 
     if (handler->RequiresDatabaseRoot()) {
-        const auto srcDatabase = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
-        if (event.GetEntity().GetPath().GetPath() != srcDatabase || *dstPath != replication.GetDatabase()) {
-            return {.Action = EAction::Fail, .Error = "Database event requires a database-to-database mapping"};
+        const auto srcDatabase = CanonizePath(GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase()));
+        if (CanonizePath(event.GetEntity().GetPath().GetPath()) != srcDatabase
+            || CanonizePath(*dstPath) != CanonizePath(replication.GetDatabase()))
+        {
+            return {.Action = EAction::Skip};
         }
     }
 

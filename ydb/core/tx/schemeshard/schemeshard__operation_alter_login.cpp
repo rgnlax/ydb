@@ -13,6 +13,7 @@
 #include <library/cpp/string_utils/base64/base64.h>
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <array>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -59,6 +60,14 @@ void PublishLoginChange(TOperationContext& context, NIceDb::TNiceDb& db, const T
             const auto& operation = login.GetCreateGroup();
             NKikimrSchemeObjectEvents::TGroupCreated change;
             change.SetGroup(operation.GetGroup());
+            PublishSchemeObjectEvent(context, db, path, version, std::move(change));
+            return;
+        }
+        case NKikimrSchemeOp::TAlterLogin::kRenameGroup: {
+            const auto& operation = login.GetRenameGroup();
+            NKikimrSchemeObjectEvents::TGroupRenamed change;
+            change.SetGroup(operation.GetGroup());
+            change.SetNewName(operation.GetNewName());
             PublishSchemeObjectEvent(context, db, path, version, std::move(change));
             return;
         }
@@ -131,6 +140,7 @@ public:
                             break;
                         }
                         request.Password = Base64Encode(TStringBuf(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+                        std::replace(request.Password.begin(), request.Password.end(), '/', '_');
                     }
 
                     auto response = context.SS->LoginProvider.CreateUser(request);

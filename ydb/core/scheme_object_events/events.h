@@ -467,6 +467,15 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TStreamingQueryDropped> {
     }
 };
 
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TGroupRenamed> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Security;
+    static NKikimrSchemeObjectEvents::TGroupRenamed& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableGroupRenamed();
+    }
+};
+
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key);
 
 template <class TChange>
