@@ -412,13 +412,13 @@ public:
     }
 
     explicit TSchemeObjectEventApplier(const TActorId& parent, ui64 schemeShardId, ui64 rid, ui64 tid,
-            const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath, const ISchemeObjectEventHandler& handler,
+            NKikimrSchemeObjectEvents::TEvent&& event, const TString& dstPath, const ISchemeObjectEventHandler& handler,
             ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
         , TargetId(tid)
-        , Event(event)
+        , Event(std::move(event))
         , DstPath(dstPath)
         , Handler(handler)
         , ExpectedPathId(expectedPathId)
@@ -628,6 +628,14 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         return {.Action = EAction::Fail, .Error = "Nested replication requires the same source and a sibling destination"};
     }
 
+    if (event.HasViewCreated() && !event.GetViewCreated().GetPathPrefix().empty()) {
+        const auto& prefix = event.GetViewCreated().GetPathPrefix();
+        const auto srcDatabase = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
+        if (CanonizePath(prefix) != CanonizePath(srcDatabase)) {
+            return {.Action = EAction::Fail, .Error = "View path prefix must match the source database"};
+        }
+    }
+
     if (handler->RequiresDatabaseRoot()) {
         const auto srcDatabase = CanonizePath(GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase()));
         if (CanonizePath(event.GetEntity().GetPath().GetPath()) != srcDatabase
@@ -654,7 +662,7 @@ void TSchemeObjectEventDispatcher::Begin(const TWorkerId& worker, ui64 offset,
 }
 
 void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 targetId,
-        const NKikimrSchemeObjectEvents::TEvent& event, const ISchemeObjectEventHandler& handler, const TActorContext& ctx)
+        NKikimrSchemeObjectEvents::TEvent event, const ISchemeObjectEventHandler& handler, const TActorContext& ctx)
 {
     auto it = InFlight.find(std::make_pair(replication.GetId(), targetId));
     if (it == InFlight.end() || it->second.Applier) {
@@ -671,8 +679,11 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
             expectedNodeId = *expectedNode;
         }
     }
+    if (event.HasViewCreated() && !event.GetViewCreated().GetPathPrefix().empty()) {
+        event.MutableViewCreated()->SetPathPrefix(CanonizePath(replication.GetDatabase()));
+    }
     it->second.Applier = ctx.Register(new TSchemeObjectEventApplier(ctx.SelfID, replication.GetSchemeShardId(),
-        replication.GetId(), targetId, event, it->second.DstPath, handler, expected ? *expected : 0,
+        replication.GetId(), targetId, std::move(event), it->second.DstPath, handler, expected ? *expected : 0,
         replication.GetPathId(), expectedNodeId));
 }
 
