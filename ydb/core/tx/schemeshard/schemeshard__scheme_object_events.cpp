@@ -84,7 +84,7 @@ void TSchemeShard::StartSchemeObjectEventSender(const TActorContext& ctx, TVecto
         NKikimrSchemeObjectEvents::TEvent event;
         Y_ABORT_UNLESS(event.ParseFromString(record.Body));
         if (event.HasCoordinationNodeCreated()) {
-            PendingCoordinationNodes.emplace(record.SeqNo, event.GetEntity().GetPath().GetPathId().GetLocalId());
+            PendingCoordinationNodeCreates.insert(record.SeqNo);
         }
     }
     SchemeObjectEventSender = Register(NSchemeObjectEvents::CreateEventSender(SelfId(), TabletID(), topicPath, std::move(records)));
@@ -126,7 +126,7 @@ struct TSchemeShard::TTxRemoveDeliveredSchemeObjectEvents: public TTransactionBa
 
     void Complete(const TActorContext&) override {
         for (const auto seqNo : SeqNos) {
-            Self->PendingCoordinationNodes.erase(seqNo);
+            Self->PendingCoordinationNodeCreates.erase(seqNo);
         }
     }
 };
@@ -141,10 +141,12 @@ void TSchemeShard::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvCheckNo
     if (path == PathsById.end() || !path->second->IsKesus() || !path->second->IsCreateFinished() || path->second->Dropped()) {
         return;
     }
-    for (const auto& [_, pending] : PendingCoordinationNodes) {
-        if (pending == pathId.LocalPathId) {
-            return;
-        }
+    if (!SchemeObjectEventSender || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents() || !KesusInfos.contains(pathId)) {
+        return;
+    }
+    const auto seqNo = KesusInfos.at(pathId)->CreationEventSeqNo;
+    if (!seqNo || PendingCoordinationNodeCreates.contains(seqNo)) {
+        return;
     }
     auto response = MakeHolder<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvNodePublished>();
     pathId.ToProto(response->Record);

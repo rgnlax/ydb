@@ -211,7 +211,9 @@ public:
         change.MutableConfig()->CopyFrom(kesus->Config);
         change.MutableConfig()->clear_path();
         if (const auto seqNo = PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), kesus->Version, std::move(change))) {
-            context.SS->PendingCoordinationNodes.emplace(seqNo, pathId.LocalPathId);
+            kesus->CreationEventSeqNo = seqNo;
+            db.Table<Schema::KesusInfos>().Key(pathId.LocalPathId).Update<Schema::KesusInfos::CreationEventSeqNo>(seqNo);
+            context.SS->PendingCoordinationNodeCreates.insert(seqNo);
         }
 
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);

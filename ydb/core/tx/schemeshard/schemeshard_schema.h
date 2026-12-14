@@ -1059,9 +1059,10 @@ struct Schema : NIceDb::Schema {
         struct PathId : Column<1, NScheme::NTypeIds::Uint64> {};
         struct Config : Column<2, NScheme::NTypeIds::String> {};
         struct Version : Column<3, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
+        struct CreationEventSeqNo : Column<4, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<PathId>;
-        using TColumns = TableColumns<PathId, Config, Version>;
+        using TColumns = TableColumns<PathId, Config, Version, CreationEventSeqNo>;
     };
 
     struct MigratedKesusInfos : Table<83> {

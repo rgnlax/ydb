@@ -127,7 +127,7 @@ public:
             auto event = MakeHolder<NKesus::TEvKesus::TEvSetConfig>(ui64(OperationId.GetTxId()), *kesus->AlterConfig, kesus->AlterVersion);
             event->Record.MutableConfig()->set_path(kesusPath.PathString()); // TODO: remove legacy field eventually
             event->Record.SetPath(kesusPath.PathString());
-            if (context.SS->AreSchemeObjectEventsEnabledFor(kesusPath)) {
+            if (kesus->CreationEventSeqNo && context.SS->AreSchemeObjectEventsEnabledFor(kesusPath)) {
                 event->Record.SetSchemeObjectEventsTopic(NSchemeObjectEvents::MakeEventsTopicPath(CanonizePath(context.SS->RootPathElements)));
                 event->Record.SetSchemeShardId(context.SS->TabletID());
                 event->Record.SetNodePathId(kesusPath.Base()->PathId.LocalPathId);
@@ -176,10 +176,12 @@ public:
         TKesusInfo::TPtr kesus = context.SS->KesusInfos.at(pathId);
         kesus->FinishAlter();
         context.SS->PersistKesusInfo(db, pathId, kesus);
-        NKikimrSchemeObjectEvents::TCoordinationNodeAltered change;
-        change.MutableConfig()->CopyFrom(kesus->Config);
-        change.MutableConfig()->clear_path();
-        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), kesus->Version, std::move(change));
+        if (kesus->CreationEventSeqNo) {
+            NKikimrSchemeObjectEvents::TCoordinationNodeAltered change;
+            change.MutableConfig()->CopyFrom(kesus->Config);
+            change.MutableConfig()->clear_path();
+            PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), kesus->Version, std::move(change));
+        }
         context.SS->PersistRemoveKesusAlter(db, pathId);
 
         context.SS->ClearDescribePathCaches(path);

@@ -369,6 +369,25 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT(blockedEnqueue.empty());
     }
 
+    Y_UNIT_TEST(CoordinationNodeCreatedBeforeTopicDoesNotStartPublishingOnAlter) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        TestCreateKesus(runtime, ++txId, "/MyRoot", R"(Name: "OldCoord")");
+        env.TestWaitNotification(runtime, txId);
+        CreateEventsTopic(runtime, env, txId);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TestAlterKesus(runtime, ++txId, "/MyRoot", R"(Name: "OldCoord" Config { session_grace_period_millis: 2300 })");
+        env.TestWaitNotification(runtime, txId);
+        TestDropKesus(runtime, ++txId, "/MyRoot", "OldCoord");
+        env.TestWaitNotification(runtime, txId);
+
+        UNIT_ASSERT(ReadEventsOutbox(runtime).empty());
+        UNIT_ASSERT(enqueue.empty());
+    }
+
     Y_UNIT_TEST(CoordinationNodePublicationPrecedesResourcesAfterReboot) {
         using TEvents = NSchemeObjectEvents::TEvSchemeObjectEvents;
         TTestBasicRuntime runtime;
