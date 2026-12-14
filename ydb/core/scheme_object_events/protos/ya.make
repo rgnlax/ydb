@@ -1,0 +1,19 @@
+PROTO_LIBRARY()
+PROTOC_FATAL_WARNINGS()
+
+IF (OS_WINDOWS)
+    NO_OPTIMIZE_PY_PROTOS()
+ENDIF()
+
+SRCS(
+    events.proto
+)
+
+PEERDIR(
+    ydb/core/scheme/protos
+    ydb/library/aclib/protos/acl
+)
+
+EXCLUDE_TAGS(GO_PROTO)
+
+END()

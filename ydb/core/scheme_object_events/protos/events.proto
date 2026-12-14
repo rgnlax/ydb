@@ -1,0 +1,56 @@
+import "ydb/core/scheme/protos/pathid.proto";
+import "ydb/library/aclib/protos/acl/acl.proto";
+
+package NKikimrSchemeObjectEvents;
+option java_package = "ru.yandex.kikimr.proto";
+
+message TPathEntity {
+    optional NKikimrProto.TPathID PathId = 1;
+    optional string Path = 2;
+}
+
+message TEntity {
+    oneof Kind {
+        TPathEntity Path = 1;
+    }
+}
+
+message TGrantsAltered {
+    optional NACLibProto.TDiffACL Diff = 1;
+    optional NACLibProto.TACL Acl = 2;
+}
+
+message TOwnerAltered {
+    optional string Owner = 1;
+}
+
+message TUserAttribute {
+    optional string Key = 1;
+    optional string Value = 2;
+}
+
+message TUserAttributesAltered {
+    repeated TUserAttribute Changed = 1;
+    repeated string Removed = 2;
+    repeated TUserAttribute Attributes = 3;
+}
+
+message TDirectoryCreated {
+}
+
+message TDirectoryDropped {
+}
+
+message TEvent {
+    optional uint64 ProducerId = 1;
+    optional uint64 SeqNo = 2;
+    optional TEntity Entity = 3;
+    optional uint64 Version = 4;
+    oneof Change {
+        TGrantsAltered GrantsAltered = 100;
+        TOwnerAltered OwnerAltered = 101;
+        TUserAttributesAltered UserAttributesAltered = 102;
+        TDirectoryCreated DirectoryCreated = 103;
+        TDirectoryDropped DirectoryDropped = 104;
+    }
+}
