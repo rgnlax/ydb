@@ -262,9 +262,14 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
             const auto report = env.DescribeReplication();
             UNIT_ASSERT(report.GetState().HasStandBy());
             return AnyOf(report.GetTargets(), [](const auto& target) {
-                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize() > 0;
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize() == 1
+                    && TStringBuf(target.GetIssues(0).message()).Contains("/Root/dst/missing")
+                    && TStringBuf(target.GetIssues(0).message()).Contains("StatusPathDoesNotExist");
             });
         }, "missing path reported on the events target");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "alive"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "row after event error");
+        UNIT_ASSERT(!env.HasAce("/Root/dst", "marker@as"));
     }
 
     Y_UNIT_TEST(DirectoryOwnerAndAttributesFollowSource) {

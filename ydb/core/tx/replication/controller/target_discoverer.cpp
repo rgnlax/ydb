@@ -227,24 +227,25 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
     }
 
     void HandleEventsTopic(const NYdb::NScheme::TDescribePathResult& result) {
-        if (result.IsSuccess()) {
-            if (EqualToOneOf(result.GetEntry().Type, NYdb::NScheme::ESchemeEntryType::Topic,
-                NYdb::NScheme::ESchemeEntryType::PqGroup))
-            {
-                ToAdd.emplace_back(TReplication::ETargetKind::SchemeObjectEvents,
-                    std::make_shared<TTargetSchemeObjectEvents::TSchemeObjectEventsConfig>(EventsTopicPath, TString()));
-            }
-        } else if (IsRetryableError(result, Backoff)) {
+        if (!result.IsSuccess() && IsRetryableError(result, Backoff)) {
             ScheduleRetry();
             EventsTopicRetry = true;
             return;
-        } else if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
-            YDB_LOG_INFO("Scheme object events are not replicated",
-                {"path", EventsTopicPath},
-                {"status", result.GetStatus()},
-                {"issues", result.GetIssues().ToOneLineString()});
+        }
+
+        if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
+            YDB_LOG_INFO("Scheme object events are not replicated", {"path", EventsTopicPath});
         } else {
-            Failed.emplace_back(EventsTopicPath, result);
+            auto& target = ToAdd.emplace_back(TReplication::ETargetKind::SchemeObjectEvents,
+                std::make_shared<TTargetSchemeObjectEvents::TSchemeObjectEventsConfig>(EventsTopicPath, TString()));
+            if (!result.IsSuccess()) {
+                target.DiscoveryIssue = TStringBuilder() << "Cannot describe events topic " << EventsTopicPath
+                    << ": " << result.GetStatus() << " " << result.GetIssues().ToOneLineString();
+            } else if (!EqualToOneOf(result.GetEntry().Type, NYdb::NScheme::ESchemeEntryType::Topic,
+                NYdb::NScheme::ESchemeEntryType::PqGroup))
+            {
+                target.DiscoveryIssue = TStringBuilder() << "Expected a topic at " << EventsTopicPath;
+            }
         }
 
         EventsTopicPending = false;

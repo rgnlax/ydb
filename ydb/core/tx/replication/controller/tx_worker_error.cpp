@@ -66,7 +66,9 @@ public:
 
         if (target->GetKind() == TReplication::ETargetKind::SchemeObjectEvents) {
             NIceDb::TNiceDb db(txc.DB);
-            Self->FailSchemeObjectEventsTarget(db, WorkerId.ReplicationId(), *target, Error);
+            if (target->GetDstState() != TReplication::EDstState::Error) {
+                Self->FailSchemeObjectEventsTarget(db, WorkerId.ReplicationId(), *target, Error);
+            }
             StopEventsWorkers = true;
             return true;
         }

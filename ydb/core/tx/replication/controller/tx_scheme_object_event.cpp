@@ -209,6 +209,7 @@ void TController::FailSchemeObjectEventsTarget(NIceDb::TNiceDb& db, ui64 replica
         {"tid", target.GetId()},
         {"error", error});
 
+    SchemeObjectEventDispatcher.Cancel(replicationId, target.GetId());
     target.SetDstState(TReplication::EDstState::Error);
     target.SetIssue(error);
     db.Table<Schema::Targets>().Key(replicationId, target.GetId()).Update(

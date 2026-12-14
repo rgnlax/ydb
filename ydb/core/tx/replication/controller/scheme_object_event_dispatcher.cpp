@@ -410,6 +410,10 @@ void TSchemeObjectEventDispatcher::RemoveTarget(NIceDb::TNiceDb& db, ui64 replic
         it = LastSeqNo.erase(it);
     }
 
+    Cancel(replicationId, targetId);
+}
+
+void TSchemeObjectEventDispatcher::Cancel(ui64 replicationId, ui64 targetId) {
     if (auto inFlight = InFlight.find(std::make_pair(replicationId, targetId)); inFlight != InFlight.end()) {
         if (inFlight->second.Applier) {
             TlsActivationContext->AsActorContext().Send(inFlight->second.Applier, new TEvents::TEvPoison());
