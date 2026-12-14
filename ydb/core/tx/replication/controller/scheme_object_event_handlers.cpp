@@ -869,6 +869,47 @@ public:
     }
 };
 
+class TStreamingQueryCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateStreamingQuery, dstPath);
+        auto& query = *tx.MutableCreateStreamingQuery();
+        query.SetName(TString(ExtractBase(dstPath)));
+        auto& properties = *query.MutableProperties()->MutableProperties();
+        properties["run"] = "false";
+        properties["query_text"] = event.GetStreamingQueryCreated().GetQueryText();
+        return tx;
+    }
+};
+
+class TStreamingQueryAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterStreamingQuery, dstPath);
+        auto& query = *tx.MutableCreateStreamingQuery();
+        query.SetName(TString(ExtractBase(dstPath)));
+        auto& properties = *query.MutableProperties()->MutableProperties();
+        properties["run"] = "false";
+        properties["query_text"] = event.GetStreamingQueryAltered().GetQueryText();
+        return tx;
+    }
+};
+
+class TStreamingQueryDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropStreamingQuery, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
 } // anonymous namespace
 
 const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::ChangeCase change) {
@@ -926,6 +967,10 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TSecretCreatedHandler secretCreated;
     static const TSecretAlteredHandler secretAltered;
     static const TSecretDroppedHandler secretDropped;
+
+    static const TStreamingQueryCreatedHandler streamingQueryCreated;
+    static const TStreamingQueryAlteredHandler streamingQueryAltered;
+    static const TStreamingQueryDroppedHandler streamingQueryDropped;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -1020,6 +1065,12 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &secretAltered;
     case NKikimrSchemeObjectEvents::TEvent::kSecretDropped:
         return &secretDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kStreamingQueryCreated:
+        return &streamingQueryCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kStreamingQueryAltered:
+        return &streamingQueryAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kStreamingQueryDropped:
+        return &streamingQueryDropped;
     default:
         return nullptr;
     }

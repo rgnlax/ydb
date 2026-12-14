@@ -440,6 +440,33 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TSecretDropped> {
     }
 };
 
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TStreamingQueryCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TStreamingQueryCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableStreamingQueryCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TStreamingQueryAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TStreamingQueryAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableStreamingQueryAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TStreamingQueryDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TStreamingQueryDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableStreamingQueryDropped();
+    }
+};
+
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key);
 
 template <class TChange>
