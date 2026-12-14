@@ -71,10 +71,10 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return TString(ExtractParent(DstPath)) + "/" + Event.GetTransferCreated().GetDestination();
         }
         if (Event.HasChangefeedDropped()) {
-            return DstPath + "/" + Event.GetChangefeedDropped().GetName();
+            return DstPath + "/" + Event.GetChangefeedDropped().GetName() + "/streamImpl";
         }
         if (Event.HasChangefeedAltered()) {
-            return DstPath + "/" + Event.GetChangefeedAltered().GetName();
+            return DstPath + "/" + Event.GetChangefeedAltered().GetName() + "/streamImpl";
         }
         if (Event.HasResourcePoolDropped()) {
             return DstPath + "/.metadata/workload_manager/pools/" + Event.GetResourcePoolDropped().GetName();
@@ -274,7 +274,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             break;
         }
 
-        if (CreatingPath || ChangedPathId.has_value() || OperationType == NKikimrSchemeOp::ESchemeOpAlterCdcStream) {
+        if (CreatingPath || ChangedPathId.has_value() || tx.GetReplaceIfExists()
+            || OperationType == NKikimrSchemeOp::ESchemeOpAlterCdcStream)
+        {
             const auto& id = Event.GetEntity().GetPath().GetPathId();
             if (!Event.GetProducerId() || !id.GetLocalId() || id.GetOwnerId() != Event.GetProducerId()) {
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Invalid source object identity");

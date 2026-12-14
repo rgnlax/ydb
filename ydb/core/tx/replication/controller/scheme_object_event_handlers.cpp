@@ -436,10 +436,10 @@ public:
     {
         NKikimrSchemeOp::TModifyScheme tx;
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateBackupCollection);
-        tx.SetWorkingDir(dstPath + "/.backups/collections");
+        tx.SetWorkingDir(dstPath);
         const auto& change = event.GetBackupCollectionCreated();
         auto& collection = *tx.MutableCreateBackupCollection();
-        collection.SetName(change.GetName());
+        collection.SetName(".backups/collections/" + change.GetName());
         collection.SetPrefix(dstPath);
         collection.MutableCluster();
         if (change.GetDatabase()) {
