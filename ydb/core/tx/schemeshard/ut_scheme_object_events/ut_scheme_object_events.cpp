@@ -85,6 +85,36 @@ void CheckGrantsAltered(const NKikimrSchemeObjectEvents::TEvent& event, const NK
     UNIT_ASSERT_VALUES_EQUAL(event.GetGrantsAltered().GetAcl().ShortDebugString(), acl.ShortDebugString());
 }
 
+void CheckOwnerAltered(const NKikimrSchemeObjectEvents::TEvent& event, const NKikimrSchemeOp::TDirEntry& self) {
+    UNIT_ASSERT_C(event.HasOwnerAltered(), event.ShortDebugString());
+    UNIT_ASSERT_VALUES_EQUAL(event.GetOwnerAltered().GetOwner(), self.GetOwner());
+    UNIT_ASSERT_VALUES_EQUAL(event.GetVersion(), self.GetVersion().GetChildrenVersion());
+}
+
+TString FormatAttributes(const google::protobuf::RepeatedPtrField<NKikimrSchemeObjectEvents::TUserAttribute>& attributes) {
+    TStringBuilder result;
+    for (const auto& attribute : attributes) {
+        if (!result.empty()) {
+            result << ",";
+        }
+        result << attribute.GetKey() << "=" << attribute.GetValue();
+    }
+    return result;
+}
+
+void DropRootDir(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId, const TString& name) {
+    TestRmDir(runtime, ++txId, "/MyRoot", name);
+    env.TestWaitNotification(runtime, txId);
+}
+
+void RunPublishingOperations(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId) {
+    CreateRootDir(runtime, env, txId, "DirB");
+    TestUserAttrs(runtime, ++txId, "/MyRoot", "DirB", AlterUserAttrs({{"AttrA", "1"}}));
+    env.TestWaitNotification(runtime, txId);
+    TestModifyACL(runtime, ++txId, "/MyRoot", "DirB", MakeGrant("user1@builtin").SerializeAsString(), "user1@builtin");
+    DropRootDir(runtime, env, txId, "DirB");
+}
+
 }
 
 Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
@@ -151,10 +181,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
 
         // given
         CreateEventsTopic(runtime, env, txId);
-        CreateRootDir(runtime, env, txId, "DirA");
 
         // when
-        TestModifyACL(runtime, ++txId, "/MyRoot", "DirA", MakeGrant("user1@builtin").SerializeAsString(), "");
+        RunPublishingOperations(runtime, env, txId);
 
         // then
         UNIT_ASSERT(ReadEventsOutbox(runtime).empty());
@@ -169,10 +198,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
 
         // given
         CreateRootDir(runtime, env, txId, ".metadata");
-        CreateRootDir(runtime, env, txId, "DirA");
 
         // when
-        TestModifyACL(runtime, ++txId, "/MyRoot", "DirA", MakeGrant("user1@builtin").SerializeAsString(), "");
+        RunPublishingOperations(runtime, env, txId);
 
         // then
         UNIT_ASSERT(ReadEventsOutbox(runtime).empty());
@@ -186,13 +214,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         TBlockEventEnqueue blockedEnqueue(runtime);
 
         // given
-        CreateRootDir(runtime, env, txId, "DirA");
         CreateEventsTopic(runtime, env, txId);
         TestDropPQGroup(runtime, ++txId, "/MyRoot/.metadata", "scheme_object_events");
         env.TestWaitNotification(runtime, txId);
 
         // when
-        TestModifyACL(runtime, ++txId, "/MyRoot", "DirA", MakeGrant("user1@builtin").SerializeAsString(), "");
+        RunPublishingOperations(runtime, env, txId);
 
         // then
         UNIT_ASSERT(ReadEventsOutbox(runtime).empty());
@@ -267,6 +294,189 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT(!events.empty());
         UNIT_ASSERT_VALUES_EQUAL(events.back().GetSeqNo(), 2);
         CheckGrantsAltered(events.back(), DescribeSelf(runtime, "/MyRoot/DirA"), grant);
+    }
+
+    Y_UNIT_TEST(OwnerChangePublishesOwnerAndVersion) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+
+        // given
+        CreateRootDir(runtime, env, txId, "DirA");
+        CreateEventsTopic(runtime, env, txId);
+
+        // when
+        TestModifyACL(runtime, ++txId, "/MyRoot", "DirA", "", "user1@builtin");
+
+        // then
+        const auto self = DescribeSelf(runtime, "/MyRoot/DirA");
+        UNIT_ASSERT_VALUES_EQUAL(self.GetOwner(), "user1@builtin");
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
+        CheckPathEntity(events.front(), self, "/MyRoot/DirA");
+        CheckOwnerAltered(events.front(), self);
+    }
+
+    Y_UNIT_TEST(OwnerChangeOfTablePublishesOnlyTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+
+        // given
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key" Type: "Uint64" }
+              Columns { Name: "value" Type: "Utf8" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "ByValue"
+              KeyColumnNames: ["value"]
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        CreateEventsTopic(runtime, env, txId);
+
+        // when
+        TestModifyACL(runtime, ++txId, "/MyRoot", "Table", "", "user1@builtin");
+
+        // then
+        const auto self = DescribeSelf(runtime, "/MyRoot/Table");
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
+        CheckPathEntity(events.front(), self, "/MyRoot/Table");
+        CheckOwnerAltered(events.front(), self);
+    }
+
+    Y_UNIT_TEST(GrantAndOwnerInOneRequestKeepOrder) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+
+        // given
+        CreateRootDir(runtime, env, txId, "DirA");
+        CreateEventsTopic(runtime, env, txId);
+
+        // when
+        const auto grant = MakeGrant("user1@builtin");
+        TestModifyACL(runtime, ++txId, "/MyRoot", "DirA", grant.SerializeAsString(), "user2@builtin");
+
+        // then
+        const auto self = DescribeSelf(runtime, "/MyRoot/DirA");
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(events.at(0).GetSeqNo() + 1, events.at(1).GetSeqNo());
+        CheckGrantsAltered(events.at(0), self, grant);
+        CheckOwnerAltered(events.at(1), self);
+    }
+
+    Y_UNIT_TEST(UserAttributesPublishDiffAndResult) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+
+        // given
+        TestMkDir(runtime, ++txId, "/MyRoot", "DirA", {NKikimrScheme::StatusAccepted},
+            AlterUserAttrs({{"AttrA", "1"}, {"AttrB", "2"}, {"AttrD", "4"}}));
+        env.TestWaitNotification(runtime, txId);
+        CreateEventsTopic(runtime, env, txId);
+
+        // when
+        TestUserAttrs(runtime, ++txId, "/MyRoot", "DirA", AlterUserAttrs({{"AttrA", "10"}, {"AttrC", "3"}}, {"AttrB"}));
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto self = DescribeSelf(runtime, "/MyRoot/DirA");
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
+        const auto& event = events.front();
+        CheckPathEntity(event, self, "/MyRoot/DirA");
+        UNIT_ASSERT_C(event.HasUserAttributesAltered(), event.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(event.GetVersion(), self.GetVersion().GetUserAttrsVersion());
+        const auto& change = event.GetUserAttributesAltered();
+        UNIT_ASSERT_VALUES_EQUAL(FormatAttributes(change.GetChanged()), "AttrA=10,AttrC=3");
+        UNIT_ASSERT_VALUES_EQUAL(change.RemovedSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(change.GetRemoved(0), "AttrB");
+        UNIT_ASSERT_VALUES_EQUAL(FormatAttributes(change.GetAttributes()), "AttrA=10,AttrC=3,AttrD=4");
+    }
+
+    Y_UNIT_TEST(DirectoryLifecyclePublishesCreatedAndDropped) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+
+        // given
+        CreateEventsTopic(runtime, env, txId);
+
+        // when
+        CreateRootDir(runtime, env, txId, "DirA");
+        const auto self = DescribeSelf(runtime, "/MyRoot/DirA");
+        DropRootDir(runtime, env, txId, "DirA");
+
+        // then
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2);
+        CheckPathEntity(events.at(0), self, "/MyRoot/DirA");
+        UNIT_ASSERT_C(events.at(0).HasDirectoryCreated(), events.at(0).ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(events.at(0).GetVersion(), self.GetCreateStep());
+        CheckPathEntity(events.at(1), self, "/MyRoot/DirA");
+        UNIT_ASSERT_C(events.at(1).HasDirectoryDropped(), events.at(1).ShortDebugString());
+        UNIT_ASSERT_GT(events.at(1).GetVersion(), events.at(0).GetVersion());
+    }
+
+    Y_UNIT_TEST(RecreatedDirectoryGetsNewPathId) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+
+        // given
+        CreateEventsTopic(runtime, env, txId);
+        CreateRootDir(runtime, env, txId, "DirA");
+        const auto first = DescribeSelf(runtime, "/MyRoot/DirA");
+        DropRootDir(runtime, env, txId, "DirA");
+
+        // when
+        CreateRootDir(runtime, env, txId, "DirA");
+
+        // then
+        const auto second = DescribeSelf(runtime, "/MyRoot/DirA");
+        UNIT_ASSERT_VALUES_UNEQUAL(first.GetPathId(), second.GetPathId());
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 3);
+        CheckPathEntity(events.at(0), first, "/MyRoot/DirA");
+        CheckPathEntity(events.at(1), first, "/MyRoot/DirA");
+        UNIT_ASSERT_C(events.at(2).HasDirectoryCreated(), events.at(2).ShortDebugString());
+        CheckPathEntity(events.at(2), second, "/MyRoot/DirA");
+    }
+
+    Y_UNIT_TEST(NoDirectoryOrAttributeEventsForSystemPaths) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+
+        // given
+        CreateEventsTopic(runtime, env, txId);
+
+        // when
+        TestMkDir(runtime, ++txId, "/MyRoot/.metadata", "other");
+        env.TestWaitNotification(runtime, txId);
+        TestUserAttrs(runtime, ++txId, "/MyRoot/.metadata", "other", AlterUserAttrs({{"AttrA", "1"}}));
+        env.TestWaitNotification(runtime, txId);
+        TestModifyACL(runtime, ++txId, "/MyRoot/.metadata", "other", "", "user1@builtin");
+        TestRmDir(runtime, ++txId, "/MyRoot/.metadata", "other");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        UNIT_ASSERT(ReadEventsOutbox(runtime).empty());
+        UNIT_ASSERT(blockedEnqueue.empty());
     }
 
 }

@@ -27,6 +27,36 @@ NKikimrSchemeObjectEvents::TGrantsAltered MakeGrantsAltered(const TString& diffA
     return change;
 }
 
+NKikimrSchemeObjectEvents::TOwnerAltered MakeOwnerAltered(const TString& owner) {
+    NKikimrSchemeObjectEvents::TOwnerAltered change;
+    change.SetOwner(owner);
+    return change;
+}
+
+NKikimrSchemeObjectEvents::TUserAttributesAltered MakeUserAttributesAltered(const TUserAttributes& previous, const TUserAttributes& current) {
+    NKikimrSchemeObjectEvents::TUserAttributesAltered change;
+    for (const auto& [key, value] : current.Attrs) {
+        auto& attribute = *change.AddAttributes();
+        attribute.SetKey(key);
+        attribute.SetValue(value);
+
+        const auto it = previous.Attrs.find(key);
+        if (it == previous.Attrs.end() || it->second != value) {
+            auto& changed = *change.AddChanged();
+            changed.SetKey(key);
+            changed.SetValue(value);
+        }
+    }
+
+    for (const auto& item : previous.Attrs) {
+        if (!current.Attrs.contains(item.first)) {
+            change.AddRemoved(item.first);
+        }
+    }
+
+    return change;
+}
+
 bool TSchemeShard::LoadSchemeObjectEvents(NIceDb::TNiceDb& db, TVector<NSchemeObjectEvents::TOutboxRecord>& records) {
     ui64 nextSeqNo = 0;
     if (!NSchemeObjectEvents::TOutboxDb<Schema>(db).Load(nextSeqNo, records)) {

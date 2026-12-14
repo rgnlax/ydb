@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_private.h"
 
@@ -152,6 +153,7 @@ public:
         Y_ABORT_UNLESS(!path->Dropped());
         path->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step), NKikimrSchemeObjectEvents::TDirectoryDropped());
 
         const EPathCategory pathCategory = path->IsSystemDirectory() ? EPathCategory::System : EPathCategory::Regular;
         auto domainInfo = context.SS->ResolveDomainInfo(pathId);

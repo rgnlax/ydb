@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -149,7 +150,10 @@ public:
         Y_ABORT_UNLESS(path->UserAttrs);
         Y_ABORT_UNLESS(path->UserAttrs->AlterData);
         Y_ABORT_UNLESS(path->UserAttrs->AlterVersion < path->UserAttrs->AlterData->AlterVersion);
+        const TUserAttributes::TPtr previousAttrs = path->UserAttrs;
         context.SS->ApplyAndPersistUserAttrs(db, path->PathId);
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), path->UserAttrs->AlterVersion,
+            MakeUserAttributesAltered(*previousAttrs, *path->UserAttrs));
 
         context.SS->ClearDescribePathCaches(path);
         context.OnComplete.PublishToSchemeBoard(OperationId, pathId);
