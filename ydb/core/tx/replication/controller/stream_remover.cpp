@@ -62,6 +62,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
                 ProxyGeneration);
             break;
         case TReplication::ETargetKind::Topic:
+        case TReplication::ETargetKind::SchemeObjectEvents:
             Send(YdbProxy, new TEvYdbProxy::TEvAlterTopicRequest(SrcPath,
                 NYdb::NTopic::TAlterTopicSettings().AppendDropConsumers(StreamName)), 0, ProxyGeneration);
             break;
@@ -96,7 +97,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
         auto& result = ev->Get()->Result;
-        if (Kind == TReplication::ETargetKind::Topic && result.GetStatus() == NYdb::EStatus::NOT_FOUND) {
+        if (IsTopicConsumer() && result.GetStatus() == NYdb::EStatus::NOT_FOUND) {
             result = NYdb::TStatus(NYdb::EStatus::SUCCESS, {});
         }
 
@@ -111,7 +112,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
                 {"issues", result.GetIssues().ToOneLineString()});
 
             // Keep cleanup pending: the important consumer still retains source data.
-            if (Kind == TReplication::ETargetKind::Topic) {
+            if (IsTopicConsumer()) {
                 if (result.GetStatus() == NYdb::EStatus::SCHEME_ERROR) {
                     return CheckParentDirectory(SrcPath);
                 }
@@ -132,6 +133,10 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
 
     void CheckStreamAbsent() {
         Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, {}), 0, ProxyGeneration);
+    }
+
+    bool IsTopicConsumer() const {
+        return Kind == TReplication::ETargetKind::Topic || Kind == TReplication::ETargetKind::SchemeObjectEvents;
     }
 
     void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
@@ -316,6 +321,7 @@ public:
         case TReplication::ETargetKind::Table:
         case TReplication::ETargetKind::IndexTable:
         case TReplication::ETargetKind::Topic:
+        case TReplication::ETargetKind::SchemeObjectEvents:
             return RequestPermission();
         case TReplication::ETargetKind::Transfer:
             Y_ABORT("Unreachable");

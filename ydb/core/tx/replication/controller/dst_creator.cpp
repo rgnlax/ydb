@@ -2,6 +2,7 @@
 #include "dst_creator.h"
 #include "logging.h"
 #include "private_events.h"
+#include "target_scheme_object_events.h"
 #include "util.h"
 #include "topic_mirror.h"
 
@@ -235,6 +236,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             Send(YdbProxy, new TEvYdbProxy::TEvDescribeTopicRequest(SrcPath, {}), 0, RetryGeneration);
             break;
         case TReplication::ETargetKind::Transfer:
+        case TReplication::ETargetKind::SchemeObjectEvents:
             Y_ABORT("unreachable");
         }
     }
@@ -659,6 +661,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return false;
         }
         case TReplication::ETargetKind::Transfer:
+        case TReplication::ETargetKind::SchemeObjectEvents:
             Y_ABORT("unreachable");
         }
     }
@@ -1062,6 +1065,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         case TReplication::ETargetKind::Transfer:
             return Error(NKikimrScheme::EStatus::StatusPathDoesNotExist,
                 TStringBuilder() << "The target table `" << DstPath << "` does not exist");
+        case TReplication::ETargetKind::SchemeObjectEvents:
+            Y_ABORT("unreachable");
         }
     }
 
@@ -1420,6 +1425,8 @@ public:
             // indexed table will be created along with its indexes
             // transfer works with an existing table
             return SubscribeDstPath();
+        case TReplication::ETargetKind::SchemeObjectEvents:
+            Y_ABORT("unreachable");
         }
     }
 
@@ -1545,6 +1552,10 @@ static EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TCons
 IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool probeOnly) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
+
+    if (target->GetKind() == TReplication::ETargetKind::SchemeObjectEvents) {
+        return CreateSchemeObjectEventsDstCreator(ctx.SelfID, replication->GetId(), target->GetId());
+    }
 
     if (target->GetKind() == TReplication::ETargetKind::Topic) {
         TTopicMirrorSettings topicMirror(replication->GetConfig().GetSrcConnectionParams(),

@@ -135,6 +135,63 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_VALUES_EQUAL(p->GetTransformLambda(), "lambda body");
     }
 
+    Y_UNIT_TEST(SchemeObjectEventsTopic) {
+        TEnv env;
+        env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
+
+        // given
+        env.CreateTable("/Root", *MakeTableDescription(DummyTable()));
+        env.MkDir("/Root", ".metadata");
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root/.metadata", *MakeTopicDescription(TTestTopicDescription{
+            .Name = "scheme_object_events",
+        })), NMsgBusProxy::MSTATUS_OK);
+
+        // when
+        env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(),
+            CreateConfig(TVector<std::pair<TString, TString>>{
+                {"/Root/Table", "/Root/Replicated"},
+            }),
+            "/Root/.metadata/scheme_object_events"
+        ));
+
+        // then
+        auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+        UNIT_ASSERT(ev->Get()->IsSuccess());
+
+        const auto& toAdd = ev->Get()->ToAdd;
+        UNIT_ASSERT_VALUES_EQUAL(toAdd.size(), 2);
+        const auto events = FindIf(toAdd, [](const auto& entry) {
+            return entry.Kind == TReplication::ETargetKind::SchemeObjectEvents;
+        });
+        UNIT_ASSERT(events != toAdd.end());
+        UNIT_ASSERT_VALUES_EQUAL(events->Config->GetSrcPath(), "/Root/.metadata/scheme_object_events");
+        UNIT_ASSERT_VALUES_EQUAL(events->Config->GetDstPath(), "");
+    }
+
+    Y_UNIT_TEST(NoSchemeObjectEventsTopic) {
+        TEnv env;
+        env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
+
+        // given
+        env.CreateTable("/Root", *MakeTableDescription(DummyTable()));
+
+        // when
+        env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(),
+            CreateConfig(TVector<std::pair<TString, TString>>{
+                {"/Root/Table", "/Root/Replicated"},
+            }),
+            "/Root/.metadata/scheme_object_events"
+        ));
+
+        // then
+        auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+        UNIT_ASSERT(ev->Get()->IsSuccess());
+
+        const auto& toAdd = ev->Get()->ToAdd;
+        UNIT_ASSERT_VALUES_EQUAL(toAdd.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(toAdd.at(0).Kind, TReplication::ETargetKind::Table);
+    }
+
     Y_UNIT_TEST(MissingTransferSourceDnsNameRecoversAfterRetryBudget) {
         TEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();

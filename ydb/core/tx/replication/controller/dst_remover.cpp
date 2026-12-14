@@ -61,6 +61,7 @@ class TDstRemover: public TActorBootstrapped<TDstRemover> {
             break;
         case TReplication::ETargetKind::IndexTable:
         case TReplication::ETargetKind::Transfer:
+        case TReplication::ETargetKind::SchemeObjectEvents:
             Y_ABORT("unreachable");
         }
 
@@ -238,6 +239,7 @@ public:
                 return AllocateTxId();
             case TReplication::ETargetKind::IndexTable:
             case TReplication::ETargetKind::Transfer:
+            case TReplication::ETargetKind::SchemeObjectEvents:
                 // indexed table will be removed along with its indexes
                 // transfer works with an existing table and removing isn`t required
                 return Success();

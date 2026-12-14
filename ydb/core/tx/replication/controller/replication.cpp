@@ -7,6 +7,7 @@
 #include "resource_id_resolver.h"
 #include "secret_resolver.h"
 #include "target_discoverer.h"
+#include "target_scheme_object_events.h"
 #include "target_table.h"
 #include "target_topic.h"
 #include "target_transfer.h"
@@ -140,6 +141,8 @@ class TReplication::TImpl: public TLagProvider {
             return new TTargetTransfer(self, id, std::forward<Args>(args)...);
         case ETargetKind::Topic:
             return new TTargetTopic(self, id, std::forward<Args>(args)...);
+        case ETargetKind::SchemeObjectEvents:
+            return new TTargetSchemeObjectEvents(self, id, std::forward<Args>(args)...);
         }
     }
 
@@ -155,7 +158,8 @@ class TReplication::TImpl: public TLagProvider {
             case NKikimrReplication::TReplicationConfig::kSpecific:
             case NKikimrReplication::TReplicationConfig::kTransferSpecific:
                 TargetDiscovererRevision = CredentialsRevision;
-                TargetDiscoverer = ctx.Register(CreateTargetDiscoverer(ctx.SelfID, ReplicationId, YdbProxy, Config));
+                TargetDiscoverer = ctx.Register(CreateTargetDiscoverer(ctx.SelfID, ReplicationId, YdbProxy, Config,
+                    MakeEventsTargetSrcPath(Config, Database)));
                 break;
 
             default:

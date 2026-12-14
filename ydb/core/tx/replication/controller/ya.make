@@ -11,6 +11,7 @@ PEERDIR(
     ydb/core/persqueue/public/schema
     ydb/core/protos
     ydb/core/scheme
+    ydb/core/scheme_object_events
     ydb/core/tablet
     ydb/core/tablet_flat
     ydb/core/tx/replication/checksum
@@ -63,6 +64,7 @@ SRCS(
     sys_params.cpp
     target_base.cpp
     target_discoverer.cpp
+    target_scheme_object_events.cpp
     target_table.cpp
     target_topic.cpp
     target_transfer.cpp
@@ -105,6 +107,7 @@ RECURSE_FOR_TESTS(
     ut_replication
     ut_schema_change
     ut_schema_sync
+    ut_scheme_object_events
     ut_stream_creator
     ut_target_discoverer
     ut_worker_lifecycle
