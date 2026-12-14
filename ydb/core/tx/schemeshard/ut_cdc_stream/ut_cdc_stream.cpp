@@ -2168,6 +2168,31 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         }), 3);
     }
 
+    Y_UNIT_TEST(ShouldKeepPrimaryKeyWithSchemaReplicationStream) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        ui64 txId = 100;
+        auto stream = ReplicationStream(false);
+        stream.SetTableName("Table");
+        stream.MutableStreamDescription()->SetSchemaChanges(true);
+        CreateReplicationStream(runtime, env, txId, 1, stream);
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "suffix" Type: "Uint64" }
+            KeyColumnNames: ["key", "suffix"]
+        )", {{NKikimrScheme::StatusPreconditionFailed, "Cannot change the primary key of a replicated table"}});
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Uint64" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {
+            NLs::CheckColumns("Table", {"key", "value", "extra"}, {}, {"key"}),
+        });
+    }
+
     Y_UNIT_TEST(ShouldRejectKeyColumnsWhenTableHasKeyRangeStream) {
         // given
         TTestBasicRuntime runtime;
