@@ -2168,7 +2168,7 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         }), 3);
     }
 
-    Y_UNIT_TEST(ShouldKeepPrimaryKeyWithSchemaReplicationStream) {
+    Y_UNIT_TEST(ShouldKeepPrimaryKeyAndNullabilityWithSchemaReplicationStream) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
         ui64 txId = 100;
@@ -2182,6 +2182,13 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
             Columns { Name: "suffix" Type: "Uint64" }
             KeyColumnNames: ["key", "suffix"]
         )", {{NKikimrScheme::StatusPreconditionFailed, "Cannot change the primary key of a replicated table"}});
+
+        runtime.GetAppData().FeatureFlags.SetEnableSetColumnConstraint(true);
+        const auto constraint = TestSetColumnConstraint(runtime, ++txId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"value"});
+        UNIT_ASSERT_VALUES_EQUAL_C(constraint.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED, constraint.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(constraint.GetIssues().size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(constraint.GetIssues(0).message(), "Cannot alter column defaults or NOT NULL");
 
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(
             Name: "Table"
