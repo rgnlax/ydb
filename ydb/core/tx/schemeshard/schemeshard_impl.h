@@ -47,6 +47,7 @@
 #include <ydb/core/protos/counters_schemeshard.pb.h>
 #include <ydb/core/protos/filestore_config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/scheme_object_events/outbox.h>
 #include <ydb/core/statistics/events.h>
 #include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/tablet/pipe_tracker.h>
@@ -513,6 +514,9 @@ public:
     bool LocalIndexMigrationStarted = false;
     TActorId LocalIndexMigratorId;
     TActorId IndexShadowDataRepairerId;
+
+    NSchemeObjectEvents::TOutbox SchemeObjectEventsOutbox;
+    TActorId SchemeObjectEventSender;
 
     TSet<TPathId> CleanDroppedPathsCandidates;
     TSet<TPathId> CleanDroppedSubDomainsCandidates;
@@ -1166,7 +1170,12 @@ public:
         TVector<ui64> IncrementalBackupIds;
         TVector<ui64> FullBackupIds;
         TVector<TPathId> StreamingQueriesOperations;
+        TVector<NSchemeObjectEvents::TOutboxRecord> SchemeObjectEventRecords;
     };
+
+    bool LoadSchemeObjectEvents(NIceDb::TNiceDb& db, TVector<NSchemeObjectEvents::TOutboxRecord>& records);
+    void StartSchemeObjectEventSender(const TActorContext& ctx, TVector<NSchemeObjectEvents::TOutboxRecord>&& records);
+    bool AreSchemeObjectEventsEnabledFor(const TPath& path);
 
     void SubscribeToTempTableOwners();
 
@@ -1341,6 +1350,9 @@ public:
     NTabletFlatExecutor::ITransaction* CreateTxPublishToSchemeBoard(THashMap<TTxId, TDeque<TPathId>>&& paths);
     struct TTxAckPublishToSchemeBoard;
     NTabletFlatExecutor::ITransaction* CreateTxAckPublishToSchemeBoard(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck::TPtr& ev);
+
+    struct TTxRemoveDeliveredSchemeObjectEvents;
+    NTabletFlatExecutor::ITransaction* CreateTxRemoveDeliveredSchemeObjectEvents(TVector<ui64>&& seqNos);
 
     struct TTxOperationPropose;
     NTabletFlatExecutor::ITransaction* CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev);
@@ -1670,6 +1682,8 @@ public:
     void Handle(TEvSchemeShard::TEvUpdateTenantSchemeShard::TPtr& ev, const TActorContext& ctx);
 
     void Handle(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck::TPtr& ev, const TActorContext& ctx);
+
+    void Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered::TPtr& ev, const TActorContext& ctx);
 
     void Handle(TEvTxProcessing::TEvPlanStep::TPtr &ev, const TActorContext &ctx);
 

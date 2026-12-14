@@ -2767,6 +2767,22 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<PathId, State>;
     };
 
+    struct SchemeObjectEventsOutbox : Table<142> {
+        struct SeqNo : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Body : Column<2, NScheme::NTypeIds::String> {};
+
+        using TKey = TableKey<SeqNo>;
+        using TColumns = TableColumns<SeqNo, Body>;
+    };
+
+    struct SchemeObjectEventsOutboxState : Table<143> {
+        struct Id : Column<1, NScheme::NTypeIds::Uint32> {};
+        struct NextSeqNo : Column<2, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<Id>;
+        using TColumns = TableColumns<Id, NextSeqNo>;
+    };
+
     using TTables = SchemaTables<
         DatabaseFreezes,
         Paths,
@@ -2906,7 +2922,9 @@ struct Schema : NIceDb::Schema {
         FullBackupItems,
         SetColumnConstraint,
         SetColumnConstraintShardStatus,
-        TestShardSet
+        TestShardSet,
+        SchemeObjectEventsOutbox,
+        SchemeObjectEventsOutboxState
     >;
 
     static constexpr ui64 SysParam_NextPathId = 1;

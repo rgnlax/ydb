@@ -1,0 +1,26 @@
+#pragma once
+
+#include "schemeshard__operation_part.h"
+#include "schemeshard_impl.h"
+#include "schemeshard_path.h"
+#include "schemeshard_schema.h"
+
+#include <ydb/core/scheme_object_events/outbox.h>
+
+namespace NKikimr::NSchemeShard {
+
+NKikimrSchemeObjectEvents::TGrantsAltered MakeGrantsAltered(const TString& diffAcl, const TString& acl);
+
+template <class TChange>
+void PublishSchemeObjectEvent(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, ui64 version, TChange change) {
+    if (!context.SS->AreSchemeObjectEventsEnabledFor(path)) {
+        return;
+    }
+
+    auto record = context.SS->SchemeObjectEventsOutbox.Publish<Schema>(db,
+        NSchemeObjectEvents::TPathKey{path.Base()->PathId, path.PathString()}, version, std::move(change));
+    context.OnComplete.Send(context.SS->SchemeObjectEventSender,
+        new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(record)}));
+}
+
+}

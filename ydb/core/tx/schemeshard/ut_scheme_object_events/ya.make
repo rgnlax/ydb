@@ -1,0 +1,25 @@
+UNITTEST_FOR(ydb/core/tx/schemeshard)
+
+FORK_SUBTESTS()
+
+SIZE(MEDIUM)
+
+PEERDIR(
+    library/cpp/testing/unittest
+    ydb/core/scheme_object_events
+    ydb/core/testlib/default
+    ydb/core/tx
+    ydb/core/tx/schemeshard
+    ydb/core/tx/schemeshard/ut_helpers
+    ydb/library/aclib
+    ydb/public/lib/value
+    yql/essentials/public/issue
+)
+
+YQL_LAST_ABI_VERSION()
+
+SRCS(
+    ut_scheme_object_events.cpp
+)
+
+END()

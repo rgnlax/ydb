@@ -63,6 +63,7 @@ RECURSE_FOR_TESTS(
     ut_rtmr
     ut_rtmr_reboots
     ut_ru_calculator
+    ut_scheme_object_events
     ut_sequence
     ut_sequence_reboots
     ut_serverless
@@ -245,6 +246,8 @@ SRCS(
     schemeshard__pq_stats.cpp
     schemeshard__publish_to_scheme_board.cpp
     schemeshard__root_shred_manager.cpp
+    schemeshard__scheme_object_events.cpp
+    schemeshard__scheme_object_events.h
     schemeshard__serverless_storage_billing.cpp
     schemeshard__state_changed_reply.cpp
     schemeshard__storage_space.cpp
@@ -405,6 +408,7 @@ PEERDIR(
     ydb/core/protos
     ydb/core/resource_pools
     ydb/core/scheme
+    ydb/core/scheme_object_events
     ydb/core/split
     ydb/core/statistics
     ydb/core/sys_view/common

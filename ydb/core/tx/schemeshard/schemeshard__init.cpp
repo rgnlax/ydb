@@ -39,6 +39,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
     TVector<ui64> IncrementalBackupsToResume;
     TVector<ui64> FullBackupsToResume;
     TVector<TPathId> StreamingQueriesOperationsToResume;
+    TVector<NSchemeObjectEvents::TOutboxRecord> SchemeObjectEventRecords;
     bool Broken = false;
 
     explicit TTxInit(TSelf *self)
@@ -1434,6 +1435,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             RETURN_IF_NO_PRECHARGED(Self->ReadSysValue(db, Schema::SysParam_TablePartitionsFormatSweepTarget, sweepTargetVal));
             Self->TablePartitionsFormatSweep.TargetIsShardIdx = (sweepTargetVal != 0);
         }
+
+        RETURN_IF_NO_PRECHARGED(Self->LoadSchemeObjectEvents(db, SchemeObjectEventRecords));
 
 #undef RETURN_IF_NO_PRECHARGED
 
@@ -7015,6 +7018,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             .IncrementalBackupIds = std::move(IncrementalBackupsToResume),
             .FullBackupIds = std::move(FullBackupsToResume),
             .StreamingQueriesOperations = std::move(StreamingQueriesOperationsToResume),
+            .SchemeObjectEventRecords = std::move(SchemeObjectEventRecords),
         });
 
         Self->ScheduleForcedCompactionProgress(ctx);

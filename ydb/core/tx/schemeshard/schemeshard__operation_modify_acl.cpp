@@ -1,4 +1,5 @@
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/auth.h>
@@ -108,6 +109,7 @@ public:
             ++path.Base()->ACLVersion;
             path.Base()->ApplyACL(acl);
             context.SS->PersistACL(db, path.Base());
+            PublishSchemeObjectEvent(context, db, path, path.Base()->ACLVersion, MakeGrantsAltered(acl, path.Base()->ACL));
 
             for (const auto& pathId : subTree) {
                 context.OnComplete.PublishToSchemeBoard(OperationId, pathId);

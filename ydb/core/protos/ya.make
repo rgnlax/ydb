@@ -202,6 +202,7 @@ PEERDIR(
     ydb/core/protos/nbs
     ydb/core/protos/schemeshard
     ydb/core/scheme/protos
+    ydb/core/scheme_object_events/protos
     ydb/core/tx/columnshard/common/protos
     ydb/core/tx/columnshard/engines/scheme/defaults/protos
     ydb/library/actors/protos
