@@ -6,6 +6,7 @@
 #include "target_scheme_object_events.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -28,6 +29,19 @@ namespace {
 
 using TProducersTable = TControllerSchema::SchemeObjectEventProducers;
 using TPathsTable = TControllerSchema::SchemeObjectEventPaths;
+
+ui64 ResourceId(const NKikimrSchemeObjectEvents::TEvent& event) {
+    switch (event.GetChangeCase()) {
+    case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceCreated:
+        return event.GetRateLimiterResourceCreated().GetResourceId();
+    case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceAltered:
+        return event.GetRateLimiterResourceAltered().GetResourceId();
+    case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceDropped:
+        return event.GetRateLimiterResourceDropped().GetResourceId();
+    default:
+        return 0;
+    }
+}
 
 class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApplier> {
     void AllocateTxId() {
@@ -103,7 +117,68 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         }
     }
 
+    void ApplyResource(const NKikimrSchemeOp::TPathDescription& dst, TObjectOperation& operation) {
+        OperationShard = dst.GetKesus().GetKesusTabletId();
+        if (!OperationShard || !ExpectedNodeId || dst.GetSelf().GetPathId() != ExpectedNodeId
+            || dst.GetSelf().GetSchemeshardId() != SchemeShardId || !Event.GetProducerId() || !ResourceId(Event))
+        {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, "Unknown coordination node or rate limiter resource");
+        }
+        if (auto* add = std::get_if<NKikimrKesus::TEvAddQuoterResource>(&operation)) {
+            Send(PipeCache, new TEvPipeCache::TEvForward(new NKesus::TEvKesus::TEvAddQuoterResource(*add), OperationShard, true));
+        } else if (!ExpectedPathId) {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, "Unowned rate limiter resource");
+        } else if (auto* update = std::get_if<NKikimrKesus::TEvUpdateQuoterResource>(&operation)) {
+            update->MutableResource()->SetResourceId(ExpectedPathId);
+            Send(PipeCache, new TEvPipeCache::TEvForward(new NKesus::TEvKesus::TEvUpdateQuoterResource(*update), OperationShard, true));
+        } else {
+            auto& drop = std::get<NKikimrKesus::TEvDeleteQuoterResource>(operation);
+            drop.SetResourceId(ExpectedPathId);
+            Send(PipeCache, new TEvPipeCache::TEvForward(new NKesus::TEvKesus::TEvDeleteQuoterResource(drop), OperationShard, true));
+        }
+        Become(&TThis::StateResource);
+    }
+
+    STATEFN(StateResource) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NKesus::TEvKesus::TEvAddQuoterResourceResult, Handle);
+            hFunc(NKesus::TEvKesus::TEvUpdateQuoterResourceResult, Handle);
+            hFunc(NKesus::TEvKesus::TEvDeleteQuoterResourceResult, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void FinishResource(const NKikimrKesus::TKesusError& error) {
+        if (error.GetStatus() == Ydb::StatusIds::SUCCESS) {
+            return Reply(NKikimrScheme::StatusSuccess);
+        }
+        Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+            << "Rate limiter change failed at tablet " << OperationShard << " with status " << error.GetStatus());
+    }
+
+    void Handle(NKesus::TEvKesus::TEvAddQuoterResourceResult::TPtr& ev) {
+        const auto& result = ev->Get()->Record;
+        if (result.GetError().GetStatus() == Ydb::StatusIds::SUCCESS) {
+            ChangedPathId = result.GetResourceId();
+        }
+        FinishResource(result.GetError());
+    }
+
+    void Handle(NKesus::TEvKesus::TEvUpdateQuoterResourceResult::TPtr& ev) {
+        FinishResource(ev->Get()->Record.GetError());
+    }
+
+    void Handle(NKesus::TEvKesus::TEvDeleteQuoterResourceResult::TPtr& ev) {
+        ChangedPathId = 0;
+        FinishResource(ev->Get()->Record.GetError());
+    }
+
     void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
+        auto operation = Handler.BuildOperation(Event, DstPath, dst);
+        if (!std::holds_alternative<NKikimrSchemeOp::TModifyScheme>(operation)) {
+            return ApplyResource(dst, operation);
+        }
         if (Event.HasDatabaseAltered()) {
             const auto& domain = dst.GetDomainDescription().GetDomainKey();
             if (!exists || !domain.GetSchemeShard() || !domain.GetPathId() || domain.GetSchemeShard() == SchemeShardId) {
@@ -113,7 +188,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         }
         auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, OperationShard);
         auto& tx = *ev->Record.AddTransaction();
-        tx = Handler.BuildOperation(Event, DstPath, dst);
+        tx = std::move(std::get<NKikimrSchemeOp::TModifyScheme>(operation));
         tx.SetInternal(true);
         OperationType = tx.GetOperationType();
         switch (OperationType) {
@@ -123,7 +198,6 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrSchemeOp::ESchemeOpAlterLogin:
             ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
             break;
-        case NKikimrSchemeOp::ESchemeOpMkDir:
         case NKikimrSchemeOp::ESchemeOpCreateTransfer:
             if (!exists || !ExpectedPathId || dst.GetSelf().GetPathId() != ExpectedPathId
                 || dst.GetSelf().GetSchemeshardId() != SchemeShardId)
@@ -132,6 +206,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             }
             tx.AddApplyIf()->SetPathId(ExpectedPathId);
             [[fallthrough]];
+        case NKikimrSchemeOp::ESchemeOpMkDir:
         case NKikimrSchemeOp::ESchemeOpCreateReplication:
         case NKikimrSchemeOp::ESchemeOpCreateCdcStream:
         case NKikimrSchemeOp::ESchemeOpCreateTable:
@@ -333,7 +408,7 @@ public:
 
     explicit TSchemeObjectEventApplier(const TActorId& parent, ui64 schemeShardId, ui64 rid, ui64 tid,
             const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath, const ISchemeObjectEventHandler& handler,
-            ui64 expectedPathId, const TPathId& replicationPathId)
+            ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
@@ -343,6 +418,7 @@ public:
         , Handler(handler)
         , ExpectedPathId(expectedPathId)
         , ReplicationPathId(replicationPathId)
+        , ExpectedNodeId(expectedNodeId)
         , LogPrefix(CreateActorLogPrefix("SchemeObjectEventApplier", ReplicationId, TargetId))
     {
     }
@@ -372,6 +448,7 @@ private:
     const ISchemeObjectEventHandler& Handler;
     const ui64 ExpectedPathId;
     const TPathId ReplicationPathId;
+    const ui64 ExpectedNodeId;
     bool CreatingPath = false;
     bool Accepted = false;
     std::optional<ui64> ChangedPathId;
@@ -566,7 +643,7 @@ void TSchemeObjectEventDispatcher::Begin(const TWorkerId& worker, ui64 offset,
         .Offset = offset,
         .ProducerId = event.GetProducerId(),
         .SeqNo = event.GetSeqNo(),
-        .SrcPathId = event.GetEntity().GetPath().GetPathId().GetLocalId(),
+        .SrcPathId = ResourceId(event) ? ResourceId(event) : event.GetEntity().GetPath().GetPathId().GetLocalId(),
         .DstPath = dstPath,
     });
 }
@@ -582,8 +659,11 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
     const ui64 lookupId = event.HasTransferCreated() ? event.GetTransferCreated().GetOutputId() : it->second.SrcPathId;
     const auto key = std::make_tuple(replication.GetId(), targetId, it->second.ProducerId, lookupId);
     const auto* expected = CreatedPaths.FindPtr(key);
+    const auto& node = event.GetEntity().GetPath().GetPathId();
+    const auto* expectedNode = CreatedPaths.FindPtr(std::make_tuple(replication.GetId(), targetId, node.GetOwnerId(), node.GetLocalId()));
     it->second.Applier = ctx.Register(new TSchemeObjectEventApplier(ctx.SelfID, replication.GetSchemeShardId(),
-        replication.GetId(), targetId, event, it->second.DstPath, handler, expected ? *expected : 0, replication.GetPathId()));
+        replication.GetId(), targetId, event, it->second.DstPath, handler, expected ? *expected : 0,
+        replication.GetPathId(), expectedNode ? *expectedNode : 0));
 }
 
 std::optional<TSchemeObjectEventDispatcher::TInFlight> TSchemeObjectEventDispatcher::Finish(

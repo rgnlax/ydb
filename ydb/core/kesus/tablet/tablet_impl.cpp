@@ -1,5 +1,6 @@
 #include "tablet_impl.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
@@ -30,6 +31,9 @@ TKesusTablet::~TKesusTablet()
 
 void TKesusTablet::ResetState() {
     KesusPath.clear();
+    EventTopic.clear();
+    SchemeShardId = 0;
+    NodePathId = 0;
     ConfigVersion = 0;
     NextSessionId = 1;
     NextSemaphoreId = 1;
@@ -60,12 +64,57 @@ void TKesusTablet::ResetCounters() {
     TabletCounters->Simple()[COUNTER_QUOTER_RESOURCE_COUNT].Set(0);
 }
 
+struct TKesusTablet::TTxRemoveDelivered : public TTxBase {
+    TVector<ui64> SeqNos;
+
+    TTxRemoveDelivered(TSelf* self, TVector<ui64>&& seqNos)
+        : TTxBase(self)
+        , SeqNos(std::move(seqNos))
+    {}
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        NIceDb::TNiceDb db(txc.DB);
+        NSchemeObjectEvents::TOutboxDb<Schema>(db).RemoveRecords(SeqNos);
+        return true;
+    }
+
+    void Complete(const TActorContext&) override {
+    }
+};
+
+void TKesusTablet::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered::TPtr& ev) {
+    if (ev->Sender == EventSender) {
+        Execute(new TTxRemoveDelivered(this, std::move(ev->Get()->SeqNos)), TActivationContext::AsActorContext());
+    }
+}
+
+void TKesusTablet::StartEventSender(TVector<NSchemeObjectEvents::TOutboxRecord> records) {
+    if (!EventSender && EventTopic && AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
+        EventSender = Register(NSchemeObjectEvents::CreateEventSender(SelfId(), TabletID(), EventTopic, std::move(records)));
+    }
+}
+
+void TKesusTablet::EnqueueResource(const TActorContext& ctx, NSchemeObjectEvents::TOutboxRecord record) {
+    if (EventSender && record.SeqNo) {
+        ctx.Send(EventSender, new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue({std::move(record)}));
+    }
+}
+
+void TKesusTablet::StopEventSender(const TActorContext& ctx) {
+    if (EventSender) {
+        ctx.Send(EventSender, new TEvents::TEvPoison());
+        EventSender = {};
+    }
+}
+
 void TKesusTablet::OnDetach(const TActorContext& ctx) {
+    StopEventSender(ctx);
     Die(ctx);
 }
 
 void TKesusTablet::OnTabletDead(TEvTablet::TEvTabletDead::TPtr& ev, const TActorContext& ctx) {
     Y_UNUSED(ev);
+    StopEventSender(ctx);
     Die(ctx);
 }
 
@@ -295,6 +344,7 @@ STFUNC(TKesusTablet::StateWork) {
         cFunc(TEvKesus::Deprecated_EvJobStatus, HandleIgnored);
 
         hFunc(TEvKesus::TEvDescribeQuoterResources, Handle);
+        hFunc(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered, Handle);
         hFunc(TEvKesus::TEvAddQuoterResource, Handle);
         hFunc(TEvKesus::TEvUpdateQuoterResource, Handle);
         hFunc(TEvKesus::TEvDeleteQuoterResource, Handle);

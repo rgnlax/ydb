@@ -10,6 +10,7 @@ namespace NKesus {
 struct TKesusTablet::TTxQuoterResourceAdd : public TTxBase {
     const TActorId Sender;
     const ui64 Cookie;
+    NSchemeObjectEvents::TOutboxRecord Event;
     NKikimrKesus::TEvAddQuoterResource Record;
 
     THolder<TEvKesus::TEvAddQuoterResourceResult> Reply;
@@ -80,6 +81,11 @@ struct TKesusTablet::TTxQuoterResourceAdd : public TTxBase {
             {"resourceId", resource->GetResourceId()},
             {"resourcePath", resource->GetProps().GetResourcePath()});
 
+        NKikimrSchemeObjectEvents::TRateLimiterResourceCreated change;
+        change.SetName(resource->GetPath());
+        change.SetResourceId(resource->GetResourceId());
+        change.MutableSettings()->CopyFrom(resource->GetProps().GetHierarchicalDRRResourceConfig());
+        Event = Self->PublishResource(db, std::move(change));
         ReplyOk(resource->GetResourceId());
         return true;
     }
@@ -90,6 +96,7 @@ struct TKesusTablet::TTxQuoterResourceAdd : public TTxBase {
             {"sender", Sender},
             {"cookie", Cookie});
 
+        Self->EnqueueResource(ctx, std::move(Event));
         Y_ABORT_UNLESS(Reply);
         ctx.Send(Sender, std::move(Reply), 0, Cookie);
     }

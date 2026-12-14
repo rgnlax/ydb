@@ -148,6 +148,11 @@ public:
             auto event = MakeHolder<NKesus::TEvKesus::TEvSetConfig>(ui64(OperationId.GetTxId()), kesus->Config, kesus->Version);
             event->Record.MutableConfig()->set_path(kesusPath.PathString()); // TODO: remove legacy field eventually
             event->Record.SetPath(kesusPath.PathString());
+            if (context.SS->AreSchemeObjectEventsEnabledFor(kesusPath)) {
+                event->Record.SetSchemeObjectEventsTopic(NSchemeObjectEvents::MakeEventsTopicPath(CanonizePath(context.SS->RootPathElements)));
+                event->Record.SetSchemeShardId(context.SS->TabletID());
+                event->Record.SetNodePathId(kesusPath.Base()->PathId.LocalPathId);
+            }
 
             context.OnComplete.BindMsgToPipe(OperationId, tabletId, shardIdx, event.Release());
 

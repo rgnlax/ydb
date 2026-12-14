@@ -6,6 +6,7 @@ PEERDIR(
     ydb/core/base
     ydb/core/discovery
     ydb/core/engine/minikql
+    ydb/core/kesus/tablet
     ydb/core/kqp/common/events
     ydb/services/scheme_secret
     ydb/core/persqueue/public/schema

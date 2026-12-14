@@ -19,7 +19,7 @@ NKikimrSchemeOp::TModifyScheme MakeOperation(NKikimrSchemeOp::EOperationType typ
 
 class TGrantsAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NACLib::TDiffACL diff;
@@ -38,7 +38,7 @@ public:
 
 class TOwnerAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpModifyACL, dstPath);
@@ -57,7 +57,7 @@ class TUserAttributesAlteredHandler: public ISchemeObjectEventHandler {
     }
 
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterUserAttributes, dstPath);
@@ -87,7 +87,7 @@ public:
 
 class TDirectoryCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpMkDir, dstPath);
@@ -98,7 +98,7 @@ public:
 
 class TDirectoryDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpRmDir, dstPath);
@@ -116,7 +116,7 @@ public:
 
 class TUserCreatedHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -132,7 +132,7 @@ public:
 
 class TUserAlteredHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -148,7 +148,7 @@ public:
 
 class TUserDroppedHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -164,7 +164,7 @@ public:
 
 class TGroupCreatedHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -179,7 +179,7 @@ public:
 
 class TGroupAlteredHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -201,7 +201,7 @@ public:
 
 class TGroupDroppedHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -217,7 +217,7 @@ public:
 
 class TViewCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateView, dstPath);
@@ -245,7 +245,7 @@ public:
 
 class TViewDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropView, dstPath);
@@ -256,7 +256,7 @@ public:
 
 class TSequenceCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateSequence, dstPath);
@@ -280,7 +280,7 @@ public:
 
 class TSequenceAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterSequence, dstPath);
@@ -305,7 +305,7 @@ public:
 
 class TSequenceDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropSequence, dstPath);
@@ -316,7 +316,7 @@ public:
 
 class TCoordinationNodeCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateKesus, dstPath);
@@ -330,7 +330,7 @@ public:
 
 class TCoordinationNodeAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterKesus, dstPath);
@@ -344,7 +344,7 @@ public:
 
 class TCoordinationNodeDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropKesus, dstPath);
@@ -355,7 +355,7 @@ public:
 
 class TResourcePoolCreatedHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -371,7 +371,7 @@ public:
 
 class TResourcePoolAlteredHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -387,7 +387,7 @@ public:
 
 class TResourcePoolDroppedHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -400,7 +400,7 @@ public:
 
 class TSysViewCreatedHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -415,7 +415,7 @@ public:
 
 class TSysViewDroppedHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -428,7 +428,7 @@ public:
 
 class TBackupCollectionCreatedHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -455,7 +455,7 @@ public:
 
 class TBackupCollectionDroppedHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -468,7 +468,7 @@ public:
 
 class TExternalDataSourceCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateExternalDataSource, dstPath);
@@ -484,7 +484,7 @@ public:
 
 class TExternalDataSourceAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterExternalDataSource, dstPath);
@@ -500,7 +500,7 @@ public:
 
 class TExternalDataSourceDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropExternalDataSource, dstPath);
@@ -511,7 +511,7 @@ public:
 
 class TExternalTableCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateExternalTable, dstPath);
@@ -534,7 +534,7 @@ public:
 
 class TExternalTableAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterExternalTable, dstPath);
@@ -557,7 +557,7 @@ public:
 
 class TExternalTableDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropExternalTable, dstPath);
@@ -606,7 +606,7 @@ void ApplyTableSettings(NKikimrSchemeOp::TTableDescription& table, const NKikimr
 
 class TTableCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateTable, dstPath);
@@ -624,7 +624,7 @@ public:
 
 class TTableAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTable, dstPath);
@@ -649,7 +649,7 @@ public:
 
 class TTableDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropTable, dstPath);
@@ -660,7 +660,7 @@ public:
 
 class TStatisticsCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTable, dstPath);
@@ -675,7 +675,7 @@ public:
 
 class TStatisticsDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTable, dstPath);
@@ -688,7 +688,7 @@ public:
 
 class TChangefeedCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateCdcStream, dstPath);
@@ -712,7 +712,7 @@ public:
 
 class TChangefeedAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterCdcStream, dstPath);
@@ -726,7 +726,7 @@ public:
 
 class TChangefeedDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropCdcStream, dstPath);
@@ -804,7 +804,7 @@ void ApplyTopicSettings(NKikimrSchemeOp::TPersQueueGroupDescription& topic, cons
 
 class TTopicCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup, dstPath);
@@ -817,7 +817,7 @@ public:
 
 class TTopicAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup, dstPath);
@@ -830,7 +830,7 @@ public:
 
 class TTopicDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropPersQueueGroup, dstPath);
@@ -841,7 +841,7 @@ public:
 
 class TSecretCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateSecret, dstPath);
@@ -854,7 +854,7 @@ public:
 
 class TSecretAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterSecret, dstPath);
@@ -865,7 +865,7 @@ public:
 
 class TSecretDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropSecret, dstPath);
@@ -876,7 +876,7 @@ public:
 
 class TStreamingQueryCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateStreamingQuery, dstPath);
@@ -891,7 +891,7 @@ public:
 
 class TStreamingQueryAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterStreamingQuery, dstPath);
@@ -906,7 +906,7 @@ public:
 
 class TStreamingQueryDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropStreamingQuery, dstPath);
@@ -917,7 +917,7 @@ public:
 
 class TGroupRenamedHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         NKikimrSchemeOp::TModifyScheme tx;
@@ -932,7 +932,7 @@ public:
 
 class TIndexAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTable, dstPath);
@@ -954,7 +954,7 @@ public:
 
 class TDatabaseAlteredHandler: public TDatabaseEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterExtSubDomain, dstPath);
@@ -967,7 +967,7 @@ public:
 
 class TTransferCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateTransfer, dstPath);
@@ -992,7 +992,7 @@ public:
 
 class TTransferAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTransfer, dstPath);
@@ -1009,7 +1009,7 @@ public:
 
 class TTransferDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropTransfer, dstPath);
@@ -1020,7 +1020,7 @@ public:
 
 class TAsyncReplicationCreatedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateReplication, dstPath);
@@ -1041,7 +1041,7 @@ public:
 
 class TAsyncReplicationAlteredHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterReplication, dstPath);
@@ -1058,11 +1058,51 @@ public:
 
 class TAsyncReplicationDroppedHandler: public ISchemeObjectEventHandler {
 public:
-    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropReplication, dstPath);
         tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TRateLimiterResourceCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString&, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrKesus::TEvAddQuoterResource tx;
+        const auto& change = event.GetRateLimiterResourceCreated();
+        auto& resource = *tx.MutableResource();
+        resource.SetResourcePath(change.GetName());
+        resource.MutableHierarchicalDRRResourceConfig()->CopyFrom(change.GetSettings());
+        return tx;
+    }
+};
+
+class TRateLimiterResourceAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString&, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrKesus::TEvUpdateQuoterResource tx;
+        const auto& change = event.GetRateLimiterResourceAltered();
+        auto& resource = *tx.MutableResource();
+        resource.SetResourcePath(change.GetName());
+        resource.MutableHierarchicalDRRResourceConfig()->CopyFrom(change.GetSettings());
+        return tx;
+    }
+};
+
+class TRateLimiterResourceDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString&, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrKesus::TEvDeleteQuoterResource tx;
+        const auto& change = event.GetRateLimiterResourceDropped();
+        tx.SetResourcePath(change.GetName());
         return tx;
     }
 };
@@ -1140,6 +1180,10 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TAsyncReplicationCreatedHandler asyncReplicationCreated;
     static const TAsyncReplicationAlteredHandler asyncReplicationAltered;
     static const TAsyncReplicationDroppedHandler asyncReplicationDropped;
+
+    static const TRateLimiterResourceCreatedHandler rateLimiterResourceCreated;
+    static const TRateLimiterResourceAlteredHandler rateLimiterResourceAltered;
+    static const TRateLimiterResourceDroppedHandler rateLimiterResourceDropped;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -1258,6 +1302,12 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &asyncReplicationAltered;
     case NKikimrSchemeObjectEvents::TEvent::kAsyncReplicationDropped:
         return &asyncReplicationDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceCreated:
+        return &rateLimiterResourceCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceAltered:
+        return &rateLimiterResourceAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceDropped:
+        return &rateLimiterResourceDropped;
     default:
         return nullptr;
     }

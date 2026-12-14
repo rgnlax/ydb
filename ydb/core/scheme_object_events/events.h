@@ -550,6 +550,33 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TAsyncReplicationDropped> {
     }
 };
 
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TRateLimiterResourceCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableRateLimiterResourceCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TRateLimiterResourceAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableRateLimiterResourceAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TRateLimiterResourceDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableRateLimiterResourceDropped();
+    }
+};
+
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key);
 
 template <class TChange>
