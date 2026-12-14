@@ -195,8 +195,7 @@ public:
         path->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
         const auto object = TPath::Init(pathId, context.SS);
-        if (context.SS->AreSchemeObjectEventsEnabledFor(object) && context.SS->Replications.contains(pathId)
-            && CanPublishReplication(context.SS->Replications.at(pathId)->Description.GetConfig(), object))
+        if (context.SS->AreSchemeObjectEventsEnabledFor(object))
         {
             if (path->IsTransfer()) {
                 PublishSchemeObjectEvent(context, db, object, ui64(step), NKikimrSchemeObjectEvents::TTransferDropped());

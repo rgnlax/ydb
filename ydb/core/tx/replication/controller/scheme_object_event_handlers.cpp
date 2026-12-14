@@ -978,7 +978,6 @@ public:
         auto& connection = *config.MutableSrcConnectionParams();
         connection.SetEndpoint(change.GetEndpoint());
         connection.SetDatabase(change.GetDatabase());
-        connection.MutableOAuthToken()->SetToken("");
         config.MutableConsistencySettings()->MutableRow();
         auto& specific = *config.MutableTransferSpecific();
         specific.MutableBatching()->SetBatchSizeBytes(change.GetBatchSizeBytes());
@@ -1032,7 +1031,6 @@ public:
         auto& connection = *config.MutableSrcConnectionParams();
         connection.SetEndpoint(change.GetEndpoint());
         connection.SetDatabase(change.GetDatabase());
-        connection.MutableOAuthToken()->SetToken("");
         config.MutableConsistencySettings()->MutableRow();
         auto& target = *config.MutableSpecific()->AddTargets();
         target.SetSrcPath(change.GetSource());

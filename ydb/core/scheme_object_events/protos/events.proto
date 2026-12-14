@@ -327,10 +327,12 @@ message TTransferCreated {
     optional string TransformLambda = 5;
     optional uint64 BatchSizeBytes = 6;
     optional uint64 FlushIntervalMilliSeconds = 7;
+    optional uint64 OutputId = 8;
 }
 
 message TTransferAltered {
     optional bool Paused = 1;
+    optional bool UnsupportedConfig = 2;
 }
 
 message TTransferDropped {
@@ -345,6 +347,7 @@ message TAsyncReplicationCreated {
 
 message TAsyncReplicationAltered {
     optional bool Paused = 1;
+    optional bool UnsupportedConfig = 2;
 }
 
 message TAsyncReplicationDropped {

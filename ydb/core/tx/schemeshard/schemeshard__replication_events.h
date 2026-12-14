@@ -2,13 +2,14 @@
 
 #include "schemeshard__scheme_object_events.h"
 
+#include <ydb/core/base/auth.h>
 #include <ydb/core/base/path.h>
 
 namespace NKikimr::NSchemeShard {
 
 inline bool CanPublishReplication(const NKikimrReplication::TReplicationConfig& config, const TPath& path) {
     const auto& connection = config.GetSrcConnectionParams();
-    if (!connection.HasOAuthToken() || !connection.GetOAuthToken().GetToken().empty()
+    if (!connection.HasOAuthToken() || connection.GetOAuthToken().GetToken() != BUILTIN_ACL_ROOT
         || connection.GetOAuthToken().HasTokenSecretName() || connection.GetEnableSsl() || connection.HasCaCert()
         || !config.GetConsistencySettings().HasRow() || !config.GetInitialScan()
         || config.GetSchemaSync().GetEnabled() || config.HasBootstrap() || config.GetAvailabilityPeriod().HasDuration())
@@ -45,7 +46,12 @@ inline void PublishReplicationCreated(TOperationContext& context, NIceDb::TNiceD
     if (config.HasTransferSpecific()) {
         const auto& transfer = config.GetTransferSpecific();
         NKikimrSchemeObjectEvents::TTransferCreated change;
+        const auto output = TPath::Resolve(transfer.GetTarget().GetDstPath(), context.SS);
+        if (!output.IsResolved() || output.IsDeleted() || !output->IsTable()) {
+            return;
+        }
         fill(change, transfer.GetTarget());
+        change.SetOutputId(output.Base()->PathId.LocalPathId);
         change.SetTransformLambda(transfer.GetTarget().GetTransformLambda());
         change.SetBatchSizeBytes(transfer.GetBatching().GetBatchSizeBytes());
         change.SetFlushIntervalMilliSeconds(transfer.GetBatching().GetFlushIntervalMilliSeconds());

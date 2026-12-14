@@ -253,16 +253,17 @@ public:
         context.SS->PersistReplication(db, pathId, *alterData);
         const auto object = TPath::Init(pathId, context.SS);
         const auto& state = alterData->Description.GetState();
-        if (context.SS->AreSchemeObjectEventsEnabledFor(object) && CanPublishReplication(alterData->Description.GetConfig(), object)
-            && replication->Description.GetState().GetStateCase() != state.GetStateCase()
-            && (state.HasStandBy() || state.HasPaused()))
-        {
+        if (context.SS->AreSchemeObjectEventsEnabledFor(object)) {
+            const bool unsupported = !(state.HasStandBy() || state.HasPaused())
+                || replication->Description.GetConfig().SerializeAsString() != alterData->Description.GetConfig().SerializeAsString();
             if (path->IsTransfer()) {
                 NKikimrSchemeObjectEvents::TTransferAltered change;
+                change.SetUnsupportedConfig(unsupported);
                 change.SetPaused(state.HasPaused());
                 PublishSchemeObjectEvent(context, db, object, alterData->AlterVersion, std::move(change));
             } else {
                 NKikimrSchemeObjectEvents::TAsyncReplicationAltered change;
+                change.SetUnsupportedConfig(unsupported);
                 change.SetPaused(state.HasPaused());
                 PublishSchemeObjectEvent(context, db, object, alterData->AlterVersion, std::move(change));
             }

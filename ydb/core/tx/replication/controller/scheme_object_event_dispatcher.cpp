@@ -52,6 +52,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     TString ObjectPath() const {
+        if (Event.HasTransferCreated()) {
+            return TString(ExtractParent(DstPath)) + "/" + Event.GetTransferCreated().GetDestination();
+        }
         if (Event.HasChangefeedDropped()) {
             return DstPath + "/" + Event.GetChangefeedDropped().GetName();
         }
@@ -71,7 +74,11 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void DescribeDst() {
-        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvDescribeScheme(ObjectPath()), SchemeShardId, true));
+        auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(ObjectPath());
+        if (Event.HasChangefeedAltered() || Event.HasChangefeedDropped() || Event.HasIndexAltered()) {
+            request->Record.MutableOptions()->SetShowPrivateTable(true);
+        }
+        Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), SchemeShardId, true));
         Become(&TThis::StateDescribeDst);
     }
 
@@ -118,6 +125,13 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             break;
         case NKikimrSchemeOp::ESchemeOpMkDir:
         case NKikimrSchemeOp::ESchemeOpCreateTransfer:
+            if (!exists || !ExpectedPathId || dst.GetSelf().GetPathId() != ExpectedPathId
+                || dst.GetSelf().GetSchemeshardId() != SchemeShardId)
+            {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, "Unowned transfer output table");
+            }
+            tx.AddApplyIf()->SetPathId(ExpectedPathId);
+            [[fallthrough]];
         case NKikimrSchemeOp::ESchemeOpCreateReplication:
         case NKikimrSchemeOp::ESchemeOpCreateCdcStream:
         case NKikimrSchemeOp::ESchemeOpCreateTable:
@@ -504,6 +518,18 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         return {.Action = EAction::Skip};
     }
 
+    if (event.HasTransferAltered() || event.HasTransferDropped()
+        || event.HasAsyncReplicationAltered() || event.HasAsyncReplicationDropped())
+    {
+        const auto key = std::make_tuple(rid, targetId, event.GetProducerId(), event.GetEntity().GetPath().GetPathId().GetLocalId());
+        if (!CreatedPaths.contains(key)) {
+            return {.Action = EAction::Skip};
+        }
+        if (event.GetTransferAltered().GetUnsupportedConfig() || event.GetAsyncReplicationAltered().GetUnsupportedConfig()) {
+            return {.Action = EAction::Fail, .Error = "Unsupported nested replication change"};
+        }
+    }
+
     const auto sameConnection = [&](const auto& change) {
         const auto& outer = replication.GetConfig().GetSrcConnectionParams();
         const auto& name = change.GetDestination();
@@ -553,7 +579,8 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
         return;
     }
 
-    const auto key = std::make_tuple(replication.GetId(), targetId, it->second.ProducerId, it->second.SrcPathId);
+    const ui64 lookupId = event.HasTransferCreated() ? event.GetTransferCreated().GetOutputId() : it->second.SrcPathId;
+    const auto key = std::make_tuple(replication.GetId(), targetId, it->second.ProducerId, lookupId);
     const auto* expected = CreatedPaths.FindPtr(key);
     it->second.Applier = ctx.Register(new TSchemeObjectEventApplier(ctx.SelfID, replication.GetSchemeShardId(),
         replication.GetId(), targetId, event, it->second.DstPath, handler, expected ? *expected : 0, replication.GetPathId()));
