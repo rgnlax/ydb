@@ -60,7 +60,7 @@ public:
         {
             NKikimrSchemeObjectEvents::TChangefeedDropped change;
             change.SetName(path->Name);
-            PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change));
+            PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change), pathId);
         }
         context.SS->PersistRemoveCdcStream(db, pathId);
 

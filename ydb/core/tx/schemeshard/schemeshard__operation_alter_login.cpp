@@ -101,6 +101,40 @@ void PublishLoginChange(TOperationContext& context, NIceDb::TNiceDb& db, const T
     }
 }
 
+bool OwnsPrincipals(const TSchemeShard& ss, const NKikimrSchemeOp::TModifyScheme& tx) {
+    if (!tx.HasExpectedReplicationOwnerPathId()) {
+        return true;
+    }
+    const auto& owner = tx.GetExpectedReplicationOwnerPathId();
+    if (!tx.GetInternal() || owner.GetOwnerId() != ss.TabletID() || !owner.GetLocalId()) {
+        return false;
+    }
+    const auto owned = [&](const TString& name) {
+        const auto* id = ss.LoginReplicationOwners.FindPtr(name);
+        return id && *id == owner.GetLocalId();
+    };
+    const auto& login = tx.GetAlterLogin();
+    switch (login.GetAlterCase()) {
+        case NKikimrSchemeOp::TAlterLogin::kCreateUser:
+        case NKikimrSchemeOp::TAlterLogin::kCreateGroup:
+            return true;
+        case NKikimrSchemeOp::TAlterLogin::kModifyUser:
+            return owned(login.GetModifyUser().GetUser());
+        case NKikimrSchemeOp::TAlterLogin::kRemoveUser:
+            return owned(login.GetRemoveUser().GetUser());
+        case NKikimrSchemeOp::TAlterLogin::kRenameGroup:
+            return owned(login.GetRenameGroup().GetGroup());
+        case NKikimrSchemeOp::TAlterLogin::kRemoveGroup:
+            return owned(login.GetRemoveGroup().GetGroup());
+        case NKikimrSchemeOp::TAlterLogin::kAddGroupMembership:
+            return owned(login.GetAddGroupMembership().GetGroup()) && owned(login.GetAddGroupMembership().GetMember());
+        case NKikimrSchemeOp::TAlterLogin::kRemoveGroupMembership:
+            return owned(login.GetRemoveGroupMembership().GetGroup()) && owned(login.GetRemoveGroupMembership().GetMember());
+        default:
+            return false;
+    }
+}
+
 class TAlterLogin: public TSubOperationBase {
     virtual const char* Name() const override final { return "TAlterLogin"; }
     virtual const char* CurrentStateName() const override final { return "none"; }
@@ -119,10 +153,18 @@ public:
             result->SetStatus(NKikimrScheme::StatusPreconditionFailed, "Login authentication is disabled");
         } else if (Transaction.GetWorkingDir() != context.SS->LoginProvider.Audience) {
             result->SetStatus(NKikimrScheme::StatusPreconditionFailed, "Wrong working dir");
+        } else if (!OwnsPrincipals(*context.SS, Transaction)) {
+            result->SetStatus(NKikimrScheme::StatusPreconditionFailed, "Refusing to modify an unowned destination principal");
         } else {
             const NKikimrConfig::TDomainsConfig::TSecurityConfig& securityConfig = context.SS->GetDomainsConfig().GetSecurityConfig();
             const NKikimrSchemeOp::TAlterLogin& alterLogin = Transaction.GetAlterLogin();
 
+            const auto registerOwner = [&](const TString& name, ui64 owner) {
+                if (owner) {
+                    context.SS->LoginReplicationOwners[name] = owner;
+                    db.Table<Schema::LoginSids>().Key(name).Update<Schema::LoginSids::ReplicationOwner>(owner);
+                }
+            };
             TParts additionalParts;
 
             switch (alterLogin.GetAlterCase()) {
@@ -133,7 +175,7 @@ public:
                     request.User = createUser.GetUser();
                     request.HashedPassword = createUser.GetHashedPassword();
                     request.CanLogin = createUser.GetCanLogin();
-                    if (Transaction.GetInternal() && !createUser.HasHashedPassword() && !createUser.HasPassword()) {
+                    if (Transaction.HasExpectedReplicationOwnerPathId() && !createUser.HasHashedPassword() && !createUser.HasPassword()) {
                         std::array<unsigned char, 32> bytes;
                         if (RAND_bytes(bytes.data(), bytes.size()) != 1) {
                             result->SetStatus(NKikimrScheme::StatusNotAvailable, "Cannot initialize local credentials");
@@ -149,6 +191,7 @@ public:
                         result->SetStatus(NKikimrScheme::StatusPreconditionFailed, response.Error);
                     } else {
                         auto& sid = context.SS->LoginProvider.Sids[createUser.GetUser()];
+                        registerOwner(sid.Name, Transaction.GetExpectedReplicationOwnerPathId().GetLocalId());
                         db.Table<Schema::LoginSids>().Key(sid.Name).Update<Schema::LoginSids::SidType,
                                                                            Schema::LoginSids::PasswordHashes,
                                                                            Schema::LoginSids::CreatedAt,
@@ -228,6 +271,7 @@ public:
                         result->SetStatus(NKikimrScheme::StatusPreconditionFailed, response.Error);
                     } else {
                         auto& sid = context.SS->LoginProvider.Sids[group];
+                        registerOwner(sid.Name, Transaction.GetExpectedReplicationOwnerPathId().GetLocalId());
                         db.Table<Schema::LoginSids>().Key(sid.Name).Update<Schema::LoginSids::SidType,
                                                                            Schema::LoginSids::CreatedAt>(sid.Type, ToMicroSeconds(sid.CreatedAt));
                         result->SetStatus(NKikimrScheme::StatusSuccess);
@@ -280,6 +324,11 @@ public:
                         result->SetStatus(NKikimrScheme::StatusPreconditionFailed, response.Error);
                     } else {
                         const auto& sid = context.SS->LoginProvider.Sids.at(newName);
+                        auto& owners = context.SS->LoginReplicationOwners;
+                        if (const auto* owner = owners.FindPtr(group)) {
+                            registerOwner(newName, *owner);
+                            owners.erase(group);
+                        }
                         db.Table<Schema::LoginSids>().Key(group).Delete();
                         db.Table<Schema::LoginSids>().Key(newName).Update<Schema::LoginSids::SidType,
                             Schema::LoginSids::CreatedAt>(sid.Type, ToMicroSeconds(sid.CreatedAt));
@@ -371,6 +420,7 @@ public:
         }
 
         db.Table<Schema::LoginSids>().Key(user).Delete();
+        context.SS->LoginReplicationOwners.erase(user);
         for (const TString& group : removeUserResponse.TouchedGroups) {
             db.Table<Schema::LoginSidMembers>().Key(group, user).Delete();
         }
@@ -398,6 +448,7 @@ public:
         }
 
         db.Table<Schema::LoginSids>().Key(group).Delete();
+        context.SS->LoginReplicationOwners.erase(group);
         for (const TString& parent : removeGroupResponse.TouchedGroups) {
             db.Table<Schema::LoginSidMembers>().Key(parent, group).Delete();
         }

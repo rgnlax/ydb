@@ -1906,6 +1906,7 @@ struct Schema : NIceDb::Schema {
         struct CreatedAt : Column<7, NScheme::NTypeIds::Timestamp> {};
         struct IsEnabled : Column<8, NScheme::NTypeIds::Bool> { using Type = bool; static constexpr Type Default = true; };
         struct PasswordHashes : Column<9, NScheme::NTypeIds::Utf8> {}; // Base64 encoded JSON map with hash type and hash secrets
+        struct ReplicationOwner : Column<10, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<SidName>;
         using TColumns = TableColumns<
@@ -1917,7 +1918,8 @@ struct Schema : NIceDb::Schema {
             FailedAttemptCount,
             CreatedAt,
             IsEnabled,
-            PasswordHashes
+            PasswordHashes,
+            ReplicationOwner
         >;
     };
 

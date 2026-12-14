@@ -4694,6 +4694,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             while (!rowset.EndOfSet()) {
                 auto& sid = *securityState.AddSids();
                 sid.SetName(rowset.GetValue<Schema::LoginSids::SidName>());
+                if (const auto owner = rowset.GetValueOrDefault<Schema::LoginSids::ReplicationOwner>()) {
+                    Self->LoginReplicationOwners[sid.GetName()] = owner;
+                }
                 sid.SetType(rowset.GetValue<Schema::LoginSids::SidType>());
                 sid.SetPasswordHashes(rowset.GetValue<Schema::LoginSids::PasswordHashes>());
                 sid.SetCreatedAt(rowset.GetValueOrDefault<Schema::LoginSids::CreatedAt>());

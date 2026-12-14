@@ -63,7 +63,7 @@ public:
         if (!path->AsyncReplication.IsDefined() && stream->State == NKikimrSchemeOp::ECdcStreamStateDisabled) {
             NKikimrSchemeObjectEvents::TChangefeedAltered change;
             change.SetName(path->Name);
-            PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change));
+            PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change), pathId);
         }
 
         context.SS->ClearDescribePathCaches(path);

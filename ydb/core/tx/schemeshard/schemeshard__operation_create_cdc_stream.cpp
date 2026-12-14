@@ -105,7 +105,7 @@ public:
             change.SetUserSIDs(settings.UserSIDs);
             change.SetTraceIds(settings.TraceIds);
             change.SetPartitioningMode(settings.PartitioningMode);
-            PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change));
+            PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change), pathId);
         }
 
         context.SS->TabletCounters->Simple()[COUNTER_CDC_STREAMS_COUNT].Add(1);
