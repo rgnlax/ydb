@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard__operation.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_pq_helpers.h"  // for PQGroupReserve
@@ -158,6 +159,10 @@ public:
         Y_ABORT_UNLESS(!path->Dropped());
         path->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
+        if (parentDir->IsLikeDirectory()) {
+            PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step),
+                NKikimrSchemeObjectEvents::TTopicDropped());
+        }
         TTopicInfo::TPtr pqGroup = context.SS->Topics.at(pathId);
         Y_ABORT_UNLESS(pqGroup);
 
