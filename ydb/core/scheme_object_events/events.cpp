@@ -114,6 +114,18 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TIndexAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kDatabaseAltered:
         return TEventTraits<NKikimrSchemeObjectEvents::TDatabaseAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kTransferCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TTransferCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kTransferAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TTransferAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kTransferDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TTransferDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kAsyncReplicationCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TAsyncReplicationCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kAsyncReplicationAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TAsyncReplicationAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kAsyncReplicationDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TAsyncReplicationDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::CHANGE_NOT_SET:
         return std::nullopt;
     }

@@ -117,6 +117,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
             break;
         case NKikimrSchemeOp::ESchemeOpMkDir:
+        case NKikimrSchemeOp::ESchemeOpCreateTransfer:
+        case NKikimrSchemeOp::ESchemeOpCreateReplication:
         case NKikimrSchemeOp::ESchemeOpCreateCdcStream:
         case NKikimrSchemeOp::ESchemeOpCreateTable:
         case NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup:
@@ -133,6 +135,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             tx.SetFailOnExist(OperationType != NKikimrSchemeOp::ESchemeOpMkDir);
             CreatingPath = true;
             break;
+        case NKikimrSchemeOp::ESchemeOpDropTransfer:
+        case NKikimrSchemeOp::ESchemeOpDropReplication:
         case NKikimrSchemeOp::ESchemeOpDropCdcStream:
         case NKikimrSchemeOp::ESchemeOpRmDir:
         case NKikimrSchemeOp::ESchemeOpDropTable:
@@ -152,6 +156,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 return Reply(NKikimrScheme::StatusSuccess);
             }
             [[fallthrough]];
+        case NKikimrSchemeOp::ESchemeOpAlterTransfer:
+        case NKikimrSchemeOp::ESchemeOpAlterReplication:
         case NKikimrSchemeOp::ESchemeOpAlterCdcStream:
             if (!ExpectedPathId || dst.GetSelf().GetPathId() != ExpectedPathId
                 || dst.GetSelf().GetSchemeshardId() != SchemeShardId)
@@ -496,6 +502,22 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     auto dstPath = MapToDst(replication, event);
     if (!dstPath) {
         return {.Action = EAction::Skip};
+    }
+
+    const auto sameConnection = [&](const auto& change) {
+        const auto& outer = replication.GetConfig().GetSrcConnectionParams();
+        const auto& name = change.GetDestination();
+        const auto& source = change.GetSource();
+        return change.GetEndpoint() == outer.GetEndpoint() && change.GetDatabase() == outer.GetDatabase()
+            && !outer.GetEnableSsl() && !name.empty() && name != "." && name != ".."
+            && !name.Contains('/') && !NNaming::IsInternalName(name)
+            && source.StartsWith(outer.GetDatabase() + "/") && !source.Contains("/../")
+            && !source.EndsWith("/..") && !HasInternalName(source);
+    };
+    if ((event.HasTransferCreated() && !sameConnection(event.GetTransferCreated()))
+        || (event.HasAsyncReplicationCreated() && !sameConnection(event.GetAsyncReplicationCreated())))
+    {
+        return {.Action = EAction::Fail, .Error = "Nested replication requires the same source and a sibling destination"};
     }
 
     if (handler->RequiresDatabaseRoot()) {

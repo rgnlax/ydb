@@ -319,12 +319,49 @@ message TDatabaseAltered {
     optional NKikimrSchemeOp.TTableDetailedMetricsSettings.EMetricsLevel TablesMetricsLevel = 1;
 }
 
+message TTransferCreated {
+    optional string Endpoint = 1;
+    optional string Database = 2;
+    optional string Source = 3;
+    optional string Destination = 4;
+    optional string TransformLambda = 5;
+    optional uint64 BatchSizeBytes = 6;
+    optional uint64 FlushIntervalMilliSeconds = 7;
+}
+
+message TTransferAltered {
+    optional bool Paused = 1;
+}
+
+message TTransferDropped {
+}
+
+message TAsyncReplicationCreated {
+    optional string Endpoint = 1;
+    optional string Database = 2;
+    optional string Source = 3;
+    optional string Destination = 4;
+}
+
+message TAsyncReplicationAltered {
+    optional bool Paused = 1;
+}
+
+message TAsyncReplicationDropped {
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TTransferCreated TransferCreated = 152;
+        TTransferAltered TransferAltered = 153;
+        TTransferDropped TransferDropped = 154;
+        TAsyncReplicationCreated AsyncReplicationCreated = 155;
+        TAsyncReplicationAltered AsyncReplicationAltered = 156;
+        TAsyncReplicationDropped AsyncReplicationDropped = 157;
         TIndexAltered IndexAltered = 150;
         TDatabaseAltered DatabaseAltered = 151;
         TGroupRenamed GroupRenamed = 149;

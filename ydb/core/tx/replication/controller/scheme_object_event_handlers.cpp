@@ -965,6 +965,110 @@ public:
     }
 };
 
+class TTransferCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateTransfer, dstPath);
+        const auto& change = event.GetTransferCreated();
+        auto& replication = *tx.MutableReplication();
+        replication.SetName(TString(ExtractBase(dstPath)));
+        auto& config = *replication.MutableConfig();
+        auto& connection = *config.MutableSrcConnectionParams();
+        connection.SetEndpoint(change.GetEndpoint());
+        connection.SetDatabase(change.GetDatabase());
+        connection.MutableOAuthToken()->SetToken("");
+        config.MutableConsistencySettings()->MutableRow();
+        auto& specific = *config.MutableTransferSpecific();
+        specific.MutableBatching()->SetBatchSizeBytes(change.GetBatchSizeBytes());
+        specific.MutableBatching()->SetFlushIntervalMilliSeconds(change.GetFlushIntervalMilliSeconds());
+        auto& target = *specific.MutableTarget();
+        target.SetTransformLambda(change.GetTransformLambda());
+        target.SetSrcPath(change.GetSource());
+        target.SetDstPath(TString(ExtractParent(dstPath)) + "/" + change.GetDestination());
+        return tx;
+    }
+};
+
+class TTransferAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTransfer, dstPath);
+        auto& alter = *tx.MutableAlterReplication();
+        alter.SetName(TString(ExtractBase(dstPath)));
+        if (event.GetTransferAltered().GetPaused()) {
+            alter.MutableState()->MutablePaused();
+        } else {
+            alter.MutableState()->MutableStandBy();
+        }
+        return tx;
+    }
+};
+
+class TTransferDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropTransfer, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TAsyncReplicationCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateReplication, dstPath);
+        const auto& change = event.GetAsyncReplicationCreated();
+        auto& replication = *tx.MutableReplication();
+        replication.SetName(TString(ExtractBase(dstPath)));
+        auto& config = *replication.MutableConfig();
+        auto& connection = *config.MutableSrcConnectionParams();
+        connection.SetEndpoint(change.GetEndpoint());
+        connection.SetDatabase(change.GetDatabase());
+        connection.MutableOAuthToken()->SetToken("");
+        config.MutableConsistencySettings()->MutableRow();
+        auto& target = *config.MutableSpecific()->AddTargets();
+        target.SetSrcPath(change.GetSource());
+        target.SetDstPath(TString(ExtractParent(dstPath)) + "/" + change.GetDestination());
+        return tx;
+    }
+};
+
+class TAsyncReplicationAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterReplication, dstPath);
+        auto& alter = *tx.MutableAlterReplication();
+        alter.SetName(TString(ExtractBase(dstPath)));
+        if (event.GetAsyncReplicationAltered().GetPaused()) {
+            alter.MutableState()->MutablePaused();
+        } else {
+            alter.MutableState()->MutableStandBy();
+        }
+        return tx;
+    }
+};
+
+class TAsyncReplicationDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropReplication, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
 } // anonymous namespace
 
 const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::ChangeCase change) {
@@ -1031,6 +1135,13 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
 
     static const TIndexAlteredHandler indexAltered;
     static const TDatabaseAlteredHandler databaseAltered;
+
+    static const TTransferCreatedHandler transferCreated;
+    static const TTransferAlteredHandler transferAltered;
+    static const TTransferDroppedHandler transferDropped;
+    static const TAsyncReplicationCreatedHandler asyncReplicationCreated;
+    static const TAsyncReplicationAlteredHandler asyncReplicationAltered;
+    static const TAsyncReplicationDroppedHandler asyncReplicationDropped;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -1137,6 +1248,18 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &indexAltered;
     case NKikimrSchemeObjectEvents::TEvent::kDatabaseAltered:
         return &databaseAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kTransferCreated:
+        return &transferCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kTransferAltered:
+        return &transferAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kTransferDropped:
+        return &transferDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kAsyncReplicationCreated:
+        return &asyncReplicationCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kAsyncReplicationAltered:
+        return &asyncReplicationAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kAsyncReplicationDropped:
+        return &asyncReplicationDropped;
     default:
         return nullptr;
     }
