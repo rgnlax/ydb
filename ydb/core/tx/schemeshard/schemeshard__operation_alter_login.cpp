@@ -296,12 +296,16 @@ public:
             return canRemove;
         }
 
+        const auto members = context.SS->LoginProvider.Sids.at(group).Members;
         auto removeGroupResponse = context.SS->LoginProvider.RemoveGroup(group);
         if (removeGroupResponse.Error) {
             return removeGroupResponse;
         }
 
         db.Table<Schema::LoginSids>().Key(group).Delete();
+        for (const auto& member : members) {
+            db.Table<Schema::LoginSidMembers>().Key(group, member).Delete();
+        }
         for (const TString& parent : removeGroupResponse.TouchedGroups) {
             db.Table<Schema::LoginSidMembers>().Key(parent, group).Delete();
         }

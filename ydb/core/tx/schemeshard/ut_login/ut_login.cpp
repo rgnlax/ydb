@@ -220,6 +220,19 @@ Y_UNIT_TEST_SUITE(TSchemeShardLoginTest) {
         }
     }
 
+    Y_UNIT_TEST(RecreatedGroupDoesNotInheritRemovedMembersAfterReboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "team");
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "member");
+        AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "member", "team");
+        CreateAlterLoginRemoveGroup(runtime, ++txId, "/MyRoot", "team");
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "team");
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TestDescribeResult(DescribePath(runtime, "/MyRoot"), {NLs::HasGroup("team", {})});
+    }
+
     Y_UNIT_TEST(RenameGroupPreservesMembershipAcrossReboot) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
