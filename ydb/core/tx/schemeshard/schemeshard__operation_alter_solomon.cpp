@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/subdomain.h>
@@ -96,6 +97,13 @@ public:
 
         context.SS->TabletCounters->Simple()[COUNTER_SOLOMON_PARTITIONS_COUNT].Sub(solomon->Partitions.size());
         context.SS->TabletCounters->Simple()[COUNTER_SOLOMON_PARTITIONS_COUNT].Add(solomon->AlterData->Partitions.size());
+
+        NKikimrSchemeObjectEvents::TSolomonVolumeAltered change;
+        change.SetPartitionCount(solomon->AlterData->Partitions.size());
+        const auto newPartitions = change.GetPartitionCount() - solomon->Partitions.size();
+        change.SetUpdateChannelsBinding(txState->Shards.size() > newPartitions);
+        *change.MutableStorageConfig() = MakeStorageConfigForEvent(*context.SS, *txState);
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step), std::move(change));
 
         context.SS->PersistSolomonVolume(db, txState->TargetPathId, solomon->AlterData);
         context.SS->SolomonVolumes.Set(txState->TargetPathId, solomon->AlterData);

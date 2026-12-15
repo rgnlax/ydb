@@ -20,6 +20,17 @@ bool IsInsideDirectory(TStringBuf path, TStringBuf directory) {
 
 }
 
+NKikimrSchemeOp::TKeyValueStorageConfig MakeStorageConfigForEvent(const TSchemeShard& ss, const TTxState& txState) {
+    NKikimrSchemeOp::TKeyValueStorageConfig config;
+    if (!txState.Shards.empty()) {
+        const auto& shard = ss.ShardInfos.at(txState.Shards.front().Idx);
+        for (const auto& channel : shard.BindedChannels) {
+            config.AddChannel()->SetPreferredPoolKind(channel.GetStoragePoolKind());
+        }
+    }
+    return config;
+}
+
 NKikimrSchemeObjectEvents::TGrantsAltered MakeGrantsAltered(const TString& diffAcl, const TString& acl) {
     NKikimrSchemeObjectEvents::TGrantsAltered change;
     Y_ABORT_UNLESS(change.MutableDiff()->ParseFromString(diffAcl));

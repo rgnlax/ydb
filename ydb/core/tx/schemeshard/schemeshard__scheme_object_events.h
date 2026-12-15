@@ -12,6 +12,7 @@
 
 namespace NKikimr::NSchemeShard {
 
+NKikimrSchemeOp::TKeyValueStorageConfig MakeStorageConfigForEvent(const TSchemeShard& ss, const TTxState& txState);
 NKikimrSchemeObjectEvents::TGrantsAltered MakeGrantsAltered(const TString& diffAcl, const TString& acl);
 NKikimrSchemeObjectEvents::TOwnerAltered MakeOwnerAltered(const TString& owner);
 NKikimrSchemeObjectEvents::TUserAttributesAltered MakeUserAttributesAltered(const TUserAttributes& previous, const TUserAttributes& current);

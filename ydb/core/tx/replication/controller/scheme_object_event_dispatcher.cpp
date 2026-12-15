@@ -407,6 +407,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return;
         }
 
+        if (Event.HasBlockStoreVolumeDropped() && record.GetStatus() == NKikimrScheme::StatusSuccess) {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, "Destination BlockStore volume rejected the fill generation condition");
+        }
         if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
             if (CreatingPath && !Event.GetColumnTableCreated().GetSchema().IndexesSize()) {
                 if (!record.GetPathId()) {
@@ -860,6 +863,9 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
             return {.Action = EAction::Fail, .Error = "Unsupported BlockStore volume configuration"};
         }
     }
+    if (event.HasBlockStoreVolumeDropped() && !event.GetBlockStoreVolumeDropped().HasFillGeneration()) {
+        return {.Action = EAction::Fail, .Error = "Missing BlockStore drop fill generation"};
+    }
     if (event.HasBlockStoreVolumeAssigned()) {
         const auto& change = event.GetBlockStoreVolumeAssigned();
         if (!change.HasAssigned() || !change.GetTokenVersion()) {
@@ -874,9 +880,17 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     {
         return {.Action = EAction::Fail, .Error = "Missing FileStore configuration"};
     }
+    if (event.HasSolomonVolumeCreated()) {
+        const auto& change = event.GetSolomonVolumeCreated();
+        if (change.GetUsesAdoptedPartitions()
+            || (!change.HasUsesAdoptedPartitions() && change.GetPartitionCount() && !change.GetStorageConfig().ChannelSize()))
+        {
+            return {.Action = EAction::Fail, .Error = "Adopted Solomon partitions require a destination-local mapping"};
+        }
+    }
     if (event.HasTestShardSetCreated()) {
         const auto& change = event.GetTestShardSetCreated();
-        if (!change.HasCmdInitialize() || change.GetCmdInitialize().HasStorageServerHost()
+        if (change.GetRequiresStorageServer() || !change.HasCmdInitialize() || change.GetCmdInitialize().HasStorageServerHost()
             || change.GetCmdInitialize().HasStorageServerPort())
         {
             return {.Action = EAction::Fail, .Error = "TestShardSet requires a destination-local storage server"};

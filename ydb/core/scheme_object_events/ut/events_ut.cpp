@@ -178,6 +178,16 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         config.AddExplicitChannelProfiles()->SetPoolKind("ssd");
         UNIT_ASSERT(IsPortableBlockStoreConfig(config));
 
+        config.SetStoragePoolName("");
+        config.SetChannelProfileId(0);
+        UNIT_ASSERT(IsPortableBlockStoreConfig(config));
+        config.SetStoragePoolName("source-local");
+        UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
+        config.ClearStoragePoolName();
+        config.SetChannelProfileId(42);
+        UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
+        config.ClearChannelProfileId();
+
         config.SetBaseDiskTabletId(42);
         UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
         config.ClearBaseDiskTabletId();
