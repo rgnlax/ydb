@@ -12,6 +12,8 @@
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/lib/value/value.h>
 
+#include <google/protobuf/util/message_differencer.h>
+
 #include <util/generic/algorithm.h>
 #include <util/string/printf.h>
 
@@ -1472,7 +1474,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
             NKikimrSchemeOp::TFamilyDescription expected;
             expected.SetId(0);
             expected.MutableStorageConfig()->SetExternalThreshold(i == 1 ? 524288 : 0);
-            UNIT_ASSERT_VALUES_EQUAL(settings.GetColumnFamilies(0).ShortDebugString(), expected.ShortDebugString());
+            const auto& actual = settings.GetColumnFamilies(0);
+            UNIT_ASSERT_C(google::protobuf::util::MessageDifferencer::Equals(actual, expected),
+                "Expected " << expected.ShortDebugString() << " but got " << actual.ShortDebugString());
         }
     }
 
@@ -1534,7 +1538,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         env.TestWaitNotification(runtime, txId);
 
         // then
-        const auto result = DescribePath(runtime, "/MyRoot/replica");
+        const auto result = DescribePath(runtime, "/MyRoot/replica", true);
         const auto& families = result.GetPathDescription().GetTable().GetPartitionConfig().GetColumnFamilies();
         const auto* primary = FindIfPtr(families, [](const auto& family) { return family.GetId() == 0; });
         const auto* payload = FindIfPtr(families, [](const auto& family) { return family.GetId() == 7; });
