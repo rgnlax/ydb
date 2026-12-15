@@ -5,6 +5,7 @@
 #include "util.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
@@ -34,7 +35,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             bool initialScan,
             bool enableOmitBackupAttribute,
             bool supportsKeyRangeAutopartitioning,
-            bool supportsColumnConstraints)
+            bool supportsColumnConstraints, const TString& tableMoveRoot)
     {
         using namespace NYdb::NTable;
 
@@ -44,6 +45,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         if (supportsKeyRangeAutopartitioning) {
             attrs["supports_key_range_autopartitioning"] = true;
+        }
+        if (tableMoveRoot) {
+            attrs["table_move_root"] = tableMoveRoot;
         }
 
         auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::Json)
@@ -461,7 +465,7 @@ public:
             bool consumerImportant,
             bool enableOmitBackupAttribute,
             bool supportsKeyRangeAutopartitioning,
-            bool supportsColumnConstraints, bool supportsTruncate)
+            bool supportsColumnConstraints, bool supportsTruncate, const TString& tableMoveRoot)
         : Parent(parent)
         , YdbProxy(proxy)
         , ReplicationId(rid)
@@ -477,7 +481,7 @@ public:
             // A schema barrier snapshots its partition membership, so topic
             // repartitioning is unsupported for schema-aware streams.
             {"supports_topic_autopartitioning", supportsTopicAutopartitioning && !schemaChanges},
-        }, schemaChanges, initialScan, enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, supportsColumnConstraints))
+        }, schemaChanges, initialScan, enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, supportsColumnConstraints, tableMoveRoot))
         , StreamRetentionPeriod(streamRetentionPeriod)
         , ConsumerAvailabilityPeriod(consumerAvailabilityPeriod)
         , ConsumerImportant(consumerImportant)
@@ -553,6 +557,17 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
     const bool supportsColumnConstraints = target->GetKind() == TReplication::ETargetKind::Table
         && replication->CanReplicateColumnConstraints();
     const bool initialScan = config.GetInitialScan() || target->IsIndexBuild();
+    TString tableMoveRoot;
+    if (IsSchemaSync(config) && consistency.HasRow() && initialScan && !target->IsIndexBuild()
+        && target->GetKind() == TReplication::ETargetKind::Table && AppData()->FeatureFlags.GetEnableSchemeObjectEvents())
+    {
+        for (const auto& mapping : config.GetSpecific().GetTargets()) {
+            const auto root = CanonizePath(mapping.GetSrcPath());
+            if (root.size() > tableMoveRoot.size() && target->GetSrcPath().StartsWith(root + "/")) {
+                tableMoveRoot = root;
+            }
+        }
+    }
     const bool consumerImportant = !config.HasTransferSpecific() && config.GetAvailabilityPeriod().HasUnlimited();
     // Preserve the cluster-wide finite window for legacy configurations without a policy.
     const auto consumerAvailabilityPeriod = consumerImportant ? TDuration::Zero()
@@ -572,7 +587,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         supportsTopicAutopartitioning, needCreate, schemaChanges, initialScan, describeOnly,
         TDuration::Seconds(AppData()->ReplicationConfig.GetStreamRetentionPeriodSeconds()),
         consumerAvailabilityPeriod, consumerImportant, AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
-        supportsKeyRangeAutopartitioning, supportsColumnConstraints, supportsTruncate);
+        supportsKeyRangeAutopartitioning, supportsColumnConstraints, supportsTruncate, tableMoveRoot);
 }
 
 IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
@@ -581,12 +596,12 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
         const std::optional<TDuration>& resolvedTimestamps,
         bool supportsTopicAutopartitioning, bool needCreate, bool schemaChanges, bool initialScan, bool describeOnly,
         TDuration streamRetentionPeriod, TDuration consumerAvailabilityPeriod, bool consumerImportant, bool enableOmitBackupAttribute,
-        bool supportsKeyRangeAutopartitioning, bool supportsColumnConstraints, bool supportsTruncate)
+        bool supportsKeyRangeAutopartitioning, bool supportsColumnConstraints, bool supportsTruncate, const TString& tableMoveRoot)
 {
     return new TStreamCreator(parent, proxy, rid, tid, config,
         streamName, streamPath, consumerName, retentionPeriod, resolvedTimestamps, supportsTopicAutopartitioning,
         schemaChanges, needCreate, initialScan, describeOnly, streamRetentionPeriod, consumerAvailabilityPeriod, consumerImportant,
-        enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, supportsColumnConstraints, supportsTruncate);
+        enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, supportsColumnConstraints, supportsTruncate, tableMoveRoot);
 }
 
 }

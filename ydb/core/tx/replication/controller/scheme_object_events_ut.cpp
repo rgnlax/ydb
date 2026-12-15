@@ -420,6 +420,23 @@ public:
         UNIT_ASSERT_VALUES_EQUAL(Env.MkDir("/Root/src", "dir"), NMsgBusProxy::MSTATUS_OK);
     }
 
+    NKikimrReplication::TReplicationConfig::TTargetSpecific::TTarget WaitForTableTarget(const TString& path) {
+        NKikimrReplication::TReplicationConfig::TTargetSpecific::TTarget target;
+        WaitUntil([&] {
+            const auto report = DescribeReplication();
+            for (const auto& item : report.GetTargets()) {
+                if (item.GetSrcPath() == path && item.GetSrcStreamName()
+                    && FeedReady(path + "/" + item.GetSrcStreamName()))
+                {
+                    target = item;
+                    return true;
+                }
+            }
+            return false;
+        }, "ready replication changefeed");
+        return target;
+    }
+
     void RemoveSourceDir() {
         NYdb::NScheme::TSchemeClient client(Env.GetDriver());
         const auto result = client.RemoveDirectory("/Root/src/dir").ExtractValueSync();
@@ -1091,6 +1108,153 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         }
         UNIT_ASSERT(!rows.TryNextRow());
         UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST(MoveActiveTableReplacesTargetAndReplaysAcrossRestart) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
+        const auto oldTarget = env.WaitForTableTarget("/Root/src/table");
+        const auto oldSrc = env.DescribeSelf("/Root/src/table");
+        env.CreateSourceDir();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "old"u), (2u, "gone"u);)");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `reader@as`;");
+        WaitUntil([&] {
+            return env.CountRows("/Root/dst/table") == 2u && env.HasAce("/Root/dst/table", "reader@as")
+                && env.Exists("/Root/dst/dir");
+        }, "original rows and grant");
+
+        // when
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` RENAME TO `/Root/src/dir/moved`;");
+        env.ExecuteDataQuery(R"(
+            DELETE FROM `/Root/src/dir/moved` WHERE key = 2u;
+            UPSERT INTO `/Root/src/dir/moved` (key, value) VALUES (1u, "changed"u), (3u, "new"u);
+        )");
+        env.RebootController();
+        WaitUntil([&] {
+            return !env.Exists("/Root/dst/table") && env.CountRows("/Root/dst/dir/moved") == 2u
+                && env.HasAce("/Root/dst/dir/moved", "reader@as");
+        }, "old target retired, new rows and grant");
+        const auto moved = env.WaitForTableTarget("/Root/src/dir/moved");
+        UNIT_ASSERT_UNEQUAL(moved.GetId(), oldTarget.GetId());
+        UNIT_ASSERT_UNEQUAL(moved.GetSrcStreamName(), oldTarget.GetSrcStreamName());
+        UNIT_ASSERT_VALUES_EQUAL(moved.GetDstPath(), "/Root/dst/dir/moved");
+        UNIT_ASSERT(!env.Exists("/Root/src/dir/moved/" + oldTarget.GetSrcStreamName()));
+        const auto newSrc = env.DescribeSelf("/Root/src/dir/moved");
+        UNIT_ASSERT_UNEQUAL(oldSrc.GetCreateTxId(), newSrc.GetCreateTxId());
+        const auto newDst = env.DescribeSelf("/Root/dst/dir/moved");
+
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/src/table` (key Uint32, PRIMARY KEY (key));");
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (100u);");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "reused old name");
+        const auto replacement = env.DescribeSelf("/Root/dst/table");
+        auto drop = MakeEvent(1, "/Root/src/table");
+        auto create = MakeEvent(2, "/Root/src/dir/moved");
+        const auto identify = [](auto& event, const auto& src) {
+            auto& path = *event.MutableEntity()->MutablePath();
+            path.SetPathType(NKikimrSchemeOp::EPathTypeTable);
+            path.SetCreateTxId(src.GetCreateTxId());
+            path.MutablePathId()->SetLocalId(src.GetPathId());
+        };
+        identify(drop, oldSrc);
+        identify(create, newSrc);
+        drop.MutableTableDropped();
+        create.MutableTableCreated();
+        env.WriteEvent(drop);
+        env.WriteEvent(create);
+        env.WriteEvent(MakeGrantsAltered(3, "/Root/src", "first@as"));
+        WaitUntil([&] { return env.HasAce("/Root/dst", "first@as"); }, "old-generation drop and create");
+        env.RebootController();
+        env.WriteEvent(drop);
+        env.WriteEvent(create);
+        env.WriteEvent(MakeGrantsAltered(4, "/Root/src", "second@as"));
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/dir/moved` (key, value) VALUES (4u, "live"u);)");
+
+        // then
+        WaitUntil([&] {
+            return env.HasAce("/Root/dst", "second@as") && env.CountRows("/Root/dst/dir/moved") == 3u;
+        }, "duplicate events and later writes");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf("/Root/dst/dir/moved").GetPathId(), newDst.GetPathId());
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf("/Root/dst/table").GetPathId(), replacement.GetPathId());
+        UNIT_ASSERT_VALUES_EQUAL(env.WaitForTableTarget("/Root/src/dir/moved").GetId(), moved.GetId());
+        const auto result = env.ExecuteDataQuery("SELECT key, value FROM `/Root/dst/dir/moved` ORDER BY key;");
+        NYdb::TResultSetParser rows(result.GetResultSet(0));
+        for (const auto& [key, value] : TVector<std::pair<ui32, TString>>{{1, "changed"}, {3, "new"}, {4, "live"}}) {
+            UNIT_ASSERT(rows.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("key").GetOptionalUint32().value(), key);
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("value").GetOptionalUtf8().value(), value);
+        }
+        const auto report = env.DescribeReplication();
+        UNIT_ASSERT_VALUES_EQUAL_C(report.TargetsSize(), 3, report.ShortDebugString());
+        UNIT_ASSERT(report.GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST_TWIN(MoveTableWaitsForOccupiedDestinationAndPreservesReplacementFeed, DropReplication) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
+        const auto original = env.WaitForTableTarget("/Root/src/table");
+        TString unchanged;
+        if (DropReplication) {
+            env.ExecuteSchemeQuery("CREATE TABLE `/Root/src/other` (key Uint32, PRIMARY KEY (key));");
+            unchanged = "/Root/src/other/" + env.WaitForTableTarget("/Root/src/other").GetSrcStreamName();
+        }
+        env.CreateSourceDir();
+        WaitUntil([&] { return env.Exists("/Root/dst/dir"); }, "new directory");
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/dst/dir/moved` (key Uint32, PRIMARY KEY (key));");
+        env.ExecuteDataQuery("UPSERT INTO `/Root/dst/dir/moved` (key) VALUES (99u);");
+        const auto local = env.DescribeSelf("/Root/dst/dir/moved");
+        env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        WaitUntil([&] { return env.DescribeReplication().GetState().HasPaused(); }, "paused");
+
+        // when
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (1u);");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` RENAME TO `/Root/src/dir/moved`;");
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/dir/moved` (key) VALUES (2u);");
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/src/table` (key Uint32, PRIMARY KEY (key));");
+        env.ExecuteSchemeQuery(Sprintf("ALTER TABLE `/Root/src/table` ADD CHANGEFEED `%s` "
+            "WITH (MODE = 'KEYS_ONLY', FORMAT = 'JSON');", original.GetSrcStreamName().c_str()));
+        if (DropReplication) {
+            env.RebootController();
+            env.ExecuteSchemeQuery("DROP ASYNC REPLICATION `/Root/replication`;");
+            UNIT_ASSERT(!env.Exists(unchanged));
+            UNIT_ASSERT(env.FeedReady("/Root/src/table/" + original.GetSrcStreamName()));
+            return;
+        }
+        env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return AnyOf(report.GetSchemaSync().GetObjects(), [](const auto& item) {
+                return item.GetSrcPath() == "/Root/src/dir/moved" && !item.HasTargetId()
+                    && item.GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED;
+            });
+        }, "conflict with local table");
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf("/Root/dst/dir/moved").GetPathId(), local.GetPathId());
+        UNIT_ASSERT(env.CountRows("/Root/dst/dir/moved") == 1u);
+        env.ExecuteSchemeQuery("DROP TABLE `/Root/dst/dir/moved`;");
+        env.RebootController();
+        WaitUntil([&] { return env.CountRows("/Root/dst/dir/moved") == 2u; }, "fresh snapshot after conflict");
+        const auto replacement = env.WaitForTableTarget("/Root/src/table");
+        UNIT_ASSERT_UNEQUAL(replacement.GetId(), original.GetId());
+        UNIT_ASSERT(env.FeedReady("/Root/src/table/" + original.GetSrcStreamName()));
+    }
+
+    Y_UNIT_TEST(MoveTableRejectsGlobalAndOutOfScopeWithoutStoppingReplication) {
+        for (const bool global : {false, true}) {
+            TSchemeObjectEventsEnv env(MakeCatalogFlags(), global);
+            env.WaitForCatalog();
+            const auto target = env.WaitForTableTarget("/Root/src/table");
+            const auto status = env.RunSchemeQuery(global
+                ? "ALTER TABLE `/Root/src/table` RENAME TO `/Root/src/moved`;"
+                : "ALTER TABLE `/Root/src/table` RENAME TO `/Root/unmapped`;");
+            UNIT_ASSERT(!status.IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(status.GetIssues().ToString(), "Cannot move table with cdc streams");
+            UNIT_ASSERT(env.FeedReady("/Root/src/table/" + target.GetSrcStreamName()));
+            env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (7u);");
+            WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "replication after rejected rename");
+        }
     }
 
     Y_UNIT_TEST(InitialChangefeedScanOnOwnedTable) {

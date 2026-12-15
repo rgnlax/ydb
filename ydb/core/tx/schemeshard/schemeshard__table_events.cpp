@@ -113,18 +113,6 @@ NKikimrSchemeObjectEvents::TTableSettings ChangedSettings(const NKikimrSchemeOp:
     return result;
 }
 
-bool HasReplicationStream(TOperationContext& context, const TPath& path, bool requireSchemaChanges = false) {
-    for (const auto& [_, id] : path.Base()->GetChildren()) {
-        const auto& child = context.SS->PathsById.at(id);
-        if (!child->Dropped() && child->IsCdcStream() && child->AsyncReplication.IsDefined()
-            && (!requireSchemaChanges || context.SS->CdcStreams.at(id)->SchemaChanges))
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool CanPublishIndex(TOperationContext& context, const TPath& table, const TPath& path) {
     if (!table.Base()->IsTable() || !IsUserTablePath(table) || table.IsUnderDeleting()
         || !context.SS->AreSchemeObjectEventsEnabledFor(table) || path.LeafName().StartsWith("__ydb_"))
@@ -136,6 +124,18 @@ bool CanPublishIndex(TOperationContext& context, const TPath& table, const TPath
         && context.SS->Indexes.at(path.Base()->PathId)->State == NKikimrSchemeOp::EIndexStateReady;
 }
 
+}
+
+bool HasReplicationStream(TOperationContext& context, const TPath& path, bool requireSchemaChanges) {
+    for (const auto& [_, id] : path.Base()->GetChildren()) {
+        const auto& child = context.SS->PathsById.at(id);
+        if (!child->Dropped() && child->IsCdcStream() && child->AsyncReplication.IsDefined()
+            && (!requireSchemaChanges || context.SS->CdcStreams.at(id)->SchemaChanges))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ResolveColumnConstraintTopic(TSchemeShard& ss, const TPath& path, NSchemeObjectEvents::TEventTopicIdentity& topic) {
@@ -282,10 +282,15 @@ void PublishIndexRenamed(TOperationContext& context, NIceDb::TNiceDb& db, const 
     PublishSchemeObjectEvent(context, db, table, ui64(step), std::move(change), to.Base()->PathId);
 }
 
-void PublishTableCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table) {
-    if (table.IsBackup || table.IsRestore || table.IsTemporary || table.IsAsyncReplica()
-        || !IsUserTablePath(path) || !context.SS->AreSchemeObjectEventsEnabledFor(path))
+void PublishTableCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table,
+        const NSchemeObjectEvents::TEventTopicIdentity& acceptedTopic)
+{
+    if (!acceptedTopic && (table.IsBackup || table.IsRestore || table.IsTemporary || table.IsAsyncReplica() || !IsUserTablePath(path)))
     {
+        return;
+    }
+    const auto topic = acceptedTopic ? acceptedTopic : context.SS->GetSchemeObjectEventTopic(path);
+    if (!topic) {
         return;
     }
     NKikimrSchemeObjectEvents::TTableCreated change;
@@ -298,7 +303,7 @@ void PublishTableCreated(TOperationContext& context, NIceDb::TNiceDb& db, const 
         change.AddKeys(table.Columns.at(id).Name);
     }
     *change.MutableSettings() = ChangedSettings({}, table.TableDescription);
-    PublishSchemeObjectEvent(context, db, path, table.AlterVersion, std::move(change));
+    EnqueueSchemeObjectEvent(context, db, path, table.AlterVersion, std::move(change), topic);
 }
 
 void PublishTableAltered(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table,

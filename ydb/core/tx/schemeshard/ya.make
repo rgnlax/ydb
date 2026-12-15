@@ -439,6 +439,7 @@ PEERDIR(
     ydb/library/backup/proto
     ydb/library/login
     ydb/library/login/protos
+    ydb/library/naming_conventions
     ydb/library/protobuf_printer
     ydb/public/lib/ydb_cli/dump/files
     ydb/public/lib/ydb_cli/dump/util/compatibility
