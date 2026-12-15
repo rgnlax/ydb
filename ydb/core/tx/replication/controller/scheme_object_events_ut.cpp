@@ -4233,6 +4233,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         {
             ui64 alterTxId = 0;
             bool lost = false;
+            bool recovered = false;
             auto observer = runtime.AddObserver<TEvService::TEvSchemeObjectEventReport>([&](const auto& ev) {
                 NKikimrSchemeObjectEvents::TEvent event;
                 if (event.ParseFromString(ev->Get()->Record.GetEvent()) && event.HasFileStoreAltered()
@@ -4249,8 +4250,16 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
                     alterTxId = record.GetTxId();
                 }
             });
+            auto receipts = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (alterTxId && record.GetOriginalTxId() == alterTxId) {
+                    UNIT_ASSERT_UNEQUAL(record.GetTxId(), alterTxId);
+                    UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrScheme::StatusAccepted);
+                    recovered = true;
+                }
+            });
             auto replies = runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletionResult>([&](auto& ev) {
-                if (alterTxId && ev->Get()->Record.GetTxId() == alterTxId) {
+                if (!recovered && alterTxId && ev->Get()->Record.GetTxId() == alterTxId) {
                     lost = true;
                     ev.Reset();
                 }
@@ -4258,11 +4267,13 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
             env.ModifyFileStore(src, ESchemeOpAlterFileStore, update);
             runtime.WaitFor("lost FileStore resize notification", [&] { return lost; }, TDuration::Seconds(60));
             UNIT_ASSERT_VALUES_EQUAL(env.FileStore(dst).GetVersion(), 2);
+            UNIT_ASSERT(!recovered);
+            env.RestartSchemeShardAndController();
+            runtime.WaitFor("FileStore resize receipt after restart", [&] { return recovered; }, TDuration::Seconds(60));
         }
         UNIT_ASSERT(duplicate.HasFileStoreAltered());
         UNIT_ASSERT(!duplicate.GetFileStoreAltered().GetConfig().HasVersion());
         UNIT_ASSERT_VALUES_EQUAL(duplicate.GetFileStoreAltered().GetConfig().ExplicitChannelProfilesSize(), 4);
-        env.RestartSchemeShardAndController();
         env.WriteEvent(duplicate);
         env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `after_fs@as`;");
         WaitUntil([&] { return env.HasAce("/Root/dst/table", "after_fs@as"); }, "event after FileStore replay");
