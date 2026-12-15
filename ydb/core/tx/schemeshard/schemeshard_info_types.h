@@ -3490,6 +3490,7 @@ struct TKesusInfo : public TSimpleRefCount<TKesusInfo> {
     Ydb::Coordination::Config Config;
     ui64 Version = 0;
     ui64 CreationEventSeqNo = 0;
+    TPathId CreationEventTopic;
     THolder<Ydb::Coordination::Config> AlterConfig;
     ui64 AlterVersion = 0;
 

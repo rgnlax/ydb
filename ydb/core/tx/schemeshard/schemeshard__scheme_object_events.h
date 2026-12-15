@@ -30,7 +30,8 @@ ui64 PublishSchemeObjectEvent(TOperationContext& context, NIceDb::TNiceDb& db, c
             return 0;
         }
     }
-    if (!context.SS->AreSchemeObjectEventsEnabledFor(path)) {
+    const auto topic = context.SS->GetSchemeObjectEventTopic(path);
+    if (!topic) {
         return 0;
     }
 
@@ -39,7 +40,7 @@ ui64 PublishSchemeObjectEvent(TOperationContext& context, NIceDb::TNiceDb& db, c
     const auto pathType = tenantRoot ? NKikimrSchemeOp::EPathTypeExtSubDomain : path.Base()->PathType;
     auto record = context.SS->SchemeObjectEventsOutbox.Publish<Schema>(db,
         NSchemeObjectEvents::TPathKey{objectId.value_or(pathId), path.PathString(), ui64(path.Base()->CreateTxId), pathType},
-        version, std::move(change));
+        version, std::move(change), topic);
     const auto seqNo = record.SeqNo;
     context.OnComplete.Send(context.SS->SchemeObjectEventSender,
         new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(record)}));

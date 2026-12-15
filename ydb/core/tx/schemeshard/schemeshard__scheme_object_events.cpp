@@ -238,8 +238,12 @@ void TSchemeShard::StartSchemeObjectEventSender(const TActorContext& ctx, TVecto
 }
 
 bool TSchemeShard::AreSchemeObjectEventsEnabledFor(const TPath& path) {
+    return bool(GetSchemeObjectEventTopic(path));
+}
+
+NSchemeObjectEvents::TEventTopicIdentity TSchemeShard::GetSchemeObjectEventTopic(const TPath& path) {
     if (!SchemeObjectEventSender || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
-        return false;
+        return {};
     }
 
     const TString database = CanonizePath(RootPathElements);
@@ -247,39 +251,52 @@ bool TSchemeShard::AreSchemeObjectEventsEnabledFor(const TPath& path) {
     if (IsInsideDirectory(pathString, TStringBuilder() << database << "/" << MetadataDirName)
         || IsInsideDirectory(pathString, TStringBuilder() << database << "/" << NSysView::SysPathName))
     {
-        return false;
+        return {};
     }
+    return GetSchemeObjectEventTopic();
+}
 
-    const TPath topic = TPath::Resolve(NSchemeObjectEvents::MakeEventsTopicPath(database), this);
-    return topic.IsResolved()
-        && !topic.IsDeleted()
-        && !topic.IsUnderDeleting()
-        && topic.Base()->IsPQGroup();
+NSchemeObjectEvents::TEventTopicIdentity TSchemeShard::GetSchemeObjectEventTopic() {
+    const TPath topic = TPath::Resolve(NSchemeObjectEvents::MakeEventsTopicPath(CanonizePath(RootPathElements)), this);
+    if (!topic.IsResolved() || topic.IsDeleted() || topic.IsUnderDeleting() || !topic.Base()->IsPQGroup()) {
+        return {};
+    }
+    return {GetDomainKey(topic.Base()), topic.Base()->PathId};
 }
 
 struct TSchemeShard::TTxRemoveDeliveredSchemeObjectEvents: public TTransactionBase<TSchemeShard> {
     const TVector<ui64> SeqNos;
+    const bool Rejected;
 
-    TTxRemoveDeliveredSchemeObjectEvents(TSelf* self, TVector<ui64>&& seqNos)
+    TTxRemoveDeliveredSchemeObjectEvents(TSelf* self, TVector<ui64>&& seqNos, bool rejected)
         : TBase(self)
         , SeqNos(std::move(seqNos))
+        , Rejected(rejected)
     {}
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
-        NSchemeObjectEvents::TOutboxDb<Schema>(db).RemoveRecords(SeqNos);
+        NSchemeObjectEvents::TOutboxDb<Schema> outbox(db);
+        if (Rejected) {
+            outbox.RejectRecords(SeqNos);
+        } else {
+            outbox.RemoveRecords(SeqNos);
+        }
         return true;
     }
 
     void Complete(const TActorContext&) override {
+        if (Rejected) {
+            return;
+        }
         for (const auto seqNo : SeqNos) {
             Self->PendingCoordinationNodeCreates.erase(seqNo);
         }
     }
 };
 
-NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxRemoveDeliveredSchemeObjectEvents(TVector<ui64>&& seqNos) {
-    return new TTxRemoveDeliveredSchemeObjectEvents(this, std::move(seqNos));
+NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxRemoveDeliveredSchemeObjectEvents(TVector<ui64>&& seqNos, bool rejected) {
+    return new TTxRemoveDeliveredSchemeObjectEvents(this, std::move(seqNos), rejected);
 }
 
 void TSchemeShard::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvCheckNodePublished::TPtr& ev, const TActorContext& ctx) {
@@ -291,8 +308,10 @@ void TSchemeShard::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvCheckNo
     if (!SchemeObjectEventSender || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents() || !KesusInfos.contains(pathId)) {
         return;
     }
-    const auto seqNo = KesusInfos.at(pathId)->CreationEventSeqNo;
-    if (!seqNo || PendingCoordinationNodeCreates.contains(seqNo)) {
+    const auto& node = KesusInfos.at(pathId);
+    if (!node->CreationEventSeqNo || PendingCoordinationNodeCreates.contains(node->CreationEventSeqNo)
+        || !node->CreationEventTopic || node->CreationEventTopic != GetSchemeObjectEventTopic().Topic)
+    {
         return;
     }
     auto response = MakeHolder<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvNodePublished>();
@@ -301,7 +320,9 @@ void TSchemeShard::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvCheckNo
 }
 
 void TSchemeShard::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered::TPtr& ev, const TActorContext& ctx) {
-    Execute(CreateTxRemoveDeliveredSchemeObjectEvents(std::move(ev->Get()->SeqNos)), ctx);
+    if (ev->Sender == SchemeObjectEventSender) {
+        Execute(CreateTxRemoveDeliveredSchemeObjectEvents(std::move(ev->Get()->SeqNos), ev->Get()->Rejected), ctx);
+    }
 }
 
 }

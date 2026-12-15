@@ -5200,6 +5200,8 @@ void TSchemeShard::PersistKesusInfo(NIceDb::TNiceDb& db, TPathId pathId, const T
     if (IsLocalId((pathId))) {
         db.Table<Schema::KesusInfos>().Key(pathId.LocalPathId).Update(
             NIceDb::TUpdate<Schema::KesusInfos::Config>(config),
+            NIceDb::TUpdate<Schema::KesusInfos::CreationTopicOwnerId>(kesus->CreationEventTopic.OwnerId),
+            NIceDb::TUpdate<Schema::KesusInfos::CreationTopicLocalId>(kesus->CreationEventTopic.LocalPathId),
             NIceDb::TUpdate<Schema::KesusInfos::Version>(kesus->Version));
     } else {
         db.Table<Schema::MigratedKesusInfos>().Key(pathId.OwnerId, pathId.LocalPathId).Update(

@@ -59,6 +59,17 @@ struct TKesusTablet::TTxInit : public TTxBase {
             return false;
         }
         Self->EventOutbox.Init(Self->TabletID(), nextSeqNo);
+        using TState = Schema::SchemeObjectEventsOutboxState;
+        auto state = db.Table<TState>().Key(NSchemeObjectEvents::TOutboxDb<Schema>::StateRowId).Select();
+        if (!state.IsReady()) {
+            return false;
+        }
+        if (state.IsValid()) {
+            Self->EventDestination = {
+                TPathId(state.GetValueOrDefault<TState::DomainOwnerId>(0), state.GetValueOrDefault<TState::DomainLocalId>(0)),
+                TPathId(state.GetValueOrDefault<TState::TopicOwnerId>(0), state.GetValueOrDefault<TState::TopicLocalId>(0)),
+            };
+        }
 
         // Read SysParams
         {

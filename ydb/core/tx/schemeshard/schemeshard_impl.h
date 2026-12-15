@@ -1180,6 +1180,8 @@ public:
     bool LoadSchemeObjectEvents(NIceDb::TNiceDb& db, TVector<NSchemeObjectEvents::TOutboxRecord>& records);
     void StartSchemeObjectEventSender(const TActorContext& ctx, TVector<NSchemeObjectEvents::TOutboxRecord>&& records);
     bool AreSchemeObjectEventsEnabledFor(const TPath& path);
+    NSchemeObjectEvents::TEventTopicIdentity GetSchemeObjectEventTopic(const TPath& path);
+    NSchemeObjectEvents::TEventTopicIdentity GetSchemeObjectEventTopic();
 
     void SubscribeToTempTableOwners();
 
@@ -1356,7 +1358,7 @@ public:
     NTabletFlatExecutor::ITransaction* CreateTxAckPublishToSchemeBoard(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck::TPtr& ev);
 
     struct TTxRemoveDeliveredSchemeObjectEvents;
-    NTabletFlatExecutor::ITransaction* CreateTxRemoveDeliveredSchemeObjectEvents(TVector<ui64>&& seqNos);
+    NTabletFlatExecutor::ITransaction* CreateTxRemoveDeliveredSchemeObjectEvents(TVector<ui64>&& seqNos, bool rejected);
 
     struct TTxOperationPropose;
     NTabletFlatExecutor::ITransaction* CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev);
