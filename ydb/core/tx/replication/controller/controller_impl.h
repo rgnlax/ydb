@@ -116,6 +116,13 @@ private:
             return Schema.ChangefeedIdsSize() && (Phase == ESchemaBarrierPhase::Collecting || Phase == ESchemaBarrierPhase::Altering);
         }
 
+        bool NeedsMissingObjectEvent() const {
+            // Index metadata is a full snapshot. Only the destination schema
+            // comparison can establish that this marker requires an index event.
+            return IsPendingTableDdl() && !ObjectEvent
+                && (Schema.ChangefeedIdsSize() || Schema.GetColumnConstraintsChanged() || WaitingForIndexEvent);
+        }
+
         bool AreAllWorkersCompleted() const {
             return CompletedWorkers.size() == ExpectedWorkers.size();
         }
@@ -359,6 +366,7 @@ private:
     void RunTxResolveSecretResult(TEvPrivate::TEvResolveSecretResult::TPtr& ev, const TActorContext& ctx);
     void RunTxResolveResourceIdResult(TEvPrivate::TEvResolveResourceIdResult::TPtr& ev, const TActorContext& ctx);
     void RunTxWorkerError(const TWorkerId& id, const TString& error, const TActorContext& ctx, bool sourceOffsetMismatch = false, TMaybe<ui64> sourceCommittedOffset = Nothing());
+    TString QueueExactWriteTxIds(const TEvService::TEvGetTxId::TPtr& request, const TWorkerId& worker, const TRowVersion& from);
     void RunTxAssignTxId(const TActorContext& ctx);
     void RunTxHeartbeat(const TActorContext& ctx);
     void RunTxIndexBuild(const TActorContext& ctx);

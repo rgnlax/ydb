@@ -923,13 +923,14 @@ public:
             return true;
         }
         if (auto* barrier = FindOrCreateBarrier(id, schema, key, db, ctx)) {
-            if (barrier->IsWaitingForChangefeed()
+            if ((barrier->IsWaitingForChangefeed() || (replication->HasExactSchemaVersions() && barrier->NeedsMissingObjectEvent()))
                 && AnyOf(replication->GetTargets(), [](const auto* target) {
                     return target->GetKind() == TReplication::ETargetKind::SchemeObjectEvents
                         && target->GetDstState() == TReplication::EDstState::Error;
                 }))
             {
-                ProgressReplication = Self->FailSchemaBarrier(*barrier, key, db, "Cannot apply changefeed after scheme object events target failed");
+                ProgressReplication = Self->FailSchemaBarrier(*barrier, key, db,
+                    "Cannot apply table change after scheme object events target failed");
                 return true;
             }
             HandleBarrierReport(id, *barrier, key, record, db, ctx);

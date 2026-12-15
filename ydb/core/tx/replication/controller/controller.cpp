@@ -1268,35 +1268,28 @@ void TController::Handle(TEvService::TEvGetTxId::TPtr& ev, const TActorContext& 
         return;
     }
 
-    const auto intervalMs = config.GetGlobal().GetCommitIntervalMilliSeconds();
+    bool skipped = false;
     if (exact) {
-        const auto limit = AppData()->ReplicationConfig.GetMaxExactGlobalWriteVersions();
-        const auto& assigned = GlobalWriteTxs.GetAssignedTxIds();
-        auto count = assigned.size() + PendingTxId.size();
+        if (const auto error = QueueExactWriteTxIds(ev, id, TRowVersion::Min())) {
+            auto reply = MakeHolder<TEvService::TEvTxIdResult>(TabletID(), Executor()->Generation());
+            id.Serialize(*reply->Record.MutableWorker());
+            reply->Record.SetError(error);
+            ctx.Send(ev->Sender, reply.Release(), 0, ev->Cookie);
+            return;
+        }
+        skipped = draining && AnyOf(request.GetVersions(), [&](const auto& version) {
+            return version.GetStep() >= replication->GetDoneDrainStep();
+        });
+    } else {
+        const auto intervalMs = config.GetGlobal().GetCommitIntervalMilliSeconds();
         for (const auto& version : request.GetVersions()) {
             if (draining && version.GetStep() >= replication->GetDoneDrainStep()) {
+                skipped = true;
                 continue;
             }
-            const auto v = TRowVersion::FromProto(version);
-            if (v.IsMax() || (!assigned.contains(v.Next()) && !PendingTxId.contains(v.Next()) && ++count > limit)) {
-                auto reply = MakeHolder<TEvService::TEvTxIdResult>(TabletID(), Executor()->Generation());
-                id.Serialize(*reply->Record.MutableWorker());
-                reply->Record.SetError(v.IsMax() ? "Invalid maximum source version"
-                    : "Exact GLOBAL replication exceeded MaxExactGlobalWriteVersions before reaching a common resolved timestamp");
-                ctx.Send(ev->Sender, reply.Release(), 0, ev->Cookie);
-                return;
-            }
+            const TRowVersion end(intervalMs * (version.GetStep() / intervalMs + 1), 0);
+            PendingTxId[end].emplace(nodeId, ev->Cookie, id);
         }
-    }
-    bool skipped = false;
-    for (const auto& version : request.GetVersions()) {
-        if (draining && version.GetStep() >= replication->GetDoneDrainStep()) {
-            skipped = true;
-            continue;
-        }
-        const auto end = exact ? TRowVersion::FromProto(version).Next()
-            : TRowVersion(intervalMs * (version.GetStep() / intervalMs + 1), 0);
-        PendingTxId[end].emplace(nodeId, ev->Cookie, id);
     }
 
     if (skipped) {

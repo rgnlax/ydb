@@ -6163,8 +6163,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             return flags;
         }
 
-        explicit TChangefeedBarrierEnv(bool exact = false)
-            : TTestEnv(MakeFlags())
+        explicit TChangefeedBarrierEnv(bool exact = false, const NTestHelpers::TFeatureFlags& flags = MakeFlags())
+            : TTestEnv(flags)
         {
             GetRuntime().GetAppData().ReplicationConfig.SetEnableExactGlobalSchemaVersions(exact);
             MkDir("/Root", ".metadata");
@@ -6375,6 +6375,134 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         }
         AssertEventuallyDone(env, env.Info);
         UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, env.Info)->Get()->Record.GetTransactions().assigned_size(), 0);
+    }
+
+    Y_UNIT_TEST_TWIN(ExactGlobalRejectsFeedAheadOfMissingConstraintEvent, SameTable) {
+        TChangefeedBarrierEnv env(true);
+        const auto controller = env.Info.ControllerId;
+        auto schema = MakeSchemaChange(5000, 10, 2, false);
+        schema.SetColumnConstraintsChanged(true);
+        env.SendAsync(controller, MakeSchemaChangeReport(*env.First, schema));
+        if (!SameTable) {
+            env.ReportMarker(2, 5000);
+        }
+        // On the same table even the second CDC marker cannot be read yet.
+        env.ReportCreate(SameTable ? 1 : 2, 5000, false, true);
+        UNIT_ASSERT(WaitFor([&] { return DescribeReplication(env, env.Info)->Get()->Record.GetState().HasError(); }));
+        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, controller, *env.First), 4u);
+        if (!SameTable) {
+            UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, controller, *env.Second), 4u);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ExactGlobalRechecksSavedFeedAfterEarlierIndexMarker, Reboot) {
+        TChangefeedBarrierEnv env(true);
+        const auto controller = env.Info.ControllerId;
+        env.ReportMarker(2, 5000);
+        env.ReportCreate(2, 5000, false, true);
+        UNIT_ASSERT(DescribeReplication(env, env.Info)->Get()->Record.GetState().HasStandBy());
+        if (Reboot) {
+            RestartController(env, controller);
+            AttachWorkers(env, controller, {*env.First, *env.Second, *env.Events}, true);
+            for (const auto& worker : {*env.First, *env.Second}) {
+                env.SendAsync(controller, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
+            }
+        }
+
+        env.SendAsync(controller, MakeSchemaChangeReport(*env.First, MakeSyncIndexSchemaChange()));
+        // The destination comparison establishes that the index snapshot
+        // needs a separate event. Model the serial reader retrying its head.
+        UNIT_ASSERT(WaitFor([&] {
+            env.ReportCreate(2, 5000, false, true);
+            return DescribeReplication(env, env.Info)->Get()->Record.GetState().HasError();
+        }));
+        const auto report = DescribeReplication(env, env.Info);
+        UNIT_ASSERT(AnyOf(report->Get()->Record.GetTargets(), [](const auto& target) {
+            return target.IssuesSize() && TStringBuf(target.GetIssues(0).message()).Contains("out of order");
+        }));
+        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, controller, *env.First), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, controller, *env.Second), 4u);
+    }
+
+    Y_UNIT_TEST(ExactGlobalDuplicateVersionsShareOneSlotAcrossWriters) {
+        TChangefeedBarrierEnv env(true);
+        env.GetRuntime().GetAppData().ReplicationConfig.SetMaxExactGlobalWriteVersions(1);
+        const TRowVersion source(42, 1);
+        auto request = MakeHolder<TEvService::TEvGetTxId>(TVector<TRowVersion>{source, source});
+        env.First->Serialize(*request->Record.MutableWorker());
+        const auto result = env.Send<TEvService::TEvTxIdResult>(env.Info.ControllerId, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.VersionTxIdsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.AssignExact(*env.Second, source), result->Get()->Record.GetVersionTxIds(0).GetTxId());
+        UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, env.Info)->Get()->Record.GetTransactions().assigned_size(), 1);
+    }
+
+    Y_UNIT_TEST(ExactGlobalIndexJoinSharesTableLimitAndValidatesWholeBatch) {
+        auto flags = TChangefeedBarrierEnv::MakeFlags();
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        TChangefeedBarrierEnv env(true, flags);
+        auto& runtime = env.GetRuntime();
+        const auto controller = env.Info.ControllerId;
+        runtime.GetAppData().ReplicationConfig.SetMaxExactGlobalWriteVersions(1);
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        AddSyncIndex(session, "/Root/table1", "by_value");
+
+        // A later table write occupies the only slot while the earlier
+        // schema cut is being processed.
+        env.AssignExact(*env.Second, TRowVersion(500, 1));
+        const auto schema = MakeSyncIndexSchemaChange();
+        env.SendAsync(controller, MakeSchemaChangeReport(*env.First, schema));
+        SendHeartbeat(env, controller, *env.Second, TRowVersion(200, 0));
+        DescribeReplication(env, env.Info);
+        const auto pathId = env.GetPathId("/Root/table1");
+        NKikimrSchemeObjectEvents::TEvent event;
+        event.SetVersion(schema.GetVersion().GetStep());
+        event.SetProducerId(pathId.OwnerId);
+        event.SetSeqNo(1);
+        auto& path = *event.MutableEntity()->MutablePath();
+        path.SetPath("/Root/table1");
+        pathId.ToProto(path.MutablePathId());
+        auto& change = *event.MutableIndexCreated();
+        change.SetBarrierTxId(schema.GetVersion().GetTxId());
+        auto& definition = *change.MutableDefinition();
+        definition.SetName("by_value");
+        definition.SetType(NKikimrSchemeOp::EIndexTypeGlobal);
+        definition.AddKeyColumnNames("value");
+        auto report = MakeHolder<TEvService::TEvSchemeObjectEventReport>();
+        env.Events->Serialize(*report->Record.MutableWorker());
+        report->Record.SetOffset(1);
+        report->Record.SetEvent(event.SerializeAsString());
+        env.SendAsync(controller, report.Release());
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30)));
+        auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(run && run->Get()->Record.GetCommand().GetLocalTableWriter().GetIndexBuild());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, controller, {*env.First, *env.Second, *env.Events, worker}, true);
+        env.SendAsync(controller, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
+        ReportIndexProgress(env, controller, worker, 1, TRowVersion(200, 10));
+        UNIT_ASSERT(ReadIndexBuild(env, controller, worker).GetPhase() == NKikimrReplication::TIndexBuildState::FILLING);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, env.Info)->Get()->Record.GetTransactions().assigned_size(), 1);
+
+        CompleteSchemaChange(env, controller, *env.First, schema);
+        SendHeartbeat(env, controller, *env.First, TRowVersion(600, 0));
+        SendHeartbeat(env, controller, *env.Second, TRowVersion(600, 0));
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadIndexBuild(env, controller, worker).GetPhase() == NKikimrReplication::TIndexBuildState::JOINING;
+        }));
+        const auto join = TRowVersion::FromProto(ReadIndexBuild(env, controller, worker).GetJoinVersion());
+        runtime.GetAppData().ReplicationConfig.SetMaxExactGlobalWriteVersions(2);
+        // Only one more end fits. Even the local prefix must stay untouched.
+        auto request = MakeHolder<TEvService::TEvGetTxId>(TVector<TRowVersion>{join.Prev(), join, join.Next()});
+        worker.Serialize(*request->Record.MutableWorker());
+        const auto result = env.Send<TEvService::TEvTxIdResult>(controller, std::move(request));
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Record.GetError(), "MaxExactGlobalWriteVersions");
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.VersionTxIdsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(ReadIndexBuild(env, controller, worker).AssignmentsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, env.Info)->Get()->Record.GetTransactions().assigned_size(), 1);
+        const auto joined = env.AssignExact(worker, join);
+        UNIT_ASSERT_VALUES_EQUAL(env.AssignExact(*env.First, join), joined);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, env.Info)->Get()->Record.GetTransactions().assigned_size(), 2);
     }
 
     Y_UNIT_TEST(ExactGlobalRejectsAnOversizeBatchWithoutOpeningPartialAssignments) {
