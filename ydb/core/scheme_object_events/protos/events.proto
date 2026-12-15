@@ -485,13 +485,15 @@ message TTestShardSetDropped {
 }
 
 message TEvent {
+    reserved 201;
+
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
         TBlockStoreVolumeCreated BlockStoreVolumeCreated = 200;
-        TBlockStoreVolumeDropped BlockStoreVolumeDropped = 201;
+        TBlockStoreVolumeDropped BlockStoreVolumeDropped = 214;
         TBlockStoreVolumeAltered BlockStoreVolumeAltered = 202;
         TBlockStoreVolumeAssigned BlockStoreVolumeAssigned = 203;
         TFileStoreCreated FileStoreCreated = 204;

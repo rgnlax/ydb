@@ -627,6 +627,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
         ui64 txId = 100;
         TBlockEventEnqueue enqueue(runtime);
+        TBlockEvents<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered> delivered(runtime);
 
         // given
         CreateEventsTopic(runtime, env, txId);
@@ -671,6 +672,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
         ui64 txId = 100;
         TBlockEventEnqueue enqueue(runtime);
+        TBlockEvents<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered> delivered(runtime);
 
         // given
         CreateEventsTopic(runtime, env, txId);
