@@ -238,6 +238,10 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void DescribeDst() {
+        if (OperationShard != SchemeShardId) {
+            Send(PipeCache, new TEvPipeCache::TEvUnlink(OperationShard));
+            OperationShard = SchemeShardId;
+        }
         auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(ObjectPath());
         if (IsDatabaseChange(Event)) {
             if (Event.GetProducerId() == MakeConsoleID()) {
@@ -265,8 +269,26 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
 
     void Handle(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
         const auto& record = ev->Get()->GetRecord();
-        if (IsDatabaseChange(Event) && record.GetStatus() == NKikimrScheme::StatusSuccess && !record.GetDatabaseReplicationOwnerConfirmed()) {
-            return Fail(NKikimrScheme::StatusPreconditionFailed, "Destination database owner or generation does not match");
+        if (IsDatabaseChange(Event) && record.GetStatus() == NKikimrScheme::StatusSuccess) {
+            if (!record.GetDatabaseReplicationOwnerConfirmed()) {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, "Destination database owner or generation does not match");
+            }
+            const auto root = AppData()->DomainsInfo->GetDomain()->SchemeRoot;
+            if ((Event.HasDatabaseSettingsChanged() || Event.HasDatabaseUserAttributesAltered())
+                && OperationShard == SchemeShardId && SchemeShardId != root)
+            {
+                const auto& domain = record.GetPathDescription().GetDomainDescription().GetDomainKey();
+                if (domain.GetSchemeShard() != root || !domain.GetPathId()) {
+                    return Fail(NKikimrScheme::StatusPreconditionFailed, "Expected an identified tenant database");
+                }
+                auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(DstPath);
+                auto& guard = *request->Record.MutableExpectedDatabaseMapping();
+                SetDatabaseSource(guard);
+                TPathId(root, domain.GetPathId()).ToProto(guard.MutableDestinationId());
+                OperationShard = root;
+                Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), OperationShard, true));
+                return;
+            }
         }
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusSuccess:
