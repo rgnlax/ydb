@@ -59,6 +59,17 @@ void TResourcePoolClassifierInitializer::DoPrepare(NMetadata::NInitializer::IIni
         AddColumn(rejected, "reason", Ydb::Type::UTF8);
         registerPrivateTable(rejected, "scheme_rejected");
 
+        Ydb::Table::CreateTableRequest quarantine;
+        quarantine.set_path(GetClassifierQuarantinePath());
+        AddColumn(quarantine, "database", Ydb::Type::UTF8, true);
+        AddColumn(quarantine, "owner_id", Ydb::Type::UINT64, true);
+        AddColumn(quarantine, "local_id", Ydb::Type::UINT64, true);
+        AddColumn(quarantine, "name", Ydb::Type::UTF8, true);
+        AddColumn(quarantine, "producer", Ydb::Type::UINT64);
+        AddColumn(quarantine, "seq_no", Ydb::Type::UINT64);
+        AddColumn(quarantine, "may_detach", Ydb::Type::BOOL);
+        registerPrivateTable(quarantine, "scheme_quarantine");
+
         Ydb::Table::CreateTableRequest owners;
         owners.set_path(GetClassifierOwnersPath());
         AddColumn(owners, "database", Ydb::Type::UTF8, true);

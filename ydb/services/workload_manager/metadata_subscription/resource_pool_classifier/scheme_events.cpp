@@ -11,6 +11,7 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/random/random.h>
 
 namespace NKikimr::NWorkloadManager {
@@ -21,6 +22,10 @@ TString GetClassifierOutboxPath() {
 
 TString GetClassifierRejectedPath() {
     return TResourcePoolClassifierConfig::GetBehaviour()->GetStorageTablePath() + "_rejected";
+}
+
+TString GetClassifierQuarantinePath() {
+    return TResourcePoolClassifierConfig::GetBehaviour()->GetStorageTablePath() + "_quarantine";
 }
 
 TString GetClassifierPoolDropsPath() {
@@ -46,6 +51,10 @@ using TActivity = NMetadata::NModifications::IOperationsManager::EActivityType;
 using TStage = NMetadata::NModifications::TModificationStage;
 using NMetadata::NInternal::TYDBType;
 using NMetadata::NInternal::TYDBValue;
+
+TString PoolDropPrefix(const TString& poolId, const TPathId& pathId) {
+    return TStringBuilder() << poolId << "/" << pathId.OwnerId << "/" << pathId.LocalPathId << "/";
+}
 
 class TCheckPoolDrop: public TStage {
 public:
@@ -110,8 +119,9 @@ struct TEvOutboxBatch: TEventLocal<TEvOutboxBatch, EventSpaceBegin(TEvents::ES_P
     TEventTopicIdentity Topic;
     TPathId Pool;
     TString PoolName;
-    TString LegacyBody;
     TString Rejection;
+    TString QuarantineName;
+    bool MayDetach = false;
     TVector<TOutboxRecord> Records;
 };
 
@@ -124,17 +134,12 @@ public:
         , Rejection(rejection)
     {}
 
-    explicit TOutboxQuery(const TEvOutboxBatch& legacy)
-        : TOutboxQuery(legacy.Database, legacy.Records.front().SeqNo)
+    explicit TOutboxQuery(const TEvOutboxBatch& rejected)
+        : TOutboxQuery(rejected.Database, rejected.Records.back().SeqNo, rejected.Rejection)
     {
-        LegacyBody = legacy.LegacyBody;
-        NKikimrSchemeObjectEvents::TClassifierPublication item;
-        Y_ABORT_UNLESS(item.MutableEvent()->ParseFromString(LegacyBody));
-        legacy.Topic.Topic.ToProto(item.MutableTopic());
-        if (legacy.Pool) {
-            legacy.Pool.ToProto(item.MutablePool());
-        }
-        UpgradedBody = item.SerializeAsString();
+        QuarantineName = rejected.QuarantineName;
+        Domain = rejected.Topic.Domain;
+        MayDetach = rejected.MayDetach;
     }
 
 private:
@@ -146,20 +151,24 @@ private:
             params.AddParam("$delivered").Uint64(Delivered).Build();
             TStringBuilder sql;
             sql << "DECLARE $database AS Utf8; DECLARE $delivered AS Uint64;";
-            if (LegacyBody) {
-                params.AddParam("$old").String(LegacyBody).Build();
-                params.AddParam("$new").String(UpgradedBody).Build();
-                sql << " DECLARE $old AS String; DECLARE $new AS String;"
-                    << " UPDATE `" << table << "` SET body = $new WHERE database = $database AND seq_no = $delivered AND body = $old;";
-            } else {
-                if (Rejection) {
-                    params.AddParam("$reason").Utf8(Rejection).Build();
-                    sql << " DECLARE $reason AS Utf8; UPSERT INTO `" << GetClassifierRejectedPath() << "`"
-                        << " SELECT database, seq_no, producer, last_seq_no, body, $reason AS reason FROM `" << table
-                        << "` WHERE database = $database AND seq_no > 0ul AND seq_no <= $delivered;";
+            if (Rejection) {
+                params.AddParam("$reason").Utf8(Rejection).Build();
+                sql << " DECLARE $reason AS Utf8;";
+                if (QuarantineName) {
+                    params.AddParam("$name").Utf8(QuarantineName).Build();
+                    params.AddParam("$owner").Uint64(Domain.OwnerId).Build();
+                    params.AddParam("$local").Uint64(Domain.LocalPathId).Build();
+                    sql << " DECLARE $name AS Utf8; DECLARE $owner AS Uint64; DECLARE $local AS Uint64;"
+                        << " UPSERT INTO `" << GetClassifierQuarantinePath() << "`"
+                        << " SELECT database, $owner AS owner_id, $local AS local_id, $name AS name, producer, seq_no"
+                        << (MayDetach ? ", true AS may_detach" : "")
+                        << " FROM `" << table << "` WHERE database = $database AND seq_no = $delivered;";
                 }
-                sql << " DELETE FROM `" << table << "` WHERE database = $database AND seq_no > 0ul AND seq_no <= $delivered;";
+                sql << " UPSERT INTO `" << GetClassifierRejectedPath() << "`"
+                    << " SELECT database, seq_no, producer, last_seq_no, body, $reason AS reason FROM `" << table
+                    << "` WHERE database = $database AND seq_no > 0ul AND seq_no <= $delivered;";
             }
+            sql << " DELETE FROM `" << table << "` WHERE database = $database AND seq_no > 0ul AND seq_no <= $delivered;";
             RunDataQuery(sql, &params, TTxControl::BeginAndCommitTx(), TDuration::Seconds(5));
         } else {
             NYdb::TParamsBuilder params;
@@ -180,9 +189,28 @@ private:
         }
 
         NYdb::TResultSetParser rows(ResultSets.front());
+        if (!Classifiers.empty()) {
+            THashSet<TString> quarantined;
+            while (rows.TryNextRow()) {
+                quarantined.emplace(rows.ColumnParser("name").GetOptionalUtf8().value_or(""));
+            }
+            for (size_t index = 0; index < Classifiers.size(); ++index) {
+                if (!quarantined.contains(Classifiers[index])) {
+                    continue;
+                }
+                if (index == 0) {
+                    Batch->Rejection = "Classifier has unverified earlier events";
+                    Batch->Records.resize(1);
+                } else {
+                    Batch->Records.resize(index);
+                }
+                break;
+            }
+            return Finish();
+        }
         while (rows.TryNextRow()) {
             const TString database(rows.ColumnParser("database").GetOptionalUtf8().value_or(""));
-            if (Batch->LegacyBody || (Batch->Database && Batch->Database != database)) {
+            if (Batch->Rejection || (Batch->Database && Batch->Database != database)) {
                 break;
             }
             const auto producer = rows.ColumnParser("producer").GetOptionalUint64().value_or(0);
@@ -221,8 +249,20 @@ private:
             if (!Batch->Records.empty() && (Batch->Topic != topic || Batch->Pool != pool || Batch->PoolName != poolName)) {
                 break;
             }
+            const auto& name = event.HasResourcePoolClassifierCreated() ? event.GetResourcePoolClassifierCreated().GetName()
+                : event.HasResourcePoolClassifierAltered() ? event.GetResourcePoolClassifierAltered().GetName()
+                : event.GetResourcePoolClassifierDropped().GetName();
+            if (name.empty()) {
+                return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Missing classifier name");
+            }
+            if (Batch->Records.empty()) {
+                Batch->QuarantineName = name;
+                Batch->MayDetach = !event.HasResourcePoolClassifierCreated();
+            }
             if (legacy) {
-                Batch->LegacyBody = body;
+                Batch->Rejection = "Legacy classifier event has no verifiable topic or pool identity";
+            } else {
+                Classifiers.emplace_back(name);
             }
             Batch->Topic = topic;
             Batch->Pool = pool;
@@ -233,7 +273,23 @@ private:
             event.SetVersion(seqNo);
             Batch->Records.push_back({seqNo, event.SerializeAsString()});
         }
-        Finish();
+        if (Classifiers.empty()) {
+            return Finish();
+        }
+        NYdb::TParamsBuilder params;
+        params.AddParam("$database").Utf8(Batch->Database).Build();
+        params.AddParam("$owner").Uint64(Batch->Topic.Domain.OwnerId).Build();
+        params.AddParam("$local").Uint64(Batch->Topic.Domain.LocalPathId).Build();
+        auto& names = params.AddParam("$names").BeginList();
+        for (const auto& classifier : Classifiers) {
+            names.AddListItem().Utf8(classifier);
+        }
+        names.EndList().Build();
+        RunDataQuery(TStringBuilder()
+            << "DECLARE $database AS Utf8; DECLARE $owner AS Uint64; DECLARE $local AS Uint64; DECLARE $names AS List<Utf8>;"
+            << " SELECT name FROM `" << GetClassifierQuarantinePath() << "` WHERE database = $database"
+            << " AND owner_id = $owner AND local_id = $local AND name IN $names;",
+            &params, TTxControl::BeginAndCommitTx(), TDuration::Seconds(5));
     }
 
     void OnFinish(Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) override {
@@ -248,8 +304,10 @@ private:
     const TString Database;
     const ui64 Delivered;
     const TString Rejection;
-    TString LegacyBody;
-    TString UpgradedBody;
+    TVector<TString> Classifiers;
+    TString QuarantineName;
+    TPathId Domain;
+    bool MayDetach = false;
     THolder<TEvOutboxBatch> Batch = MakeHolder<TEvOutboxBatch>();
 };
 
@@ -312,10 +370,9 @@ private:
         if (topic.DomainInfo->DomainKey != Batch->Topic.Domain) {
             return Reply("Classifier database identity changed");
         }
-        if (Batch->Topic.Topic && topic.TableId.PathId != Batch->Topic.Topic) {
+        if (topic.TableId.PathId != Batch->Topic.Topic) {
             return Reply("Classifier topic identity changed");
         }
-        Batch->Topic.Topic = topic.TableId.PathId;
         if (Batch->PoolName) {
             const auto& pool = result->ResultSet.back();
             if (pool.Status == TNavigate::EStatus::PathErrorUnknown) {
@@ -334,10 +391,9 @@ private:
             if (!pathId) {
                 return Retry();
             }
-            if (Batch->Pool && Batch->Pool != pathId) {
+            if (Batch->Pool != pathId) {
                 return Reply("Classifier resource pool identity changed");
             }
-            Batch->Pool = pathId;
         }
         Reply();
     }
@@ -348,17 +404,22 @@ private:
 
 struct TEvPoolDrainResult: TEventLocal<TEvPoolDrainResult, EventSpaceBegin(TEvents::ES_PRIVATE) + 1> {
     bool Pending = false;
+    ui64 Prefix = 0;
     TString Error;
 };
 
 class TPoolDrainQuery: public TQueryBase {
 public:
-    TPoolDrainQuery(const TString& database, const TString& databaseId, const TString& poolId, ui64 token)
+    TPoolDrainQuery(const TString& database, const TString& databaseId, const TString& poolId, ui64 token,
+        TPathId domain, TPathId poolPath, ui64 prefix)
         : TQueryBase(NKikimrServices::METADATA_PROVIDER, {}, {}, true)
         , DatabasePath(database)
         , DatabaseId(databaseId)
         , PoolId(poolId)
         , Token(token)
+        , Domain(domain)
+        , PoolPrefix(PoolDropPrefix(poolId, poolPath))
+        , Prefix(prefix)
     {}
 
 private:
@@ -367,15 +428,24 @@ private:
         params.AddParam("$database").Utf8(DatabasePath).Build();
         params.AddParam("$database_id").Utf8(DatabaseId).Build();
         params.AddParam("$pool").Utf8(PoolId).Build();
+        params.AddParam("$key_prefix").Utf8(PoolPrefix).Build();
+        params.AddParam("$prefix").Uint64(Prefix).Build();
+        params.AddParam("$owner").Uint64(Domain.OwnerId).Build();
+        params.AddParam("$local").Uint64(Domain.LocalPathId).Build();
         RunDataQuery(TStringBuilder()
             << "DECLARE $database AS Utf8; DECLARE $database_id AS Utf8; DECLARE $pool AS Utf8;"
+            << " DECLARE $prefix AS Uint64; DECLARE $key_prefix AS Utf8; DECLARE $owner AS Uint64; DECLARE $local AS Uint64;"
             << " SELECT name FROM `" << TResourcePoolClassifierConfig::GetBehaviour()->GetStorageTablePath()
             << "` WHERE database = $database_id AND JSON_VALUE(config, '$.resource_pool' RETURNING Utf8) = $pool LIMIT 1;"
             << " SELECT seq_no FROM `" << GetClassifierOutboxPath()
             << "` WHERE database = $database AND seq_no IN (SELECT seq_no FROM `" << GetClassifierPoolDrainsPath()
             << "` WHERE database = $database_id AND pool = $pool);"
             << " SELECT token FROM `" << GetClassifierPoolDropsPath()
-            << "` WHERE database = $database_id AND pool = $pool AND deadline > CurrentUtcTimestamp();",
+            << "` WHERE database = $database_id AND (pool = $pool OR StartsWith(pool, $key_prefix)) AND deadline > CurrentUtcTimestamp();"
+            << " SELECT seq_no FROM `" << GetClassifierOutboxPath()
+            << "` WHERE database = $database AND seq_no > 0ul AND seq_no <= $prefix ORDER BY seq_no DESC LIMIT 1;"
+            << " SELECT name FROM `" << GetClassifierQuarantinePath() << "` WHERE database = $database"
+            << " AND owner_id = $owner AND local_id = $local AND may_detach LIMIT 1;",
             &params, TTxControl::BeginTx(), TDuration::Seconds(5));
     }
 
@@ -383,7 +453,7 @@ private:
         if (Acquiring) {
             return Finish();
         }
-        if (ResultSets.size() != 3) {
+        if (ResultSets.size() != 5) {
             return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Missing classifier publication result");
         }
         if (ResultSets[0].RowsCount()) {
@@ -392,14 +462,21 @@ private:
         if (ResultSets[2].RowsCount()) {
             return Finish(Ydb::StatusIds::PRECONDITION_FAILED, "Resource pool drop already in progress");
         }
-        Result->Pending = ResultSets[1].RowsCount() != 0;
+        if (ResultSets[4].RowsCount()) {
+            return Finish(Ydb::StatusIds::PRECONDITION_FAILED, "Unverified classifier detachment in quarantine");
+        }
+        NYdb::TResultSetParser prefix(ResultSets[3]);
+        if (prefix.TryNextRow()) {
+            Result->Prefix = prefix.ColumnParser("seq_no").GetOptionalUint64().value_or(0);
+        }
+        Result->Pending = Result->Prefix || ResultSets[1].RowsCount() != 0;
         if (Result->Pending) {
             return CommitTransaction();
         }
         Acquiring = true;
         NYdb::TParamsBuilder params;
         params.AddParam("$database_id").Utf8(DatabaseId).Build();
-        params.AddParam("$pool").Utf8(PoolId).Build();
+        params.AddParam("$pool").Utf8(PoolPrefix + ToString(Token)).Build();
         params.AddParam("$token").Uint64(Token).Build();
         RunDataQuery(TStringBuilder()
             << "DECLARE $database_id AS Utf8; DECLARE $pool AS Utf8; DECLARE $token AS Uint64;"
@@ -420,11 +497,16 @@ private:
     const TString DatabaseId;
     const TString PoolId;
     const ui64 Token;
+    const TPathId Domain;
+    const TString PoolPrefix;
+    const ui64 Prefix;
     bool Acquiring = false;
     THolder<TEvPoolDrainResult> Result = MakeHolder<TEvPoolDrainResult>();
 };
 
 class TPoolDrainBarrier: public TActorBootstrapped<TPoolDrainBarrier> {
+    using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+
 public:
     TPoolDrainBarrier(const TString& database, const TString& databaseId, const TString& poolId, ui64 token,
         std::function<void(const TString&)> callback)
@@ -438,21 +520,52 @@ public:
     void Bootstrap() {
         Become(&TThis::StateWork);
         Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup(1));
-        Check();
+        auto request = MakeHolder<TNavigate>();
+        auto& entry = request->ResultSet.emplace_back();
+        entry.Path = SplitPath(Database + "/.metadata/workload_manager/pools/" + PoolId);
+        entry.RequestType = TNavigate::TEntry::ERequestType::ByPath;
+        entry.Operation = TNavigate::OpPath;
+        entry.ShowPrivatePath = true;
+        entry.SyncVersion = true;
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
     }
 
 private:
     STRICT_STFUNC(StateWork,
+        hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
         hFunc(TEvPoolDrainResult, Handle);
         hFunc(TEvents::TEvWakeup, Handle);
     )
 
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        const auto& result = ev->Get()->Request;
+        if (result && result->ResultSet.size() == 1) {
+            const auto& pool = result->ResultSet.front();
+            if (pool.Status == TNavigate::EStatus::PathErrorUnknown) {
+                Callback({});
+                return PassAway();
+            }
+            if (pool.Status == TNavigate::EStatus::Ok && pool.DomainInfo
+                && pool.ResourcePoolInfo && pool.ResourcePoolInfo->Description.HasPathId())
+            {
+                Domain = pool.DomainInfo->DomainKey;
+                PoolPath = TPathId::FromProto(pool.ResourcePoolInfo->Description.GetPathId());
+                if (Domain && PoolPath) {
+                    return Check();
+                }
+            }
+        }
+        Callback("Cannot verify resource pool identity before drop");
+        PassAway();
+    }
+
     void Check() {
-        Register(new TPoolDrainQuery(Database, DatabaseId, PoolId, Token));
+        Register(new TPoolDrainQuery(Database, DatabaseId, PoolId, Token, Domain, PoolPath, Prefix));
     }
 
     void Handle(TEvPoolDrainResult::TPtr& ev) {
         if (ev->Get()->Pending && !ev->Get()->Error) {
+            Prefix = ev->Get()->Prefix;
             Schedule(TDuration::MilliSeconds(250), new TEvents::TEvWakeup());
             return;
         }
@@ -473,6 +586,9 @@ private:
     const TString PoolId;
     const ui64 Token;
     const std::function<void(const TString&)> Callback;
+    TPathId Domain;
+    TPathId PoolPath;
+    ui64 Prefix = Max<ui64>();
 };
 
 class TReleasePoolDrop: public TQueryBase {
@@ -494,7 +610,7 @@ private:
         RunDataQuery(TStringBuilder()
             << "DECLARE $database_id AS Utf8; DECLARE $pool AS Utf8; DECLARE $token AS Uint64;"
             << " DELETE FROM `" << GetClassifierPoolDropsPath()
-            << "` WHERE database = $database_id AND pool = $pool AND token = $token;",
+            << "` WHERE database = $database_id AND (pool = $pool OR StartsWith(pool, $pool || '/'u)) AND token = $token;",
             &params, TTxControl::BeginAndCommitTx(), TDuration::Seconds(5));
     }
 
@@ -586,22 +702,26 @@ private:
         }
         const bool busy = AnyOf(Deliveries, [&](const auto& entry) { return entry.second.Database == Cursor; });
         if (!busy && !batch.Records.empty()) {
-            const auto lastSeqNo = batch.Records.back().SeqNo;
-            const auto resolver = Register(new TResolveClassifierPublication(SelfId(), ev->Release()));
-            Deliveries.emplace(resolver, TDelivery{Cursor, lastSeqNo, TActivationContext::Now() + DeliveryTimeout});
+            if (batch.Rejection) {
+                Publish(batch);
+            } else {
+                const auto lastSeqNo = batch.Records.back().SeqNo;
+                const auto resolver = Register(new TResolveClassifierPublication(SelfId(), ev->Release()));
+                Deliveries.emplace(resolver, TDelivery{Cursor, lastSeqNo, TActivationContext::Now() + DeliveryTimeout});
+            }
         }
         ReadOutbox();
     }
 
     void Publish(TEvOutboxBatch& batch) {
+        if (batch.Rejection) {
+            batch.Records.resize(1);
+        }
         const auto lastSeqNo = batch.Records.back().SeqNo;
         TDelivery delivery{batch.Database, lastSeqNo, TActivationContext::Now() + DeliveryTimeout};
         if (batch.Rejection) {
             YDB_LOG_ERROR_COMP(NKikimrServices::METADATA_PROVIDER, "Classifier publication rejected",
                 {"database", batch.Database}, {"lastSeqNo", lastSeqNo}, {"reason", batch.Rejection});
-            delivery.Confirming = true;
-            Deliveries.emplace(Register(new TOutboxQuery(batch.Database, lastSeqNo, batch.Rejection)), delivery);
-        } else if (batch.LegacyBody) {
             delivery.Confirming = true;
             Deliveries.emplace(Register(new TOutboxQuery(batch)), delivery);
         } else {
@@ -623,15 +743,16 @@ private:
         if (const auto* pending = Deliveries.FindPtr(ev->Sender)) {
             YDB_LOG_WARN_COMP(NKikimrServices::METADATA_PROVIDER, "Obsolete classifier outbox destination",
                 {"database", pending->Database}, {"lastSeqNo", pending->LastSeqNo});
-            ConfirmBatch(ev->Sender, "Classifier topic identity changed");
+            Deliveries.erase(ev->Sender);
+            ReadOutbox();
         }
     }
 
-    void ConfirmBatch(const TActorId& sender, const TString& rejection = {}) {
+    void ConfirmBatch(const TActorId& sender) {
         Send(sender, new TEvents::TEvPoison());
         const auto pending = Deliveries.at(sender);
         Deliveries.erase(sender);
-        const auto query = Register(new TOutboxQuery(pending.Database, pending.LastSeqNo, rejection));
+        const auto query = Register(new TOutboxQuery(pending.Database, pending.LastSeqNo));
         Deliveries.emplace(query, TDelivery{pending.Database, pending.LastSeqNo, TActivationContext::Now() + DeliveryTimeout, true});
     }
 
@@ -679,10 +800,12 @@ std::vector<TStage::TPtr> TResourcePoolClassifierManager::GetPreconditions(
             *params["$database_id"].mutable_value() = TYDBValue::Utf8(object.GetDatabase());
             *params["$pool"].mutable_type() = TYDBType::Primitive(Ydb::Type::UTF8);
             *params["$pool"].mutable_value() = TYDBValue::Utf8(*pool);
+            *params["$key_prefix"].mutable_type() = TYDBType::Primitive(Ydb::Type::UTF8);
+            *params["$key_prefix"].mutable_value() = TYDBValue::Utf8(PoolDropPrefix(*pool, object.GetPoolPathId()));
             check.mutable_query()->set_yql_text(TStringBuilder()
-                << "DECLARE $database_id AS Utf8; DECLARE $pool AS Utf8;"
+                << "DECLARE $database_id AS Utf8; DECLARE $pool AS Utf8; DECLARE $key_prefix AS Utf8;"
                 << " SELECT token FROM `" << GetClassifierPoolDropsPath()
-                << "` WHERE database = $database_id AND pool = $pool AND deadline > CurrentUtcTimestamp();");
+                << "` WHERE database = $database_id AND (pool = $pool OR StartsWith(pool, $key_prefix)) LIMIT 1;");
             stages.push_back(std::make_shared<TCheckPoolDrop>(std::move(check)));
         }
         if (object.IsReplay() && context.GetActivityType() != TActivity::Create) {

@@ -360,6 +360,13 @@ TAsyncStatus TResourcePoolManager::ExecuteSchemeRequest(const NKikimrSchemeOp::T
             return result;
         }
         return result.Apply([context, poolId = schemeTx.GetDrop().GetName(), dropToken](const TAsyncStatus& completed) {
+            const auto& outcome = completed.GetValue();
+            if (outcome.IsFail() && outcome.GetStatus() != NYql::TIssuesIds::KIKIMR_ACCESS_DENIED
+                && outcome.GetStatus() != NYql::TIssuesIds::KIKIMR_BAD_REQUEST
+                && outcome.GetStatus() != NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED)
+            {
+                return completed;
+            }
             auto promise = NThreading::NewPromise<TYqlConclusionStatus>();
             context.GetActorSystem()->Register(CreateReleasePoolDrop(context.GetDatabaseId(), poolId, dropToken,
                 [promise, completed] { promise.SetValue(completed.GetValue()); }));

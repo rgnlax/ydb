@@ -9,6 +9,7 @@ namespace NKikimr::NWorkloadManager {
 
 TString GetClassifierOutboxPath();
 TString GetClassifierRejectedPath();
+TString GetClassifierQuarantinePath();
 TString GetClassifierPoolDropsPath();
 TString GetClassifierOwnersPath();
 TString GetClassifierProgressPath();
