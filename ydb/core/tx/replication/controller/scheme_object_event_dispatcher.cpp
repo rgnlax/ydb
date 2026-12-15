@@ -252,6 +252,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
                 << "Refusing to modify an unowned catalog path " << DstPath);
         }
+        LookupOnly = false;
         switch (OperationType) {
         case NKikimrSchemeOp::ESchemeOpAlterExtSubDomain:
             tx.AddApplyIf()->SetPathId(dst.GetDomainDescription().GetDomainKey().GetPathId());
@@ -293,6 +294,31 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             }
             tx.SetFailOnExist(true);
             CreatingPath = true;
+            if (OperationType == NKikimrSchemeOp::ESchemeOpMkDir && exists) {
+                if (!dst.GetSelf().GetCreateFinished() || dst.GetSelf().GetPathState() == NKikimrSchemeOp::EPathStateDrop) {
+                    return Retry();
+                }
+                const auto type = dst.GetSelf().GetPathType();
+                if (type != NKikimrSchemeOp::EPathTypeDir
+                    && !(DirectoryRoot && (type == NKikimrSchemeOp::EPathTypeSubDomain
+                        || type == NKikimrSchemeOp::EPathTypeExtSubDomain)))
+                {
+                    return Fail(NKikimrScheme::StatusPreconditionFailed, "Expected a destination directory");
+                }
+                LookupOnly = true;
+            }
+            break;
+        case NKikimrSchemeOp::ESchemeOpModifyACL:
+        case NKikimrSchemeOp::ESchemeOpAlterUserAttributes:
+            if (ExpectedPathId) {
+                if (!exists || dst.GetSelf().GetPathId() != ExpectedPathId
+                    || dst.GetSelf().GetSchemeshardId() != SchemeShardId)
+                {
+                    return Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                        << "Refusing to modify metadata of an unowned destination path " << DstPath);
+                }
+                tx.AddApplyIf()->SetPathId(ExpectedPathId);
+            }
             break;
         case NKikimrSchemeOp::ESchemeOpDropTransfer:
         case NKikimrSchemeOp::ESchemeOpDropReplication:
@@ -312,7 +338,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrSchemeOp::ESchemeOpDropSysView:
             ChangedPathId = 0;
             if (!exists) {
-                return Reply(NKikimrScheme::StatusSuccess);
+                LookupOnly = true;
+                break;
             }
             [[fallthrough]];
         case NKikimrSchemeOp::ESchemeOpAlterTransfer:
@@ -340,6 +367,10 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             if (!Event.GetProducerId() || !id.GetLocalId() || id.GetOwnerId() != Event.GetProducerId()) {
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Invalid source object identity");
             }
+        }
+        if (LookupOnly) {
+            eventId.SetLookupOnly(true);
+            tx.AddApplyIf()->SetPathId(0);
         }
         Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), OperationShard, true));
         Schedule(ReplyTimeout, new TEvents::TEvWakeup(++ReplyTimer));
@@ -370,7 +401,24 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return;
         }
 
+        if (LookupOnly && !record.HasOriginalTxId()) {
+            if (record.GetStatus() == NKikimrScheme::StatusTxIdNotExists) {
+                if (CreatingPath && !DirectoryRoot) {
+                    return Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                        << "Refusing to adopt an unowned destination directory " << DstPath);
+                }
+                return Reply(NKikimrScheme::StatusSuccess);
+            }
+            if (CreatingPath && record.GetStatus() == NKikimrScheme::StatusSuccess && !record.HasPathId()) {
+                return Reply(NKikimrScheme::StatusSuccess);
+            }
+        }
         if (record.GetStatus() != NKikimrScheme::StatusAccepted && record.GetStatus() != NKikimrScheme::StatusSuccess) {
+            if (OperationType == NKikimrSchemeOp::ESchemeOpMkDir && !LookupOnly && record.GetPathCreateTxId()
+                && (record.GetStatus() == NKikimrScheme::StatusSchemeError || record.GetStatus() == NKikimrScheme::StatusAlreadyExists))
+            {
+                return Retry();
+            }
             return Fail(record.GetStatus(), record.GetReason());
         }
         if (!record.GetReason().empty()) {
@@ -492,7 +540,7 @@ public:
 
     explicit TSchemeObjectEventApplier(const TActorId& parent, ui64 schemeShardId, ui64 rid, ui64 tid,
             NKikimrSchemeObjectEvents::TEvent&& event, const TDecision& decision,
-            ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId, ui64 fingerprint)
+            ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId, ui64 fingerprint, bool directoryRoot)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
@@ -505,6 +553,7 @@ public:
         , ReplicationPathId(replicationPathId)
         , ExpectedNodeId(expectedNodeId)
         , Fingerprint(fingerprint)
+        , DirectoryRoot(directoryRoot)
         , LogPrefix(CreateActorLogPrefix("SchemeObjectEventApplier", ReplicationId, TargetId))
     {
     }
@@ -537,6 +586,8 @@ private:
     const TPathId ReplicationPathId;
     const ui64 ExpectedNodeId;
     const ui64 Fingerprint;
+    const bool DirectoryRoot;
+    bool LookupOnly = false;
     bool CreatingPath = false;
     bool Accepted = false;
     std::optional<ui64> ChangedPathId;
@@ -887,9 +938,15 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
         change.ClearDropped();
         change.ClearChangedFamilies();
     }
+    const bool directoryRoot = event.HasDirectoryCreated() && AnyOf(
+        replication.GetConfig().GetSpecific().GetTargets(), [&](const auto& root) {
+            const auto database = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
+            return ToSourcePath(root.GetSrcPath(), database) == ToSourcePath(event.GetEntity().GetPath().GetPath(), database)
+                && CanonizePath(root.GetDstPath()) == it->second.DstPath;
+        });
     it->second.Applier = ctx.Register(new TSchemeObjectEventApplier(ctx.SelfID, replication.GetSchemeShardId(),
         replication.GetId(), targetId, std::move(event), decision, expected ? *expected : 0,
-        replication.GetPathId(), expectedNodeId, it->second.Fingerprint));
+        replication.GetPathId(), expectedNodeId, it->second.Fingerprint, directoryRoot));
 }
 
 std::optional<TSchemeObjectEventDispatcher::TInFlight> TSchemeObjectEventDispatcher::Finish(

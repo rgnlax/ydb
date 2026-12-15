@@ -11,6 +11,7 @@
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/replication/ut_helpers/write_topic.h>
+#include <ydb/core/tx/sequenceshard/public/events.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
@@ -46,7 +47,7 @@ NKikimrSchemeObjectEvents::TEvent MakeEvent(ui64 seqNo, const TString& path) {
     auto& entity = *event.MutableEntity()->MutablePath();
     entity.SetPath(path);
     entity.MutablePathId()->SetOwnerId(ProducerId);
-    entity.MutablePathId()->SetLocalId(path == "/Root/src/dir" ? 11 : 10);
+    entity.MutablePathId()->SetLocalId(path == "/Root/src" ? 1 : path == "/Root/src/dir" ? 11 : 10);
     return event;
 }
 
@@ -104,8 +105,9 @@ void WaitUntil(TPredicate&& predicate, TStringBuf description) {
 
 class TSchemeObjectEventsEnv {
 public:
-    explicit TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency = false)
-        : Env(flags)
+    explicit TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency = false,
+        NTestHelpers::ERuntimeMode mode = NTestHelpers::ERuntimeMode::RealThreads, const TString& tableName = "table")
+        : Env(flags, true, mode)
         , TableClient(Env.GetDriver())
         , TopicClient(Env.GetDriver())
     {
@@ -114,13 +116,15 @@ public:
         const auto service = runtime.Register(CreateReplicationService());
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
 
-        Env.MkDir("/Root", ".metadata");
-        UNIT_ASSERT_VALUES_EQUAL(Env.CreateTopic("/Root/.metadata", *NTestHelpers::MakeTopicDescription(
-            NTestHelpers::TTestTopicDescription{.Name = "scheme_object_events"})), NMsgBusProxy::MSTATUS_OK);
-        Env.MkDir("/Root", "src");
+        Env.RunCall([&] {
+            Env.MkDir("/Root", ".metadata");
+            UNIT_ASSERT_VALUES_EQUAL(Env.CreateTopic("/Root/.metadata", *NTestHelpers::MakeTopicDescription(
+                NTestHelpers::TTestTopicDescription{.Name = "scheme_object_events"})), NMsgBusProxy::MSTATUS_OK);
+            Env.MkDir("/Root", "src");
+        });
         UNIT_ASSERT_VALUES_EQUAL(Env.CreateTable("/Root/src", *NTestHelpers::MakeTableDescription(
             NTestHelpers::TTestTableDescription{
-                .Name = "table",
+                .Name = tableName,
                 .KeyColumns = {"key"},
                 .Columns = {
                     {.Name = "key", .Type = "Uint32"},
@@ -141,10 +145,16 @@ public:
     }
 
     void ExecuteSchemeQuery(const TString& query) {
-        auto session = TableClient.CreateSession().ExtractValueSync();
-        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
-        const auto result = session.GetSession().ExecuteSchemeQuery(query).ExtractValueSync();
-        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        Env.RunCall([&] {
+            auto session = TableClient.CreateSession().ExtractValueSync();
+            UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+            const auto result = session.GetSession().ExecuteSchemeQuery(query).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        });
+    }
+
+    auto& GetRuntime() {
+        return Env.GetRuntime();
     }
 
     NYdb::NTable::TDataQueryResult ExecuteDataQuery(const TString& query) {
@@ -171,7 +181,7 @@ public:
     }
 
     std::optional<NYdb::NTopic::TConsumer> FindEventsConsumer() {
-        const auto result = TopicClient.DescribeTopic(EventsTopicPath).ExtractValueSync();
+        const auto result = Env.RunCall([&] { return TopicClient.DescribeTopic(EventsTopicPath).ExtractValueSync(); });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         const auto& consumers = result.GetTopicDescription().GetConsumers();
         if (consumers.empty()) {
@@ -258,11 +268,21 @@ public:
 
     void WriteEvent(const NKikimrSchemeObjectEvents::TEvent& event) {
         const TString data = event.SerializeAsString();
-        UNIT_ASSERT(NTestHelpers::WriteTopic(Env, EventsTopicPath, std::string_view(data.data(), data.size()),
-            NYdb::NTopic::ECodec::RAW));
+        UNIT_ASSERT(Env.RunCall([&] {
+            return NTestHelpers::WriteTopic(Env, EventsTopicPath, std::string_view(data.data(), data.size()),
+                NYdb::NTopic::ECodec::RAW);
+        }));
     }
 
-    enum class EOrigin { Replication, Local, Forged };
+    bool EventsIssue(TStringBuf message) {
+        const auto report = DescribeReplication();
+        return AnyOf(report.GetTargets(), [&](const auto& target) {
+            return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                && TStringBuf(target.GetIssues(0).message()).Contains(message);
+        });
+    }
+
+    enum class EOrigin { Replication, Local, Forged, Lookup };
 
     NKikimrScheme::TEvModifySchemeTransactionResult ProposeWithoutController(
         const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath, EOrigin origin = EOrigin::Replication)
@@ -288,7 +308,8 @@ public:
             key.SetProducerId(event.GetProducerId());
             key.SetSeqNo(event.GetSeqNo());
             key.SetFingerprint(CityHash64WithSeed(event.SerializeAsString(), CityHash64(dstPath)));
-            tx.SetInternal(origin == EOrigin::Replication);
+            key.SetLookupOnly(origin == EOrigin::Lookup);
+            tx.SetInternal(origin != EOrigin::Forged);
         }
         const auto result = Env.Send<TEvSchemeShard::TEvModifySchemeTransactionResult>(owner.OwnerId, std::move(request));
         const auto& record = result->Get()->Record;
@@ -604,6 +625,184 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "alive"u);)");
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "row after event error");
         UNIT_ASSERT(!env.HasAce("/Root/dst", "marker@as"));
+    }
+
+    Y_UNIT_TEST(MissingSequenceDropWaitsForOriginalPlan) {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
+        env.WriteEvent(MakeSequenceEvent(1, true));
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "before_drop@as"));
+        WaitUntil([&] { return env.HasAce("/Root/dst", "before_drop@as"); }, "sequence creation");
+
+        ui64 dropTxId = 0;
+        bool lost = false;
+        bool lookup = false;
+        bool waiting = false;
+        bool completed = false;
+        bool next = false;
+        TAutoPtr<IEventHandle> held;
+        auto describe = runtime.AddObserver<TEvSchemeShard::TEvDescribeScheme>([&](const auto& ev) {
+            if (ev->Get()->Record.GetPath() == "/Root/dst/seq") {
+                runtime.EnableScheduleForActor(ev->Sender);
+            }
+        });
+        auto proposals = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            const auto& key = record.GetSchemeObjectEvent();
+            if (key.GetProducerId() != ProducerId) {
+                return;
+            }
+            if (key.GetSeqNo() == 3) {
+                if (!dropTxId) {
+                    UNIT_ASSERT(!key.GetLookupOnly());
+                    dropTxId = record.GetTxId();
+                } else {
+                    UNIT_ASSERT(key.GetLookupOnly());
+                    lookup = true;
+                }
+            } else if (key.GetSeqNo() == 4) {
+                UNIT_ASSERT(completed);
+                next = true;
+            }
+        });
+        auto replies = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](auto& ev) {
+            if (dropTxId && ev->Get()->Record.GetTxId() == dropTxId) {
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
+                lost = true;
+                ev.Reset();
+            }
+        });
+        auto parts = runtime.AddObserver<NSequenceShard::TEvSequenceShard::TEvDropSequenceResult>([&](auto& ev) {
+            if (dropTxId && ev->Get()->Record.GetTxId() == dropTxId) {
+                held.Reset(ev.Release());
+            }
+        });
+        auto subscribed = runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletionRegistered>([&](const auto& ev) {
+            if (dropTxId && ev->Get()->Record.GetTxId() == dropTxId) {
+                waiting = true;
+            }
+        });
+        auto done = runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletionResult>([&](const auto& ev) {
+            if (dropTxId && ev->Get()->Record.GetTxId() == dropTxId) {
+                completed = true;
+            }
+        });
+
+        // when
+        auto drop = MakeEvent(3, "/Root/src/seq");
+        drop.MutableSequenceDropped();
+        env.WriteEvent(drop);
+        env.WriteEvent(MakeGrantsAltered(4, "/Root/src", "after_drop@as"));
+        runtime.WaitFor("receipt lookup and original notification subscription", [&] {
+            return lost && held && lookup && waiting;
+        }, TDuration::Seconds(60));
+
+        // then
+        UNIT_ASSERT(!completed && !next);
+        UNIT_ASSERT(!env.HasAce("/Root/dst", "after_drop@as"));
+        parts.Remove();
+        runtime.Send(held.Release());
+        WaitUntil([&] { return env.HasAce("/Root/dst", "after_drop@as"); }, "event after completed DROP");
+        UNIT_ASSERT(completed && next);
+    }
+
+    Y_UNIT_TEST(MissingDropLookupCannotDeleteAnObjectThatAppeared) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
+        auto drop = MakeEvent(1, "/Root/src/seq");
+        drop.MutableSequenceDropped();
+        const TString path = "/Root/dst/seq";
+        const auto local = TSchemeObjectEventsEnv::EOrigin::Local;
+
+        // when
+        const auto created = env.ProposeWithoutController(MakeSequenceEvent(1, true), path, local);
+        UNIT_ASSERT_VALUES_EQUAL(created.GetStatus(), NKikimrScheme::StatusAccepted);
+        const auto lookup = env.ProposeWithoutController(drop, path, TSchemeObjectEventsEnv::EOrigin::Lookup);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(lookup.GetStatus(), NKikimrScheme::StatusTxIdNotExists);
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf(path).GetPathId(), created.GetPathId());
+        UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(drop, path, local).GetStatus(), NKikimrScheme::StatusAccepted);
+        env.WriteEvent(drop);
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "after_missing@as"));
+        WaitUntil([&] { return env.HasAce("/Root/dst", "after_missing@as"); }, "missing DROP was a no-op");
+    }
+
+    Y_UNIT_TEST(DelayedMkdirDoesNotAdoptImplicitDirectory) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, NTestHelpers::ERuntimeMode::RealThreads, "dir/table");
+        WaitUntil([&] { return env.Exists("/Root/dst/dir/table") && env.FindEventsConsumer(); }, "nested table");
+        const auto dir = env.DescribeSelf("/Root/dst/dir");
+        UNIT_ASSERT_VALUES_EQUAL(dir.GetCreateTxId(), env.DescribeSelf("/Root/dst/dir/table").GetCreateTxId());
+
+        // when
+        auto root = MakeEvent(1, "/Root/src");
+        root.MutableDirectoryCreated();
+        env.WriteEvent(root);
+        auto create = MakeEvent(2, "/Root/src/dir");
+        create.MutableDirectoryCreated();
+        env.WriteEvent(create);
+        env.WriteEvent(MakeGrantsAltered(3, "/Root/src", "after_mkdir@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "after_mkdir@as"); }, "delayed directory events");
+        auto drop = MakeEvent(4, "/Root/src/dir");
+        drop.MutableDirectoryDropped();
+        env.WriteEvent(drop);
+        WaitUntil([&] { return env.EventsIssue("unowned destination path"); }, "no ownership from implicit MkDir");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf("/Root/dst/dir").GetPathId(), dir.GetPathId());
+    }
+
+    Y_UNIT_TEST(ExistingLocalDirectoryIsNotImplicit) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/dst/dir/child` (id Uint64, PRIMARY KEY (id));");
+
+        // when
+        auto create = MakeEvent(1, "/Root/src/dir");
+        create.MutableDirectoryCreated();
+        env.WriteEvent(create);
+
+        // then
+        WaitUntil([&] { return env.EventsIssue("unowned destination directory"); }, "rejected local MkDir");
+        UNIT_ASSERT(env.Exists("/Root/dst/dir/child"));
+    }
+
+    Y_UNIT_TEST_TWIN(RejectMetadataOnReplacedSequence, Grants) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
+        auto create = MakeSequenceEvent(1, true);
+        env.WriteEvent(create);
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "sequence_created@as"));
+        WaitUntil([&] { return env.HasAce("/Root/dst", "sequence_created@as"); }, "sequence ownership");
+        auto drop = MakeEvent(3, "/Root/src/seq");
+        drop.MutableSequenceDropped();
+        const TString path = "/Root/dst/seq";
+        const auto local = TSchemeObjectEventsEnv::EOrigin::Local;
+        UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(drop, path, local).GetStatus(), NKikimrScheme::StatusAccepted);
+        UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(create, path, local).GetStatus(), NKikimrScheme::StatusAccepted);
+
+        // when
+        if (Grants) {
+            env.WriteEvent(MakeGrantsAltered(3, "/Root/src/seq", "unwanted@as"));
+        } else {
+            auto event = MakeEvent(3, "/Root/src/seq");
+            auto& attr = *event.MutableUserAttributesAltered()->AddAttributes();
+            attr.SetKey("team");
+            attr.SetValue("replication");
+            env.WriteEvent(event);
+        }
+
+        // then
+        WaitUntil([&] { return env.EventsIssue("unowned destination path"); }, "metadata rejected after replacement");
+        UNIT_ASSERT(!env.HasAce(path, "unwanted@as"));
+        UNIT_ASSERT(!env.FindUserAttribute(path, "team"));
     }
 
     Y_UNIT_TEST_TWIN(RecoverCreateAfterLostResult, Sequence) {

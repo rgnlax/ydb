@@ -517,6 +517,43 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
             && Self->PathsById.contains(owner) && !Self->PathsById.at(owner)->Dropped();
     }
 
+    bool IsImplicitReplicationDirectory(const TTxTransaction& tx, const TPathId& owner) const {
+        if (tx.GetOperationType() != NKikimrSchemeOp::ESchemeOpMkDir) {
+            return false;
+        }
+        const auto dir = TPath::Resolve(tx.GetWorkingDir(), Self).Child(tx.GetMkDir().GetName());
+        if (!dir.IsResolved() || !dir->IsDirectory() || dir->Dropped() || dir->PlannedToDrop()
+            || dir->CreateTxId == InvalidTxId)
+        {
+            return false;
+        }
+        TVector<TPathId> pending{dir->PathId};
+        while (!pending.empty()) {
+            const auto parent = pending.back();
+            pending.pop_back();
+            for (const auto& [_, childId] : Self->PathsById.at(parent)->GetChildren()) {
+                if (!Self->PathsById.contains(childId)) {
+                    continue;
+                }
+                const auto& child = Self->PathsById.at(childId);
+                if (child->CreateTxId != dir->CreateTxId || child->Dropped() || child->PlannedToDrop()) {
+                    continue;
+                }
+                if (child->IsDirectory()) {
+                    pending.push_back(childId);
+                } else if (child->IsTable() && Self->Tables.contains(childId)) {
+                    const auto& config = Self->Tables.at(childId)->ReplicationConfig();
+                    if (config.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
+                        && config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == owner)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     bool CheckSchemeObjectEvent(NIceDb::TNiceDb& db) {
         const auto& record = Request->Get()->Record;
         const auto& event = record.GetSchemeObjectEvent();
@@ -564,6 +601,13 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
             if (pathId) {
                 Response->Record.SetPathId(pathId);
             }
+            return true;
+        }
+
+        if (event.GetLookupOnly()) {
+            const auto status = IsImplicitReplicationDirectory(record.GetTransaction(0), owner)
+                ? NKikimrScheme::StatusSuccess : NKikimrScheme::StatusTxIdNotExists;
+            Response = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(status, record.GetTxId(), Self->TabletID());
             return true;
         }
 
@@ -688,7 +732,7 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
             {"schemeshard", Self->TabletID()},
         );
 
-        if (!Response->Record.HasOriginalTxId()) {
+        if (!Response->Record.HasOriginalTxId() && !record.GetSchemeObjectEvent().GetLookupOnly()) {
             AuditLogModifySchemeTransaction(record, Response->Record, Self, PeerName, UserSID, SanitizedToken);
             SendTopicCloudEventIfNeeded(record, Response->Record, Self, PeerName, UserSID);
 
