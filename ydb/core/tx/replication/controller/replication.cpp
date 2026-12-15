@@ -380,7 +380,15 @@ public:
         case EState::Ready:
         case EState::Paused:
             if (IsSchemaSync(Config)) {
-                // The catalog is the only source of targets: the discoverer never runs.
+                if (SchemaSync.InitialRoundDone && !TargetDiscoveryComplete && !TargetDiscoverer) {
+                    if (!MakeEventsTargetSrcPath(Config, Database) || AnyOf(Targets, [](const auto& item) {
+                        return item.second->GetKind() == ETargetKind::SchemeObjectEvents;
+                    })) {
+                        TargetDiscoveryComplete = true;
+                    } else {
+                        DiscoverTargets(ctx);
+                    }
+                }
                 ProgressSchemaSync(ctx);
                 return ProgressTargets(ctx);
             }

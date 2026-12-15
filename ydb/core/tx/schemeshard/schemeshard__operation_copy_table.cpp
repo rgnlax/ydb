@@ -2,6 +2,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard__operation_states.h"
+#include "schemeshard__table_events.h"
 #include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_tx_infly.h"
@@ -231,6 +232,7 @@ public:
         Y_ABORT_UNLESS(table);
         table->AlterVersion = NEW_TABLE_ALTER_VERSION;
         context.SS->PersistTableCreated(db, pathId);
+        PublishTableCreated(context, db, TPath::Init(pathId, context.SS), *table);
 
         if (path->ParentPathId && context.SS->PathsById.contains(path->ParentPathId)) {
             auto dstParentPath = context.SS->PathsById.at(path->ParentPathId);
