@@ -8599,6 +8599,9 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
             descr->SetIsBuildInProgress(colInfo.IsBuildInProgress);
             if (colInfo.DefaultKind == ETableColumnDefaultKind::FromSequence) {
                 descr->SetDefaultFromSequence(colInfo.DefaultValue);
+            } else if (const auto* previous = tableInfo->Columns.FindPtr(colInfo.Id);
+                       previous && previous->DefaultKind == ETableColumnDefaultKind::FromSequence) {
+                descr->SetEmptyDefault(google::protobuf::NULL_VALUE);
             }
         }
     }
