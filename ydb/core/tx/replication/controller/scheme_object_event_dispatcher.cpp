@@ -15,6 +15,7 @@
 #include <ydb/core/protos/subdomains.pb.h>
 #include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/tx/replication/service/classifier.h>
+#include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -206,6 +207,22 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         FinishResource(error);
     }
 
+    bool MatchesCatalogPath(const NKikimrSchemeOp::TPathDescription& dst) const {
+        if (dst.GetSelf().GetPathId() != Catalog->PathId.LocalPathId
+            || dst.GetSelf().GetSchemeshardId() != Catalog->PathId.OwnerId)
+        {
+            return false;
+        }
+        if (Catalog->MirrorConsumer) {
+            const auto& config = dst.GetPersQueueGroup().GetPQTabletConfig();
+            return config.GetReplicationSourceConsumer() == Catalog->MirrorConsumer
+                && config.GetPartitionConfig().GetMirrorFrom().GetConsumer() == Catalog->MirrorConsumer;
+        }
+        const auto& config = dst.GetTable().GetReplicationConfig();
+        return config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == ReplicationPathId
+            && config.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY;
+    }
+
     bool GuardCatalogPath(NKikimrSchemeOp::TModifyScheme& tx, const NKikimrSchemeOp::TPathDescription& dst) const {
         if (!Catalog) {
             return true;
@@ -219,20 +236,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         if (Event.HasChangefeedAltered() || Event.HasChangefeedDropped()) {
             return true;
         }
-        if (dst.GetSelf().GetPathId() != Catalog->PathId.LocalPathId
-            || dst.GetSelf().GetSchemeshardId() != Catalog->PathId.OwnerId)
-        {
-            return false;
-        }
         fence.SetPathVersion(dst.GetSelf().GetPathVersion());
-        if (Catalog->MirrorConsumer) {
-            const auto& config = dst.GetPersQueueGroup().GetPQTabletConfig();
-            return config.GetReplicationSourceConsumer() == Catalog->MirrorConsumer
-                && config.GetPartitionConfig().GetMirrorFrom().GetConsumer() == Catalog->MirrorConsumer;
-        }
-        const auto& config = dst.GetTable().GetReplicationConfig();
-        return config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == ReplicationPathId
-            && config.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY;
+        return MatchesCatalogPath(dst);
     }
 
     void ApplyClassifier(NKikimrSchemeObjectEvents::TApplyClassifier& request) {
@@ -358,7 +363,64 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         return true;
     }
 
+    void CheckTopicVersion(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
+        if (!Event.GetVersion() || !Event.GetEntity().GetPath().GetCreateTxId()) {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, "Missing source topic version or identity");
+        }
+        if (!exists || !Catalog->MirrorConsumer || !MatchesCatalogPath(dst)) {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Destination topic is not the expected mirror " << DstPath);
+        }
+        const auto applied = dst.GetPersQueueGroup().GetPQTabletConfig().GetReplicatedConfigVersion();
+        if (applied >= Event.GetVersion()) {
+            return Reply(NKikimrScheme::StatusSuccess);
+        }
+        YDB_LOG_DEBUG("Waiting for replicated topic configuration",
+            {"path", DstPath},
+            {"createTxId", Event.GetEntity().GetPath().GetCreateTxId()},
+            {"expected", Event.GetVersion()},
+            {"applied", applied});
+        if (!Catalog->SourceProxy || !Catalog->StaticTopicPath) {
+            return Reply(NKikimrScheme::StatusNotAvailable);
+        }
+
+        const auto timeout = TDuration::Seconds(5);
+        Send(Catalog->SourceProxy, new TEvYdbProxy::TEvListDirectoryRequest(TString(ExtractParent(Catalog->StaticTopicPath)),
+            NYdb::NScheme::TListDirectorySettings().ClientTimeout(timeout)), IEventHandle::FlagTrackDelivery);
+        Schedule(timeout, new TEvents::TEvWakeup());
+        Become(&TThis::StateCheckStaticTopic);
+    }
+
+    STATEFN(StateCheckStaticTopic) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvYdbProxy::TEvListDirectoryResponse, Handle);
+        case TEvents::TEvUndelivered::EventType:
+        case TEvents::TEvWakeup::EventType:
+            return Reply(NKikimrScheme::StatusNotAvailable);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void Handle(TEvYdbProxy::TEvListDirectoryResponse::TPtr& ev) {
+        const auto& result = ev->Get()->Result;
+        if (!result.IsSuccess()) {
+            return Reply(NKikimrScheme::StatusNotAvailable);
+        }
+        for (const auto& entry : result.GetChildren()) {
+            if (TStringBuf(entry.Name) == ExtractBase(Catalog->StaticTopicPath)) {
+                const bool replaced = entry.CreatedAt.PlanStep && entry.CreatedAt.TxId
+                    && entry.CreatedAt.TxId != Event.GetEntity().GetPath().GetCreateTxId();
+                return Reply(replaced ? NKikimrScheme::StatusSuccess : NKikimrScheme::StatusNotAvailable);
+            }
+        }
+        Reply(NKikimrScheme::StatusSuccess);
+    }
+
     void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
+        if (Event.HasTopicAltered() && Catalog && AppData()->FeatureFlags.GetEnableTopicSchemaReplication()) {
+            return CheckTopicVersion(dst, exists);
+        }
         auto operation = Handler.BuildOperation(Event, DstPath, dst);
         if (auto* classifier = std::get_if<NKikimrSchemeObjectEvents::TApplyClassifier>(&operation)) {
             if (!exists || !dst.HasDomainDescription() || !ReplicationPathId) {
@@ -784,8 +846,7 @@ std::optional<TString> MapToDst(const TReplication& replication, const NKikimrSc
             }
             if (target->GetKind() == TReplication::ETargetKind::Topic
                 && !replication.GetConfig().GetSchemaSync().GetFollowTopics()
-                && (event.HasTopicCreated() || event.HasTopicDropped()
-                    || (event.HasTopicAltered() && AppData()->FeatureFlags.GetEnableTopicSchemaReplication())))
+                && (event.HasTopicCreated() || event.HasTopicDropped()))
             {
                 return std::nullopt;
             }
@@ -867,6 +928,8 @@ TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObject
                 decision.Action = EAction::Skip;
                 if (dropping) {
                     decision.ChangedPathId = 0;
+                } else if (topic) {
+                    state.EventProbe = std::move(probe);
                 }
                 return decision;
             }
@@ -881,8 +944,6 @@ TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObject
             if (event.HasTableCreated() || event.HasTopicCreated()) {
                 decision.Action = EAction::Skip;
                 decision.ChangedPathId = target->GetDstPathId().LocalPathId;
-            } else if (event.HasTopicAltered() && AppData()->FeatureFlags.GetEnableTopicSchemaReplication()) {
-                decision.Action = EAction::Skip;
             } else if (event.HasTableAltered() && !target->GetStreamSchemaChanges().has_value()) {
                 decision.Action = EAction::Wait;
             } else if (event.HasTableAltered() && !event.GetTableAltered().HasSettings()
@@ -1133,10 +1194,18 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     if (event.HasTopicAltered()) {
         for (const auto* target : replication.GetTargets()) {
             if (target->GetKind() == TReplication::ETargetKind::Topic && target->GetDstPath() == decision.DstPath) {
-                if (target->GetDstState() != TReplication::EDstState::Ready || !target->GetDstPathId()) {
+                if (target->GetDstState() != TReplication::EDstState::Ready || !target->GetDstPathId()
+                    || target->GetStreamState() != TReplication::EStreamState::Ready)
+                {
                     return {.Action = EAction::Wait};
                 }
-                decision.Catalog = TCatalogGuard{target->GetDstPathId(), target->GetStreamConsumerName()};
+                decision.Catalog = TCatalogGuard{
+                    .PathId = target->GetDstPathId(),
+                    .MirrorConsumer = target->GetStreamConsumerName(),
+                    .SourceProxy = replication.GetYdbProxy(),
+                    .StaticTopicPath = ToSourcePath(target->GetSrcPath(),
+                        GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase())),
+                };
                 break;
             }
         }
@@ -1194,6 +1263,12 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
     }
     if (event.HasViewCreated() && !event.GetViewCreated().GetPathPrefix().empty()) {
         event.MutableViewCreated()->SetPathPrefix(CanonizePath(replication.GetDatabase()));
+    }
+    if (event.HasTopicAltered() && decision.Catalog && replication.GetConfig().GetSchemaSync().GetFollowTopics()) {
+        const auto database = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
+        const auto& path = event.GetEntity().GetPath();
+        it->second.TopicProbe = TSchemaSyncState::TEventProbe{
+            ToSourcePath(path.GetPath(), database), ToString(path.GetCreateTxId()), TReplication::ETargetKind::Topic};
     }
     if (event.HasTableAltered() && decision.Catalog && decision.Catalog->ColumnsFollowStream) {
         auto& change = *event.MutableTableAltered();
