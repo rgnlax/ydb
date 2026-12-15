@@ -157,6 +157,12 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TAsyncReplicationAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kAsyncReplicationDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TAsyncReplicationDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kResourcePoolClassifierCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolClassifierCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kResourcePoolClassifierAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolClassifierAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kResourcePoolClassifierDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolClassifierDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceCreated:
         return TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceCreated>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceAltered:
