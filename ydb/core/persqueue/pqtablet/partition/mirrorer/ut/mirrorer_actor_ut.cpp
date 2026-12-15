@@ -947,6 +947,40 @@ Y_UNIT_TEST(ReplicationConfigIsSentOncePerVersion) {
     }
 }
 
+Y_UNIT_TEST(SendsEqualVersionOnceWhenSourcePathIdBecomesAvailable) {
+    // given
+    TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
+    env.Advance(TDuration::Seconds(1));
+    env.StartSession(0, 10, 10);
+    NKikimrPQ::TPQTabletConfig config;
+    config.SetVersion(10);
+    env.PushReplicationData(5, &config);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), 1u);
+    env.SendPersistDone(10);
+    auto mirrorFrom = MakeMirrorConfig();
+    mirrorFrom.SetMirrorConsumerOffsets(true);
+    env.SendChangeConfig(mirrorFrom, 10);
+    const auto previous = env.CapturedReplicationData.size();
+
+    // when
+    config.MutableTopicPathId()->SetOwnerId(500);
+    config.MutableTopicPathId()->SetLocalId(600);
+    env.PushReplicationData(5, &config);
+
+    // then
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), previous + 1);
+    const auto& sent = env.CapturedReplicationData.back()->TabletConfig;
+    UNIT_ASSERT(sent);
+    UNIT_ASSERT_VALUES_EQUAL(sent->GetTopicPathId().GetLocalId(), 600);
+    env.PushReplicationData(5, &config);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.size(), previous + 1);
+    env.SendChangeConfig(mirrorFrom, 10);
+    env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition, new TEvPQ::TEvReadBalancerChanged()), 0, true);
+    env.Dispatch();
+    UNIT_ASSERT(env.CapturedReplicationData.back()->TabletConfig);
+    UNIT_ASSERT_VALUES_EQUAL(env.CapturedReplicationData.back()->TabletConfig->GetTopicPathId().GetLocalId(), 600);
+}
+
 Y_UNIT_TEST(EnablingSchemaReplicationSendsRetainedConfig) {
     for (const ui64 version : {0, 10}) {
         TMirrorerEnv env({.EndOffset = 10, .MirrorConsumerOffsets = true});
