@@ -41,6 +41,13 @@ public:
         std::optional<ui64> ChangedPathId;
     };
 
+    struct TWorkerSession {
+        TWorkerId Worker;
+        ui32 NodeId;
+        ui64 ControllerId;
+        ui64 Generation;
+    };
+
     struct TInFlight {
         TWorkerId Worker;
         ui64 Offset = 0;
@@ -58,7 +65,7 @@ public:
     TDecision Decide(TReplication& replication, ui64 targetId, NKikimrSchemeObjectEvents::TEvent& event) const;
     void Begin(const TWorkerId& worker, ui64 offset, const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath);
     void Start(const TReplication& replication, ui64 targetId, NKikimrSchemeObjectEvents::TEvent event,
-        const TDecision& decision, const TActorContext& ctx);
+        const TDecision& decision, const TWorkerSession& session, const TActorContext& ctx);
     std::optional<TInFlight> Finish(ui64 replicationId, ui64 targetId, const TActorId& applier);
 
     void PersistApplied(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId, ui64 producerId, ui64 seqNo);

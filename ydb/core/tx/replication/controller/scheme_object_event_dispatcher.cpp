@@ -14,6 +14,7 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/subdomains.pb.h>
 #include <ydb/core/scheme_object_events/events.h>
+#include <ydb/core/tx/replication/service/classifier.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -229,8 +230,51 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             && config.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY;
     }
 
+    void ApplyClassifier(NKikimrSchemeObjectEvents::TApplyClassifier& request) {
+        auto apply = MakeHolder<TEvApplyClassifier>();
+        Session.Worker.Serialize(*request.MutableWorker());
+        request.MutableController()->SetTabletId(Session.ControllerId);
+        request.MutableController()->SetGeneration(Session.Generation);
+        ReplicationPathId.ToProto(request.MutableReplication());
+        apply->Record.Swap(&request);
+        Send(MakeReplicationServiceId(Session.NodeId), apply.Release(), IEventHandle::FlagTrackDelivery);
+        Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup());
+        Become(&TThis::StateClassifier);
+    }
+
+    STATEFN(StateClassifier) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvApplyClassifierResult, Handle);
+        case TEvents::TEvUndelivered::EventType:
+        case TEvents::TEvWakeup::EventType:
+            return Reply(NKikimrScheme::StatusNotAvailable);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void Handle(TEvApplyClassifierResult::TPtr& ev) {
+        if (ev->Sender.NodeId() != Session.NodeId) {
+            return;
+        }
+        const auto& result = ev->Get()->Record;
+        if (result.GetRetry()) {
+            return Reply(NKikimrScheme::StatusNotAvailable);
+        }
+        if (result.HasError()) {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, result.GetError());
+        }
+        Reply(NKikimrScheme::StatusSuccess);
+    }
+
     void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
         auto operation = Handler.BuildOperation(Event, DstPath, dst);
+        if (auto* classifier = std::get_if<NKikimrSchemeObjectEvents::TApplyClassifier>(&operation)) {
+            if (!exists || !dst.HasDomainDescription() || !ReplicationPathId) {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, "Classifier requires a destination database and replication owner");
+            }
+            return ApplyClassifier(*classifier);
+        }
         if (!std::holds_alternative<NKikimrSchemeOp::TModifyScheme>(operation)) {
             return ApplyResource(dst, operation);
         }
@@ -540,7 +584,8 @@ public:
 
     explicit TSchemeObjectEventApplier(const TActorId& parent, ui64 schemeShardId, ui64 rid, ui64 tid,
             NKikimrSchemeObjectEvents::TEvent&& event, const TDecision& decision,
-            ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId)
+            ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId,
+            const TSchemeObjectEventDispatcher::TWorkerSession& session)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
@@ -552,6 +597,7 @@ public:
         , ExpectedPathId(expectedPathId)
         , ReplicationPathId(replicationPathId)
         , ExpectedNodeId(expectedNodeId)
+        , Session(session)
         , LogPrefix(CreateActorLogPrefix("SchemeObjectEventApplier", ReplicationId, TargetId))
     {
     }
@@ -583,6 +629,7 @@ private:
     const ui64 ExpectedPathId;
     const TPathId ReplicationPathId;
     const ui64 ExpectedNodeId;
+    const TSchemeObjectEventDispatcher::TWorkerSession Session;
     bool CreatingPath = false;
     bool Accepted = false;
     std::optional<ui64> ChangedPathId;
@@ -996,7 +1043,8 @@ void TSchemeObjectEventDispatcher::Begin(const TWorkerId& worker, ui64 offset,
 }
 
 void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 targetId,
-        NKikimrSchemeObjectEvents::TEvent event, const TDecision& decision, const TActorContext& ctx)
+        NKikimrSchemeObjectEvents::TEvent event, const TDecision& decision,
+        const TWorkerSession& session, const TActorContext& ctx)
 {
     auto it = InFlight.find(std::make_pair(replication.GetId(), targetId));
     if (it == InFlight.end() || it->second.Applier) {
@@ -1029,7 +1077,7 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
     }
     it->second.Applier = ctx.Register(new TSchemeObjectEventApplier(ctx.SelfID, replication.GetSchemeShardId(),
         replication.GetId(), targetId, std::move(event), decision, expected ? *expected : 0,
-        replication.GetPathId(), expectedNodeId));
+        replication.GetPathId(), expectedNodeId, session));
 }
 
 std::optional<TSchemeObjectEventDispatcher::TInFlight> TSchemeObjectEventDispatcher::Finish(

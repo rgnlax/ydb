@@ -607,6 +607,33 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TAsyncReplicationDropped> {
 };
 
 template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolClassifierCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TResourcePoolClassifierCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableResourcePoolClassifierCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolClassifierAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TResourcePoolClassifierAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableResourcePoolClassifierAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolClassifierDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TResourcePoolClassifierDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableResourcePoolClassifierDropped();
+    }
+};
+
+template <>
 struct TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceCreated> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Existence;
