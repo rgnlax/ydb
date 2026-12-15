@@ -924,6 +924,46 @@ const NKikimrSchemeOp::TTableDescription* FindCreateTable(
         DoNextVal(runtime, "/MyRoot/seq", Ydb::StatusIds::SCHEME_ERROR);
     }
 
+    Y_UNIT_TEST(AlterSequenceDoesNotRepeatSetVal) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateSequence(runtime, ++txId, "/MyRoot", R"(
+            Name: "seq"
+            StartValue: 5
+            Cache: 1
+            SetVal { NextValue: 10 }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 10);
+
+        TestAlterSequence(runtime, ++txId, "/MyRoot", R"(Name: "seq" MaxValue: 100)");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 11);
+
+        TestAlterSequence(runtime, ++txId, "/MyRoot", R"(
+            Name: "seq"
+            Restart: true
+            SetVal { NextValue: 77 }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 77);
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TestAlterSequence(runtime, ++txId, "/MyRoot", R"(Name: "seq" Cycle: true)");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 78);
+
+        TestAlterSequence(runtime, ++txId, "/MyRoot", R"(Name: "seq" Restart: true)");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 5);
+
+        TestAlterSequence(runtime, ++txId, "/MyRoot", R"(Name: "seq" Cycle: false)");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(DoNextVal(runtime, "/MyRoot/seq"), 6);
+    }
+
     // A serial column sequence is created with the column's type bounds as an explicit MAXVALUE but
     // without a sequence data type, so the stored type defaults to Int64 (see GetDefaultFromSequences
     // in the KQP gateway). An ALTER SEQUENCE that does not ask to change the bounds must not replace
