@@ -1001,6 +1001,12 @@ public:
             }
         }
 
+        const bool pendingValidation = Transaction.GetInternal()
+            && context.SS->TxIdToSetColumnConstraintOperations.contains(OperationId.GetTxId())
+            && AllOf(alter.GetColumns(), [](const auto& column) {
+                return column.HasSetNotNullInProgress()
+                    && CheckAllowedFields(column, {"Name", "SetNotNullInProgress", "NotNull"});
+            });
         bool hasLegacyReplicationStream = false;
         bool hasSchemaReplicationStream = false;
         bool supportsColumnConstraints = true;
@@ -1025,7 +1031,7 @@ public:
                 }
                 if (stream->SchemaChanges) {
                     hasSchemaReplicationStream = true;
-                    supportsColumnConstraints &= SupportsColumnConstraints(*childPath);
+                    supportsColumnConstraints &= SupportsColumnConstraints(*childPath, pendingValidation);
                 } else {
                     // A legacy stream will not receive the column DDL record.
                     hasLegacyReplicationStream = true;
@@ -1102,12 +1108,9 @@ public:
                 const bool changedConstraints = column.HasDefaultFromLiteral() || column.HasDefaultFromSequence()
                     || column.HasEmptyDefault() || column.GetSetNotNullInProgress()
                     || (column.HasNotNull() && (column.GetNotNull() || altersExistingColumn));
-                const bool completingValidation = Transaction.GetInternal() && column.HasSetNotNullInProgress()
-                    && !column.GetSetNotNullInProgress() && column.GetNotNull()
-                    && context.SS->TxIdToSetColumnConstraintOperations.contains(OperationId.GetTxId());
                 if (column.HasDefaultFromExpression()
                     || (changedConstraints && (hasLegacyReplicationStream || !supportsColumnConstraints || !IsUserTablePath(path)
-                        || (!completingValidation && (!AppData()->FeatureFlags.GetEnableAsyncReplicationColumnConstraints()
+                        || (!pendingValidation && (!AppData()->FeatureFlags.GetEnableAsyncReplicationColumnConstraints()
                             || !context.SS->AreSchemeObjectEventsEnabledFor(path)))
                         || (column.GetIsBuildInProgress() && column.HasDefaultFromSequence()))))
                 {
