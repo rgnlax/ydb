@@ -848,6 +848,8 @@ struct Schema : NIceDb::Schema {
         struct TablesMetricsLevel : Column<34, NScheme::NTypeIds::Uint32> { using Type = ETablesMetricsLevel; };
         struct StorageSpaceExhausted : Column<35, NScheme::NTypeIds::Bool> {};
         struct TiersLimit : Column<36, NScheme::NTypeIds::Uint64> {};
+        struct DatabaseReplicationOwner : Column<37, NScheme::NTypeIds::String> {};
+        struct ConfirmedDatabaseOwner : Column<38, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<PathId>;
         using TColumns = TableColumns<
@@ -886,7 +888,9 @@ struct Schema : NIceDb::Schema {
             SmallBlobsQuotaExceeded,
             TablesMetricsLevel,
             StorageSpaceExhausted,
-            TiersLimit
+            TiersLimit,
+            DatabaseReplicationOwner,
+            ConfirmedDatabaseOwner
         >;
     };
 
@@ -1060,9 +1064,11 @@ struct Schema : NIceDb::Schema {
         struct Config : Column<2, NScheme::NTypeIds::String> {};
         struct Version : Column<3, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
         struct CreationEventSeqNo : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct CreationTopicOwnerId : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct CreationTopicLocalId : Column<6, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<PathId>;
-        using TColumns = TableColumns<PathId, Config, Version, CreationEventSeqNo>;
+        using TColumns = TableColumns<PathId, Config, Version, CreationEventSeqNo, CreationTopicOwnerId, CreationTopicLocalId>;
     };
 
     struct MigratedKesusInfos : Table<83> {
@@ -2781,9 +2787,14 @@ struct Schema : NIceDb::Schema {
     struct SchemeObjectEventsOutbox : Table<142> {
         struct SeqNo : Column<1, NScheme::NTypeIds::Uint64> {};
         struct Body : Column<2, NScheme::NTypeIds::String> {};
+        struct DomainOwnerId : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct DomainLocalId : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct TopicOwnerId : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct TopicLocalId : Column<6, NScheme::NTypeIds::Uint64> {};
+        struct Rejected : Column<7, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<SeqNo>;
-        using TColumns = TableColumns<SeqNo, Body>;
+        using TColumns = TableColumns<SeqNo, Body, DomainOwnerId, DomainLocalId, TopicOwnerId, TopicLocalId, Rejected>;
     };
 
     struct SchemeObjectEventsOutboxState : Table<143> {

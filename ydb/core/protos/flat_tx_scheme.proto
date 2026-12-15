@@ -133,6 +133,7 @@ message TEvDescribeSchemeResult {
     optional NKikimrSchemeOp.TPathDescription LastExistedPrefixDescription = 9;
 
     optional fixed64 PathOwnerId = 10;
+    optional bool DatabaseReplicationOwnerConfirmed = 11;
 }
 
 message TEvCancelTx {
@@ -429,6 +430,7 @@ message TEvUpdateTenantSchemeShard {
     optional NKikimrSubDomains.EServerlessComputeResourcesMode ServerlessComputeResourcesMode = 17;
 
     optional NKikimrSchemeOp.TTableDetailedMetricsSettings.EMetricsLevel TablesMetricsLevel = 21;
+    optional string DatabaseReplicationOwner = 23;
 }
 
 message TEvFindTabletSubDomainPathId {

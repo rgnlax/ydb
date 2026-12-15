@@ -53,6 +53,15 @@ struct Schema : NIceDb::Schema {
         struct IsExternalBackupController : Column<29, NScheme::NTypeIds::Bool> {};
         struct ScaleRecommenderPolicies : Column<30, NScheme::NTypeIds::String> {};
         struct PeerName : Column<31, NScheme::NTypeIds::Utf8> {};
+        struct ReplicationOwner : Column<32, NScheme::NTypeIds::Utf8> {};
+        struct PublishedSettingsVersion : Column<33, NScheme::NTypeIds::Uint64> {};
+        struct PublishedGrantsVersion : Column<34, NScheme::NTypeIds::Uint64> {};
+        struct PublishedOwnerVersion : Column<35, NScheme::NTypeIds::Uint64> {};
+        struct PublishedAttributesVersion : Column<36, NScheme::NTypeIds::Uint64> {};
+        struct EventDomainOwnerId : Column<37, NScheme::NTypeIds::Uint64> {};
+        struct EventDomainLocalId : Column<38, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicOwnerId : Column<39, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicLocalId : Column<40, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<Path>;
         using TColumns = TableColumns<Path, State, Coordinators, Mediators, PlanResolution,
@@ -60,7 +69,9 @@ struct Schema : NIceDb::Schema {
             Attributes, Generation, SchemeShardId, PathId, ErrorCode, IsExternalSubDomain, IsExternalHive,
             AreResourcesShared, SharedDomainSchemeShardId, SharedDomainPathId, IsExternalSysViewProcessor,
             SchemaOperationQuotas, CreateIdempotencyKey, AlterIdempotencyKey, DatabaseQuotas, IsExternalStatisticsAggregator,
-            IsExternalBackupController, ScaleRecommenderPolicies, PeerName>;
+            IsExternalBackupController, ScaleRecommenderPolicies, PeerName, ReplicationOwner,
+            PublishedSettingsVersion, PublishedGrantsVersion, PublishedOwnerVersion, PublishedAttributesVersion,
+            EventDomainOwnerId, EventDomainLocalId, EventTopicOwnerId, EventTopicLocalId>;
     };
 
     struct TenantPools : Table<3> {
@@ -125,6 +136,27 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<GroupId, DecommitTime>;
     };
 
+    struct SchemeObjectEventsOutbox : Table<9> {
+        struct SeqNo : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Body : Column<2, NScheme::NTypeIds::String> {};
+        struct DomainOwnerId : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct DomainLocalId : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct TopicOwnerId : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct TopicLocalId : Column<6, NScheme::NTypeIds::Uint64> {};
+        struct Rejected : Column<7, NScheme::NTypeIds::Bool> {};
+
+        using TKey = TableKey<SeqNo>;
+        using TColumns = TableColumns<SeqNo, Body, DomainOwnerId, DomainLocalId, TopicOwnerId, TopicLocalId, Rejected>;
+    };
+
+    struct SchemeObjectEventsOutboxState : Table<10> {
+        struct Id : Column<1, NScheme::NTypeIds::Uint32> {};
+        struct NextSeqNo : Column<2, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<Id>;
+        using TColumns = TableColumns<Id, NextSeqNo>;
+    };
+
     struct ConfigItems : Table<100> {
         struct Id : Column<1, NScheme::NTypeIds::Uint64> {};
         struct Generation : Column<2, NScheme::NTypeIds::Uint64> {};
@@ -186,7 +218,8 @@ struct Schema : NIceDb::Schema {
 
     using TTables = SchemaTables<Config, Tenants, TenantPools, TenantUnits, RemovedTenants,
                                  RegisteredUnits, LogRecords, ConfigItems, ConfigSubscriptions, DisabledValidators,
-                                 YamlConfig, DatabaseYamlConfigs, DecommittedGroups>;
+                                 YamlConfig, DatabaseYamlConfigs, DecommittedGroups,
+                                 SchemeObjectEventsOutbox, SchemeObjectEventsOutboxState>;
     using TSettings = SchemaSettings<ExecutorLogBatching<true>,
                                      ExecutorLogFlushPeriod<TDuration::MicroSeconds(512).GetValue()>>;
 };
