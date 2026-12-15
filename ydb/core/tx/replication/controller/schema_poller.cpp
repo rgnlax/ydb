@@ -527,6 +527,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
 
     void StartKnownChecks() {
         Checking = true;
+        if (Request.Probe) {
+            KnownKinds.emplace(*Request.Probe);
+        }
         THashSet<TString> checked;
         for (const auto& [path, kind] : KnownKinds) {
             if (SeenObjects.contains(path) || !MapToDst(path) || !checked.insert(path).second) {

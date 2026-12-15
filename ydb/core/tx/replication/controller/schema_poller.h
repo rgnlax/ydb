@@ -36,6 +36,7 @@ struct TSchemaRoundRequest {
 
     TVector<std::pair<TString, TString>> Roots; // src, dst
     TVector<TKnown> Known;
+    std::optional<std::pair<TString, TReplication::ETargetKind>> Probe;
     TVector<TString> Paths; // from ISchemaObserver::PathsToCheck(); empty = whole scope
     TString SourceDatabase;
     TDuration RequestTimeout = TDuration::Seconds(30);

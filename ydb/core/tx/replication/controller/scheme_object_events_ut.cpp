@@ -1,6 +1,10 @@
 #include "public_events.h"
 
+#include <ydb/core/base/statestorage.h>
+#include <ydb/core/base/tablet.h>
 #include <ydb/core/scheme_object_events/protos/events.pb.h>
+#include <ydb/core/testlib/tablet_helpers.h>
+#include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
@@ -8,6 +12,7 @@
 #include <ydb/core/tx/replication/ut_helpers/write_topic.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
@@ -41,6 +46,13 @@ NKikimrSchemeObjectEvents::TEvent MakeEvent(ui64 seqNo, const TString& path) {
     entity.MutablePathId()->SetOwnerId(ProducerId);
     entity.MutablePathId()->SetLocalId(path == "/Root/src/dir" ? 11 : 10);
     return event;
+}
+
+NTestHelpers::TFeatureFlags MakeCatalogFlags() {
+    auto flags = MakeFeatureFlags(true);
+    flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+    flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(true);
+    return flags;
 }
 
 NKikimrSchemeObjectEvents::TEvent MakeGrantsAltered(ui64 seqNo, const TString& path, const TString& sid) {
@@ -77,6 +89,7 @@ public:
         , TopicClient(Env.GetDriver())
     {
         auto& runtime = Env.GetRuntime();
+        runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3600);
         const auto service = runtime.Register(CreateReplicationService());
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
 
@@ -95,10 +108,14 @@ public:
                 .ReplicationConfig = Nothing(),
             })), NMsgBusProxy::MSTATUS_OK);
 
+        auto endpoint = Env.GetEndpoint();
+        if (flags.FeatureFlags.GetEnableTopicReplication()) {
+            endpoint = "[::1]" + endpoint.substr(endpoint.rfind(':'));
+        }
         ExecuteSchemeQuery(Sprintf(R"(
             CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src` AS `/Root/dst`
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin"%s);
-        )", Env.GetEndpoint().c_str(),
+        )", endpoint.c_str(),
             globalConsistency ? R"(, CONSISTENCY_LEVEL = "GLOBAL", COMMIT_INTERVAL = Interval("PT1S"))" : ""));
     }
 
@@ -153,6 +170,50 @@ public:
 
     bool Exists(const TString& path) {
         return Env.GetDescription(path).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
+    }
+
+    bool FeedReady(const TString& path) {
+        const auto result = Env.GetDescription(path);
+        return result.GetSchemeStatus() == NKikimrScheme::StatusSuccess
+            && result.GetPathDescription().GetCdcStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady;
+    }
+
+    void WaitForCatalog() {
+        WaitUntil([&] {
+            return DescribeReplication().GetSchemaSync().GetInitialRoundDone() && FindEventsConsumer().has_value()
+                && Exists("/Root/dst/table");
+        }, "catalog and events consumer");
+    }
+
+    void CreateSourceDir() {
+        UNIT_ASSERT_VALUES_EQUAL(Env.MkDir("/Root/src", "dir"), NMsgBusProxy::MSTATUS_OK);
+    }
+
+    void RemoveSourceDir() {
+        NYdb::NScheme::TSchemeClient client(Env.GetDriver());
+        const auto result = client.RemoveDirectory("/Root/src/dir").ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    void RebootController() {
+        auto& runtime = Env.GetRuntime();
+        const auto controller = Env.GetDescription("/Root/replication")
+            .GetPathDescription().GetReplicationDescription().GetControllerId();
+        const auto generation = [&] {
+            const auto edge = runtime.AllocateEdgeActor();
+            runtime.Send(new IEventHandle(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvLookup(controller, 0)));
+            const auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge);
+            return info && info->Get()->Status == NKikimrProto::OK ? info->Get()->CurrentGeneration : 0;
+        };
+        const ui32 before = generation();
+        UNIT_ASSERT(before);
+        ForwardToTablet(runtime, controller, Env.GetSender(), new TEvents::TEvPoisonPill());
+        WaitUntil([&] { return generation() > before; }, "controller reboot");
+        InvalidateTabletResolverCache(runtime, controller);
+    }
+
+    NKikimrPQ::TPQTabletConfig TopicConfig(const TString& path) {
+        return Env.GetDescription(path).GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
     }
 
     NKikimrSchemeOp::TDirEntry DescribeSelf(const TString& path) {
@@ -210,14 +271,8 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
 
     Y_UNIT_TEST(CatalogAndEventsShareOneTableTarget) {
         // given
-        auto flags = MakeFeatureFlags(true);
-        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
-        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(true);
-        TSchemeObjectEventsEnv env(flags);
-        WaitUntil([&] {
-            const auto result = env.DescribeReplication();
-            return result.GetSchemaSync().GetInitialRoundDone() && env.FindEventsConsumer().has_value();
-        }, "catalog and events consumer");
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
 
         // when
         env.ExecuteSchemeQuery(R"(CREATE TABLE `/Root/src/late` (key Uint32, PRIMARY KEY (key));)");
@@ -232,6 +287,175 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         for (const auto& target : result.GetTargets()) {
             UNIT_ASSERT_VALUES_EQUAL(target.IssuesSize(), 0);
         }
+    }
+
+    Y_UNIT_TEST(InitialChangefeedScanOnOwnedTable) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "initial data");
+
+        // when
+        env.ExecuteSchemeQuery(R"(
+            ALTER TABLE `/Root/src/table` ADD CHANGEFEED feed
+            WITH (MODE = 'KEYS_ONLY', FORMAT = 'JSON', INITIAL_SCAN = TRUE);
+        )");
+        WaitUntil([&] { return env.FeedReady("/Root/dst/table/feed"); }, "initial changefeed scan");
+        env.RebootController();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (20u, "new"u);)");
+
+        // then
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "write with a changefeed");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` DROP CHANGEFEED feed;");
+        WaitUntil([&] { return !env.Exists("/Root/dst/table/feed"); }, "replicated drop");
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST(DropThenRemoveDirectorySurvivesReboot) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
+        env.CreateSourceDir();
+        WaitUntil([&] { return env.Exists("/Root/dst/dir"); }, "directory");
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/src/dir/t` (key Uint32, PRIMARY KEY (key));");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/dir/t` TO `reader@as`;");
+        WaitUntil([&] { return env.HasAce("/Root/dst/dir/t", "reader@as"); }, "initial table grant");
+        const auto before = env.DescribeReplication().GetSchemaSync().GetLastWalkTime().SerializeAsString();
+
+        // when
+        env.ExecuteSchemeQuery("DROP TABLE `/Root/src/dir/t`;");
+        env.RemoveSourceDir();
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src` TO `marker@as`;");
+        WaitUntil([&] {
+            return before != env.DescribeReplication().GetSchemaSync().GetLastWalkTime().SerializeAsString();
+        }, "first post-drop walk");
+        env.RebootController();
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "event after RMDIR");
+        UNIT_ASSERT(!env.Exists("/Root/dst/dir"));
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplication().GetSchemaSync().GetObjectCount(), 1);
+    }
+
+    Y_UNIT_TEST(PausedLateJoinUsesCurrentSnapshotAndRetiresVanishedTable) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
+        env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        WaitUntil([&] { return env.DescribeReplication().GetState().HasPaused(); }, "paused");
+
+        // when
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/src/late` (key Uint32, PRIMARY KEY (key));");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/late` ADD COLUMN value Utf8;");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/late` (key,value) VALUES (10u, "alive"u);)");
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/src/transient` (key Uint32, PRIMARY KEY (key));");
+        env.ExecuteSchemeQuery("DROP TABLE `/Root/src/transient`;");
+        env.ExecuteSchemeQuery("CREATE VIEW `/Root/src/transient` WITH (security_invoker=TRUE) AS SELECT 1u AS key;");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/late` TO `marker@as`;");
+        env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst/late", "marker@as"); }, "post-snapshot grant");
+        WaitUntil([&] { return env.CountRows("/Root/dst/late") == 1u; }, "initial data");
+        const auto rows = env.ExecuteDataQuery("SELECT value FROM `/Root/dst/late` WHERE key = 10u;");
+        NYdb::TResultSetParser parser(rows.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("value").GetOptionalUtf8().value(), "alive");
+        const auto replacement = env.DescribeSelf("/Root/dst/transient");
+        UNIT_ASSERT_VALUES_EQUAL(replacement.GetPathType(), NKikimrSchemeOp::EPathTypeView);
+    }
+
+    Y_UNIT_TEST(BlockedCatalogObjectNeverGetsSourceAcl) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/dst/occupied` (key Uint32, PRIMARY KEY (key));");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/dst/occupied` TO `local@as`;");
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/src/occupied` (key Uint32, PRIMARY KEY (key));");
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return AnyOf(report.GetSchemaSync().GetObjects(), [](const auto& item) {
+                return item.GetSrcPath() == "/Root/src/occupied" && !item.HasTargetId()
+                    && item.GetState() == NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED;
+            });
+        }, "blocked object with no target");
+
+        // when
+        const auto before = env.DescribeReplication().GetSchemaSync().GetLastWalkTime().SerializeAsString();
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/occupied` TO `source@as`;");
+        WaitUntil([&] {
+            return before != env.DescribeReplication().GetSchemaSync().GetLastWalkTime().SerializeAsString();
+        }, "blocked event rechecked");
+
+        // then
+        UNIT_ASSERT(env.HasAce("/Root/dst/occupied", "local@as"));
+        UNIT_ASSERT(!env.HasAce("/Root/dst/occupied", "source@as"));
+        env.ExecuteSchemeQuery("DROP TABLE `/Root/dst/occupied`;");
+        env.RebootController();
+        WaitUntil([&] { return env.HasAce("/Root/dst/occupied", "source@as"); }, "grant after owned join");
+    }
+
+    Y_UNIT_TEST(CatalogReplayFencesOldGenerationAndDuplicateSeqNoAfterReboot) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
+        const auto src = env.DescribeSelf("/Root/src/table");
+        const auto grant = [&](ui64 seqNo, ui64 createTxId, const TString& sid) {
+            auto event = MakeGrantsAltered(seqNo, "/Root/src/table", sid);
+            auto& path = *event.MutableEntity()->MutablePath();
+            path.SetPathType(NKikimrSchemeOp::EPathTypeTable);
+            path.SetCreateTxId(createTxId);
+            path.MutablePathId()->SetLocalId(src.GetPathId());
+            env.WriteEvent(event);
+        };
+        grant(1, src.GetCreateTxId(), "initial@as");
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "initial@as"); }, "first catalog grant");
+
+        // when
+        env.RebootController();
+        grant(1, src.GetCreateTxId(), "duplicate@as");
+        grant(2, src.GetCreateTxId() + 1, "stale@as");
+        env.WriteEvent(MakeGrantsAltered(3, "/Root/src", "marker@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "events after reboot");
+        UNIT_ASSERT(env.HasAce("/Root/dst/table", "initial@as"));
+        UNIT_ASSERT(!env.HasAce("/Root/dst/table", "duplicate@as"));
+        UNIT_ASSERT(!env.HasAce("/Root/dst/table", "stale@as"));
+    }
+
+    Y_UNIT_TEST(TopicChangesKeepLocalMirrorWithoutNativeSchemaReplication) {
+        // given
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnableTopicReplication(true);
+        flags.FeatureFlags.SetEnableTopicSchemaReplication(false);
+        flags.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
+        TSchemeObjectEventsEnv env(flags);
+        env.WaitForCatalog();
+        env.ExecuteSchemeQuery("CREATE TOPIC `/Root/src/topic`;");
+        WaitUntil([&] {
+            return env.TopicConfig("/Root/dst/topic").GetPartitionConfig().HasMirrorFrom();
+        }, "topic mirror");
+        const auto before = env.TopicConfig("/Root/dst/topic");
+
+        // when
+        env.ExecuteSchemeQuery("ALTER TOPIC `/Root/src/topic` SET (retention_period = Interval('PT2H'));");
+        env.ExecuteSchemeQuery("ALTER TOPIC `/Root/src/topic` ADD CONSUMER reader;");
+        env.ExecuteSchemeQuery("ALTER TOPIC `/Root/src/topic` ALTER CONSUMER reader SET (important=true);");
+
+        // then
+        WaitUntil([&] {
+            const auto config = env.TopicConfig("/Root/dst/topic");
+            return config.GetPartitionConfig().GetLifetimeSeconds() == 7200 && AnyOf(config.GetConsumers(),
+                [](const auto& consumer) { return consumer.GetName() == "reader" && consumer.GetImportant(); });
+        }, "consumer and retention changed");
+        env.ExecuteSchemeQuery("ALTER TOPIC `/Root/src/topic` DROP CONSUMER reader;");
+        WaitUntil([&] { return env.TopicConfig("/Root/dst/topic").ConsumersSize() == 0; }, "consumer removed");
+        const auto after = env.TopicConfig("/Root/dst/topic");
+        UNIT_ASSERT_VALUES_EQUAL(after.GetReplicationSourceConsumer(), before.GetReplicationSourceConsumer());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPartitionConfig().GetMirrorFrom().GetConsumer(),
+            before.GetPartitionConfig().GetMirrorFrom().GetConsumer());
     }
 
     Y_UNIT_TEST(NoTargetWithoutFlag) {

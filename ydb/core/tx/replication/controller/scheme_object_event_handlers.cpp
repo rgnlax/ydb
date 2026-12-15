@@ -7,6 +7,7 @@
 #include <ydb/core/protos/yql_translation_settings.pb.h>
 #include <ydb/library/aclib/aclib.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
 namespace NKikimr::NReplication::NController {
@@ -824,13 +825,62 @@ public:
 class TTopicAlteredHandler: public ISchemeObjectEventHandler {
 public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
-        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const override
     {
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup, dstPath);
         auto& topic = *tx.MutableAlterPersQueueGroup();
         topic.SetName(TString(ExtractBase(dstPath)));
+        const auto& current = dst.GetPersQueueGroup();
+        const auto& local = current.GetPQTabletConfig();
+        if (local.GetReplicationSourceConsumer()) {
+            topic.MutablePQTabletConfig()->CopyFrom(local);
+            topic.MutablePQTabletConfig()->ClearPartitionKeySchema();
+        }
         ApplyTopicSettings(topic, event.GetTopicAltered().GetSettings());
+        if (local.GetReplicationSourceConsumer()) {
+            if (topic.GetTotalGroupCount() <= current.GetTotalGroupCount()) {
+                topic.ClearTotalGroupCount();
+            }
+            auto& config = *topic.MutablePQTabletConfig();
+            config.MutablePartitionStrategy()->CopyFrom(local.GetPartitionStrategy());
+            if (!event.GetTopicAltered().GetSettings().HasStorageLimitBytes()) {
+                config.MutablePartitionConfig()->ClearStorageLimitBytes();
+            }
+            PreserveMirrorConsumers(config, local);
+        }
         return tx;
+    }
+
+private:
+    static void PreserveMirrorConsumers(NKikimrPQ::TPQTabletConfig& config, const NKikimrPQ::TPQTabletConfig& local) {
+        using TConfig = NKikimrPQ::TPQTabletConfig;
+        THashMap<TString, const TConfig::TConsumer*> consumers;
+        for (const auto& consumer : local.GetConsumers()) {
+            consumers.emplace(consumer.GetName(), &consumer);
+        }
+
+        auto incoming = std::move(*config.MutableConsumers());
+        config.ClearConsumers();
+        for (auto& consumer : incoming) {
+            const auto* previous = consumers.Value(consumer.GetName(), nullptr);
+            if (consumer.GetType() != TConfig::CONSUMER_TYPE_STREAMING
+                || consumer.GetName() == local.GetReplicationSourceConsumer()
+                || (previous && previous->GetType() != TConfig::CONSUMER_TYPE_STREAMING))
+            {
+                continue;
+            }
+            if (previous) {
+                consumer.SetVersion(previous->GetVersion());
+                consumer.SetGeneration(previous->GetGeneration());
+                consumer.SetReplicateOffsets(previous->GetReplicateOffsets());
+            }
+            *config.AddConsumers() = std::move(consumer);
+        }
+        for (const auto& consumer : local.GetConsumers()) {
+            if (consumer.GetType() != TConfig::CONSUMER_TYPE_STREAMING) {
+                *config.AddConsumers() = consumer;
+            }
+        }
     }
 };
 

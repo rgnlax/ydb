@@ -4,6 +4,7 @@
 #include <ydb/core/protos/replication.pb.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/is_in.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -284,6 +285,12 @@ private:
         THashMap<TString, bool> gone;
         for (const auto& check : result.Absent) {
             gone[check.SrcPath] = check.Gone;
+        }
+        if (auto& probe = state.EventProbe; probe && probe->RoundId == result.RoundId) {
+            const auto* seen = seenByPath.Value(probe->SrcPath, nullptr);
+            probe->Gone = gone.Value(probe->SrcPath, false) || (seen && seen->Finished
+                && (seen->Kind != probe->Kind || seen->Identity != probe->SrcIdentity));
+            probe->Unsupported = IsIn(result.NotReplicated, probe->SrcPath);
         }
 
         // Rows leaving: erase the finished ones, push the others on (a create may have finished meanwhile).
