@@ -561,6 +561,7 @@ public:
 
         txState->ClearShardsInProgress();
 
+        const bool changedConstraints = ColumnConstraintsChange(context, txState->TargetPathId, false).ColumnsSize();
         for (ui32 i = 0; i < txState->Shards.size(); ++i) {
             auto idx = txState->Shards[i].Idx;
             auto datashardId = context.SS->ShardInfos[idx].TabletID;
@@ -570,7 +571,7 @@ public:
             );
 
             const auto seqNo = context.SS->StartRound(*txState);
-            const auto txBody = context.SS->FillAlterTableTxBody(txState->TargetPathId, idx, seqNo);
+            const auto txBody = context.SS->FillAlterTableTxBody(txState->TargetPathId, idx, seqNo, changedConstraints);
             auto event = context.SS->MakeDataShardProposal(txState->TargetPathId, OperationId, txBody, context.Ctx);
             context.OnComplete.BindMsgToPipe(OperationId, datashardId, idx, event.Release());
         }
@@ -642,6 +643,7 @@ public:
             }
         }
         const auto tablePath = TPath::Init(pathId, context.SS);
+        PublishColumnConstraintsChange(context, db, pathId, step, OperationId.GetTxId(), false);
         if (!table->IsBackup && !table->IsRestore && !table->IsTemporary && !table->IsAsyncReplica()
             && IsUserTablePath(tablePath) && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
         {
@@ -1001,6 +1003,7 @@ public:
 
         bool hasLegacyReplicationStream = false;
         bool hasSchemaReplicationStream = false;
+        bool supportsColumnConstraints = true;
         bool hasSchemaCdcStream = false;
         bool hasKeyRangeCdcStream = false;
         if (path.Base()->GetAliveChildren()) {
@@ -1022,6 +1025,7 @@ public:
                 }
                 if (stream->SchemaChanges) {
                     hasSchemaReplicationStream = true;
+                    supportsColumnConstraints &= SupportsColumnConstraints(*childPath);
                 } else {
                     // A legacy stream will not receive the column DDL record.
                     hasLegacyReplicationStream = true;
@@ -1090,10 +1094,22 @@ public:
             for (const auto& column : alter.GetColumns()) {
                 const bool altersExistingColumn = table->GetColumnIdByNameSlow(column.GetName())
                     != TTableInfo::InvalidColumnId;
-                if (column.HasDefaultFromLiteral() || column.HasDefaultFromSequence()
-                    || column.HasDefaultFromExpression() || column.HasEmptyDefault()
-                    || (column.HasSetNotNullInProgress() && column.GetSetNotNullInProgress())
-                    || (column.HasNotNull() && (column.GetNotNull() || altersExistingColumn)))
+                if (Transaction.GetInternal() && path.IsInsideTableIndexPath() && column.HasNotNull() && !column.GetNotNull()
+                    && CheckAllowedFields(column, {"Name", "NotNull"}))
+                {
+                    continue;
+                }
+                const bool changedConstraints = column.HasDefaultFromLiteral() || column.HasDefaultFromSequence()
+                    || column.HasEmptyDefault() || column.GetSetNotNullInProgress()
+                    || (column.HasNotNull() && (column.GetNotNull() || altersExistingColumn));
+                const bool completingValidation = Transaction.GetInternal() && column.HasSetNotNullInProgress()
+                    && !column.GetSetNotNullInProgress() && column.GetNotNull()
+                    && context.SS->TxIdToSetColumnConstraintOperations.contains(OperationId.GetTxId());
+                if (column.HasDefaultFromExpression()
+                    || (changedConstraints && (hasLegacyReplicationStream || !supportsColumnConstraints || !IsUserTablePath(path)
+                        || (!completingValidation && (!AppData()->FeatureFlags.GetEnableAsyncReplicationColumnConstraints()
+                            || !context.SS->AreSchemeObjectEventsEnabledFor(path)))
+                        || (column.GetIsBuildInProgress() && column.HasDefaultFromSequence()))))
                 {
                     result->SetError(NKikimrScheme::StatusPreconditionFailed,
                         "Cannot alter column defaults or NOT NULL on replicated table");
@@ -1589,12 +1605,13 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
     }
 
     const bool indexChange = !alter.HasReplicationConfig() && (alter.TableIndexesSize() || path.IsInsideTableIndexPath());
-    if (tx.HasExpectedReplicationOwnerPathId() && indexChange) {
+    const bool columnChange = !alter.HasReplicationConfig() && alter.ColumnsSize();
+    if (tx.HasExpectedReplicationOwnerPathId() && (indexChange || columnChange)) {
         const auto base = path.IsInsideTableIndexPath() ? path.Parent().Parent() : path;
         const auto checks = base.Check();
         checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(tx), false);
         if (!checks || !base.IsAsyncReplicaTable()) {
-            return {CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Replica index owner changed")};
+            return {CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Replica table owner changed")};
         }
     }
 

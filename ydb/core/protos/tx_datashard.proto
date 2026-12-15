@@ -735,6 +735,7 @@ message TFlatSchemeTransaction {
 
     // Seed the sole leaf of an inline, unprefixed HNSW index during table creation.
     optional bytes InitialHnswCentroid = 27;
+    optional bool ColumnConstraintsChanged = 28;
 }
 
 message TDistributedWriteRow {

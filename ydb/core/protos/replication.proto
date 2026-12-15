@@ -655,6 +655,7 @@ message TSchemaChange {
     repeated TFamily Families = 5;
     // Presence distinguishes a known empty set from legacy snapshots.
     optional TIndexes Indexes = 6;
+    optional bool ColumnConstraintsChanged = 9;
     // Shares only the durable worker barrier handshake with schema changes.
     oneof Checksum {
         NKikimrChangeExchange.TCdcChecksumCheckpoint ChecksumCheckpoint = 7;

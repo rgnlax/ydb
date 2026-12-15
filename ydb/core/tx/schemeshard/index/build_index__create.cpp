@@ -9,6 +9,8 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/ydb_convert/table_settings.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
 
 namespace NKikimr::NSchemeShard {
@@ -87,12 +89,17 @@ public:
 
         TPathId replicationOwner;
         if (request.HasExpectedReplicationOwnerPathId()) {
+            const auto& columns = settings.column_build_operation().column();
+            const bool literalBuild = !columns.empty() && !settings.has_index() && AllOf(columns, [](const auto& column) {
+                return column.has_default_from_literal() && column.default_from_sequence().empty();
+            });
+            const bool asyncIndex = !settings.has_column_build_operation()
+                && settings.index().type_case() == Ydb::Table::TableIndex::kGlobalAsyncIndex
+                && AppData()->FeatureFlags.GetEnableAsyncIndexReplication();
             if (!request.GetInternal() || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents()
-                || !AppData()->FeatureFlags.GetEnableAsyncIndexReplication()
-                || !request.HasExpectedTablePathId() || settings.is_rebuild() || settings.has_column_build_operation()
-                || settings.index().type_case() != Ydb::Table::TableIndex::kGlobalAsyncIndex)
+                || !request.HasExpectedTablePathId() || settings.is_rebuild() || (!literalBuild && !asyncIndex))
             {
-                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Expected an internal asynchronous replica index build");
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Expected an internal replica column or asynchronous index build");
             }
             replicationOwner = TPathId::FromProto(request.GetExpectedReplicationOwnerPathId());
         }

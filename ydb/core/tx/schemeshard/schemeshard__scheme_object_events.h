@@ -18,20 +18,28 @@ NKikimrSchemeObjectEvents::TOwnerAltered MakeOwnerAltered(const TString& owner);
 NKikimrSchemeObjectEvents::TUserAttributesAltered MakeUserAttributesAltered(const TUserAttributes& previous, const TUserAttributes& current);
 
 template <class TChange>
+ui64 EnqueueSchemeObjectEvent(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, ui64 version, TChange change,
+        std::optional<TPathId> objectId = std::nullopt)
+{
+    auto record = context.SS->SchemeObjectEventsOutbox.Publish<Schema>(db,
+        NSchemeObjectEvents::TPathKey{objectId.value_or(path.Base()->PathId), path.PathString(), ui64(path.Base()->CreateTxId), path.Base()->PathType},
+        version, std::move(change));
+    const auto seqNo = record.SeqNo;
+    if (context.SS->SchemeObjectEventSender) {
+        context.OnComplete.Send(context.SS->SchemeObjectEventSender,
+            new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(record)}));
+    }
+    return seqNo;
+}
+
+template <class TChange>
 ui64 PublishSchemeObjectEvent(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, ui64 version, TChange change,
         std::optional<TPathId> objectId = std::nullopt)
 {
     if (!context.SS->AreSchemeObjectEventsEnabledFor(path)) {
         return 0;
     }
-
-    auto record = context.SS->SchemeObjectEventsOutbox.Publish<Schema>(db,
-        NSchemeObjectEvents::TPathKey{objectId.value_or(path.Base()->PathId), path.PathString(), ui64(path.Base()->CreateTxId), path.Base()->PathType},
-        version, std::move(change));
-    const auto seqNo = record.SeqNo;
-    context.OnComplete.Send(context.SS->SchemeObjectEventSender,
-        new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(record)}));
-    return seqNo;
+    return EnqueueSchemeObjectEvent(context, db, path, version, std::move(change), objectId);
 }
 
 }
