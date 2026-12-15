@@ -63,6 +63,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         }
         if (settings.SchemaChanges && settings.SupportsColumnConstraints) {
             attrs["supports_column_constraint_barriers"] = true;
+            attrs["supports_sequence_path_id"] = true;
         }
         if (settings.SchemaChanges && settings.SupportsPrimaryKeyExtension) {
             attrs["supports_primary_key_extension"] = true;

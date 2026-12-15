@@ -875,6 +875,10 @@ struct TSchemaAltererTestEnv {
         auto description = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
         description->Record.SetStatus(NKikimrScheme::StatusSuccess);
         description->Record.SetPath("/Root/replica1");
+        auto* self = description->Record.MutablePathDescription()->MutableSelf();
+        self->SetSchemeshardId(DstPathId.OwnerId);
+        self->SetPathId(DstPathId.LocalPathId);
+        self->SetPathType(NKikimrSchemeOp::EPathTypeTable);
         auto* table = description->Record.MutablePathDescription()->MutableTable();
         if (owner) {
             auto& config = *table->MutableReplicationConfig();
@@ -914,6 +918,20 @@ struct TSchemaAltererTestEnv {
             index->AddKeyColumnNames("value");
         }
 
+        Runtime.Send(Alterer, PipeCache, description.Release());
+    }
+
+    void ReplySequenceDescription(ui64 id, const TString& path) {
+        const auto request = Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(PipeCache);
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->Ev->Type(),
+            NSchemeShard::TEvSchemeShard::TEvDescribeScheme::EventType);
+        auto description = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+        description->Record.SetStatus(NKikimrScheme::StatusSuccess);
+        description->Record.SetPath(path);
+        auto* self = description->Record.MutablePathDescription()->MutableSelf();
+        self->SetSchemeshardId(DstPathId.OwnerId);
+        self->SetPathId(id);
+        self->SetPathType(NKikimrSchemeOp::EPathTypeSequence);
         Runtime.Send(Alterer, PipeCache, description.Release());
     }
 
@@ -3492,6 +3510,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         auto settings = TSchemaChangeDstAlterSettings{
             .RequireIndexEvent = true,
             .ReplicationPathId = owner,
+            .DstPath = "/Root/replica1",
         };
         {
             TSchemaAltererTestEnv env(schema, settings);
@@ -3527,8 +3546,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         expectError(TPathId(1, 26), "owner changed");
         expectError(owner, "Invalid default literal");
 
-        literal.mutable_type()->set_type_id(Ydb::Type::UINT64);
-        literal.mutable_value()->set_uint64_value(7);
+        column.SetDefaultFromSequence("/Root/seq");
+        expectError(owner, "Missing verified default sequence generation");
+        auto& validLiteral = *column.MutableDefaultFromLiteral();
+        validLiteral.mutable_type()->set_type_id(Ydb::Type::UINT64);
+        validLiteral.mutable_value()->set_uint64_value(7);
         settings.TxId = 100;
         TSchemaAltererTestEnv env(schema, settings);
         env.ReplyMatchingDescription(false, false, true, owner);
@@ -3538,12 +3560,87 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(tx.GetAlterTable().ColumnsSize(), 1);
         const auto& added = tx.GetAlterTable().GetColumns(0);
         UNIT_ASSERT_VALUES_EQUAL(added.GetName(), "extra");
-        UNIT_ASSERT_VALUES_EQUAL(added.GetDefaultFromLiteral().SerializeAsString(), literal.SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(added.GetDefaultFromLiteral().SerializeAsString(), validLiteral.SerializeAsString());
         env.CompleteAlter(100);
         env.ReplyMatchingDescription(false, false, false, owner);
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT(!result->Get()->IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "destination schema differs after the DDL");
+        env.ExpectUnlink();
+    }
+
+    Y_UNIT_TEST(SequenceDefaultChecksGenerationBeforeAndAfterProposal) {
+        // given
+        auto schema = MakeSchemaChange();
+        schema.SetColumnConstraintsChanged(true);
+        const TPathId owner(1, 25);
+        auto event = std::make_shared<NKikimrSchemeObjectEvents::TEvent>();
+        event->SetProducerId(2);
+        event->SetVersion(100);
+        auto& change = *event->MutableColumnConstraintsChanged();
+        change.SetBarrierTxId(10);
+        auto& column = *change.AddColumns();
+        column.SetName("extra");
+        column.SetType("Uint64");
+        column.SetDefaultFromSequence("/Root/seq");
+        TPathId(2, 17).ToProto(column.MutableSequencePathId());
+        const TSchemaChangeDstAlterSettings settings{
+            .TxId = 100,
+            .RequireIndexEvent = true,
+            .IndexEvent = event,
+            .SequencePathIds = {{"/Root/seq", 18}},
+            .ReplicationPathId = owner,
+            .DstPath = "/Root/replica1",
+        };
+        TSchemaAltererTestEnv env(schema, settings);
+
+        // when
+        env.ReplySequenceDescription(18, "/Root/seq");
+        env.ReplyMatchingDescription(false, false, true, owner);
+        const auto tx = env.GrabAlter();
+        UNIT_ASSERT_VALUES_EQUAL(tx.ApplyIfSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tx.GetApplyIf(0).GetPathOwnerId(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(tx.GetApplyIf(0).GetPathId(), 18);
+        UNIT_ASSERT_VALUES_EQUAL(tx.GetAlterTable().GetColumns(0).GetDefaultFromSequence(), "/Root/seq");
+        env.CompleteAlter(100);
+        env.ReplySequenceDescription(19, "/Root/seq");
+
+        // then
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+        UNIT_ASSERT(!result->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "default sequence generation changed");
+        env.ExpectUnlink();
+    }
+
+    Y_UNIT_TEST_TWIN(SequenceColumnDropRequiresMatchingSnapshot, AlreadyDropped) {
+        // given
+        auto schema = MakeSchemaChange(100, 10, 2, !AlreadyDropped);
+        schema.SetColumnConstraintsChanged(true);
+        const TPathId owner(1, 25);
+        auto event = std::make_shared<NKikimrSchemeObjectEvents::TEvent>();
+        event->SetVersion(100);
+        auto& change = *event->MutableColumnConstraintsChanged();
+        change.SetBarrierTxId(10);
+        auto& column = *change.AddColumns();
+        column.SetName("extra");
+        column.SetType("Uint64");
+        column.SetDropSequenceColumn(true);
+        TSchemaAltererTestEnv env(schema, TSchemaChangeDstAlterSettings{
+            .RequireIndexEvent = true,
+            .IndexEvent = event,
+            .ReplicationPathId = owner,
+            .DstPath = "/Root/replica1",
+        });
+
+        // when
+        env.ReplyMatchingDescription(false, false, false, owner);
+
+        // then
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->IsSuccess(), AlreadyDropped);
+        if (!AlreadyDropped) {
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Invalid sequence column drop");
+        }
         env.ExpectUnlink();
     }
 
@@ -3556,6 +3653,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         auto settings = TSchemaChangeDstAlterSettings{
             .RequireIndexEvent = true,
             .ReplicationPathId = owner,
+            .DstPath = "/Root/replica1",
         };
         {
             TSchemaAltererTestEnv env(schema, settings);

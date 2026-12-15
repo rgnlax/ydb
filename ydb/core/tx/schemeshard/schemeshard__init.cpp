@@ -72,6 +72,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
             if (path->IsTable() && path->Dropped() && !underOperation.contains(pathId)) {
                 TablesToClean.push_back(pathId);
+            } else {
+                Self->UpdateSequenceDefaults(pathId, *tItem.second);
             }
         }
 

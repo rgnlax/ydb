@@ -125,6 +125,15 @@ bool CanPublishIndex(TOperationContext& context, const TPath& table, const TPath
         && context.SS->Indexes.at(path.Base()->PathId)->State == NKikimrSchemeOp::EIndexStateReady;
 }
 
+bool HasSequenceDefault(const TTableInfo& table, TStringBuf path = {}) {
+    const auto matches = [path](const auto& entry) {
+        const auto& column = entry.second;
+        return !column.IsDropped() && column.DefaultKind == ETableColumnDefaultKind::FromSequence
+            && column.DefaultValue.StartsWith('/') && (!path || CanonizePath(column.DefaultValue) == path);
+    };
+    return AnyOf(table.Columns, matches) || (table.AlterData && AnyOf(table.AlterData->Columns, matches));
+}
+
 }
 
 bool HasReplicationStream(TOperationContext& context, const TPath& path, bool requireSchemaChanges) {
@@ -133,6 +142,32 @@ bool HasReplicationStream(TOperationContext& context, const TPath& path, bool re
         if (!child->Dropped() && child->IsCdcStream() && child->AsyncReplication.IsDefined()
             && (!requireSchemaChanges || context.SS->CdcStreams.at(id)->SchemaChanges))
         {
+            return true;
+        }
+    }
+    return false;
+}
+
+void TSchemeShard::UpdateSequenceDefaults(const TPathId& tableId, const TTableInfo& table) {
+    if (HasSequenceDefault(table)) {
+        TablesWithSequenceDefaults.insert(tableId);
+    } else {
+        TablesWithSequenceDefaults.erase(tableId);
+    }
+}
+
+bool IsReplicatedSequenceDefault(TOperationContext& context, const TPath& sequence, TPathId exceptTable) {
+    const auto name = sequence.PathString();
+    for (const auto& id : context.SS->TablesWithSequenceDefaults) {
+        const auto* table = context.SS->Tables.FindPtr(id);
+        if (id == exceptTable || !table || !HasSequenceDefault(**table, name)) {
+            continue;
+        }
+        const auto path = TPath::Init(id, context.SS);
+        if (!path.IsResolved() || path.IsDeleted() || (id == sequence->ParentPathId && path.IsUnderOperation())) {
+            continue;
+        }
+        if ((*table)->IsAsyncReplica() || HasReplicationStream(context, path)) {
             return true;
         }
     }
@@ -163,9 +198,10 @@ bool ResolveColumnConstraintTopic(TSchemeShard& ss, const TPath& path, NSchemeOb
 }
 
 NKikimrSchemeObjectEvents::TColumnConstraintsChanged ColumnConstraintsChange(
-    TOperationContext& context, const TPathId& tableId, bool finishingBuild)
+    TOperationContext& context, const TTxState& txState, bool finishingBuild)
 {
     NKikimrSchemeObjectEvents::TColumnConstraintsChanged change;
+    const auto tableId = txState.TargetPathId;
     const auto path = TPath::Init(tableId, context.SS);
     const auto& table = *context.SS->Tables.at(tableId);
     if (table.IsAsyncReplica() || table.IsBackup || table.IsRestore || table.IsTemporary || !IsUserTablePath(path)
@@ -176,6 +212,13 @@ NKikimrSchemeObjectEvents::TColumnConstraintsChanged ColumnConstraintsChange(
 
     const auto& columns = finishingBuild ? table.Columns : table.AlterData->Columns;
     for (const auto& [id, column] : columns) {
+        if (!finishingBuild && txState.SchemeObjectEventTopic && DropsSequenceColumn(column, table.AlterData->AlterVersion)) {
+            auto& changed = *change.AddColumns();
+            changed.SetName(column.Name);
+            changed.SetType(NScheme::TypeName(column.PType, column.PTypeMod));
+            changed.SetDropSequenceColumn(true);
+            continue;
+        }
         if (column.IsDropped() || column.IsBuildInProgress != finishingBuild || column.Name.StartsWith("__ydb_")) {
             continue;
         }
@@ -200,9 +243,16 @@ NKikimrSchemeObjectEvents::TColumnConstraintsChanged ColumnConstraintsChange(
             case ETableColumnDefaultKind::FromLiteral:
                 Y_ENSURE(changed.MutableDefaultFromLiteral()->ParseFromString(column.DefaultValue));
                 break;
-            case ETableColumnDefaultKind::FromSequence:
+            case ETableColumnDefaultKind::FromSequence: {
                 changed.SetDefaultFromSequence(column.DefaultValue);
+                if (column.DefaultValue.StartsWith('/')) {
+                    const auto sequence = TPath::Resolve(column.DefaultValue, context.SS);
+                    if (sequence.IsResolved() && !sequence.IsDeleted() && sequence->IsSequence()) {
+                        sequence.Base()->PathId.ToProto(changed.MutableSequencePathId());
+                    }
+                }
                 break;
+            }
             case ETableColumnDefaultKind::None:
                 changed.SetDropDefault(true);
                 break;
@@ -220,7 +270,7 @@ NKikimrSchemeObjectEvents::TColumnConstraintsChanged ColumnConstraintsChange(
 void PublishColumnConstraintsChange(TOperationContext& context, NIceDb::TNiceDb& db, const TTxState& txState,
     TStepId step, TTxId txId, bool finishingBuild)
 {
-    auto change = ColumnConstraintsChange(context, txState.TargetPathId, finishingBuild);
+    auto change = ColumnConstraintsChange(context, txState, finishingBuild);
     if (change.ColumnsSize()) {
         change.SetBarrierTxId(ui64(txId));
         EnqueueSchemeObjectEvent(context, db, TPath::Init(txState.TargetPathId, context.SS), ui64(step), std::move(change),

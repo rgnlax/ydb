@@ -111,8 +111,19 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     }
 
     void DescribeDst() {
-        Send(PipeCache, new TEvPipeCache::TEvForward(
-            new TEvSchemeShard::TEvDescribeScheme(DstPathId), SchemeShardId));
+        Sequence = SequencePathIds.begin();
+        DescribeNext();
+    }
+
+    void DescribeNext() {
+        auto id = DstPathId;
+        if (Sequence != SequencePathIds.end()) {
+            if (!Sequence->second) {
+                return Error(NKikimrScheme::StatusPreconditionFailed, "No verified replica for the default sequence generation");
+            }
+            id = TPathId(SchemeShardId, Sequence->second);
+        }
+        Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvDescribeScheme(id), SchemeShardId));
         Become(&TThis::StateDescribeDst);
     }
 
@@ -476,6 +487,17 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             const auto matches = [&](const auto& item) { return item.GetName() == column.GetName(); };
             const auto* desired = FindIfPtr(DesiredSchema.GetColumns(), matches);
             const auto* actual = FindIfPtr(current.GetColumns(), matches);
+            if (column.GetDropSequenceColumn()) {
+                if (desired || !column.GetName() || !column.GetType() || !names.insert(column.GetName()).second
+                    || column.HasNotNull() || column.HasSequencePathId() || IsColumnBuild() || IsConstraintValidation()
+                    || (actual && (actual->GetType() != column.GetType() || !actual->HasDefaultFromSequence()
+                        || !actual->GetDefaultFromSequence().StartsWith('/'))))
+                {
+                    error = TStringBuilder() << "Invalid sequence column drop for " << column.GetName();
+                    return false;
+                }
+                continue;
+            }
             const bool hasDefault = column.HasDefaultFromLiteral() || column.HasDefaultFromSequence() || column.GetDropDefault();
             if (!desired || column.GetType() != desired->GetType() || !names.insert(column.GetName()).second
                 || (!column.HasNotNull() && !hasDefault)
@@ -486,6 +508,17 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             {
                 error = TStringBuilder() << "Invalid constraint change for column " << column.GetName();
                 return false;
+            }
+
+            if (column.HasDefaultFromSequence()) {
+                const auto* id = SequencePathIds.FindPtr(column.GetDefaultFromSequence());
+                if (!id || !*id) {
+                    error = "Missing verified default sequence generation";
+                    return false;
+                }
+                auto& guard = *Alter.AddApplyIf();
+                guard.SetPathOwnerId(SchemeShardId);
+                guard.SetPathId(*id);
             }
 
             if (column.HasDefaultFromLiteral()) {
@@ -1092,12 +1125,29 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         case NKikimrScheme::StatusAccessDenied:
         case NKikimrScheme::StatusInvalidParameter:
         case NKikimrScheme::StatusPreconditionFailed:
-            return Error(record.GetStatus(),
-                TStringBuilder() << "cannot describe destination table: " << record.GetReason());
+            return Error(record.GetStatus(), TStringBuilder()
+                << (Sequence == SequencePathIds.end() ? "cannot describe destination table: " : "cannot describe replica default sequence: ")
+                << record.GetReason());
         default:
             return RetryDescribe();
         }
 
+        const auto& self = record.GetPathDescription().GetSelf();
+        if (Sequence != SequencePathIds.end()) {
+            if (self.GetPathType() != NKikimrSchemeOp::EPathTypeSequence || self.GetSchemeshardId() != SchemeShardId
+                || self.GetPathId() != Sequence->second || CanonizePath(record.GetPath()) != Sequence->first)
+            {
+                return Error(NKikimrScheme::StatusPreconditionFailed, "Replica default sequence generation changed");
+            }
+            ++Sequence;
+            return DescribeNext();
+        }
+        if ((DesiredSchema.GetColumnConstraintsChanged() || DesiredSchema.HasPreviousPrimaryKeySize())
+            && (self.GetSchemeshardId() != DstPathId.OwnerId || self.GetPathId() != DstPathId.LocalPathId
+                || CanonizePath(record.GetPath()) != CanonizePath(DstPath)))
+        {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Replica table identity changed before column alteration");
+        }
         const auto& table = record.GetPathDescription().GetTable();
         TString error;
         if (ChangefeedEvent) {
@@ -1533,6 +1583,7 @@ public:
         , IndexEvent(settings.IndexEvent)
         , ChangefeedEvent(settings.ChangefeedEvent)
         , ChangefeedPathId(settings.ChangefeedPathId)
+        , SequencePathIds(settings.SequencePathIds)
         , ReplicationPathId(settings.ReplicationPathId)
         , Database(settings.Database)
         , DstPath(settings.DstPath)
@@ -1580,6 +1631,8 @@ private:
     const std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> IndexEvent;
     const std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> ChangefeedEvent;
     const ui64 ChangefeedPathId;
+    const THashMap<TString, ui64> SequencePathIds;
+    THashMap<TString, ui64>::const_iterator Sequence = SequencePathIds.end();
     ui64 DstChangefeedPathId = 0;
     const TPathId ReplicationPathId;
     const TString Database;
