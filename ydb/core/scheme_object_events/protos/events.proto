@@ -14,6 +14,7 @@ option java_package = "ru.yandex.kikimr.proto";
 message TPathEntity {
     optional NKikimrProto.TPathID PathId = 1;
     optional string Path = 2;
+    optional uint64 CreateTxId = 3;
 }
 
 message TEntity {

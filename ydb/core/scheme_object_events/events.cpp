@@ -12,6 +12,9 @@ void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key)
     auto& path = *entity.MutablePath();
     key.PathId.ToProto(path.MutablePathId());
     path.SetPath(key.Path);
+    if (key.CreateTxId) {
+        path.SetCreateTxId(key.CreateTxId);
+    }
 }
 
 std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEvent& event) {

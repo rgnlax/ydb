@@ -23,6 +23,7 @@ enum class EVersionAxis: ui8 {
 struct TPathKey {
     TPathId PathId;
     TString Path;
+    ui64 CreateTxId = 0;
 };
 
 template <class TChange>
