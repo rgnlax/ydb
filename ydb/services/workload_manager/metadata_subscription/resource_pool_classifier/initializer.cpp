@@ -54,6 +54,11 @@ void TResourcePoolClassifierInitializer::DoPrepare(NMetadata::NInitializer::IIni
         AddColumn(outbox, "body", Ydb::Type::STRING);
         registerPrivateTable(outbox, "scheme_events");
 
+        auto rejected = outbox;
+        rejected.set_path(GetClassifierRejectedPath());
+        AddColumn(rejected, "reason", Ydb::Type::UTF8);
+        registerPrivateTable(rejected, "scheme_rejected");
+
         Ydb::Table::CreateTableRequest owners;
         owners.set_path(GetClassifierOwnersPath());
         AddColumn(owners, "database", Ydb::Type::UTF8, true);
@@ -77,6 +82,14 @@ void TResourcePoolClassifierInitializer::DoPrepare(NMetadata::NInitializer::IIni
         AddColumn(drains, "pool", Ydb::Type::UTF8, true);
         AddColumn(drains, "seq_no", Ydb::Type::UINT64);
         registerPrivateTable(drains, "scheme_pool_drains");
+
+        Ydb::Table::CreateTableRequest drops;
+        drops.set_path(GetClassifierPoolDropsPath());
+        AddColumn(drops, "database", Ydb::Type::UTF8, true);
+        AddColumn(drops, "pool", Ydb::Type::UTF8, true);
+        AddColumn(drops, "token", Ydb::Type::UINT64);
+        AddColumn(drops, "deadline", Ydb::Type::TIMESTAMP);
+        registerPrivateTable(drops, "scheme_pool_drops");
     }
     controller->OnPreparationFinished(result);
 }
