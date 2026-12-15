@@ -1737,6 +1737,75 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         DoTestApplyAdvancesSequence("Int16");
     }
 
+    Y_UNIT_TEST_TWIN(ApplyStopsAdvancingRemovedSequenceDefault, ReplaceWithLiteral) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root").SetUseRealThreads(false);
+
+        Tests::TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto [shards, initialId] = CreateShardedTable(server, sender, "/Root", "table-1", SequenceTableOptions());
+        const auto shard = shards.at(0);
+
+        ui32 advances = 0;
+        auto observer = runtime.AddObserver<NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequence>(
+            [&](auto&) { ++advances; });
+        const auto apply = [&](const TTableId& tableId, ui64 offset, ui32 value) {
+            runtime.SendToPipe(shard, sender, MakeApplyRequest(tableId, offset, 2, value).Release(),
+                0, GetPipeConfigWithRetries());
+            const auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvApplyReplicationChangesResult>(sender);
+            UNIT_ASSERT_C(result->Get()->Record.GetStatus() ==
+                NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_OK,
+                result->Get()->Record.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"),
+                TStringBuilder() << "key = 1, value = " << value << "\n");
+        };
+        apply(initialId, 1, 41);
+        UNIT_ASSERT_VALUES_EQUAL(advances, 1);
+
+        const auto runScheme = [&](const NKikimrSchemeOp::TModifyScheme& operation) {
+            auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+            auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+            tx = operation;
+            tx.SetInternal(true);
+            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+            const auto result = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(),
+                TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress,
+                result->Get()->Record.ShortDebugString());
+            WaitTxNotification(server, sender, result->Get()->Record.GetTxId());
+        };
+
+        NKikimrSchemeOp::TModifyScheme alter;
+        alter.SetWorkingDir("/Root");
+        alter.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        alter.MutableAlterTable()->SetName("table-1");
+        auto* column = alter.MutableAlterTable()->AddColumns();
+        column->SetName("value");
+        if (ReplaceWithLiteral) {
+            auto* literal = column->MutableDefaultFromLiteral();
+            literal->mutable_type()->set_type_id(Ydb::Type::UINT32);
+            literal->mutable_value()->set_uint32_value(7);
+        } else {
+            column->SetEmptyDefault(google::protobuf::NULL_VALUE);
+        }
+        runScheme(alter);
+
+        NKikimrSchemeOp::TModifyScheme drop;
+        drop.SetWorkingDir("/Root/table-1");
+        drop.SetOperationType(NKikimrSchemeOp::ESchemeOpDropSequence);
+        drop.MutableDrop()->SetName("seq");
+        runScheme(drop);
+
+        const auto alteredId = ResolveTableId(server, sender, "/Root/table-1");
+        apply(alteredId, 2, 42);
+        RebootTablet(runtime, shard, sender);
+        apply(alteredId, 3, 43);
+        UNIT_ASSERT_VALUES_EQUAL(advances, 1);
+    }
+
     // If the advance does not complete in time, the batch is rejected (and retried by the
     // replication service later) instead of being applied with a lagging sequence.
     Y_UNIT_TEST(ApplyFailsOnSequenceAdvanceTimeout) {
