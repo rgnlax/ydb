@@ -892,6 +892,9 @@ struct TSchemaAltererTestEnv {
         }
 
         for (const auto& key : Schema.GetPrimaryKeyColumnNames()) {
+            if (withoutExtraColumn && key == "extra") {
+                continue;
+            }
             table->AddKeyColumnNames(key);
         }
 
@@ -3540,6 +3543,85 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(!result->Get()->IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "destination schema differs after the DDL");
         env.ExpectUnlink();
+    }
+
+    Y_UNIT_TEST(PrimaryKeyBarrierRequiresMatchingEventAndReplaysOnce) {
+        auto schema = MakeSchemaChange();
+        schema.SetPreviousPrimaryKeySize(1);
+        schema.AddPrimaryKeyColumnNames("extra");
+        schema.MutableIndexes();
+        const TPathId owner(1, 25);
+        auto settings = TSchemaChangeDstAlterSettings{
+            .RequireIndexEvent = true,
+            .ReplicationPathId = owner,
+        };
+        {
+            TSchemaAltererTestEnv env(schema, settings);
+            env.ReplyMatchingDescription(false, false, true, owner);
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT(result->Get()->IsSuccess());
+            UNIT_ASSERT(result->Get()->WaitingForIndexEvent);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstAlterTxId, 0);
+            env.ExpectUnlink();
+        }
+
+        auto event = std::make_shared<NKikimrSchemeObjectEvents::TEvent>();
+        event->SetVersion(100);
+        auto& extended = *event->MutablePrimaryKeyExtended();
+        extended.SetBarrierTxId(10);
+        extended.SetPreviousPrimaryKeySize(1);
+        extended.AddKeyColumnNames("key");
+        extended.AddKeyColumnNames("wrong");
+        settings.IndexEvent = event;
+        {
+            TSchemaAltererTestEnv env(schema, settings);
+            env.ReplyMatchingDescription(false, false, true, owner);
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT(!result->Get()->IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "does not match the table CDC barrier");
+            env.ExpectUnlink();
+        }
+
+        extended.ClearKeyColumnNames();
+        extended.AddKeyColumnNames("key");
+        extended.AddKeyColumnNames("extra");
+        {
+            TSchemaAltererTestEnv env(schema, settings);
+            env.ReplyMatchingDescription(false, false, true, TPathId(1, 26));
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT(!result->Get()->IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "Replica owner changed");
+            env.ExpectUnlink();
+        }
+        settings.TxId = 100;
+        {
+            TSchemaAltererTestEnv env(schema, settings);
+            env.ReplyMatchingDescription(false, false, true, owner);
+            const auto transaction = env.GrabAlter();
+            UNIT_ASSERT(transaction.GetInternal());
+            UNIT_ASSERT(TPathId::FromProto(transaction.GetExpectedReplicationOwnerPathId()) == owner);
+            const auto& alter = transaction.GetAlterTable();
+            UNIT_ASSERT_VALUES_EQUAL(alter.ColumnsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(alter.GetColumns(0).GetName(), "extra");
+            UNIT_ASSERT_VALUES_EQUAL(alter.KeyColumnNamesSize(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(alter.GetKeyColumnNames(0), "key");
+            UNIT_ASSERT_VALUES_EQUAL(alter.GetKeyColumnNames(1), "extra");
+            env.CompleteAlter(100);
+            env.ReplyMatchingDescription(false, false, false, owner);
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+            env.ExpectUnlink();
+        }
+        settings.TxId = 0;
+        {
+            TSchemaAltererTestEnv env(schema, settings);
+            env.ReplyMatchingDescription(false, false, false, owner);
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+            UNIT_ASSERT(!result->Get()->WaitingForIndexEvent);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstAlterTxId, 0);
+            env.ExpectUnlink();
+        }
     }
 
     Y_UNIT_TEST(SchemaBarrierHoldsIndexUntilObjectEvent) {

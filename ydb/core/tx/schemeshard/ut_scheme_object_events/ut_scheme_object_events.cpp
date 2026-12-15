@@ -537,6 +537,104 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT_VALUES_EQUAL(limits.GetMaxShardsInPath(), settings.GetMaxShardsInPath());
     }
 
+    Y_UNIT_TEST_FLAG(PrimaryKeyEventSurvivesDisabledSender, Reboot) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true).EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        const auto eventsTopic = DescribeSelf(runtime, "/MyRoot/.metadata/scheme_object_events");
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "Stream" Mode: ECdcStreamModeUpdate Format: ECdcStreamFormatJson SchemaChanges: true
+                UserAttributes {
+                    Key: "__async_replication"
+                    Value: '{"id":"1","path":"/Root/replica","supports_primary_key_extension":true}'
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto streamTxId = txId;
+        const auto alterConsumer = [&](std::optional<ui64> readyFor, auto expected) {
+            const auto desc = DescribePrivatePath(runtime, "/MyRoot/Table/Stream/streamImpl").GetPathDescription();
+            auto* request = AlterPQGroupRequest(++txId, "/MyRoot/Table/Stream", R"(Name: "streamImpl")");
+            auto& tx = *request->Record.MutableTransaction(0);
+            tx.SetAllowAccessToPrivatePaths(true);
+            auto& config = *tx.MutableAlterPersQueueGroup()->MutablePQTabletConfig();
+            config = desc.GetPersQueueGroup().GetPQTabletConfig();
+            config.ClearPartitionKeySchema();
+            if (readyFor) {
+                UNIT_ASSERT_VALUES_EQUAL(config.ConsumersSize(), 1);
+                UNIT_ASSERT(config.GetConsumers(0).HasReplicaSchemaReadyFor());
+                config.MutableConsumers(0)->SetReplicaSchemaReadyFor(*readyFor);
+            } else {
+                config.AddConsumers()->SetName("replicationConsumer");
+            }
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResult(runtime, txId, expected);
+            if (expected == NKikimrScheme::StatusAccepted) {
+                env.TestWaitNotification(runtime, txId);
+            }
+        };
+        const TString extension = R"(
+            Name: "Table"
+            Columns { Name: "suffix" Type: "Uint64" }
+            KeyColumnNames: ["key", "suffix"]
+        )";
+        alterConsumer(std::nullopt, NKikimrScheme::StatusAccepted);
+        TestAlterTable(runtime, ++txId, "/MyRoot", extension, {NKikimrScheme::StatusPreconditionFailed});
+        alterConsumer(streamTxId - 1, NKikimrScheme::StatusPreconditionFailed);
+        TestAlterTable(runtime, ++txId, "/MyRoot", extension, {NKikimrScheme::StatusPreconditionFailed});
+        alterConsumer(streamTxId, NKikimrScheme::StatusAccepted);
+        alterConsumer(streamTxId, NKikimrScheme::StatusAccepted);
+
+        // when
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(runtime, [](const auto& event) {
+            return event->Get()->Record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME;
+        });
+        TestAlterTable(runtime, ++txId, "/MyRoot", extension);
+        runtime.WaitFor("primary key proposal", [&] { return !proposals.empty(); });
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeObjectEvents(false);
+        if (Reboot) {
+            proposals.Stop();
+            proposals.clear();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        } else {
+            proposals.Stop().Unblock();
+        }
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto result = LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"(
+            (
+                (let range '('('SeqNo (Null) (Void))))
+                (let fields '('Body 'TopicOwnerId 'TopicLocalId))
+                (return (AsList (SetResult 'Result (SelectRange 'SchemeObjectEventsOutbox range fields '()))))
+            )
+        )");
+        const auto rows = NClient::TValue::Create(result)["Result"]["List"];
+        size_t extensions = 0;
+        for (int i = 0; i < static_cast<int>(rows.Size()); ++i) {
+            NKikimrSchemeObjectEvents::TEvent event;
+            UNIT_ASSERT(event.ParseFromString(TString(rows[i]["Body"])));
+            if (event.HasPrimaryKeyExtended()) {
+                ++extensions;
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[i]["TopicOwnerId"]), eventsTopic.GetSchemeshardId());
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[i]["TopicLocalId"]), eventsTopic.GetPathId());
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(extensions, 1u);
+    }
+
     Y_UNIT_TEST(SecretEventPreservesLocalValue) {
         // given
         TTestBasicRuntime runtime;
