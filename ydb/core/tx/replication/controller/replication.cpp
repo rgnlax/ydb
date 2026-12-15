@@ -656,7 +656,7 @@ bool TReplication::IsExpectedTargetDiscoverer(const TActorId& actorId) const {
         return false;
     }
 
-    return Impl->Targets.empty() && Impl->DesiredState != EState::Done;
+    return Impl->DesiredState != EState::Done && (Impl->Targets.empty() || IsSchemaSync(Impl->Config));
 }
 
 void TReplication::FinishTargetDiscovery() {
