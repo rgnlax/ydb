@@ -9,6 +9,8 @@
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
+#include <library/cpp/json/json_writer.h>
+
 #include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -384,6 +386,31 @@ public:
         {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;
+        }
+
+        if (IsReplicationSupport(streamDesc, "request_exact_schema_versions")) {
+            if (!AppData()->ReplicationConfig.GetEnableExactGlobalSchemaVersions()
+                || !context.SS->AreSchemeObjectEventsEnabledFor(tablePath)
+                || !streamDesc.GetSchemaChanges() || !streamDesc.GetVirtualTimestamps()
+                || !streamDesc.GetResolvedTimestampsIntervalMs())
+            {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Exact GLOBAL schema versions require schema events and resolved timestamps on the source");
+                return result;
+            }
+            // An older source echoes the request but never writes this acknowledgement.
+            auto& marker = userAttrs->Attrs.at(TString(ATTR_ASYNC_REPLICATION));
+            NJson::TJsonValue attrs;
+            if (!NJson::ReadJsonFastTree(marker, &attrs) || !attrs.IsMap()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter, "Invalid GLOBAL replication attributes");
+                return result;
+            }
+            attrs["exact_schema_versions"] = true;
+            marker = NJson::WriteJson(attrs, false);
+            if (!userAttrs->CheckLimits(errStr)) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+                return result;
+            }
         }
 
         const auto [partitioningMode, partitioningModeError] = ChoosePartitioningMode(op, AppData()->FeatureFlags);

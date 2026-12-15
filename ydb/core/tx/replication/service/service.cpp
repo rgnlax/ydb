@@ -28,6 +28,7 @@
 #include <util/generic/map.h>
 #include <util/generic/size_literals.h>
 
+#include <util/random/random.h>
 #include <util/string/hex.h>
 
 #include <tuple>
@@ -196,6 +197,8 @@ public:
         auto& record = status->Record;
         record.SetSupportsSourceOffsets(true);
         record.SetSupportsTxIdCookie(true);
+        record.SetSupportsExactSchemaVersions(true);
+        record.SetSupportsGlobalDrain(true);
 
         for (const auto& [id, _] : Workers) {
             id.Serialize(*record.AddWorkers());
@@ -210,11 +213,12 @@ public:
             ops->Send(ActorId, ev.Release());
         }
 
-        for (const auto& [id, versions] : PendingIndexTxIds) {
+        for (const auto& [id, versions] : PendingWorkerTxIds) {
             if (HasWorker(id) && !versions.empty()) {
                 auto request = MakeHolder<TEvService::TEvGetTxId>(versions);
                 id.Serialize(*request->Record.MutableWorker());
-                ops->Send(ActorId, request.Release());
+                const auto cookie = NewWorkerRequestCookie(id, 0);
+                ops->Send(ActorId, request.Release(), 0, cookie);
             }
         }
 
@@ -229,6 +233,7 @@ public:
     }
 
     void SetIndexBuildWorker(const TWorkerId& id) { IndexBuildWorkers.insert(id); }
+    void SetExactWorker(const TWorkerId& id) { ExactWorkerCookies.try_emplace(id, 0); }
     void SetSchemeObjectEventsWorker(const TWorkerId& id, const TString& database) {
         SchemeObjectEventsWorkers.emplace(id, CanonizePath(database));
     }
@@ -332,7 +337,8 @@ public:
 
         IndexBuildWorkers.erase(id);
         SchemeObjectEventsWorkers.erase(id);
-        PendingIndexTxIds.erase(id);
+        PendingWorkerTxIds.erase(id);
+        ExactWorkerCookies.erase(id);
         DataEnded.erase(id);
         RemoveWorkerHeartbeat(id);
         Workers.erase(it);
@@ -349,7 +355,8 @@ public:
 
         IndexBuildWorkers.erase(it->second);
         SchemeObjectEventsWorkers.erase(it->second);
-        PendingIndexTxIds.erase(it->second);
+        PendingWorkerTxIds.erase(it->second);
+        ExactWorkerCookies.erase(it->second);
         DataEnded.erase(it->second);
         RemoveWorkerHeartbeat(it->second);
         Workers.erase(it->second);
@@ -446,12 +453,16 @@ public:
 
     void Handle(IActorOps* ops, TEvService::TEvGetTxId::TPtr& ev) {
         const auto id = GetWorkerId(ev->Sender);
-        if (IndexBuildWorkers.contains(id)) {
+        const bool exact = ExactWorkerCookies.contains(id);
+        if (exact || IndexBuildWorkers.contains(id)) {
             id.Serialize(*ev->Get()->Record.MutableWorker());
             for (const auto& version : ev->Get()->Record.GetVersions()) {
-                PendingIndexTxIds[id].insert(TRowVersion::FromProto(version));
+                PendingWorkerTxIds[id].insert(TRowVersion::FromProto(version));
             }
-            ops->Send(ActorId, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
+            // Only the worker that requested this exact version may consume
+            // the reply. Never reuse an assignment across worker generations.
+            const auto cookie = NewWorkerRequestCookie(id, ev->Cookie);
+            ops->Send(ActorId, ev->ReleaseBase().Release(), ev->Flags, cookie);
             return;
         }
 
@@ -488,7 +499,13 @@ public:
                 return;
             }
 
-            auto& pending = PendingIndexTxIds[id];
+            if (const auto* cookie = ExactWorkerCookies.FindPtr(id); cookie && *cookie != ev->Cookie) {
+                return;
+            }
+            auto& pending = PendingWorkerTxIds[id];
+            if (ev->Get()->Record.HasDrainAtStep()) {
+                pending.erase(pending.lower_bound(TRowVersion(ev->Get()->Record.GetDrainAtStep(), 0)), pending.end());
+            }
             for (const auto& assignment : ev->Get()->Record.GetVersionTxIds()) {
                 const auto begin = TRowVersion::FromProto(assignment.GetBegin());
                 const auto end = TRowVersion::FromProto(assignment.GetVersion());
@@ -502,6 +519,20 @@ public:
 
         if (ev->Cookie != TxIdCookie) {
             return;
+        }
+
+        if (ev->Get()->Record.HasDrainAtStep()) {
+            const auto step = ev->Get()->Record.GetDrainAtStep();
+            THashSet<TActorId> waiting;
+            for (auto it = PendingTxId.lower_bound(TRowVersion(step, 0)); it != PendingTxId.end();) {
+                waiting.insert(it->second.begin(), it->second.end());
+                it = PendingTxId.erase(it);
+            }
+            for (const auto& actorId : waiting) {
+                auto result = MakeHolder<TEvService::TEvTxIdResult>();
+                result->Record.SetDrainAtStep(step);
+                ops->Send(actorId, result.Release());
+            }
         }
 
         THashMap<TActorId, TMap<TRowVersion, TVersionTxId>> results;
@@ -602,6 +633,14 @@ public:
     }
 
 private:
+    ui64 NewWorkerRequestCookie(const TWorkerId& id, ui64 fallback) {
+        if (auto* cookie = ExactWorkerCookies.FindPtr(id)) {
+            *cookie = ++NextRequestCookie;
+            return *cookie;
+        }
+        return fallback;
+    }
+
     void ResetTxIdCache() {
         TxIds.clear();
         TxIdCookie = SupportsTxIdCookie ? TxIdCookie + 1 : 0;
@@ -647,7 +686,10 @@ private:
 
     THashSet<TWorkerId> IndexBuildWorkers;
     THashMap<TWorkerId, TString> SchemeObjectEventsWorkers;
-    THashMap<TWorkerId, TSet<TRowVersion>> PendingIndexTxIds;
+    THashMap<TWorkerId, TSet<TRowVersion>> PendingWorkerTxIds;
+    THashMap<TWorkerId, ui64> ExactWorkerCookies;
+    // A replacement service may receive a late response at the same local id.
+    ui64 NextRequestCookie = RandomNumber<ui64>();
     THashMap<TWorkerId, NKikimrReplication::TEvWorkerDataEnd> DataEnded;
     TMap<TRowVersion, TVersionTxId> TxIds;
     TMap<TRowVersion, THashSet<TActorId>> PendingTxId;
@@ -927,6 +969,11 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             return;
         }
 
+        if (record.GetCommand().HasLocalTableWriter()
+            && record.GetCommand().GetConsistencySettings().GetGlobal().GetExactSchemaVersions())
+        {
+            session.SetExactWorker(id);
+        }
         if (record.GetCommand().GetLocalTableWriter().GetIndexBuild()) {
             session.SetIndexBuildWorker(id);
         }

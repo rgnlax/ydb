@@ -200,7 +200,9 @@ void TController::SwitchToWork(const TActorContext& ctx) {
         const auto tx = GlobalWriteTxs.FindWriteTx(CommittingTxId);
         Y_ABORT_UNLESS(tx);
         ctx.Send(MakeTxProxyID(), RetryGlobalCommit(tx->Version), 0, CommittingTxId);
-    } else if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
+    } else if (const auto replication = GetSingle(); !GlobalWriteTxs.GetAssignedTxIds().empty()
+        || !DeferredAlters.empty() || (replication && replication->HasExactSchemaVersions() && FirstSchemaCut()))
+    {
         RunTxHeartbeat(ctx);
     }
 }
@@ -249,6 +251,46 @@ bool TController::HasActiveSchemaBarrier(ui64 replicationId) const {
     });
 }
 
+void TController::FreezeDoneDrainStep(NIceDb::TNiceDb& db, TReplication& replication) {
+    if (replication.GetDoneDrainStep() || replication.GetState() != TReplication::EState::Ready) {
+        return;
+    }
+
+    const auto upperStep = [](const TRowVersion& end) { return end.Step + (end.TxId != 0); };
+    const auto& assigned = GlobalWriteTxs.GetAssignedTxIds();
+    ui64 step = assigned.empty() ? 0 : upperStep(assigned.rbegin()->first.To);
+    if (!PendingTxId.empty()) {
+        step = Max(step, upperStep(PendingTxId.rbegin()->first));
+    }
+    const auto interval = replication.GetConfig().GetConsistencySettings().GetGlobal().GetCommitIntervalMilliSeconds();
+    const auto intervalEnd = [interval, exact = replication.HasExactSchemaVersions()](ui64 versionStep) {
+        return exact ? versionStep + 1 : interval * (1 + versionStep / interval);
+    };
+    for (const auto& event : PendingIndexTxIds) {
+        const auto& request = event->Get()->Record;
+        const auto id = TWorkerId::Parse(request.GetWorker());
+        const auto build = IndexBuilds.find({replication.GetId(), id.TargetId()});
+        if (id.ReplicationId() != replication.GetId() || build == IndexBuilds.end()) {
+            continue;
+        }
+        for (const auto& version : request.GetVersions()) {
+            if (IsJoinedIndexBuild(build->second, TRowVersion::FromProto(version))) {
+                step = Max(step, intervalEnd(version.GetStep()));
+            }
+        }
+    }
+    for (const auto& [key, barrier] : SchemaBarriers) {
+        if (key.first == replication.GetId() && barrier.IsActive()) {
+            step = Max(step, intervalEnd(barrier.Schema.GetVersion().GetStep()));
+        }
+    }
+    if (step) {
+        replication.SetDoneDrainStep(step);
+        db.Table<Schema::Replications>().Key(replication.GetId()).Update(
+            NIceDb::TUpdate<Schema::Replications::DoneDrainStep>(step));
+    }
+}
+
 bool TController::HasPendingAlter(ui64 replicationId) const {
     if (HasActiveSchemaBarrier(replicationId) || AnyOf(ChecksumStates, [this, replicationId](const auto& item) {
         return item.first.first == replicationId && HasChecksumReads(item.first);
@@ -260,8 +302,8 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     if (!replication || replication->GetDesiredState() != TReplication::EState::Done) {
         return false;
     }
-    if (replication->HasGlobalCatalog() && replication->GetState() == TReplication::EState::Ready
-        && (CommittingTxId || !GlobalWriteTxs.GetAssignedTxIds().empty() || !PendingTxId.empty()))
+    if (replication->DrainsGlobalWrites() && replication->GetState() == TReplication::EState::Ready
+        && HasPendingGlobalWrites(*replication))
     {
         return true;
     }
@@ -562,11 +604,14 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
     auto& session = Sessions[nodeId];
     session.SetReady();
     session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
-    session.SupportsTxIdCookie = ev->Get()->Record.GetSupportsTxIdCookie();
+    session.SupportsGlobalDrain = ev->Get()->Record.GetSupportsTxIdCookie() && ev->Get()->Record.GetSupportsGlobalDrain();
+    session.SupportsExactSchemaVersions = ev->Get()->Record.GetSupportsExactSchemaVersions()
+        && session.SupportsGlobalDrain && session.SupportsSourceOffsets;
     const auto replication = GetSingle();
-    const bool incompatible = replication && replication->HasGlobalCatalog() && !session.SupportsTxIdCookie;
+    const bool incompatible = replication && ((replication->HasGlobalCatalog() && !session.SupportsGlobalDrain)
+        || (replication->HasExactSchemaVersions() && !session.SupportsExactSchemaVersions));
     if (incompatible) {
-        YDB_LOG_WARN_CTX(ctx, "GLOBAL catalog requires a service supporting write transaction cookies",
+        YDB_LOG_WARN_CTX(ctx, "Service does not support the GLOBAL write transaction protocol",
             {"nodeId", nodeId});
     }
 
@@ -985,7 +1030,8 @@ void TController::ProcessBootQueue(const TActorContext&) {
             continue;
         }
 
-        if ((replication->HasGlobalCatalog() && !Sessions[nodeId].SupportsTxIdCookie)
+        if ((replication->HasGlobalCatalog() && !Sessions[nodeId].SupportsGlobalDrain)
+            || (replication->HasExactSchemaVersions() && !Sessions[nodeId].SupportsExactSchemaVersions)
             || (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets))
         {
             ++iter;
@@ -1182,7 +1228,8 @@ void TController::Handle(TEvService::TEvGetTxId::TPtr& ev, const TActorContext& 
     }
 
     if (ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())
-        || (replication->HasGlobalCatalog() && !Sessions[nodeId].SupportsTxIdCookie))
+        || (replication->HasGlobalCatalog() && !Sessions[nodeId].SupportsGlobalDrain)
+        || (replication->HasExactSchemaVersions() && !Sessions[nodeId].SupportsExactSchemaVersions))
     {
         return;
     }
@@ -1196,26 +1243,74 @@ void TController::Handle(TEvService::TEvGetTxId::TPtr& ev, const TActorContext& 
         return;
     }
 
-    if (ev->Get()->Record.HasWorker()) {
-        const auto id = TWorkerId::Parse(ev->Get()->Record.GetWorker());
+    const bool draining = replication->DrainsGlobalWrites();
+    if (draining && !DeferredAlters.contains(replication->GetId())) {
+        return;
+    }
+
+    const bool exact = replication->HasExactSchemaVersions();
+    const auto& request = ev->Get()->Record;
+    const auto id = TWorkerId::Parse(request.GetWorker());
+    if (request.HasWorker()) {
         const auto* target = FindTarget(id);
-        if (target && target->IsIndexBuild() && HasWorkerSession(id, nodeId)) {
+        if (!target || !HasWorkerSession(id, nodeId)) {
+            return;
+        }
+        if (target->IsIndexBuild()) {
             PendingIndexTxIds.push_back(std::move(ev));
             RunTxIndexBuild(ctx);
+            return;
         }
-
+        if (!exact || !IsValidWorker(id) || !IsHeartbeatParticipant(id)) {
+            return;
+        }
+    } else if (exact) {
         return;
     }
 
     const auto intervalMs = config.GetGlobal().GetCommitIntervalMilliSeconds();
-    for (const auto& version : ev->Get()->Record.GetVersions()) {
-        const ui64 intervalNo = version.GetStep() / intervalMs;
-        const auto adjustedVersion = TRowVersion(intervalMs * (intervalNo + 1), 0);
-        PendingTxId[adjustedVersion].emplace(nodeId, ev->Cookie);
+    if (exact) {
+        const auto limit = AppData()->ReplicationConfig.GetMaxExactGlobalWriteVersions();
+        const auto& assigned = GlobalWriteTxs.GetAssignedTxIds();
+        auto count = assigned.size() + PendingTxId.size();
+        for (const auto& version : request.GetVersions()) {
+            if (draining && version.GetStep() >= replication->GetDoneDrainStep()) {
+                continue;
+            }
+            const auto v = TRowVersion::FromProto(version);
+            if (v.IsMax() || (!assigned.contains(v.Next()) && !PendingTxId.contains(v.Next()) && ++count > limit)) {
+                auto reply = MakeHolder<TEvService::TEvTxIdResult>(TabletID(), Executor()->Generation());
+                id.Serialize(*reply->Record.MutableWorker());
+                reply->Record.SetError(v.IsMax() ? "Invalid maximum source version"
+                    : "Exact GLOBAL replication exceeded MaxExactGlobalWriteVersions before reaching a common resolved timestamp");
+                ctx.Send(ev->Sender, reply.Release(), 0, ev->Cookie);
+                return;
+            }
+        }
+    }
+    bool skipped = false;
+    for (const auto& version : request.GetVersions()) {
+        if (draining && version.GetStep() >= replication->GetDoneDrainStep()) {
+            skipped = true;
+            continue;
+        }
+        const auto end = exact ? TRowVersion::FromProto(version).Next()
+            : TRowVersion(intervalMs * (version.GetStep() / intervalMs + 1), 0);
+        PendingTxId[end].emplace(nodeId, ev->Cookie, id);
     }
 
-    TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = PendingTxId.size();
-    RunTxAssignTxId(ctx);
+    if (skipped) {
+        auto reply = MakeHolder<TEvService::TEvTxIdResult>(TabletID(), Executor()->Generation());
+        if (exact) {
+            id.Serialize(*reply->Record.MutableWorker());
+        }
+        reply->Record.SetDrainAtStep(replication->GetDoneDrainStep());
+        ctx.Send(MakeReplicationServiceId(nodeId), std::move(reply), 0, ev->Cookie);
+    }
+    if (!PendingTxId.empty()) {
+        TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = PendingTxId.size();
+        RunTxAssignTxId(ctx);
+    }
 }
 
 void TController::Handle(TEvService::TEvHeartbeat::TPtr& ev, const TActorContext& ctx) {
@@ -1230,6 +1325,10 @@ void TController::Handle(TEvService::TEvHeartbeat::TPtr& ev, const TActorContext
     const auto& record = ev->Get()->Record;
     const auto id = TWorkerId::Parse(record.GetWorker());
     if (ReplicationsWithSourceOffsetMismatch.contains(id.ReplicationId())) {
+        return;
+    }
+    const auto replication = Find(id.ReplicationId());
+    if (replication && replication->HasExactSchemaVersions() && (!HasWorkerSession(id, nodeId) || !IsValidWorker(id))) {
         return;
     }
     const auto version = TRowVersion::FromProto(record.GetVersion());

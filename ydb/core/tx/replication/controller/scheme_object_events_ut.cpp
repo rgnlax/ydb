@@ -166,13 +166,13 @@ struct TTruncateProbe {
 class TSchemeObjectEventsEnv {
 public:
     explicit TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency = false,
-            bool bootstrapFeed = false)
-        : TSchemeObjectEventsEnv(flags, globalConsistency, NTestHelpers::ERuntimeMode::RealThreads, "table", bootstrapFeed)
+            bool bootstrapFeed = false, bool exactGlobalPair = false)
+        : TSchemeObjectEventsEnv(flags, globalConsistency, NTestHelpers::ERuntimeMode::RealThreads, "table", bootstrapFeed, Nothing(), false, exactGlobalPair)
     {}
 
     TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency,
             NTestHelpers::ERuntimeMode mode, const TString& tableName = "table", bool bootstrapFeed = false,
-            TMaybe<ui32> sourcePartitions = Nothing(), bool delayDestination = false)
+            TMaybe<ui32> sourcePartitions = Nothing(), bool delayDestination = false, bool exactGlobalPair = false)
         : Env(flags, true, mode)
         , TableClient(Env.GetDriver())
         , TopicClient(Env.GetDriver())
@@ -203,6 +203,11 @@ public:
                 .ReplicationConfig = Nothing(),
                 .UniformPartitions = sourcePartitions,
             })), NMsgBusProxy::MSTATUS_OK);
+
+        if (exactGlobalPair) {
+            runtime.GetAppData().ReplicationConfig.SetEnableExactGlobalSchemaVersions(true);
+            ExecuteSchemeQuery("CREATE TABLE `/Root/src/other` (key Uint32, PRIMARY KEY (key));");
+        }
 
         if (bootstrapFeed) {
             ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` ADD CHANGEFEED feed WITH (MODE='KEYS_ONLY', FORMAT='JSON');");
@@ -1216,6 +1221,54 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `removed@as`;");
         WaitUntil([&] { return env.HasAce("/Root/dst/table", "removed@as"); }, "event after live drop");
         UNIT_ASSERT(!env.Exists(path));
+    }
+
+    Y_UNIT_TEST_TWIN(ExactGlobalChangefeedSpansTwoNonEmptyTables, InitialScan) {
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        flags.FeatureFlags.SetEnableChangefeedInitialScan(true);
+        TSchemeObjectEventsEnv env(flags, true, false, true);
+        env.WaitForCatalog();
+        UNIT_ASSERT(env.DescribeReplication().GetConsistencySettings().GetGlobal().GetExactSchemaVersions());
+        env.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/src/table` (key) VALUES (10u);
+            UPSERT INTO `/Root/src/other` (key) VALUES (10u);
+        )");
+        WaitUntil([&] {
+            return env.CountRows("/Root/dst/table") == 1u && env.CountRows("/Root/dst/other") == 1u;
+        }, "first transaction in both tables");
+
+        env.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/src/table` (key) VALUES (11u);
+            UPSERT INTO `/Root/src/other` (key) VALUES (11u);
+        )");
+        env.ExecuteSchemeQuery(Sprintf("ALTER TABLE `/Root/src/table` ADD CHANGEFEED feed "
+            "WITH (MODE='KEYS_ONLY', FORMAT='JSON', INITIAL_SCAN=%s);", InitialScan ? "TRUE" : "FALSE"));
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/other` (key) VALUES (12u);");
+        env.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/src/table` (key) VALUES (20u);
+            UPSERT INTO `/Root/src/other` (key) VALUES (20u);
+        )");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `aftercut@as`;");
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "aftercut@as"); }, "event following ADD CHANGEFEED");
+        const TString path = "/Root/dst/table/feed";
+        UNIT_ASSERT(env.FeedReady(path));
+        const ui64 expected = InitialScan ? 3 : 1;
+        WaitUntil([&] {
+            return env.FeedOffset(path) == expected && env.CountRows("/Root/dst/table") == 3u
+                && env.CountRows("/Root/dst/other") == 4u;
+        }, "initial and subsequent rows across the schema barrier");
+
+        env.RebootController();
+        env.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/src/table` (key) VALUES (30u);
+            UPSERT INTO `/Root/src/other` (key) VALUES (30u);
+        )");
+        WaitUntil([&] {
+            return env.FeedOffset(path) == expected + 1 && env.CountRows("/Root/dst/table") == 4u
+                && env.CountRows("/Root/dst/other") == 5u;
+        }, "committed rows after recovery without duplicate feed records");
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
     }
 
     Y_UNIT_TEST_TWIN(GlobalChangefeedOrdersWritesAndRejectsDirectChanges, InitialScan) {

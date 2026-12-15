@@ -267,7 +267,7 @@ class TWorker: public TActorBootstrapped<TWorker> {
             skipCommit = true;
         }
         ReadRequested = true;
-        Send(Reader, new TEvWorker::TEvPoll(skipCommit));
+        Send(Reader, new TEvWorker::TEvPoll(skipCommit || DrainAtStep.Defined()));
     }
 
     void AdvanceCompletedSourceOffset(ui64 offset) {
@@ -290,7 +290,7 @@ class TWorker: public TActorBootstrapped<TWorker> {
         if (!ReaderSessionStarted) {
             return false;
         }
-        if (PendingSchemaChange && !SchemaReportCommitted) {
+        if (PendingSchemaChange && !SchemaReportReady) {
             CommitSource(PendingSchemaChange->Offset);
         } else if (PendingSchemaChange && SchemaAdvanceInFlight) {
             CommitSource(PendingSchemaChange->Offset + 1);
@@ -348,6 +348,11 @@ class TWorker: public TActorBootstrapped<TWorker> {
 
             Writer.Registered();
             Writer.ResetCreateAttempt();
+            if (DrainAtStep) {
+                auto result = MakeHolder<TEvService::TEvTxIdResult>();
+                result->Record.SetDrainAtStep(*DrainAtStep);
+                Send(Writer, std::move(result));
+            }
             if (LastBuildProgress) {
                 auto progress = MakeHolder<TEvService::TEvIndexBuildProgressResult>();
                 progress->Record.MutableProgress()->CopyFrom(*LastBuildProgress);
@@ -401,7 +406,8 @@ class TWorker: public TActorBootstrapped<TWorker> {
         AdvanceCompletedSourceOffset(offset);
         UpdateLag();
         auto& records = InFlightData->Records;
-        const auto firstNew = FindIf(records, [offset](const auto& record) { return record.GetOffset() >= offset; });
+        const auto firstNew = DrainAtStep ? records.end()
+            : FindIf(records, [offset](const auto& record) { return record.GetOffset() >= offset; });
         records.erase(records.begin(), firstNew);
         if (!records.empty()) {
             Send(Writer, new TEvWorker::TEvData(InFlightData->PartitionId, InFlightData->Source, records));
@@ -432,7 +438,7 @@ class TWorker: public TActorBootstrapped<TWorker> {
         // the writer must never drop that retained suffix.
         Y_ABORT_UNLESS(!PendingSchemaChange);
 
-        if (BatchEnd && !ev->Get()->SkipCommit) {
+        if (BatchEnd && !ev->Get()->SkipCommit && !DrainAtStep) {
             AdvanceCompletedSourceOffset(*BatchEnd);
         }
         InFlightData.Reset();
@@ -507,6 +513,9 @@ class TWorker: public TActorBootstrapped<TWorker> {
 
         PendingSchemaChange = MakeHolder<TEvWorker::TEvSchemaChange>(ev->Get()->Schema, offset);
         WriterHasSchemaBarrier = true;
+        if (DrainAtStep && PendingSchemaChange->Schema.GetVersion().GetStep() >= *DrainAtStep) {
+            return ReportSchemaChange();
+        }
         CommitSource(offset);
     }
 
@@ -570,11 +579,15 @@ class TWorker: public TActorBootstrapped<TWorker> {
         Y_ABORT_UNLESS(firstUncommitted != records.end());
         records.erase(records.begin(), firstUncommitted);
 
+        ReportSchemaChange();
+    }
+
+    void ReportSchemaChange() {
         auto report = MakeHolder<TEvService::TEvSchemaChangeReport>();
         report->Record.MutableSchema()->CopyFrom(PendingSchemaChange->Schema);
         report->Record.SetOffset(PendingSchemaChange->Offset);
         Send(Parent, report.Release());
-        SchemaReportCommitted = true;
+        SchemaReportReady = true;
     }
 
     void Handle(TEvService::TEvSchemaChangeResult::TPtr& ev) {
@@ -755,7 +768,7 @@ class TWorker: public TActorBootstrapped<TWorker> {
         Y_ABORT_UNLESS(!records.empty() && records.front().GetOffset() == PendingSchemaChange->Offset);
         records.erase(records.begin()); // The persisted schema barrier is now applied.
         PendingSchemaChange.Reset();
-        SchemaReportCommitted = false;
+        SchemaReportReady = false;
         SchemaReleaseReceived = false;
         WriterHasSchemaBarrier = false;
         SchemaApplied = false;
@@ -943,6 +956,9 @@ class TWorker: public TActorBootstrapped<TWorker> {
     void Handle(TEvService::TEvTxIdResult::TPtr& ev) {
         YDB_LOG_DEBUG("Handle",
             {"ev", ev->Get()->ToString()});
+        if (ev->Get()->Record.HasDrainAtStep()) {
+            DrainAtStep = ev->Get()->Record.GetDrainAtStep();
+        }
         Send(ev->Forward(Writer));
     }
 
@@ -1035,10 +1051,7 @@ class TWorker: public TActorBootstrapped<TWorker> {
         Send(Parent, new TEvWorker::TEvStatus(Lag));
         Lag = TDuration::Zero();
 
-        // The controller treats reports as idempotent.  Re-send while parked
-        // after the topic offset checkpoint, so a lost service/controller
-        // message cannot leave this partition at the barrier forever.
-        if (SchemaReportCommitted && PendingSchemaChange) {
+        if (SchemaReportReady && PendingSchemaChange) {
             auto report = MakeHolder<TEvService::TEvSchemaChangeReport>();
             report->Record.MutableSchema()->CopyFrom(PendingSchemaChange->Schema);
             report->Record.SetOffset(PendingSchemaChange->Offset);
@@ -1150,7 +1163,8 @@ private:
     TEvWorker::TEvDataEnd::TPtr PendingDataEnd;
     THolder<NKikimrReplication::TIndexBuildProgress> PendingBuildProgress;
     THolder<NKikimrReplication::TIndexBuildProgress> LastBuildProgress;
-    bool SchemaReportCommitted = false;
+    bool SchemaReportReady = false;
+    TMaybe<ui64> DrainAtStep;
     bool SchemaReleaseReceived = false;
     bool WriterHasSchemaBarrier = false;
     bool SchemaApplied = false;

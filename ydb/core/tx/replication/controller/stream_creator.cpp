@@ -13,6 +13,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
 
 #include <util/generic/algorithm.h>
@@ -37,6 +38,7 @@ struct TStreamCreationSettings {
     bool SupportsTopicAutopartitioning;
     bool SupportsKeyRangeAutopartitioning;
     bool SupportsColumnConstraints;
+    bool ExactSchemaVersions;
     bool SupportsTruncate;
     bool SupportsPrimaryKeyExtension;
     TString TableMoveRoot;
@@ -52,6 +54,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     {
         using namespace NYdb::NTable;
 
+        if (settings.ExactSchemaVersions) {
+            attrs["request_exact_schema_versions"] = true;
+        }
         if (settings.SchemaChanges && settings.SupportsColumnConstraints) {
             attrs["supports_column_constraint_barriers"] = true;
         }
@@ -406,6 +411,20 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         for (const auto& stream : result.GetTableDescription().GetChangefeedDescriptions()) {
             if (stream.GetName() == Changefeed.GetName()) {
+                if (ExactSchemaVersions) {
+                    const auto& attributes = stream.GetAttributes();
+                    const auto marker = attributes.find("__async_replication");
+                    NJson::TJsonValue attrs;
+                    if (!stream.GetSchemaChanges() || !stream.GetVirtualTimestamps() || !stream.GetResolvedTimestamps()
+                        || marker == attributes.end()
+                        || !NJson::ReadJsonFastTree(marker->second, &attrs) || !attrs.IsMap()
+                        || !attrs["exact_schema_versions"].GetBoolean())
+                    {
+                        NYdb::NIssue::TIssues issues;
+                        issues.AddIssue("Source changefeed did not acknowledge exact GLOBAL schema versions");
+                        return Finish(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
+                    }
+                }
                 return Finish(NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()), stream.GetSchemaChanges());
             }
         }
@@ -492,6 +511,7 @@ public:
             // repartitioning is unsupported for schema-aware streams.
             {"supports_topic_autopartitioning", settings.SupportsTopicAutopartitioning && !settings.SchemaChanges},
         }))
+        , ExactSchemaVersions(settings.ExactSchemaVersions)
         , StreamRetentionPeriod(settings.StreamRetentionPeriod)
         , ConsumerAvailabilityPeriod(settings.ConsumerAvailabilityPeriod)
         , ConsumerImportant(settings.ConsumerImportant)
@@ -539,6 +559,7 @@ private:
     const TString SrcStreamPath;
     const TString SrcConsumerName;
     const NYdb::NTable::TChangefeedDescription Changefeed;
+    const bool ExactSchemaVersions;
     const TDuration StreamRetentionPeriod;
     const TDuration ConsumerAvailabilityPeriod;
     const bool ConsumerImportant;
@@ -610,6 +631,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
             .SupportsTopicAutopartitioning = supportsTopicAutopartitioning,
             .SupportsKeyRangeAutopartitioning = supportsKeyRangeAutopartitioning,
             .SupportsColumnConstraints = supportsColumnConstraints,
+            .ExactSchemaVersions = replication->HasExactSchemaVersions() && target->GetKind() == TReplication::ETargetKind::Table,
             .SupportsTruncate = ownedRowTable,
             .SupportsPrimaryKeyExtension = ownedRowTable,
             .TableMoveRoot = std::move(tableMoveRoot),
@@ -622,7 +644,7 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
         const std::optional<TDuration>& resolvedTimestamps,
         bool supportsTopicAutopartitioning, bool needCreate, bool schemaChanges, bool initialScan, bool describeOnly,
         TDuration streamRetentionPeriod, TDuration consumerAvailabilityPeriod, bool consumerImportant, bool enableOmitBackupAttribute,
-        bool supportsKeyRangeAutopartitioning, bool supportsColumnConstraints, bool supportsTruncate, const TString& tableMoveRoot)
+        bool supportsKeyRangeAutopartitioning, bool supportsColumnConstraints, bool exactSchemaVersions, bool supportsTruncate, const TString& tableMoveRoot)
 {
     return new TStreamCreator(parent, proxy, rid, tid, config, streamName, streamPath, consumerName,
         TStreamCreationSettings{
@@ -639,6 +661,7 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
             .SupportsTopicAutopartitioning = supportsTopicAutopartitioning,
             .SupportsKeyRangeAutopartitioning = supportsKeyRangeAutopartitioning,
             .SupportsColumnConstraints = supportsColumnConstraints,
+            .ExactSchemaVersions = exactSchemaVersions,
             .SupportsTruncate = supportsTruncate,
             .SupportsPrimaryKeyExtension = false,
             .TableMoveRoot = tableMoveRoot,

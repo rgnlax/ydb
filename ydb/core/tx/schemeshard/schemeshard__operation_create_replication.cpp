@@ -565,6 +565,17 @@ public:
         } else if (!desc.GetConfig().HasInitialScan()) {
             desc.MutableConfig()->SetInitialScan(AppData()->ReplicationConfig.GetInitialScan());
         }
+        if (desc.GetConfig().GetConsistencySettings().HasGlobal()) {
+            auto* global = desc.MutableConfig()->MutableConsistencySettings()->MutableGlobal();
+            const auto& flags = AppData()->FeatureFlags;
+            if (desc.GetConfig().HasSpecific() && AppData()->ReplicationConfig.GetEnableExactGlobalSchemaVersions()
+                && flags.GetEnableAsyncReplicationSchemaChanges() && flags.GetEnableSchemeObjectEvents())
+            {
+                global->SetExactSchemaVersions(true);
+            } else {
+                global->ClearExactSchemaVersions();
+            }
+        }
         if (QualifiesForSchemaSync(desc.GetConfig())) {
             auto& schemaSync = *desc.MutableConfig()->MutableSchemaSync();
             schemaSync.SetEnabled(true);
