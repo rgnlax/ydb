@@ -84,6 +84,7 @@ private:
     THashMap<ui64, EBscRequest> BscRequestsInFlight;
 
     NActors::TActorId LoadActorAdapter;
+    size_t PendingVolumeConfigStores = 0;
     bool DDiskBlockGroupAllocated = false;
     bool InitialAllocationRetryScheduled = false;
     TBackoffDelayProvider InitialAllocationRetryDelay{
@@ -211,6 +212,8 @@ private:
 
     // Publish volume identity without changing the tablet health state.
     void ReportDiskId(const NActors::TActorContext& ctx);
+
+    ui32 GetInitialVChunksPerGroup() const;
 
     void AllocateDDiskBlockGroup(const NActors::TActorContext& ctx);
 
