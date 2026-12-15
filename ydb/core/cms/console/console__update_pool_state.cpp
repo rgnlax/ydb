@@ -86,7 +86,7 @@ public:
             Tenant->SubdomainVersion = SubdomainVersion;
 
             if (Tenant->State == TTenant::CREATING_POOLS && !Tenant->HasPoolsToCreate())
-                Self->TxProcessor->ProcessTx(Self->CreateTxUpdateTenantState(Tenant, TTenant::CREATING_SUBDOMAIN), ctx);
+                Self->AllocateTenantPools(Tenant, ctx);
             else if (Tenant->State == TTenant::REMOVING_POOLS && !Tenant->HasPoolsToDelete())
                 Self->TxProcessor->ProcessTx(Self->CreateTxRemoveTenantDone(Tenant), ctx);
             else if (Tenant->State == TTenant::REMOVING_GROUPS) {
