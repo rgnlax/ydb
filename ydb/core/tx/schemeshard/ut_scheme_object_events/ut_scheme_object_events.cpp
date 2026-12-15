@@ -1668,8 +1668,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
                 TestModificationResult(runtime, txId);
                 env.TestWaitNotification(runtime, txId);
             }
-            const auto replica = DescribePath(runtime, "/MyRoot/replica");
-            const auto& storage = replica.GetPathDescription().GetTable().GetPartitionConfig().GetColumnFamilies(0).GetStorageConfig();
+            const auto replica = DescribePath(runtime, "/MyRoot/replica", true);
+            const auto& config = replica.GetPathDescription().GetTable().GetPartitionConfig();
+            UNIT_ASSERT_VALUES_EQUAL(config.ColumnFamiliesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetColumnFamilies(0).GetId(), 0);
+            const auto& storage = config.GetColumnFamilies(0).GetStorageConfig();
             UNIT_ASSERT(!storage.GetSysLog().GetAllowOtherKinds());
             UNIT_ASSERT_VALUES_EQUAL(storage.GetLog().GetAllowOtherKinds(), i == 0);
             UNIT_ASSERT(storage.GetData().GetAllowOtherKinds());
@@ -1735,8 +1738,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
             env.TestWaitNotification(runtime, txId);
         }
         UNIT_ASSERT_VALUES_EQUAL(ReadEventsOutbox(runtime).size(), MissingKind || Replay ? 0 : 1);
-        const auto after = DescribePath(runtime, "/MyRoot/orders");
-        const auto& storage = after.GetPathDescription().GetTable().GetPartitionConfig().GetColumnFamilies(0).GetStorageConfig();
+        const auto after = DescribePath(runtime, "/MyRoot/orders", true);
+        const auto& config = after.GetPathDescription().GetTable().GetPartitionConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.ColumnFamiliesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetColumnFamilies(0).GetId(), 0);
+        const auto& storage = config.GetColumnFamilies(0).GetStorageConfig();
         UNIT_ASSERT_VALUES_EQUAL(storage.GetSysLog().GetAllowOtherKinds(), MissingKind && !Replay);
         UNIT_ASSERT_VALUES_EQUAL(storage.GetLog().GetAllowOtherKinds(), MissingKind && !Replay);
     }
