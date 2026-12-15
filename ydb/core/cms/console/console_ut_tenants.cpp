@@ -902,6 +902,74 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
         UNIT_ASSERT_VALUES_EQUAL(ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").id(), id);
     }
 
+    Y_UNIT_TEST(ReplicationAdministratorNeedsRootAccessForDatabaseAttributes) {
+        // given
+        using TTenant = TTenantsManager::TTenant;
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableStrictAclCheck(true);
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig(), config);
+        const TString principal = "replication@builtin";
+        const auto token = NACLib::TUserToken(principal, {}).SerializeAsString();
+        const auto grant = [&](ui32 access) {
+            NACLib::TDiffACL acl;
+            acl.AddAccess(NACLib::EAccessType::Allow, access, principal, NACLib::EInheritanceType::InheritNone);
+            auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+            request->Record.SetDatabaseName("/" + DOMAIN1_NAME);
+            request->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
+            request->Record.SetExecTimeoutPeriod(Max<ui64>());
+            auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+            tx.SetWorkingDir("/");
+            tx.SetOperationType(NKikimrSchemeOp::ESchemeOpModifyACL);
+            tx.MutableModifyACL()->SetName(DOMAIN1_NAME);
+            tx.MutableModifyACL()->SetDiffACL(acl.SerializeAsString());
+            ProposeAndWait(runtime, std::move(request));
+        };
+        const auto create = [&] {
+            auto request = MakeHolder<TEvConsole::TEvReplicateDatabaseRequest>();
+            request->Record.SetUserToken(token);
+            request->Record.SetReplicationOwner("owner:1");
+            auto& body = *request->Record.MutableCreate();
+            body.set_path(TENANT1_1_NAME);
+            (*body.mutable_attributes())["marker"] = "case";
+            auto& storage = *body.mutable_resources()->add_storage_units();
+            storage.set_unit_kind("hdd");
+            storage.set_count(1);
+            runtime.SendToConsole(request.Release());
+            auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvReplicateDatabaseResponse>(runtime.Sender);
+            const auto& operation = reply->Get()->Record.GetResponse().operation();
+            UNIT_ASSERT_C(!operation.ready() && !operation.id().empty(), operation.ShortDebugString());
+            return operation.id();
+        };
+
+        // when
+        grant(NACLib::EAccessRights::CreateDatabase);
+        const auto denied = create();
+        WaitForOperationCompletion(runtime, denied, Ydb::StatusIds::UNAUTHORIZED);
+        WaitForTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::NOT_FOUND);
+        const auto result = PollTenantOperation(runtime, denied);
+        UNIT_ASSERT_VALUES_EQUAL(result.status(), Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(result.issues_size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(result.issues(0).message(), "Access denied for replication@builtin on path /dc-1");
+        UNIT_ASSERT_VALUES_EQUAL(ReadPoolState(runtime, TENANT1_1_NAME + ":hdd").GetResponse().GetStatus(0).StoragePoolSize(), 0);
+
+        // then
+        grant(NACLib::EAccessRights::WriteUserAttributes);
+        const auto id = create();
+        StartDatabaseNode(runtime);
+        WaitForOperationCompletion(runtime, id, Ydb::StatusIds::SUCCESS);
+        CheckGetTenantAttributes(runtime, TENANT1_1_NAME, {{"marker", "case"}});
+        const auto other = NACLib::TUserToken("other@builtin", {}).SerializeAsString();
+        const auto deniedDrop = ReplicateDatabase(runtime, TTenant::REMOVE, "owner:1", other).id();
+        WaitForOperationCompletion(runtime, deniedDrop, Ydb::StatusIds::UNAUTHORIZED);
+        const auto failure = PollTenantOperation(runtime, deniedDrop);
+        UNIT_ASSERT_VALUES_EQUAL(failure.status(), Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(failure.issues_size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(failure.issues(0).message(), "Access denied for other@builtin on path " + TENANT1_1_NAME);
+        CheckPoolScope(runtime, TENANT1_1_NAME + ":hdd");
+        const auto remove = ReplicateDatabase(runtime, TTenant::REMOVE, "owner:1", token).id();
+        WaitForOperationCompletion(runtime, remove, Ydb::StatusIds::SUCCESS);
+    }
+
     Y_UNIT_TEST(SyncReplicatedAttributesFromDestinationSchemeShard) {
         // given
         using TReady = TTenantsManager::TEvPrivate::TEvSubdomainReady;
