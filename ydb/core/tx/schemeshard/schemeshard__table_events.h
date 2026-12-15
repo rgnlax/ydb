@@ -21,7 +21,8 @@ NKikimrSchemeObjectEvents::TColumnConstraintsChanged ColumnConstraintsChange(
 void PublishColumnConstraintsChange(TOperationContext& context, NIceDb::TNiceDb& db, const TTxState& txState,
     TStepId step, TTxId txId, bool finishingBuild);
 
-void PublishIndexCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId);
+void PublishIndexCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId,
+    const TString& replacedIndex = {});
 void PublishIndexDropped(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId);
 void PublishIndexRenamed(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& from, const TPath& to, TStepId step);
 

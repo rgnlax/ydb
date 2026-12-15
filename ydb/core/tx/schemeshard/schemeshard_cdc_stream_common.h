@@ -11,6 +11,7 @@ struct TPathId;
 
 namespace NSchemeShard {
 
+class TSchemeShard;
 struct TOperationContext;
 struct TTxState;
 
@@ -45,6 +46,10 @@ void FillNotice(const TPathId& pathId, TOperationContext& context, NKikimrTxData
 bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type);
 
 bool HasCdcStreamOnImplTables(const TPath& indexPath);
+bool SupportsIndexReplacement(TSchemeShard& ss, const TPath& indexPath);
+bool CanMoveIndexStreams(TSchemeShard& ss, const TPath& indexPath);
+void RecordIndexRetirement(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& successor, TStepId step);
+void ForgetIndexRetirement(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& stream);
 
 // A stream on an index impl table not accompanied by an index alter must still respect the base table lock.
 bool CheckIndexBaseLock(const NKikimrSchemeOp::TModifyScheme& tx, const TPath& workingDirPath,

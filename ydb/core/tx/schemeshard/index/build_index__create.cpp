@@ -170,7 +170,7 @@ public:
                 if (Self->Indexes.at(indexPath.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateReady) {
                     return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX requires a Ready index");
                 }
-                if (NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath)) {
+                if (!NCdcStreamAtTable::CanMoveIndexStreams(*Self, indexPath)) {
                     return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Cannot rebuild index with cdc streams");
                 }
             } else {

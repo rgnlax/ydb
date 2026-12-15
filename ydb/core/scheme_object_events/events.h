@@ -11,6 +11,7 @@
 namespace NKikimr::NSchemeObjectEvents {
 
 inline constexpr char TableMoveAttribute[] = "__async_replication_move";
+inline constexpr char RetiredIndexAttribute[] = "__async_replication_retired_index_";
 
 TString MakeEventsTopicPath(const TString& database);
 

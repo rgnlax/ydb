@@ -54,7 +54,7 @@ NJson::TJsonValue SerializeChecksumRecord(TChangeRecord::EKind kind, const googl
     return json;
 }
 
-auto MakeIndexSchemaChangeRecord(TStringBuf indexes = {}) {
+auto MakeIndexSchemaChangeRecord(TStringBuf indexes = {}, TStringBuf replacement = {}) {
     TStringBuilder body;
     body << R"json({
         "ts": [10, 20],
@@ -71,6 +71,9 @@ auto MakeIndexSchemaChangeRecord(TStringBuf indexes = {}) {
         body << ", \"indexes\": " << indexes;
     }
 
+    if (replacement) {
+        body << R"(, "replacedIndex": )" << replacement;
+    }
     body << "}}]}";
 
     return TChangeRecordBuilder()
@@ -945,6 +948,26 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_VALUES_EQUAL(index.GetType(), type);
         UNIT_ASSERT_VALUES_EQUAL(index.GetIndexColumns(0), "value");
         UNIT_ASSERT_VALUES_EQUAL(index.GetDataColumns(0), "value");
+    }
+
+    Y_UNIT_TEST(IndexReplacementBarrier) {
+        // given
+        constexpr TStringBuf indexes = R"({"idx":{"type":"GlobalHnsw","indexColumns":["value"],"dataColumns":[]}})";
+        auto record = MakeIndexSchemaChangeRecord(indexes, R"("idx")");
+        NKikimrReplication::TSchemaChange schema;
+        TString error;
+
+        // when
+        const bool parsed = record->TryGetSchemaChange(schema, error);
+
+        // then
+        UNIT_ASSERT_C(parsed, error);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetReplacedIndex(), "idx");
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes().GetItems(0).GetName(), "idx");
+        for (const auto& invalid : {"false", R"("")", R"("table/idx")", R"(".")", R"("..")"}) {
+            UNIT_ASSERT_C(!MakeIndexSchemaChangeRecord(indexes, invalid)->TryGetSchemaChange(schema, error), invalid);
+        }
+        UNIT_ASSERT(!MakeIndexSchemaChangeRecord({}, R"("idx")")->TryGetSchemaChange(schema, error));
     }
 
     Y_UNIT_TEST(MalformedSchemaChange) {

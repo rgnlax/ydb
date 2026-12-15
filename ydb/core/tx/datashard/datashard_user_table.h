@@ -365,6 +365,7 @@ struct TUserTable : public TThrRefBase {
 
         EType Type;
         EState State;
+        bool IsRebuild = false;
         TVector<ui32> KeyColumnIds;
         TVector<ui32> DataColumnIds;
 
@@ -373,6 +374,7 @@ struct TUserTable : public TThrRefBase {
         TTableIndex(const NKikimrSchemeOp::TIndexDescription& indexDesc, const TMap<ui32, TUserColumn>& columns)
             : Type(indexDesc.GetType())
             , State(indexDesc.GetState())
+            , IsRebuild(indexDesc.GetName().StartsWith("__ydb_rebuild_"))
         {
             if (Type != EType::EIndexTypeGlobalAsync) {
                 return;
@@ -396,7 +398,8 @@ struct TUserTable : public TThrRefBase {
             fillColumnIds(indexDesc.GetDataColumnNames(), DataColumnIds);
         }
 
-        static void Rename(NKikimrSchemeOp::TIndexDescription& indexDesc, const TString& newName) {
+        void Rename(NKikimrSchemeOp::TIndexDescription& indexDesc, const TString& newName) {
+            IsRebuild = newName.StartsWith("__ydb_rebuild_");
             indexDesc.SetName(newName);
         }
     };

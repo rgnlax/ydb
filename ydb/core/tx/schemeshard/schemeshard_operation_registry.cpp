@@ -3,6 +3,7 @@
 #include "schemeshard__operation.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
+#include "schemeshard_cdc_stream_common.h"
 
 namespace NKikimr::NSchemeShard {
 namespace NOperationFactories {
@@ -234,6 +235,60 @@ TParts MakeAlterSequence(const TOperation& op, const TTxTransaction& tx, TOperat
 
 TParts MakeDropSequence(const TOperation& op, const TTxTransaction& tx, TOperationContext&) {
     return {CreateDropSequence(op.NextPartId(), tx)};
+}
+
+TParts MakeRetireReplicaIndex(const TOperation& op, const TTxTransaction& tx, TOperationContext& context) {
+    const auto id = op.NextPartId();
+    const auto owner = NCdcStreamAtTable::GetReplicationOwner(tx);
+    const auto& alter = tx.GetAlterTableIndex();
+    if (!owner || !alter.GetName() || alter.GetState() != NKikimrSchemeOp::EIndexStateNotReady
+        || tx.GetApplyIf().empty())
+    {
+        return {CreateReject(id, NKikimrScheme::StatusInvalidParameter, "Expected an owned replica index retirement")};
+    }
+
+    const auto table = TPath::Resolve(tx.GetWorkingDir(), context.SS);
+    const auto checks = table.Check();
+    checks.NotEmpty().IsAtLocalSchemeShard().IsResolved().NotDeleted().IsTable()
+        .NotUnderOperation().NotAsyncReplicaTableUnlessOwnedBy(owner, false);
+    if (!checks) {
+        return {CreateReject(id, checks.GetStatus(), checks.GetError())};
+    }
+    const auto index = table.Child(alter.GetName());
+    if (!table.IsAsyncReplicaTable() || !index.IsResolved() || index.IsDeleted() || !index.IsTableIndex()) {
+        return {CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Expected a replica index")};
+    }
+
+    if (index.IsUnderOperation()) {
+        return {CreateReject(id, NKikimrScheme::StatusMultipleModifications, "Replica index is being altered")};
+    }
+
+    THashSet<TPathId> members;
+    for (const auto& [_, childId] : index->GetChildren()) {
+        const auto& child = context.SS->PathsById.at(childId);
+        if (!child->Dropped() && child->IsTable()) {
+            members.insert(childId);
+        }
+    }
+    for (const auto& condition : tx.GetApplyIf()) {
+        if (!members.erase(TPathId(condition.GetPathOwnerId(), condition.GetPathId()))) {
+            return {CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Replica index generation changed")};
+        }
+    }
+    TString error;
+    if (!members.empty() || !context.SS->CheckApplyIf(tx, error)) {
+        return {CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Replica index members changed: " + error)};
+    }
+
+    if (context.SS->Indexes.at(index->PathId)->State == NKikimrSchemeOp::EIndexStateNotReady) {
+        return {CreateReject(id, NKikimrScheme::StatusAlreadyExists, "Replica index is already hidden")};
+    }
+
+    auto guarded = TransactionTemplate(table.PathString(), NKikimrSchemeOp::ESchemeOpAlterTableIndex);
+    NCdcStreamAtTable::SetReplicationOwner(guarded, owner);
+    guarded.MutableAlterTableIndex()->SetName(alter.GetName());
+    guarded.MutableAlterTableIndex()->SetState(NKikimrSchemeOp::EIndexStateNotReady);
+    return {CreateAlterTableIndex(id, guarded)};
 }
 
 TParts MakeApplyIndexBuild(const TOperation& op, const TTxTransaction& tx, TOperationContext& context) {

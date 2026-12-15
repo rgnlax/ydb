@@ -93,6 +93,7 @@ public:
 
         context.SS->PersistCdcStream(db, pathId);
         context.SS->CdcStreams.Set(pathId, stream->AlterData);
+        NCdcStreamAtTable::ForgetIndexRetirement(context, db, TPath::Init(pathId, context.SS));
         const auto& settings = *context.SS->CdcStreams.at(pathId);
         if (!path->AsyncReplication.IsDefined()
             && (settings.State == NKikimrSchemeOp::ECdcStreamStateReady || settings.State == NKikimrSchemeOp::ECdcStreamStateScan)

@@ -765,7 +765,9 @@ public:
         }
 
         const auto& attrs = streamPath.Base()->AsyncReplication;
-        if (cdcTopic && attrs.IsMap() && attrs["supports_primary_key_extension"].GetBoolean()) {
+        if (cdcTopic && attrs.IsMap() && (attrs["supports_primary_key_extension"].GetBoolean()
+            || attrs["supports_index_replacement"].GetBoolean()))
+        {
             for (auto& consumer : *newTabletConfig.MutableConsumers()) {
                 if (consumer.GetName() != "replicationConsumer") {
                     continue;
