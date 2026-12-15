@@ -7,6 +7,8 @@
 #include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/resource_pools/resource_pool_classifier_settings.h>
 #include <ydb/core/resource_pools/resource_pool_settings.h>
+#include <ydb/core/scheme_object_events/events.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 
 #include <ydb/library/query_actor/query_actor.h>
 #include <ydb/services/workload_manager/actors/actors.h>
@@ -177,6 +179,7 @@ public:
 
     void Bootstrap() {
         Become(&TResourcePoolClassifierPreparationActor::StateFunc);
+        CheckEventsTopic();
         ValidateRanks();
         GetDatabaseInfo();
     }
@@ -228,6 +231,9 @@ public:
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
         switch (ev->Get()->SourceType) {
+            case TEvTxProxySchemeCache::TEvNavigateKeySet::EventType:
+                FailAndPassAway("Cannot resolve the scheme object events topic");
+                break;
             case NConsole::TEvConfigsDispatcher::EvGetConfigRequest:
                 CheckFeatureFlag(AppData()->FeatureFlags);
                 break;
@@ -276,7 +282,26 @@ public:
         }
     }
 
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        const auto& result = ev->Get()->Request;
+        if (!result || result->ResultSet.size() != 1) {
+            return FailAndPassAway("Invalid scheme object events topic lookup result");
+        }
+        const auto& entry = result->ResultSet.front();
+        if (entry.Status == TNavigate::EStatus::Ok && entry.Kind == TNavigate::KindTopic && entry.DomainInfo) {
+            for (auto& object : PatchedObjects) {
+                object.SetEventDomain(entry.DomainInfo->DomainKey);
+            }
+        } else if (entry.Status != TNavigate::EStatus::PathErrorUnknown) {
+            return FailAndPassAway("Cannot resolve the scheme object events topic");
+        }
+        TopicChecked = true;
+        TryFinish();
+    }
+
     STRICT_STFUNC(StateFunc,
+        hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
         hFunc(TEvCheckerPrivate::TEvRanksCheckerResponse, Handle);
         hFunc(TEvFetchDatabaseResponse, Handle);
         hFunc(TEvents::TEvUndelivered, Handle);
@@ -286,6 +311,23 @@ public:
     )
 
 private:
+    void CheckEventsTopic() {
+        if (!AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
+            TopicChecked = true;
+            return;
+        }
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        const auto database = CanonizePath(Context.GetExternalData().GetDatabase());
+        auto request = MakeHolder<TNavigate>();
+        auto& entry = request->ResultSet.emplace_back();
+        entry.Path = SplitPath(NSchemeObjectEvents::MakeEventsTopicPath(database));
+        entry.RequestType = TNavigate::TEntry::ERequestType::ByPath;
+        entry.Operation = TNavigate::OpTopic;
+        entry.ShowPrivatePath = true;
+        entry.SyncVersion = true;
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()), IEventHandle::FlagTrackDelivery);
+    }
+
     void GetDatabaseInfo() const {
         const auto& externalContext = Context.GetExternalData();
         const auto userToken = externalContext.GetUserToken() ? MakeIntrusive<NACLib::TUserToken>(*externalContext.GetUserToken()) : nullptr;
@@ -414,7 +456,7 @@ private:
     }
 
     void TryFinish() {
-        if (!FeatureFlagChecked || !RanksChecked || !ExistenceChecked || !PoolsChecked) {
+        if (!FeatureFlagChecked || !RanksChecked || !ExistenceChecked || !PoolsChecked || !TopicChecked) {
             return;
         }
 
@@ -428,6 +470,7 @@ private:
 
     bool Serverless = false;
     bool FeatureFlagChecked = false;
+    bool TopicChecked = false;
     bool RanksChecked = false;
     bool ExistenceChecked = false;
     bool PoolsChecked = false;

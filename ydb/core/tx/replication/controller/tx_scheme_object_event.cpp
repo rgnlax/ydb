@@ -98,7 +98,8 @@ public:
         case EAction::Wait:
             return;
         case EAction::Apply:
-            return Self->SchemeObjectEventDispatcher.Start(*Replication, id.TargetId(), Event, *Decision, ctx);
+            return Self->SchemeObjectEventDispatcher.Start(*Replication, id.TargetId(), Event, *Decision,
+                {id, Ev->Sender.NodeId(), Self->TabletID(), Self->Executor()->Generation()}, ctx);
         case EAction::Fail:
             if (const auto* target = Replication->FindTarget(id.TargetId())) {
                 Self->StopTargetWorkers(id.ReplicationId(), *target);
@@ -147,6 +148,11 @@ public:
                     InFlight->SrcPathId, *changed);
             }
             Self->SchemeObjectEventDispatcher.PersistApplied(db, rid, tid, InFlight->ProducerId, InFlight->SeqNo);
+            return true;
+        }
+
+        if (Ev->Get()->Status == NKikimrScheme::StatusNotAvailable) {
+            InFlight.reset();
             return true;
         }
 
