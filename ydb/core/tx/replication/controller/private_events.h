@@ -67,6 +67,7 @@ struct TEvPrivate {
         std::pair<ui64, TString> Key;
         TVector<ui64> TargetIds;
         TRowVersion Cutoff = TRowVersion::Min();
+        bool Prepare = false;
         bool WasBuilding = false;
         TString Error;
     };

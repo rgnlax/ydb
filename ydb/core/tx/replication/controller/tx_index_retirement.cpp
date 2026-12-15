@@ -25,7 +25,7 @@ struct TIndexMember {
     TString Stream;
     TRowVersion Created;
     TPathId DstPathId;
-    bool Building;
+    ui64 BuildingIndexPathId;
 };
 
 class TIndexRetirement: public TActorBootstrapped<TIndexRetirement> {
@@ -46,17 +46,22 @@ class TIndexRetirement: public TActorBootstrapped<TIndexRetirement> {
     ui64 TxId = 0;
     TActorId PipeCache;
 
-    void Reply(const TString& error = {}) {
+    void Reply(const TString& error = {}, bool prepare = false) {
         auto event = MakeHolder<TEvPrivate::TEvIndexRetired>();
         event->Key = Key;
         event->Cutoff = Cutoff;
         event->Error = error;
+        event->Prepare = prepare;
         for (const auto& member : Members) {
             event->TargetIds.push_back(member.Id);
-            event->WasBuilding |= member.Building;
+            event->WasBuilding |= member.BuildingIndexPathId != 0;
         }
         Send(Parent, event.Release());
-        PassAway();
+        if (prepare) {
+            ++Request;
+        } else {
+            PassAway();
+        }
     }
 
     void Retry() {
@@ -66,6 +71,10 @@ class TIndexRetirement: public TActorBootstrapped<TIndexRetirement> {
     void Poll() {
         if (!Cutoff.Step) {
             Send(Proxy, new TEvYdbProxy::TEvDescribeTableRequest(Source, {}), 0, ++Request);
+        } else if (Members.front().BuildingIndexPathId) {
+            ++Request;
+            PipeCache = MakePipePerNodeCacheID(false);
+            Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvDescribeScheme(Table), Table.OwnerId));
         } else {
             Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId, 0, ++Request);
         }
@@ -73,7 +82,7 @@ class TIndexRetirement: public TActorBootstrapped<TIndexRetirement> {
     }
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
-        if (ev->Get()->Tag == Request) {
+        if (ev->Get()->Tag == Request || (!ev->Get()->Tag && ev->Sender == Parent)) {
             Poll();
         }
     }
@@ -112,7 +121,7 @@ class TIndexRetirement: public TActorBootstrapped<TIndexRetirement> {
                     if (TStringBuf(key).StartsWith(NSchemeObjectEvents::RetiredIndexAttribute)
                         && NJson::ReadJsonTree(TStringBuf(value), &receipt) && receipt.IsMap() && Matches(receipt))
                     {
-                        return Poll();
+                        return Reply({}, true);
                     }
                 }
             }
@@ -173,7 +182,15 @@ class TIndexRetirement: public TActorBootstrapped<TIndexRetirement> {
         if (result.GetStatus() != NKikimrScheme::StatusSuccess
             || TPathId::FromProto(table.GetReplicationConfig().GetOwnerPathId()) != Owner
             || !AnyOf(table.GetTableIndexes(), [&](const auto& index) {
-                return index.GetName() == Index && index.GetState() == NKikimrSchemeOp::EIndexStateNotReady;
+                if (index.GetName() != Index) {
+                    return false;
+                }
+                if (const auto building = Members.front().BuildingIndexPathId) {
+                    return index.GetLocalPathId() == building && index.GetPathOwnerId() == Table.OwnerId
+                        && (index.GetState() == NKikimrSchemeOp::EIndexStateWriteOnly
+                            || index.GetState() == NKikimrSchemeOp::EIndexStateNotReady);
+                }
+                return index.GetState() == NKikimrSchemeOp::EIndexStateNotReady;
             }))
         {
             return Retry();
@@ -259,6 +276,40 @@ void TController::RetireIndexTarget(ui64 rid, TReplication::ITarget& target, NIc
     }
 }
 
+bool TController::FailUnsafeIndexDrain(NIceDb::TNiceDb& db, TReplication& replication) {
+    if (replication.GetDesiredState() != TReplication::EState::Done || replication.GetState() != TReplication::EState::Ready) {
+        return false;
+    }
+
+    const auto rid = replication.GetId();
+    for (const auto& [key, cutoff] : PendingIndexReplacements) {
+        if (key.first != rid) {
+            continue;
+        }
+        if (replication.DrainsGlobalWrites()) {
+            if (cutoff.Step < replication.GetDoneDrainStep()) {
+                continue;
+            }
+        } else if (const auto* barrier = SchemaBarriers.FindPtr(key); barrier && barrier->IsInProgress()
+            && barrier->Schema.HasReplacedIndex() && cutoff == TRowVersion::FromProto(barrier->Schema.GetVersion()))
+        {
+            continue;
+        }
+
+        replication.SetState(TReplication::EState::Error, TStringBuilder()
+            << "Cannot finish replication: index replacement " << cutoff << " on target " << key.second
+            << " is outside the FORCE DONE boundary " << replication.GetDoneDrainStep()
+            << ". The replica is incomplete. Drop the replication and create a fresh replica before switching over.");
+        DeferredAlters.erase(rid);
+        db.Table<Schema::Replications>().Key(rid).Update(
+            NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false),
+            NIceDb::TUpdate<Schema::Replications::State>(replication.GetState()),
+            NIceDb::TUpdate<Schema::Replications::Issue>(replication.GetIssue()));
+        return true;
+    }
+    return false;
+}
+
 void TController::ProgressIndexRetirements(const TActorContext& ctx) {
     THashSet<ui64> pending;
     for (const auto& [key, barrier] : SchemaBarriers) {
@@ -267,10 +318,21 @@ void TController::ProgressIndexRetirements(const TActorContext& ctx) {
         }
     }
 
+    for (const auto rid : DeferredAlters) {
+        const auto replication = Find(rid);
+        if (replication && replication->DrainsGlobalWrites() && !ReplicationsWithSourceOffsetMismatch.contains(rid)
+            && (HasPendingGlobalWrites(*replication) || AnyOf(PendingIndexReplacements, [rid](const auto& item) {
+                return item.first.first == rid;
+            })))
+        {
+            pending.insert(rid);
+        }
+    }
+
     THashSet<TRetirementKey> active;
     for (const auto rid : pending) {
         const auto replication = Find(rid);
-        if (!replication || !replication->GetYdbProxy() || replication->GetState() != TReplication::EState::Ready
+        if (!replication || replication->GetState() != TReplication::EState::Ready
             || replication->GetConfig().GetConsistencySettings().GetLevelCase() != NKikimrReplication::TConsistencySettings::kGlobal)
         {
             continue;
@@ -282,6 +344,12 @@ void TController::ProgressIndexRetirements(const TActorContext& ctx) {
                 && target->GetDstState() != TReplication::EDstState::Removing)
             {
                 groups[target->GetSrcIndexPath()].push_back(target);
+            }
+        }
+        if (!groups.empty() && !replication->GetYdbProxy()) {
+            replication->ResolveIndexDrainSource(ctx);
+            if (!replication->GetYdbProxy()) {
+                continue;
             }
         }
         for (const auto& [path, targets] : groups) {
@@ -302,8 +370,12 @@ void TController::ProgressIndexRetirements(const TActorContext& ctx) {
                 {
                     break;
                 }
-                members.push_back({target->GetId(), target->GetStreamName(), *created, target->GetDstPathId(),
-                    build && build->GetPhase() != NKikimrReplication::TIndexBuildState::READY});
+                const bool building = build && build->GetPhase() != NKikimrReplication::TIndexBuildState::READY;
+                const ui64 buildingIndex = building ? build->GetDstIndexPathId() : 0;
+                if ((building && !buildingIndex) || (!members.empty() && members.front().BuildingIndexPathId != buildingIndex)) {
+                    break;
+                }
+                members.push_back({target->GetId(), target->GetStreamName(), *created, target->GetDstPathId(), buildingIndex});
             }
             if (members.size() != targets.size()) {
                 continue;
@@ -330,6 +402,7 @@ class TController::TTxIndexRetired: public TTxBase {
     TEvPrivate::TEvIndexRetired::TPtr Event;
     TReplication::TPtr Replication;
     TVector<TActorId> Stopped;
+    bool Prepared = false;
 
 public:
     TTxIndexRetired(TController* self, TEvPrivate::TEvIndexRetired::TPtr& ev)
@@ -351,7 +424,9 @@ public:
 
         Self->IndexRetirements.erase(actor);
         auto replication = Self->Find(rid);
-        if (!replication || Self->CommittingTxId || Self->CatalogCommit.HasWriteTxId()) {
+        if (!replication || replication->GetState() != TReplication::EState::Ready
+            || Self->CommittingTxId || Self->CatalogCommit.HasWriteTxId())
+        {
             return true;
         }
 
@@ -390,8 +465,25 @@ public:
             return true;
         }
 
-        Replication = replication;
         NIceDb::TNiceDb db(txc.DB);
+        const auto* base = replication->FindBaseTableTarget(*members.front());
+        const auto key = std::make_pair(rid, base->GetId());
+        if (result.Prepare) {
+            auto& cutoff = Self->PendingIndexReplacements.try_emplace(key, TRowVersion::Min()).first->second;
+            if (cutoff < result.Cutoff) {
+                cutoff = result.Cutoff;
+                db.Table<Schema::Targets>().Key(rid, key.second).Update(
+                    NIceDb::TUpdate<Schema::Targets::IndexRetirementStep>(cutoff.Step),
+                    NIceDb::TUpdate<Schema::Targets::IndexRetirementTxId>(cutoff.TxId));
+            }
+            if (!Self->FailUnsafeIndexDrain(db, *replication)) {
+                Self->IndexRetirements[result.Key] = Event->Sender;
+                Prepared = true;
+            }
+            return true;
+        }
+
+        Replication = replication;
         if (result.Error) {
             auto* target = members.front();
             target->SetDstState(TReplication::EDstState::Error);
@@ -412,6 +504,13 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
+        if (Prepared) {
+            ctx.Send(Event->Sender, new TEvents::TEvWakeup());
+            return;
+        }
+        if (Event->Get()->Prepare) {
+            ctx.Send(Event->Sender, new TEvents::TEvPoison());
+        }
         for (const auto& actor : Stopped) {
             ctx.Send(actor, new TEvents::TEvPoison());
         }

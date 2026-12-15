@@ -218,6 +218,10 @@ class TController::TTxInit: public TTxBase {
                 : dstState);
             target->SetDstPathId(dstPathId);
             target->SetIssue(issue);
+            if (const auto step = rowset.GetValueOrDefault<Schema::Targets::IndexRetirementStep>(0)) {
+                Self->PendingIndexReplacements[{rid, tid}] = TRowVersion(step,
+                    rowset.GetValueOrDefault<Schema::Targets::IndexRetirementTxId>(0));
+            }
             const auto indexBuild = rowset.GetValueOrDefault<Schema::Targets::IndexBuild>(TString());
             if (indexBuild) {
                 target->SetIndexBuild(true);
@@ -590,6 +594,7 @@ public:
                 Self->CancelCollectingTruncates(db, *replication);
                 if (replication->DrainsGlobalWrites()) {
                     Self->FreezeDoneDrainStep(db, *replication);
+                    Self->FailUnsafeIndexDrain(db, *replication);
                 }
             }
         }

@@ -748,7 +748,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         explicit TStreamSetup(bool transfer = false, TDuration retention = TDuration::Seconds(1),
                 TDuration availability = TDuration::Days(1), bool describeOnly = false, bool important = false,
-                TString streamPath = {}, bool enableOmitBackupAttribute = false, bool exact = false)
+                TString streamPath = {}, bool enableOmitBackupAttribute = false, bool exact = false, bool replacement = false)
         {
             Runtime.Initialize(TAppPrepare().Unwrap());
             Parent = Runtime.AllocateEdgeActor();
@@ -773,7 +773,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             Creator = Runtime.Register(CreateStreamCreator(Parent, Proxy, 1, 1, config,
                 "Stream", streamPath, "replicationConsumer", TDuration::Days(1), std::nullopt,
                 false, true, false, true, describeOnly, retention, availability, important, enableOmitBackupAttribute,
-                false, false, exact));
+                false, false, exact, false, {}, replacement));
             Runtime.EnableScheduleForActor(Creator);
         }
 
@@ -849,6 +849,35 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
             0, describe->Cookie));
         setup.Finish(Acknowledged ? NYdb::EStatus::SUCCESS : NYdb::EStatus::PRECONDITION_FAILED);
+    }
+
+    Y_UNIT_TEST_TWIN(IndexReplacementVerifiesMissingTopicGeneration, Missing) {
+        // given
+        TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1), false, false, {}, false, false, true);
+        const auto create = setup.CreateConsumer();
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(create->Cookie);
+        setup.VerifyConsumer();
+        const auto retention = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(retention->Cookie);
+
+        // when
+        const auto lookup = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(setup.Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(lookup->Get()->GetArgs()), "/Root/Table/Index/indexImplTable/Stream");
+        NYdb::NScheme::TSchemeEntry entry;
+        entry.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        entry.CreatedAt.PlanStep = 101;
+        entry.CreatedAt.TxId = Missing ? 0 : 42;
+        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), entry), 0, lookup->Cookie));
+
+        // then
+        const auto result = setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(setup.Parent);
+        if (Missing) {
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED);
+        } else {
+            UNIT_ASSERT(result->Get()->IsSuccess());
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->CreatedAt, TRowVersion(101, 42));
+        }
     }
 
     Y_UNIT_TEST(DescribeStreamRecoversMissingTopicTimestampFromPath) {

@@ -1435,6 +1435,17 @@ public:
         }
 
         auto& barrier = it->second;
+        if (barrier.Schema.HasReplacedIndex()) {
+            const auto pending = Self->PendingIndexReplacements.find(key);
+            if (pending != Self->PendingIndexReplacements.end()
+                && pending->second == TRowVersion::FromProto(barrier.Schema.GetVersion()))
+            {
+                Self->PendingIndexReplacements.erase(pending);
+                db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+                    NIceDb::TUpdate<Schema::Targets::IndexRetirementStep>(0),
+                    NIceDb::TUpdate<Schema::Targets::IndexRetirementTxId>(0));
+            }
+        }
         if (barrier.ObjectEvent) {
             ObjectReporter = std::exchange(barrier.ObjectReporter, std::nullopt);
             ui64 targetId = ObjectReporter ? ObjectReporter->first.TargetId() : 0;
