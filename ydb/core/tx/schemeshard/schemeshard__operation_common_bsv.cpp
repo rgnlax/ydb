@@ -1,4 +1,5 @@
 #include "schemeshard__operation_common.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_private.h"
 
 #include <ydb/core/base/hive.h>
@@ -151,6 +152,18 @@ bool TPropose::HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationCon
 
     TBlockStoreVolumeInfo::TPtr volume = context.SS->BlockStoreVolumes.at(pathId);
 
+    bool poolKindChanged = false;
+    if (txState->TxType == TTxState::TxAlterBlockStoreVolume) {
+        const auto& before = volume->VolumeConfig.GetExplicitChannelProfiles();
+        const auto& after = volume->AlterData->VolumeConfig.GetExplicitChannelProfiles();
+        for (int channel = 0; channel < before.size() && channel < after.size(); ++channel) {
+            if (before.Get(channel).GetPoolKind() != after.Get(channel).GetPoolKind()) {
+                poolKindChanged = true;
+                break;
+            }
+        }
+    }
+
     auto oldVolumeSpace = volume->GetVolumeSpace();
     volume->FinishAlter();
     auto newVolumeSpace = volume->GetVolumeSpace();
@@ -162,12 +175,27 @@ bool TPropose::HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationCon
     context.SS->PersistBlockStoreVolume(db, pathId, volume);
     context.SS->PersistRemoveBlockStoreVolumeAlter(db, pathId);
 
+    const auto publish = [&](auto change) {
+        if (NSchemeObjectEvents::IsPortableBlockStoreConfig(volume->VolumeConfig)) {
+            auto& config = *change.MutableConfig();
+            config.CopyFrom(volume->VolumeConfig);
+            config.ClearVersion();
+            if (poolKindChanged) {
+                config.SetPoolKindChangeAllowed(true);
+            }
+            config.DiscardUnknownFields();
+        }
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step), std::move(change));
+    };
     if (txState->TxType == TTxState::TxCreateBlockStoreVolume) {
+        publish(NKikimrSchemeObjectEvents::TBlockStoreVolumeCreated{});
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
         ++parentDir->DirAlterVersion;
         context.SS->PersistPathDirAlterVersion(db, parentDir);
         context.SS->ClearDescribePathCaches(parentDir);
         context.OnComplete.PublishToSchemeBoard(OperationId, parentDir->PathId);
+    } else {
+        publish(NKikimrSchemeObjectEvents::TBlockStoreVolumeAltered{});
     }
 
     context.SS->ClearDescribePathCaches(path);

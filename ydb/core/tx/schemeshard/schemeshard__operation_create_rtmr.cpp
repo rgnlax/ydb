@@ -1,6 +1,7 @@
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/subdomain.h>
@@ -130,6 +131,14 @@ public:
 
         path->StepCreated = step;
         context.SS->PersistCreateStep(db, pathId, step);
+
+        NKikimrSchemeObjectEvents::TRtmrVolumeCreated change;
+        for (const auto& [_, partition] : context.SS->RtmrVolumes.at(pathId)->Partitions) {
+            auto& part = *change.AddPartitions();
+            part.SetPartitionId(reinterpret_cast<const char*>(partition->Id.dw), sizeof(TGUID));
+            part.SetBusKey(partition->BusKey);
+        }
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step), std::move(change));
 
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
         ++parentDir->DirAlterVersion;

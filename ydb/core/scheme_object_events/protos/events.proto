@@ -1,9 +1,13 @@
+import "ydb/core/protos/blob_depot_config.proto";
+import "ydb/core/protos/blockstore_config.proto";
 import "ydb/core/protos/compaction.proto";
+import "ydb/core/protos/filestore_config.proto";
 import "ydb/core/protos/kesus.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/protos/follower_group.proto";
 import "ydb/core/protos/pqconfig.proto";
 import "ydb/core/protos/table_metrics_settings.proto";
+import "ydb/core/protos/test_shard_control.proto";
 import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/library/aclib/protos/acl/acl.proto";
 import "ydb/public/api/protos/ydb_coordination.proto";
@@ -408,12 +412,95 @@ message TRateLimiterResourceDropped {
     optional string Name = 2;
 }
 
+message TBlockStoreVolumeCreated {
+    optional NKikimrBlockStore.TVolumeConfig Config = 1;
+}
+
+message TBlockStoreVolumeDropped {
+}
+
+message TBlockStoreVolumeAltered {
+    optional NKikimrBlockStore.TVolumeConfig Config = 1;
+}
+
+message TBlockStoreVolumeAssigned {
+    optional bool Assigned = 1;
+    optional uint64 TokenVersion = 2;
+}
+
+message TFileStoreCreated {
+    optional NKikimrFileStore.TConfig Config = 1;
+}
+
+message TFileStoreDropped {
+}
+
+message TFileStoreAltered {
+    optional NKikimrFileStore.TConfig Config = 1;
+}
+
+message TSolomonVolumeCreated {
+    optional uint64 PartitionCount = 1;
+    optional NKikimrSchemeOp.TKeyValueStorageConfig StorageConfig = 2;
+}
+
+message TSolomonVolumeDropped {
+}
+
+message TSolomonVolumeAltered {
+    optional uint64 PartitionCount = 1;
+    optional NKikimrSchemeOp.TKeyValueStorageConfig StorageConfig = 2;
+    optional bool UpdateChannelsBinding = 3;
+}
+
+message TBlobDepotCreated {
+    message TChannel {
+        optional string StoragePoolKind = 1;
+        optional NKikimrBlobDepot.TChannelKind.E ChannelKind = 2;
+        optional uint32 Count = 3;
+    }
+    repeated TChannel Channels = 1;
+    optional bool UnsupportedConfig = 2;
+    optional string Name = 3;
+}
+
+message TRtmrVolumeCreated {
+    message TPartition {
+        optional bytes PartitionId = 1;
+        optional uint64 BusKey = 2;
+    }
+    repeated TPartition Partitions = 1;
+}
+
+message TTestShardSetCreated {
+    optional uint32 Count = 1;
+    optional NKikimrSchemeOp.TKeyValueStorageConfig StorageConfig = 2;
+    optional NKikimrClient.TTestShardControlRequest.TCmdInitialize CmdInitialize = 3;
+}
+
+message TTestShardSetDropped {
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TBlockStoreVolumeCreated BlockStoreVolumeCreated = 200;
+        TBlockStoreVolumeDropped BlockStoreVolumeDropped = 201;
+        TBlockStoreVolumeAltered BlockStoreVolumeAltered = 202;
+        TBlockStoreVolumeAssigned BlockStoreVolumeAssigned = 203;
+        TFileStoreCreated FileStoreCreated = 204;
+        TFileStoreDropped FileStoreDropped = 205;
+        TFileStoreAltered FileStoreAltered = 206;
+        TSolomonVolumeCreated SolomonVolumeCreated = 207;
+        TSolomonVolumeDropped SolomonVolumeDropped = 208;
+        TSolomonVolumeAltered SolomonVolumeAltered = 209;
+        TBlobDepotCreated BlobDepotCreated = 210;
+        TRtmrVolumeCreated RtmrVolumeCreated = 211;
+        TTestShardSetCreated TestShardSetCreated = 212;
+        TTestShardSetDropped TestShardSetDropped = 213;
         TRateLimiterResourceCreated RateLimiterResourceCreated = 158;
         TRateLimiterResourceAltered RateLimiterResourceAltered = 159;
         TRateLimiterResourceDropped RateLimiterResourceDropped = 160;

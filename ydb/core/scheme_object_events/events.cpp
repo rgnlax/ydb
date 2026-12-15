@@ -8,6 +8,13 @@ TString MakeEventsTopicPath(const TString& database) {
     return TStringBuilder() << database << "/.metadata/scheme_object_events";
 }
 
+bool IsPortableBlockStoreConfig(const NKikimrBlockStore::TVolumeConfig& config) {
+    return !config.HasOpaque() && !config.HasEncryptionDesc() && !config.HasBaseDiskTabletId()
+        && !config.HasBaseDiskId() && !config.HasBaseDiskCheckpointId() && !config.HasStoragePoolName()
+        && !config.AgentIdsSize() && !config.HasPlacementGroupId() && !config.HasPlacementPartitionId()
+        && !config.HasPlacementPartitionIndex() && config.GetTabletVersion() <= 3;
+}
+
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key) {
     auto& path = *entity.MutablePath();
     key.PathId.ToProto(path.MutablePathId());
@@ -156,6 +163,34 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kBlockStoreVolumeCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TBlockStoreVolumeCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kBlockStoreVolumeDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TBlockStoreVolumeDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kBlockStoreVolumeAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TBlockStoreVolumeAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kBlockStoreVolumeAssigned:
+        return TEventTraits<NKikimrSchemeObjectEvents::TBlockStoreVolumeAssigned>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kFileStoreCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TFileStoreCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kFileStoreDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TFileStoreDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kFileStoreAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TFileStoreAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kSolomonVolumeCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TSolomonVolumeCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kSolomonVolumeDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TSolomonVolumeDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kSolomonVolumeAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TSolomonVolumeAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kBlobDepotCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TBlobDepotCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kRtmrVolumeCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TRtmrVolumeCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kTestShardSetCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TTestShardSetCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kTestShardSetDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TTestShardSetDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::CHANGE_NOT_SET:
         return std::nullopt;
     }

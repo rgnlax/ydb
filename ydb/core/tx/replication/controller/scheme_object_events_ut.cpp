@@ -1,4 +1,5 @@
 #include "public_events.h"
+#include "scheme_object_event_handlers.h"
 
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tablet.h>
@@ -67,6 +68,16 @@ NKikimrSchemeObjectEvents::TEvent MakeGrantsAltered(ui64 seqNo, const TString& p
     acl.AddAccess(NACLib::EAccessType::Allow, NACLib::SelectRow, sid);
     change.MutableAcl()->CopyFrom(acl);
     return event;
+}
+
+NKikimrSchemeOp::TModifyScheme BuildServiceOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const NKikimrSchemeOp::TPathDescription& dst = {})
+{
+    const auto* handler = FindSchemeObjectEventHandler(event.GetChangeCase());
+    UNIT_ASSERT(handler);
+    auto operation = handler->BuildOperation(event, "/Root/dst/object", dst);
+    UNIT_ASSERT(std::holds_alternative<NKikimrSchemeOp::TModifyScheme>(operation));
+    return std::get<NKikimrSchemeOp::TModifyScheme>(std::move(operation));
 }
 
 template <typename TPredicate>
@@ -214,6 +225,10 @@ public:
 
     NKikimrPQ::TPQTabletConfig TopicConfig(const TString& path) {
         return Env.GetDescription(path).GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+    }
+
+    ui64 SolomonPartitionCount(const TString& path) {
+        return Env.GetDescription(path).GetPathDescription().GetSolomonDescription().GetPartitionCount();
     }
 
     NKikimrSchemeOp::TDirEntry DescribeSelf(const TString& path) {
@@ -679,6 +694,183 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
             });
         }, "unowned directory rejected");
         UNIT_ASSERT(env.Exists("/Root/dst/dir"));
+    }
+
+    Y_UNIT_TEST(ServiceVolumeChangesUseTheDestinationIdentityAndVersion) {
+        // given
+        NKikimrSchemeOp::TPathDescription dst;
+        dst.MutableSelf()->SetPathId(77);
+        dst.MutableBlockStoreVolumeDescription()->SetAlterVersion(4);
+        dst.MutableBlockStoreVolumeDescription()->MutableVolumeConfig()->SetStorageMediaKind(1);
+        auto event = MakeEvent(1, "/Root/src/disk");
+        auto& config = *event.MutableBlockStoreVolumeAltered()->MutableConfig();
+        config.SetBlockSize(4096);
+        config.SetStripeSize(1);
+        config.SetTabletVersion(3);
+        config.SetStorageMediaKind(1);
+        config.AddPartitions()->SetBlockCount(65536);
+        config.SetFolderId("moved");
+
+        // when
+        const auto tx = BuildServiceOperation(event, dst);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(tx.GetWorkingDir(), "/Root/dst");
+        const auto& volume = tx.GetAlterBlockStoreVolume();
+        UNIT_ASSERT_VALUES_EQUAL(volume.GetName(), "object");
+        UNIT_ASSERT_VALUES_EQUAL(volume.GetPathId(), 77);
+        const auto& update = volume.GetVolumeConfig();
+        UNIT_ASSERT_VALUES_EQUAL(update.GetVersion(), 4);
+        UNIT_ASSERT(!update.HasBlockSize());
+        UNIT_ASSERT(!update.HasStripeSize());
+        UNIT_ASSERT(!update.HasTabletVersion());
+        UNIT_ASSERT(!update.HasStorageMediaKind());
+        UNIT_ASSERT_VALUES_EQUAL(update.GetPartitions(0).GetBlockCount(), 65536);
+        UNIT_ASSERT_VALUES_EQUAL(update.GetFolderId(), "moved");
+
+        // when
+        auto& unassign = *event.MutableBlockStoreVolumeAssigned();
+        unassign.SetAssigned(false);
+        unassign.SetTokenVersion(1);
+        const auto clear = BuildServiceOperation(event, dst);
+
+        // then
+        UNIT_ASSERT(!clear.GetAssignBlockStoreVolume().HasNewMountToken());
+        UNIT_ASSERT(clear.GetAssignBlockStoreVolume().HasTokenVersion());
+        UNIT_ASSERT_VALUES_EQUAL(clear.GetAssignBlockStoreVolume().GetTokenVersion(), 0);
+
+        // when
+        dst.MutableFileStoreDescription()->SetVersion(12);
+        auto& store = *event.MutableFileStoreAltered()->MutableConfig();
+        store.SetBlockSize(4096);
+        store.SetBlocksCount(8192);
+        const auto alter = BuildServiceOperation(event, dst);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(alter.GetAlterFileStore().GetPathId(), 77);
+        UNIT_ASSERT_VALUES_EQUAL(alter.GetAlterFileStore().GetConfig().GetVersion(), 12);
+        UNIT_ASSERT(!alter.GetAlterFileStore().GetConfig().HasBlockSize());
+        UNIT_ASSERT_VALUES_EQUAL(alter.GetAlterFileStore().GetConfig().GetBlocksCount(), 8192);
+    }
+
+    Y_UNIT_TEST(ServiceObjectsRecreateLogicalPartitionsAndChannels) {
+        // given
+        auto event = MakeEvent(1, "/Root/src/partitions");
+        auto& part = *event.MutableRtmrVolumeCreated()->AddPartitions();
+        part.SetPartitionId("rtmr-partition27");
+        part.SetBusKey(27);
+
+        // when
+        const auto create = BuildServiceOperation(event);
+
+        // then
+        const auto& volume = create.GetCreateRtmrVolume();
+        UNIT_ASSERT_VALUES_EQUAL(volume.GetPartitionsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(volume.GetPartitions(0).GetPartitionId(), "rtmr-partition27");
+        UNIT_ASSERT_VALUES_EQUAL(volume.GetPartitions(0).GetBusKey(), 27);
+        UNIT_ASSERT(!volume.GetPartitions(0).HasTabletId());
+        UNIT_ASSERT(!volume.HasPathId());
+
+        // when
+        auto& channel = *event.MutableBlobDepotCreated()->AddChannels();
+        channel.SetStoragePoolKind("ssd");
+        channel.SetCount(3);
+        channel.SetChannelKind(NKikimrBlobDepot::TChannelKind::System);
+        const auto depot = BuildServiceOperation(event);
+
+        // then
+        const auto& profile = depot.GetBlobDepot().GetConfig().GetChannelProfiles(0);
+        UNIT_ASSERT_VALUES_EQUAL(profile.GetStoragePoolKind(), "ssd");
+        UNIT_ASSERT_VALUES_EQUAL(profile.GetCount(), 3);
+        UNIT_ASSERT(!profile.HasStoragePoolName());
+        UNIT_ASSERT(!depot.GetBlobDepot().HasTabletId());
+
+        // when
+        auto& shards = *event.MutableTestShardSetCreated();
+        shards.SetCount(2);
+        shards.MutableCmdInitialize()->SetMaxDataBytes(2048);
+        const auto shardSet = BuildServiceOperation(event);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(shardSet.GetCreateTestShardSet().GetCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(shardSet.GetCreateTestShardSet().GetCmdInitialize().GetMaxDataBytes(), 2048);
+    }
+
+    Y_UNIT_TEST(SolomonVolumeSurvivesDuplicateAlterAndDropsByIdentity) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        const TString path = "/Root/src/volume";
+        const TString dst = "/Root/dst/volume";
+        auto create = MakeEvent(1, path);
+        auto& volume = *create.MutableSolomonVolumeCreated();
+        volume.SetPartitionCount(1);
+        for (ui32 channel = 0; channel < 3; ++channel) {
+            volume.MutableStorageConfig()->AddChannel()->SetPreferredPoolKind("test");
+        }
+
+        // when
+        env.WriteEvent(create);
+        WaitUntil([&] { return env.SolomonPartitionCount(dst) == 1; }, "Solomon volume created");
+        auto alter = MakeEvent(2, path);
+        auto& resize = *alter.MutableSolomonVolumeAltered();
+        resize.SetPartitionCount(2);
+        resize.MutableStorageConfig()->CopyFrom(volume.GetStorageConfig());
+        env.WriteEvent(alter);
+        resize.SetPartitionCount(3);
+        env.WriteEvent(alter);
+        env.WriteEvent(MakeGrantsAltered(3, "/Root/src", "marker@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "duplicate event handled");
+        UNIT_ASSERT_VALUES_EQUAL(env.SolomonPartitionCount(dst), 2);
+
+        // when
+        auto drop = MakeEvent(4, path);
+        drop.MutableSolomonVolumeDropped();
+        env.WriteEvent(drop);
+
+        // then
+        WaitUntil([&] { return !env.Exists(dst); }, "Solomon volume removed");
+
+        // when
+        create.SetSeqNo(5);
+        create.MutableEntity()->MutablePath()->MutablePathId()->SetLocalId(71);
+        env.WriteEvent(create);
+        WaitUntil([&] { return env.SolomonPartitionCount(dst) == 1; }, "Solomon path reused");
+        drop.SetSeqNo(6);
+        env.WriteEvent(drop);
+
+        // then
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return AnyOf(report.GetTargets(), [](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                    && TStringBuf(target.GetIssues(0).message()).Contains("unowned destination path");
+            });
+        }, "stale Solomon drop rejected");
+        UNIT_ASSERT_VALUES_EQUAL(env.SolomonPartitionCount(dst), 1);
+    }
+
+    Y_UNIT_TEST(BlockStoreAssignmentCannotSilentlyClearTheMountToken) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        auto event = MakeEvent(1, "/Root/src/disk");
+        event.MutableBlockStoreVolumeAssigned()->SetAssigned(true);
+        event.MutableBlockStoreVolumeAssigned()->SetTokenVersion(1);
+
+        // when
+        env.WriteEvent(event);
+
+        // then
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return AnyOf(report.GetTargets(), [](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                    && TStringBuf(target.GetIssues(0).message()).Contains("requires a secure mount token");
+            });
+        }, "mount token transfer rejected");
     }
 
     Y_UNIT_TEST(DirectoryOwnerAndAttributesFollowSource) {
