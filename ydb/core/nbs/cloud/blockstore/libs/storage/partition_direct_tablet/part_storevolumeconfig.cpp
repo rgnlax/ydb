@@ -38,6 +38,7 @@ void TPartitionActor::CompleteStoreVolumeConfig(
     const TActorContext& ctx,
     TTxPartition::TStoreVolumeConfig& args)
 {
+    --PendingVolumeConfigStores;
     VolumeConfig = args.VolumeConfig;
     ReportDiskId(ctx);
     Y_ABORT_UNLESS(VolumeConfig.PartitionsSize() == 1);

@@ -55,7 +55,8 @@ using TDirectBlockGroupsConnections =
 
 TResultOrError<TDirectBlockGroupsConnections> ParseInitialAllocation(
     const NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult&
-        record)
+        record,
+    ui32 expectedVChunks)
 {
     if (!record.HasStatus()) {
         return MakeError(E_REJECTED, "Missing BSController allocation status");
@@ -95,6 +96,15 @@ TResultOrError<TDirectBlockGroupsConnections> ParseInitialAllocation(
                 E_REJECTED,
                 TStringBuilder() << "Invalid host count " << group.NodesSize()
                                  << " for DirectBlockGroup " << dbgId);
+        }
+        if (!group.HasActualNumVChunks() ||
+            group.GetActualNumVChunks() != expectedVChunks)
+        {
+            return MakeError(
+                E_REJECTED,
+                TStringBuilder() << "DirectBlockGroup " << dbgId << " has "
+                                 << group.GetActualNumVChunks()
+                                 << " vchunks, expected " << expectedVChunks);
         }
 
         auto* connections = ids.AddDirectBlockGroupConnections();
@@ -504,17 +514,25 @@ TFastPathServicePtr TPartitionActor::CreateFastPathService(
 
 ///////////////////////////////////////////////////////////////////////////////
 
-void TPartitionActor::AllocateDDiskBlockGroup(const NActors::TActorContext& ctx)
+ui32 TPartitionActor::GetInitialVChunksPerGroup() const
 {
-    auto request = MakeAllocateDDiskBlockGroupRequest();
-
     const ui64 regionsCount = GetRegionCount(
         VolumeConfig.GetPartitions(0).GetBlockCount(),
         VolumeConfig.GetBlockSize(),
         StorageConfig->GetVChunkSize());
-    const ui32 vChunkPerDbgCount = GetVChunkCountPerDirectBlockGroup(
+    return GetVChunkCountPerDirectBlockGroup(
         regionsCount,
         DefaultVolumeDirectBlockGroupCount);
+}
+
+void TPartitionActor::AllocateDDiskBlockGroup(const NActors::TActorContext& ctx)
+{
+    if (PendingVolumeConfigStores) {
+        return;
+    }
+
+    auto request = MakeAllocateDDiskBlockGroupRequest();
+    const ui32 vChunkPerDbgCount = GetInitialVChunksPerGroup();
 
     for (size_t i = 0; i < DefaultVolumeDirectBlockGroupCount; i++) {
         auto* query = request->Record.AddQueries();
@@ -837,7 +855,13 @@ void TPartitionActor::HandleInitialAllocationResult(
         return;
     }
 
-    auto ids = ParseInitialAllocation(ev->Get()->Record);
+    if (PendingVolumeConfigStores) {
+        return;
+    }
+
+    auto ids = ParseInitialAllocation(
+        ev->Get()->Record,
+        GetInitialVChunksPerGroup());
     if (HasError(ids)) {
         LOG_ERROR(
             ctx,
@@ -949,6 +973,7 @@ void TPartitionActor::HandleUpdateVolumeConfig(
         LogTitle.GetWithTime().c_str(),
         volumeConfig.DebugString().c_str());
 
+    ++PendingVolumeConfigStores;
     ExecuteTx(ctx, CreateTx<TStoreVolumeConfig>(volumeConfig));
 
     ReplyUpdateVolumeConfig(ctx, ev, NKikimrBlockStore::OK);
