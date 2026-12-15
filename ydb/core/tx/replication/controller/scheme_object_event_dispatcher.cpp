@@ -372,14 +372,13 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 << "Destination topic is not the expected mirror " << DstPath);
         }
         const auto& config = dst.GetPersQueueGroup().GetPQTabletConfig();
-        if (Catalog->StaticTopicPath && config.HasReplicatedConfigVersion()) {
-            const auto& source = config.GetAfterReplicationConfig().GetSourceTopicId();
-            const auto& expected = Event.GetEntity().GetPath().GetPathId();
-            TopicGenerationMismatch = !source.GetOwnerId() || !source.GetId()
-                || source.GetOwnerId() != expected.GetOwnerId() || source.GetId() != expected.GetLocalId();
-        }
+        const auto& source = config.GetAfterReplicationConfig().GetSourcePathId();
+        const auto& expected = Event.GetEntity().GetPath().GetPathId();
+        const bool knownGeneration = source.GetOwnerId() && source.GetLocalId();
+        TopicGenerationMismatch = Catalog->StaticTopicPath && knownGeneration
+            && (source.GetOwnerId() != expected.GetOwnerId() || source.GetLocalId() != expected.GetLocalId());
         const auto applied = config.GetReplicatedConfigVersion();
-        if (!TopicGenerationMismatch && applied >= Event.GetVersion()) {
+        if ((!Catalog->StaticTopicPath || knownGeneration) && !TopicGenerationMismatch && applied >= Event.GetVersion()) {
             return Reply(NKikimrScheme::StatusSuccess);
         }
         YDB_LOG_DEBUG("Waiting for replicated topic configuration",

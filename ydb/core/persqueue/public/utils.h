@@ -29,6 +29,8 @@ ui64 TopicPartitionReserveThroughput(const NKikimrPQ::TPQTabletConfig& config);
 
 bool MirroringEnabled(const NKikimrPQ::TPQTabletConfig& config);
 bool ReplicationEnabled(const NKikimrPQ::TPQTabletConfig& config);
+bool HasTopicPathId(const NKikimrProto::TPathID& pathId);
+bool NeedsReplicationConfigUpdate(const NKikimrPQ::TPQTabletConfig& destination, const NKikimrPQ::TPQTabletConfig& source);
 bool SplitMergeEnabled(const NKikimrPQ::TPQTabletConfig& config);
 
 // Empty when writes are allowed. WRITE_UNAVAILABLE is retryable, WRITE_PROHIBITED is not.

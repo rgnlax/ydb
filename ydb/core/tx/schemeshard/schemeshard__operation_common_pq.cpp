@@ -177,6 +177,7 @@ void FillPQTabletConfigCommon(
     const TTopicInfo& pqGroup,
     const TString& topicName,
     const TString& topicPath,
+    const TPathId& topicPathId,
     const TString& cloudId,
     const TString& folderId,
     const TString& databaseId,
@@ -187,6 +188,7 @@ void FillPQTabletConfigCommon(
 
     config.SetTopicName(topicName);
     config.SetTopicPath(topicPath);
+    topicPathId.ToProto(config.MutableTopicPathId());
     config.MutablePartitionConfig()->SetTotalPartitions(pqGroup.AlterData ? pqGroup.AlterData->TotalGroupCount : pqGroup.TotalGroupCount);
 
     config.SetYcCloudId(cloudId);
@@ -331,6 +333,7 @@ TString BuildPQConfigCommonPart(
     const TTopicInfo& pqGroup,
     const TString& topicName,
     const TString& topicPath,
+    const TPathId& topicPathId,
     const TString& cloudId,
     const TString& folderId,
     const TString& databaseId,
@@ -344,6 +347,7 @@ TString BuildPQConfigCommonPart(
         pqGroup,
         topicName,
         topicPath,
+        topicPathId,
         cloudId,
         folderId,
         databaseId,
@@ -619,6 +623,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
         *pqGroup,
         topicName,
         topicPath.PathString(),
+        txState->TargetPathId,
         cloudId,
         folderId,
         databaseId,

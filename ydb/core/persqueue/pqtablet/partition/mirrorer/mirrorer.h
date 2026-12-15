@@ -200,6 +200,7 @@ private:
     TMaybe<ui64> MirroredOffsetToSend;
     TMaybe<NKikimrPQ::TPQTabletConfig> NewTabletConfig;
     TMaybe<ui64> LastSentConfigVersion;
+    bool LastSentConfigHasPathId = false;
 };
 
 bool AppendToWriteRequest(
