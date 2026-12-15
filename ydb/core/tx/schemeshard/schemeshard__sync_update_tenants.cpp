@@ -1,4 +1,5 @@
 #include "schemeshard_impl.h"
+#include "schemeshard__scheme_object_events.h"
 
 #include <ydb/core/tablet/tablet_exception.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
@@ -132,6 +133,16 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
             }
 
             if (record.HasTablesMetricsLevel()) {
+                const auto root = TPath::Init(Self->RootPathId(), Self);
+                if (subdomain->GetTablesMetricsLevel() != record.GetTablesMetricsLevel() && Self->AreSchemeObjectEventsEnabledFor(root)) {
+                    NKikimrSchemeObjectEvents::TDatabaseAltered change;
+                    change.SetTablesMetricsLevel(record.GetTablesMetricsLevel());
+                    auto event = Self->SchemeObjectEventsOutbox.Publish<Schema>(db,
+                        NSchemeObjectEvents::TPathKey{Self->RootPathId(), root.PathString()},
+                        record.GetSubdomainVersion(), std::move(change));
+                    SideEffects.Send(Self->SchemeObjectEventSender,
+                        new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(event)}));
+                }
                 subdomain->SetTablesMetricsLevel(record.GetTablesMetricsLevel());
                 Self->PersistSubDomainTablesMetricsLevel(db, Self->RootPathId(), *subdomain);
             }
