@@ -228,6 +228,7 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
     TPathId DomainPathId;
     TPathId TablePathId;
+    TPathId ReplicationOwner;
     NKikimrSchemeOp::EIndexType IndexType = NKikimrSchemeOp::EIndexTypeInvalid;
 
     EBuildKind BuildKind = EBuildKind::BuildKindUnspecified;
@@ -665,6 +666,10 @@ public:
         indexInfo->TablePathId =
             TPathId(row.template GetValue<Schema::IndexBuild::TableOwnerId>(),
                     row.template GetValue<Schema::IndexBuild::TableLocalId>());
+
+        indexInfo->ReplicationOwner = TPathId(
+            row.template GetValueOrDefault<Schema::IndexBuild::ReplicationOwnerId>(InvalidOwnerId),
+            row.template GetValueOrDefault<Schema::IndexBuild::ReplicationLocalId>(InvalidLocalPathId));
 
         indexInfo->IndexName = row.template GetValue<Schema::IndexBuild::IndexName>();
         indexInfo->RebuildIndexName = row.template GetValueOrDefault<Schema::IndexBuild::RebuildIndexName>();
