@@ -57,6 +57,10 @@ TResultOrError<TDirectBlockGroupsConnections> ParseInitialAllocation(
     const NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult&
         record)
 {
+    if (!record.HasStatus()) {
+        return MakeError(E_REJECTED, "Missing BSController allocation status");
+    }
+
     if (record.GetStatus() != NKikimrProto::EReplyStatus::OK) {
         return MakeError(
             E_REJECTED,
@@ -524,6 +528,17 @@ void TPartitionActor::AllocateDDiskBlockGroup(const NActors::TActorContext& ctx)
         THolder<IEventBase>(request.release()));
 }
 
+void TPartitionActor::RetryInitialAllocation(const NActors::TActorContext& ctx)
+{
+    if (!InitialAllocationRetryScheduled) {
+        return;
+    }
+    InitialAllocationRetryScheduled = false;
+    if (!DDiskBlockGroupAllocated && BscRequestsInFlight.empty()) {
+        AllocateDDiskBlockGroup(ctx);
+    }
+}
+
 std::unique_ptr<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>
 TPartitionActor::MakeAllocateDDiskBlockGroupRequest() const
 {
@@ -830,6 +845,12 @@ void TPartitionActor::HandleInitialAllocationResult(
             "%s Initial allocation failed: %s",
             LogTitle.GetWithTime().c_str(),
             FormatError(ids.GetError()).c_str());
+        if (!InitialAllocationRetryScheduled && BscRequestsInFlight.empty()) {
+            InitialAllocationRetryScheduled = true;
+            ctx.Schedule(
+                InitialAllocationRetryDelay.GetDelayAndIncrease(),
+                new TEvents::TEvWakeup());
+        }
         return;
     }
 
@@ -1142,6 +1163,7 @@ STFUNC(TPartitionActor::StateWork)
         ev->Sender.LocalId());
 
     switch (ev->GetTypeRewrite()) {
+        CFunc(TEvents::TEvWakeup::EventType, RetryInitialAllocation);
         HFunc(
             TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult,
             HandleControllerAllocateDDiskBlockGroupResult);
