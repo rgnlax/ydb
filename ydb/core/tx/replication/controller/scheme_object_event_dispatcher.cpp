@@ -497,6 +497,12 @@ bool HasInternalName(const TString& path) {
 }
 
 std::optional<TString> MapToDst(const TReplication& replication, const NKikimrSchemeObjectEvents::TEvent& event) {
+    // A name match alone cannot identify the original table. Even a direct
+    // match could describe a directory or a topic which replaced it.
+    if (replication.GetConfig().GetNestedTableOnly()) {
+        return std::nullopt;
+    }
+
     const auto database = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
     const auto path = ToSourcePath(event.GetEntity().GetPath().GetPath(), database);
     if (HasInternalName(path)) {

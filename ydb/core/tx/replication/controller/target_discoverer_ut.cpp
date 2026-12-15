@@ -86,6 +86,38 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_VALUES_EQUAL(toAdd.at(0).Kind, TReplication::ETargetKind::Table);
     }
 
+    Y_UNIT_TEST(NestedDiscoveryRejectsTopicReplacingTable) {
+        // given
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableTopicReplication(true);
+        TEnv env(flags);
+        env.CreateTable("/Root", *MakeTableDescription(DummyTable()));
+        auto config = CreateConfig({{"/Root/Table", "/Root/Replica"}});
+        config.MutableConsistencySettings()->MutableRow();
+        config.SetInitialScan(true);
+        config.SetNestedTableOnly(true);
+        const auto discover = [&] {
+            env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
+            return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+        };
+        UNIT_ASSERT(discover()->Get()->IsSuccess());
+
+        // when
+        const auto drop = env.Send<TEvYdbProxy::TEvDropTableResponse>(env.GetYdbProxy(),
+            new TEvYdbProxy::TEvDropTableRequest("/Root/Table", {}));
+        UNIT_ASSERT_C(drop->Get()->Result.IsSuccess(), drop->Get()->Result.GetIssues().ToString());
+        auto topic = DummyTopic();
+        topic.Name = "Table";
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *MakeTopicDescription(topic)), NMsgBusProxy::MSTATUS_OK);
+        const auto result = discover();
+
+        // then
+        UNIT_ASSERT(!result->Get()->IsSuccess());
+        UNIT_ASSERT(result->Get()->ToAdd.empty());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(), "requires a row table");
+    }
+
     Y_UNIT_TEST(IndexedTable) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);

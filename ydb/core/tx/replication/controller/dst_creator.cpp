@@ -295,6 +295,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         Ydb::Table::CreateTableRequest scheme;
         const auto description = result.GetTableDescription();
+        // A table target was admitted as a row table. Its path may have been
+        // replaced between discovery and the controller's create attempt.
+        if (Kind == TReplication::ETargetKind::Table && description.GetStoreType() != NYdb::NTable::EStoreType::Row) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Replication source is no longer a row table");
+        }
         description.SerializeTo(scheme);
 
         // SDK table descriptions do not retain literal defaults when serialized.
