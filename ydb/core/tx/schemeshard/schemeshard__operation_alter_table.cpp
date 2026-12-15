@@ -1005,8 +1005,9 @@ public:
         }
 
         const auto* validationId = context.SS->TxIdToSetColumnConstraintOperations.FindPtr(OperationId.GetTxId());
-        const bool pendingValidation = Transaction.GetInternal() && validationId
-            && context.SS->SetColumnConstraintOperations.at(*validationId)->TablePathId == path.Base()->PathId
+        const auto* validation = validationId ? context.SS->SetColumnConstraintOperations.FindPtr(*validationId) : nullptr;
+        const bool pendingValidation = Transaction.GetInternal() && validation && *validation
+            && (*validation)->TablePathId == path.Base()->PathId
             && AllOf(alter.GetColumns(), [](const auto& column) {
                 return column.HasSetNotNullInProgress()
                     && CheckAllowedFields(column, {"Name", "SetNotNullInProgress", "NotNull"});
@@ -1117,6 +1118,7 @@ public:
                 needsConstraintBarrier |= changedConstraints;
                 if (column.HasDefaultFromExpression()
                     || (changedConstraints && (hasLegacyReplicationStream || !supportsColumnConstraints || !IsUserTablePath(path)
+                        || alterData->KeyColumnIds.size() > table->KeyColumnIds.size()
                         || (column.GetIsBuildInProgress() && column.HasDefaultFromSequence()))))
                 {
                     result->SetError(NKikimrScheme::StatusPreconditionFailed,
@@ -1125,17 +1127,17 @@ public:
                 }
             }
             if (needsConstraintBarrier) {
-                const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(OperationId.GetTxId());
                 if (pendingValidation) {
-                    eventTopic = context.SS->SetColumnConstraintOperations.at(*validationId)->SchemeObjectEventTopic;
-                } else if (Transaction.GetInternal() && buildId && AllOf(alter.GetColumns(), [](const auto& column) {
+                    eventTopic = (*validation)->SchemeObjectEventTopic;
+                } else if (Transaction.GetInternal() && AllOf(alter.GetColumns(), [](const auto& column) {
                     return column.GetIsBuildInProgress();
                 })) {
-                    const auto& build = *context.SS->IndexBuilds.at(*buildId);
-                    if (build.IsBuildColumns() && build.AlterMainTableTxId == OperationId.GetTxId()
-                        && build.TablePathId == path.Base()->PathId)
+                    const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(OperationId.GetTxId());
+                    const auto* build = buildId ? context.SS->IndexBuilds.FindPtr(*buildId) : nullptr;
+                    if (build && *build && (*build)->IsBuildColumns() && (*build)->AlterMainTableTxId == OperationId.GetTxId()
+                        && (*build)->TablePathId == path.Base()->PathId)
                     {
-                        eventTopic = build.SchemeObjectEventTopic;
+                        eventTopic = (*build)->SchemeObjectEventTopic;
                     }
                 } else if (AppData()->FeatureFlags.GetEnableAsyncReplicationColumnConstraints()) {
                     eventTopic = context.SS->GetSchemeObjectEventTopic(path);
