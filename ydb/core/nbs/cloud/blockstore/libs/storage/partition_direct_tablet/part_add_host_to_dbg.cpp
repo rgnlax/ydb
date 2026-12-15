@@ -320,6 +320,10 @@ bool TPartitionActor::ValidateAddHostToDBGRequest(
     size_t dbgId,
     ui32 dbgConnectionsConfigGeneration)
 {
+    if (VolumeUpdate && (PendingVolumeConfigStores || !BscRequestsInFlight.empty())) {
+        RejectAddHost(ctx, dbgId, "Volume update in progress");
+        return false;
+    }
     if (AddHostInFlight.has_value()) {
         RejectAddHost(ctx, dbgId, "Another AddHost is already in progress");
         return false;

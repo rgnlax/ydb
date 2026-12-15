@@ -40,8 +40,11 @@ public:
         IStoragePtr storage,
         TVolumeConfigPtr ioGeometry);
 
-    // Metadata is immutable and remains valid for this object's lifetime.
-    const NKikimrBlockStore::TVolumeConfig& GetVolumeMetadata() const;
+    std::shared_ptr<const NKikimrBlockStore::TVolumeConfig> GetVolumeMetadata() const;
+
+    void UpdateVolume(
+        const NKikimrBlockStore::TVolumeConfig& volumeMetadata,
+        TVolumeConfigPtr ioGeometry);
 
     // Identifies the partition incarnation, unchanged by session operations.
     TString GetRegistrationId() const;

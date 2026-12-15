@@ -31,7 +31,11 @@ public:
     ~TPartitionSessionState();
 
     // Returns immutable metadata owned by this partition incarnation.
-    const NKikimrBlockStore::TVolumeConfig& GetVolumeMetadata() const;
+    std::shared_ptr<const NKikimrBlockStore::TVolumeConfig> GetVolumeMetadata() const;
+
+    void UpdateVolume(
+        const NKikimrBlockStore::TVolumeConfig& volumeMetadata,
+        TVolumeConfigPtr ioGeometry);
 
     // Prevents a stale unregister from removing a replacement registration.
     const TString& GetRegistrationId() const;
@@ -52,17 +56,19 @@ public:
         const TString& sessionId) const;
 
 private:
+    void CreateHandler();
+
     TPartitionSessionState(
         const NKikimrBlockStore::TVolumeConfig& volumeMetadata,
         IStoragePtr storage,
         TVolumeConfigPtr ioGeometry);
 
     // Disk metadata for registration and the classic MountVolume response.
-    const std::shared_ptr<const NKikimrBlockStore::TVolumeConfig>
+    std::shared_ptr<const NKikimrBlockStore::TVolumeConfig>
         VolumeMetadata;
     // Effective backend geometry for I/O validation and device handler
     // creation.
-    const TVolumeConfigPtr IoGeometry;
+    TVolumeConfigPtr IoGeometry;
     const TString RegistrationId;
     const std::shared_ptr<TStorageGate> StorageGate;
     const IStoragePtr Storage;

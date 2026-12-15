@@ -63,10 +63,26 @@ TPartitionSessionState::TPartitionSessionState(
 
 TPartitionSessionState::~TPartitionSessionState() = default;
 
-const NKikimrBlockStore::TVolumeConfig&
+std::shared_ptr<const NKikimrBlockStore::TVolumeConfig>
 TPartitionSessionState::GetVolumeMetadata() const
 {
-    return *VolumeMetadata;
+    return VolumeMetadata;
+}
+
+void TPartitionSessionState::UpdateVolume(
+    const NKikimrBlockStore::TVolumeConfig& volumeMetadata,
+    TVolumeConfigPtr ioGeometry)
+{
+    Y_ABORT_UNLESS(VolumeMetadata->GetDiskId() == volumeMetadata.GetDiskId());
+    Y_ABORT_UNLESS(ioGeometry->BlockCount >= IoGeometry->BlockCount);
+    Y_ABORT_UNLESS(
+        ioGeometry->BlockCount == volumeMetadata.GetPartitions(0).GetBlockCount());
+    VolumeMetadata = std::make_shared<const NKikimrBlockStore::TVolumeConfig>(
+        volumeMetadata);
+    IoGeometry = std::move(ioGeometry);
+    if (Handler) {
+        CreateHandler();
+    }
 }
 
 const TString& TPartitionSessionState::GetRegistrationId() const
@@ -93,17 +109,22 @@ TResultOrError<TString> TPartitionSessionState::Mount(const TString& clientId)
 
     ClientId = clientId;
     SessionId = CreateGuidAsString();
+    CreateHandler();
+    return SessionId;
+}
+
+void TPartitionSessionState::CreateHandler()
+{
     Handler = CreateDefaultDeviceHandlerFactory()->CreateDeviceHandler({
         .Storage = Storage,
         .DiskId = IoGeometry->DiskId,
-        .ClientId = clientId,
+        .ClientId = ClientId,
         .BlockSize = IoGeometry->BlockSize,
         .BlockCount = IoGeometry->BlockCount,
         .BlocksPerStripeCount = IoGeometry->BlocksPerStripe,
         .VChunkSize = IoGeometry->VChunkSize,
         .StorageMediaKind = NProto::STORAGE_MEDIA_SSD,
     });
-    return SessionId;
 }
 
 NProto::TError TPartitionSessionState::Unmount(

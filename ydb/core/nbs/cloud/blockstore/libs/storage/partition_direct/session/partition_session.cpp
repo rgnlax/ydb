@@ -22,11 +22,19 @@ TResultOrError<TPartitionSessionPtr> TPartitionSession::Create(
     return TPartitionSessionPtr(new TPartitionSession(state.ExtractResult()));
 }
 
-const NKikimrBlockStore::TVolumeConfig&
+std::shared_ptr<const NKikimrBlockStore::TVolumeConfig>
 TPartitionSession::GetVolumeMetadata() const
 {
-    // Every version shares the same immutable metadata, including after Stop.
     return State.AtomicLoad()->GetVolumeMetadata();
+}
+
+void TPartitionSession::UpdateVolume(
+    const NKikimrBlockStore::TVolumeConfig& volumeMetadata,
+    TVolumeConfigPtr ioGeometry)
+{
+    auto next = MakeIntrusive<TPartitionSessionState>(*State.AtomicLoad());
+    next->UpdateVolume(volumeMetadata, std::move(ioGeometry));
+    State.AtomicStore(next);
 }
 
 TString TPartitionSession::GetRegistrationId() const
