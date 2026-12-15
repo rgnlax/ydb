@@ -31,7 +31,8 @@ bool QualifiesForSchemaSync(const NKikimrReplication::TReplicationConfig& config
     using TConfig = NKikimrReplication::TReplicationConfig;
     const auto& flags = AppData()->FeatureFlags;
     const auto bootstrap = config.GetBootstrap();
-    return flags.GetEnableAsyncReplicationSchemaSync()
+    return !config.GetNestedTableOnly()
+        && flags.GetEnableAsyncReplicationSchemaSync()
         && flags.GetEnableAsyncReplicationSchemaChanges()
         && (config.GetConsistencySettings().HasRow()
             || (config.GetConsistencySettings().HasGlobal() && flags.GetEnableSchemeObjectEvents()))
@@ -449,6 +450,17 @@ public:
         }
 
         if (Strategy->Validate(*result, desc, context)) {
+            return result;
+        }
+
+        const auto& config = desc.GetConfig();
+        const bool nested = context.IsSchemeObjectEvent && !config.HasTransferSpecific();
+        if (config.GetNestedTableOnly() != nested || (nested && (!Transaction.GetInternal()
+            || !config.GetConsistencySettings().HasRow() || !config.HasInitialScan() || !config.GetInitialScan()
+            || config.HasBootstrap() || config.GetSpecific().TargetsSize() != 1)))
+        {
+            result->SetError(NKikimrScheme::StatusInvalidParameter,
+                "A nested replication requires one internal ROW target and an initial scan");
             return result;
         }
 

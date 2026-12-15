@@ -478,6 +478,11 @@ public:
     void SetConfig(NKikimrReplication::TReplicationConfig&& config) {
         KeepResourceId(Config, config);
         config.SetInitialScan(Config.GetInitialScan());
+        if (Config.GetNestedTableOnly()) {
+            config.SetNestedTableOnly(true);
+        } else {
+            config.ClearNestedTableOnly();
+        }
         // A rolling upgrade, credentials change or PAUSE must not change the
         // interpretation of in-flight TxIds or existing stream capabilities.
         if (Config.GetConsistencySettings().GetGlobal().GetExactSchemaVersions()) {
@@ -1066,7 +1071,7 @@ bool TReplication::CanReplicateColumnConstraints() const {
         && flags.GetEnableSchemeObjectEvents()
         && flags.GetEnableAddColumsWithDefaults()
         && flags.GetEnableSetColumnConstraint()
-        && (IsSchemaSync(GetConfig()) || flags.GetEnableAsyncReplicationTableOwnership())
+        && (IsSchemaSync(GetConfig()) || GetConfig().GetNestedTableOnly() || flags.GetEnableAsyncReplicationTableOwnership())
         && AnyOf(GetTargets(), [](const auto* target) {
             return target->GetKind() == ETargetKind::SchemeObjectEvents
                 && target->GetDstState() != EDstState::Error

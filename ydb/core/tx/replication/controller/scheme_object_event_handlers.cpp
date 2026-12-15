@@ -1562,6 +1562,8 @@ public:
         connection.SetEndpoint(change.GetEndpoint());
         connection.SetDatabase(change.GetDatabase());
         config.MutableConsistencySettings()->MutableRow();
+        config.SetInitialScan(true);
+        config.SetNestedTableOnly(true);
         auto& target = *config.MutableSpecific()->AddTargets();
         target.SetSrcPath(change.GetSource());
         target.SetDstPath(TString(ExtractParent(dstPath)) + "/" + change.GetDestination());

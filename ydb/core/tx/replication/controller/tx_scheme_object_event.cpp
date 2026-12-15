@@ -65,7 +65,7 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
         ResumeBarrier = key;
     }
 
-    void MatchSchemaBarrier(NIceDb::TNiceDb& db) {
+    void MatchSchemaBarrier(NIceDb::TNiceDb& db, ui64 txId) {
         if (Decision->Action != EAction::Apply) {
             return;
         }
@@ -74,14 +74,6 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
         const bool constraints = Event.HasColumnConstraintsChanged();
         const bool keyExtended = Event.HasPrimaryKeyExtended();
         const bool feed = Event.HasChangefeedCreated() || Event.HasChangefeedAltered() || Event.HasChangefeedDropped();
-        const auto txId = truncate ? Event.GetTableTruncated().GetBarrierTxId()
-            : constraints ? Event.GetColumnConstraintsChanged().GetBarrierTxId()
-            : keyExtended ? Event.GetPrimaryKeyExtended().GetBarrierTxId()
-            : Event.HasChangefeedCreated() ? Event.GetChangefeedCreated().GetBarrierTxId()
-            : Event.HasChangefeedAltered() ? Event.GetChangefeedAltered().GetBarrierTxId()
-            : Event.HasChangefeedDropped() ? Event.GetChangefeedDropped().GetBarrierTxId()
-            : Event.HasIndexCreated() ? Event.GetIndexCreated().GetBarrierTxId()
-            : Event.GetIndexDropped().GetBarrierTxId();
         if (constraints && !txId) {
             Decision->Action = EAction::Fail;
             Decision->Error = "Column constraints require a table CDC barrier";
@@ -331,11 +323,9 @@ public:
 
         if (Event.ParseFromString(record.GetEvent())) {
             Decision = Self->SchemeObjectEventDispatcher.Decide(*Replication, id.TargetId(), Event);
-            if (Event.HasIndexCreated() || Event.HasIndexDropped() || Event.HasColumnConstraintsChanged() || Event.HasTableTruncated()
-                || Event.HasPrimaryKeyExtended() || Event.HasChangefeedCreated() || Event.HasChangefeedAltered() || Event.HasChangefeedDropped())
-            {
+            if (const auto txId = GetTableBarrierTxId(Event)) {
                 NIceDb::TNiceDb db(txc.DB);
-                MatchSchemaBarrier(db);
+                MatchSchemaBarrier(db, *txId);
                 if (Decision->Action != EAction::Fail && (Decision->Error || target->GetIssue())) {
                     target->SetIssue(Decision->Error);
                 }

@@ -145,6 +145,9 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 {"path", path.first});
 
             const auto& entry = result.GetEntry();
+            if (Config.GetNestedTableOnly() && entry.Type != NYdb::NScheme::ESchemeEntryType::Table) {
+                return RejectTarget(ev->Cookie, "Nested replication requires a row table as its source");
+            }
             if (isTopicParent) {
                 // DescribePath exposes a CDC stream as its hidden topic. Its parent is
                 // a table; the hidden topic's parent is the stream, also exposed as Topic.
@@ -262,7 +265,11 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
             YDB_LOG_DEBUG("Describe table succeeded",
                 {"path", path.first});
 
-            auto targets = ExpandTableTargets(path.first, path.second, result.GetTableDescription());
+            const auto description = result.GetTableDescription();
+            if (Config.GetNestedTableOnly() && description.GetStoreType() != NYdb::NTable::EStoreType::Row) {
+                return RejectTarget(ev->Cookie, "Nested replication requires a row table as its source");
+            }
+            auto targets = ExpandTableTargets(path.first, path.second, description);
             std::move(targets.begin(), targets.end(), std::back_inserter(ToAdd));
         } else {
             YDB_LOG_ERROR("Describe table failed",
