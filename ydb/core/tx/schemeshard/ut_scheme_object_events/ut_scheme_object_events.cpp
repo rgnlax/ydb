@@ -6,6 +6,8 @@
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/lib/value/value.h>
 
+#include <util/generic/algorithm.h>
+
 using namespace NKikimr;
 using namespace NSchemeShard;
 using namespace NSchemeShardUT_Private;
@@ -498,6 +500,138 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
         CheckPathEntity(events.front(), self, "/MyRoot/DirA");
         CheckOwnerAltered(events.front(), self);
+    }
+
+    Y_UNIT_TEST(ExternalBlobAlterKeepsStoragePoolsLocal) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "orders"
+            Columns { Name: "id" Type: "Uint64" }
+            KeyColumnNames: ["id"]
+            PartitionConfig {
+                ColumnFamilies {
+                    Id: 0
+                    StorageConfig {
+                        SysLog { PreferredPoolKind: "pool-kind-1" }
+                        Log { PreferredPoolKind: "pool-kind-1" }
+                        Data { PreferredPoolKind: "pool-kind-1" }
+                        External { PreferredPoolKind: "pool-kind-2" }
+                    }
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "orders"
+            PartitionConfig { ColumnFamilies { Id: 0 StorageConfig { ExternalThreshold: 524288 } } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "orders"
+            PartitionConfig { ColumnFamilies { Id: 0 StorageConfig { ExternalThreshold: 0 } } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 3);
+        const auto& created = events.front().GetTableCreated().GetSettings();
+        UNIT_ASSERT_VALUES_EQUAL(created.ColumnFamiliesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(created.GetColumnFamilies(0).GetStorageConfig().GetExternal().GetPreferredPoolKind(), "pool-kind-2");
+        for (size_t i = 1; i < events.size(); ++i) {
+            const auto& settings = events[i].GetTableAltered().GetSettings();
+            UNIT_ASSERT_VALUES_EQUAL(settings.ColumnFamiliesSize(), 1);
+            NKikimrSchemeOp::TFamilyDescription expected;
+            expected.SetId(0);
+            expected.MutableStorageConfig()->SetExternalThreshold(i == 1 ? 524288 : 0);
+            UNIT_ASSERT_VALUES_EQUAL(settings.GetColumnFamilies(0).ShortDebugString(), expected.ShortDebugString());
+        }
+    }
+
+    Y_UNIT_TEST(MixedExternalBlobAlterKeepsReplicaPoolsByFamilyId) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+        const auto create = [&](const TString& name, const TString& pool, ui32 channels) {
+            NKikimrSchemeOp::TTableDescription table;
+            table.SetName(name);
+            auto* key = table.AddColumns();
+            key->SetName("id");
+            key->SetType("Uint64");
+            table.AddKeyColumnNames("id");
+            auto* config = table.MutablePartitionConfig();
+            auto* primary = config->AddColumnFamilies();
+            primary->SetId(0);
+            auto* storage = primary->MutableStorageConfig();
+            storage->SetExternalThreshold(524288);
+            storage->SetExternalChannelsCount(channels);
+            auto* payload = config->AddColumnFamilies();
+            payload->SetId(7);
+            payload->SetName("payload");
+            for (auto* setting : {storage->MutableSysLog(), storage->MutableLog(), storage->MutableData(),
+                    storage->MutableExternal(), payload->MutableStorageConfig()->MutableData()}) {
+                setting->SetPreferredPoolKind(pool);
+                setting->SetAllowOtherKinds(false);
+            }
+            TestCreateTable(runtime, ++txId, "/MyRoot", table.DebugString());
+            env.TestWaitNotification(runtime, txId);
+        };
+        create("orders", "pool-kind-1", 2);
+        create("replica", "pool-kind-2", 3);
+        CreateEventsTopic(runtime, env, txId);
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "orders"
+            PartitionConfig {
+                ColumnFamilies { Id: 7 ColumnCodec: ColumnCodecLZ4 }
+                ColumnFamilies { Id: 0 ColumnCodec: ColumnCodecLZ4 StorageConfig { ExternalThreshold: 0 } }
+                ColumnFamilies { Id: 42 Name: "extra" StorageConfig { Data { PreferredPoolKind: "pool-kind-1" } } }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
+        UNIT_ASSERT(events.front().HasTableAltered());
+        const auto* handler = NReplication::NController::FindSchemeObjectEventHandler(events.front().GetChangeCase());
+        UNIT_ASSERT(handler);
+        auto request = MakeHolder<TEvTx>(++txId, TTestTxConfig::SchemeShard);
+        auto& tx = *request->Record.AddTransaction();
+        tx = std::get<NKikimrSchemeOp::TModifyScheme>(handler->BuildOperation(events.front(), "/MyRoot/replica", {}));
+        tx.SetInternal(true);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request.Release());
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto result = DescribePath(runtime, "/MyRoot/replica");
+        const auto& families = result.GetPathDescription().GetTable().GetPartitionConfig().GetColumnFamilies();
+        const auto* primary = FindIfPtr(families, [](const auto& family) { return family.GetId() == 0; });
+        const auto* payload = FindIfPtr(families, [](const auto& family) { return family.GetId() == 7; });
+        const auto* extra = FindIfPtr(families, [](const auto& family) { return family.GetId() == 42; });
+        UNIT_ASSERT(primary && payload && extra);
+        const auto& storage = primary->GetStorageConfig();
+        UNIT_ASSERT(storage.HasExternalThreshold());
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetExternalThreshold(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetExternalChannelsCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetSysLog().GetPreferredPoolKind(), "pool-kind-2");
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetLog().GetPreferredPoolKind(), "pool-kind-2");
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetData().GetPreferredPoolKind(), "pool-kind-2");
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetExternal().GetPreferredPoolKind(), "pool-kind-2");
+        UNIT_ASSERT_VALUES_EQUAL(payload->GetStorageConfig().GetData().GetPreferredPoolKind(), "pool-kind-2");
+        UNIT_ASSERT_EQUAL(primary->GetColumnCodec(), NKikimrSchemeOp::ColumnCodecLZ4);
+        UNIT_ASSERT_EQUAL(payload->GetColumnCodec(), NKikimrSchemeOp::ColumnCodecLZ4);
+        UNIT_ASSERT_VALUES_EQUAL(extra->GetName(), "extra");
+        UNIT_ASSERT_VALUES_EQUAL(extra->GetStorageConfig().GetData().GetPreferredPoolKind(), "pool-kind-1");
     }
 
     Y_UNIT_TEST(OwnerChangeOfTablePublishesOnlyTable) {
