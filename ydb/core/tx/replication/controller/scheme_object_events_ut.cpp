@@ -792,7 +792,10 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
         const auto rootId = env.DescribeSelf("/Root/dst").GetPathId();
         TAutoPtr<IEventHandle> held;
-        ui32 attempts = 0;
+        ui64 firstTxId = 0;
+        ui64 firstVersion = 0;
+        bool stale = false;
+        bool retried = false;
         auto describe = runtime.AddObserver<TEvSchemeShard::TEvDescribeScheme>([&](const auto& ev) {
             if (ev->Get()->Record.GetPath() == "/Root/dst") {
                 runtime.EnableScheduleForActor(ev->Sender);
@@ -806,8 +809,23 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
             const auto& fence = record.GetTransaction(0).GetApplyIf(0);
             UNIT_ASSERT_VALUES_EQUAL(fence.GetPathId(), rootId);
             UNIT_ASSERT(fence.HasPathVersion());
-            if (++attempts == 1) {
+            if (!firstTxId) {
+                firstTxId = record.GetTxId();
+                firstVersion = fence.GetPathVersion();
                 held.Reset(ev.Release());
+            } else {
+                UNIT_ASSERT(stale);
+                UNIT_ASSERT_UNEQUAL(record.GetTxId(), firstTxId);
+                UNIT_ASSERT_GT(fence.GetPathVersion(), firstVersion);
+                retried = true;
+            }
+        });
+        auto replies = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (firstTxId && record.GetTxId() == firstTxId) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
+                UNIT_ASSERT_STRING_CONTAINS(record.GetReason(), "ApplyIf");
+                stale = true;
             }
         });
 
@@ -819,7 +837,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
 
         // then
         WaitUntil([&] { return env.HasAce("/Root/dst", "root_grant@as"); }, "root grant retried");
-        UNIT_ASSERT_GE(attempts, 2);
+        UNIT_ASSERT(stale && retried);
         UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf("/Root/dst").GetPathId(), rootId);
     }
 
