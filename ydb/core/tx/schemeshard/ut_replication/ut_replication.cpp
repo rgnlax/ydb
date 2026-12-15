@@ -806,6 +806,45 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/TablesOnly"));
     }
 
+    Y_UNIT_TEST(ShouldPersistIndependentTopicMirrorsOnlyWhenGlobalCatalogOptsInAtCreate) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.SetEnableSchemeObjectEvents(true);
+        flags.SetEnableTopicReplication(true);
+        flags.SetEnableTopicSchemaReplication(true);
+        auto& defaults = runtime.GetAppData().ReplicationConfig;
+        ui64 txId = 100;
+        auto create = [&](const TString& name) {
+            TestCreateReplication(runtime, ++txId, "/MyRoot", SchemaSyncScheme(name,
+                "ConsistencySettings { Global {} } SchemaSync { Enabled: true FollowTopics: true }"));
+            env.TestWaitNotification(runtime, txId);
+            UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/" + name));
+        };
+        create("Default");
+        defaults.SetEnableIndependentTopicMirrorsInGlobalCatalog(true);
+        flags.SetEnableTopicSchemaReplication(false);
+        create("NoNativeSchema");
+        flags.SetEnableTopicSchemaReplication(true);
+        flags.SetEnableTopicReplication(false);
+        create("NoReplication");
+        flags.SetEnableTopicReplication(true);
+        create("Independent");
+        defaults.SetEnableIndependentTopicMirrorsInGlobalCatalog(false);
+
+        // when
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        // then
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/Default"));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/NoNativeSchema"));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/NoReplication"));
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Independent"));
+    }
+
     Y_UNIT_TEST(SchemaSyncFallbackClearsFollowTopics) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));

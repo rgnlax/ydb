@@ -31,6 +31,7 @@ public:
     struct TCatalogGuard {
         TPathId PathId;
         TString MirrorConsumer;
+        bool IndependentTopicMirror = false;
         bool ColumnsFollowStream = false;
         TActorId SourceProxy;
         TString StaticTopicPath;

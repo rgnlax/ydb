@@ -236,8 +236,6 @@ class TReplication::TImpl: public TLagProvider {
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
-        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
-            == NKikimrReplication::TConsistencySettings::kRow;
         if (request.FollowTopics) {
             // The consumer name does not affect the check.
             request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
@@ -316,7 +314,7 @@ public:
         paths.reserve(Targets.size());
         for (const auto& [_, target] : Targets) {
             // State changes must take effect in retries of an in-flight commit.
-            if (target->GetDstState() != EDstState::Removing) {
+            if (target->ParticipatesInGlobalWrites()) {
                 paths.push_back(target->GetDstPath());
             }
         }

@@ -598,13 +598,17 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
 
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableTopicReplication(true);
+        flags.FeatureFlags.SetEnableTopicSchemaReplication(true);
         TEnv enabled(flags);
+        enabled.GetRuntime().GetAppData().ReplicationConfig.SetEnableIndependentTopicMirrorsInGlobalCatalog(true);
         enabled.CreateTopic("/Root", *MakeTopicDescription(DummyTopic()));
         result = discover(enabled, false);
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.front().Kind, TReplication::ETargetKind::Topic);
         result = discover(enabled, true);
         UNIT_ASSERT(!result->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(),
+            "Topic replication supports row consistency only");
         result = discover(enabled, false, true);
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.front().Kind, TReplication::ETargetKind::Topic);

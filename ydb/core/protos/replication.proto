@@ -77,6 +77,7 @@ message TReplicationDefaults {
     repeated TExistingDatabaseMapping ExistingDatabaseMappings = 15;
     optional bool EnableExactGlobalSchemaVersions = 16 [default = false];
     optional uint32 MaxExactGlobalWriteVersions = 17 [default = 65536];
+    optional bool EnableIndependentTopicMirrorsInGlobalCatalog = 18 [default = false];
 }
 
 message TStaticCredentials {

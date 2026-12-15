@@ -579,8 +579,17 @@ public:
         if (QualifiesForSchemaSync(desc.GetConfig())) {
             auto& schemaSync = *desc.MutableConfig()->MutableSchemaSync();
             schemaSync.SetEnabled(true);
-            if (desc.GetConfig().GetConsistencySettings().HasRow() && AppData()->FeatureFlags.GetEnableTopicReplication()) {
+            const auto& consistency = desc.GetConfig().GetConsistencySettings();
+            const auto& flags = AppData()->FeatureFlags;
+            const bool independentMirrors = consistency.HasGlobal()
+                && AppData()->ReplicationConfig.GetEnableIndependentTopicMirrorsInGlobalCatalog()
+                && flags.GetEnableTopicSchemaReplication();
+            if (flags.GetEnableTopicReplication() && (consistency.HasRow() || independentMirrors)) {
                 schemaSync.SetFollowTopics(true);
+                if (independentMirrors) {
+                    YDB_LOG_NOTICE_CTX(context.Ctx, "PQ delivers messages independently of GLOBAL table commits",
+                        {"path", workingDir + "/" + name});
+                }
             } else {
                 schemaSync.ClearFollowTopics();
             }
