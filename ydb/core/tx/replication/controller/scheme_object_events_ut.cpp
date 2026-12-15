@@ -3786,11 +3786,14 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         dst.MutableSelf()->SetPathId(77);
         dst.MutableBlockStoreVolumeDescription()->SetAlterVersion(4);
         dst.MutableBlockStoreVolumeDescription()->MutableVolumeConfig()->SetStorageMediaKind(1);
+        dst.MutableBlockStoreVolumeDescription()->MutableVolumeConfig()->SetTabletVersion(3);
+        dst.MutableBlockStoreVolumeDescription()->MutableVolumeConfig()->SetDiskId("replica-disk");
         auto event = MakeEvent(1, "/Root/src/disk");
         auto& config = *event.MutableBlockStoreVolumeAltered()->MutableConfig();
         config.SetBlockSize(4096);
         config.SetStripeSize(1);
         config.SetTabletVersion(3);
+        config.SetDiskId("source-disk");
         config.SetStoragePoolName("");
         config.SetChannelProfileId(0);
         config.SetStorageMediaKind(1);
@@ -3810,6 +3813,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(!update.HasBlockSize());
         UNIT_ASSERT(!update.HasStripeSize());
         UNIT_ASSERT(!update.HasTabletVersion());
+        UNIT_ASSERT(!update.HasDiskId());
         UNIT_ASSERT(!update.HasStoragePoolName());
         UNIT_ASSERT(!update.HasChannelProfileId());
         UNIT_ASSERT(!update.HasStorageMediaKind());

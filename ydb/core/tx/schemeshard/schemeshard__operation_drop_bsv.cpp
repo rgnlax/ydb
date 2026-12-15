@@ -226,17 +226,15 @@ public:
         }
         const bool cleanupPartition = context.IsSchemeObjectEvent && volume->VolumeConfig.GetTabletVersion() == 3;
         if (cleanupPartition) {
-#ifdef YDB_EMBEDDED_NBS_ENABLED
+            if (!NBSVState::CheckDirectReplica(*volume, *result)) {
+                return result;
+            }
             if (OperationId.GetSubTxId() != 0 || volume->Shards.size() != 1
                 || context.SS->ShardInfos.at(volume->Shards.begin()->first).TabletType != ETabletType::BlockStorePartitionDirect)
             {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed, "Expected a single direct BlockStore partition");
                 return result;
             }
-#else
-            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Direct partition cleanup requires embedded NBS");
-            return result;
-#endif
         }
 
         {

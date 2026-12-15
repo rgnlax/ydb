@@ -1903,8 +1903,68 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         };
 
         // when
+        NKikimrSchemeOp::TBlockStoreVolumeDescription local;
+        local.SetName("Replica");
+        *local.MutableVolumeConfig() = events[0].GetBlockStoreVolumeCreated().GetConfig();
+        TestCreateBlockStoreVolume(runtime, ++txId, "/MyRoot", local.DebugString());
+        env.TestWaitNotification(runtime, txId);
+        const auto legacy = describe();
+        apply(events[1], NKikimrScheme::StatusPreconditionFailed);
+        apply(events[3], NKikimrScheme::StatusPreconditionFailed);
+        apply(events[7], NKikimrScheme::StatusPreconditionFailed);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(describe().GetVolumeTabletId(), legacy.GetVolumeTabletId());
+        UNIT_ASSERT_VALUES_EQUAL(describe().GetTokenVersion(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(describe().GetVolumeConfig().GetDiskId(), "volume");
+        TestDropBlockStoreVolume(runtime, ++txId, "/MyRoot", "Replica");
+        env.TestWaitNotification(runtime, txId);
+
+#ifndef YDB_EMBEDDED_NBS_ENABLED
+        apply(events[0], NKikimrScheme::StatusPreconditionFailed);
+        TestDescribeResult(DescribePath(runtime, target), {NLs::PathNotExist});
+#else
+        // when
+        local.SetName("Local");
+        TestCreateBlockStoreVolume(runtime, ++txId, "/MyRoot", local.DebugString());
+        env.TestWaitNotification(runtime, txId);
+        const auto localVolume = [&] {
+            return DescribePath(runtime, "/MyRoot/Local").GetPathDescription().GetBlockStoreVolumeDescription();
+        };
+        const auto localTablet = localVolume().GetVolumeTabletId();
+        auto invalid = events[0];
+        auto& config = *invalid.MutableBlockStoreVolumeCreated()->MutableConfig();
+        config.SetBlockSize(0);
+        apply(invalid, NKikimrScheme::StatusPreconditionFailed);
+        config.SetBlockSize(4096);
+        config.SetStorageMediaKind(3);
+        apply(invalid, NKikimrScheme::StatusPreconditionFailed);
+        config.SetStorageMediaKind(1);
+        config.MutablePartitions(0)->SetBlockCount(0);
+        apply(invalid, NKikimrScheme::StatusPreconditionFailed);
+        TestDescribeResult(DescribePath(runtime, target), {NLs::PathNotExist});
+
         apply(events[0], NKikimrScheme::StatusAccepted);
         const auto before = describe();
+        const auto replicaId = before.GetVolumeConfig().GetDiskId();
+        UNIT_ASSERT(replicaId.StartsWith("ydb-replica-"));
+        UNIT_ASSERT_UNEQUAL(replicaId, localVolume().GetVolumeConfig().GetDiskId());
+        apply(events[0], NKikimrScheme::StatusAccepted);
+        UNIT_ASSERT_VALUES_EQUAL(describe().GetVolumeConfig().GetDiskId(), replicaId);
+
+        local.SetName("Collision");
+        local.MutableVolumeConfig()->SetDiskId(replicaId);
+        TestCreateBlockStoreVolume(runtime, ++txId, "/MyRoot", local.DebugString(), {NKikimrScheme::StatusPreconditionFailed});
+        local.MutableVolumeConfig()->SetDiskId("./" + replicaId);
+        TestCreateBlockStoreVolume(runtime, ++txId, "/MyRoot", local.DebugString(), {NKikimrScheme::StatusPreconditionFailed});
+        NKikimrSchemeOp::TBlockStoreVolumeDescription rename;
+        rename.SetName("Local");
+        rename.MutableVolumeConfig()->SetDiskId(replicaId);
+        TestAlterBlockStoreVolume(runtime, ++txId, "/MyRoot", rename.DebugString(), {NKikimrScheme::StatusPreconditionFailed});
+        rename.SetName("Replica");
+        rename.MutableVolumeConfig()->SetDiskId("volume");
+        TestAlterBlockStoreVolume(runtime, ++txId, "/MyRoot", rename.DebugString(), {NKikimrScheme::StatusPreconditionFailed});
+
         apply(events[1], NKikimrScheme::StatusAccepted);
         apply(events[2], NKikimrScheme::StatusAccepted);
         apply(events[3], NKikimrScheme::StatusSuccess);
@@ -1913,6 +1973,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
 
         // then
         const auto after = describe();
+        UNIT_ASSERT_VALUES_EQUAL(after.GetVolumeConfig().GetDiskId(), replicaId);
         UNIT_ASSERT_VALUES_EQUAL(before.GetVolumeConfig().GetPartitions(0).GetBlockCount(), 32768);
         UNIT_ASSERT_VALUES_EQUAL(after.GetVolumeConfig().GetPartitions(0).GetBlockCount(), 65536);
         UNIT_ASSERT_VALUES_EQUAL(after.GetVolumeConfig().GetFolderId(), "moved");
@@ -1934,7 +1995,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
 
         // when
         TestAssignBlockStoreVolume(runtime, ++txId, "/MyRoot", "Replica", "", 3);
-#ifdef YDB_EMBEDDED_NBS_ENABLED
         using TNbsService = NYdb::NBS::NBlockStore::TEvService;
         TBlockEvents<TNbsService::TEvDeletePartitionRequest> cleanup(runtime);
         apply(events[7], NKikimrScheme::StatusAccepted);
@@ -1958,9 +2018,24 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         reply(0);
         env.TestWaitNotification(runtime, txId);
         TestDescribeResult(DescribePath(runtime, target), {NLs::PathNotExist});
-#else
+        UNIT_ASSERT_VALUES_EQUAL(localVolume().GetVolumeTabletId(), localTablet);
+        UNIT_ASSERT_VALUES_EQUAL(localVolume().GetVolumeConfig().GetDiskId(), "volume");
+
+        // when
+        auto recreated = events.front();
+        recreated.SetSeqNo(events.back().GetSeqNo() + 1);
+        auto* path = recreated.MutableEntity()->MutablePath();
+        path->MutablePathId()->SetLocalId(path->GetPathId().GetLocalId() + 1);
+        path->SetCreateTxId(path->GetCreateTxId() + 1);
+        apply(recreated, NKikimrScheme::StatusAccepted);
+
+        // then
+        const auto replacement = describe();
+        UNIT_ASSERT_UNEQUAL(replacement.GetVolumeConfig().GetDiskId(), replicaId);
+        UNIT_ASSERT_UNEQUAL(replacement.GetVolumeTabletId(), before.GetVolumeTabletId());
         apply(events[7], NKikimrScheme::StatusPreconditionFailed);
-        UNIT_ASSERT_VALUES_EQUAL(describe().GetVolumeTabletId(), before.GetVolumeTabletId());
+        UNIT_ASSERT_VALUES_EQUAL(describe().GetVolumeTabletId(), replacement.GetVolumeTabletId());
+        UNIT_ASSERT(cleanup.empty());
 #endif
     }
 

@@ -460,9 +460,11 @@ IF (OS_LINUX AND YDB_EMBEDDED_NBS_ENABLED)
         -DYDB_EMBEDDED_NBS_ENABLED
     )
     PEERDIR(
+        ydb/core/nbs/cloud/blockstore/libs/common
         ydb/core/nbs/cloud/blockstore/libs/service
         ydb/core/nbs/cloud/blockstore/libs/storage/api
         ydb/core/nbs/cloud/storage/core/libs/common
+        ydb/core/nbs/cloud/storage/core/protos
     )
 ENDIF()
 

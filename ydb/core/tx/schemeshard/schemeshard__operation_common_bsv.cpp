@@ -5,9 +5,38 @@
 #include <ydb/core/base/hive.h>
 #include <ydb/core/blockstore/core/blockstore.h>
 
+#include <util/generic/guid.h>
+#include <util/string/cast.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard::NBSVState {
+
+bool IsReplicaDiskId(TStringBuf diskId) {
+    auto name = diskId.RAfter('/');
+    TStringBuf generation;
+    TStringBuf uuid;
+    ui64 txId;
+    TGUID guid;
+    return name.SkipPrefix(ReplicaDiskIdPrefix) && name.TrySplit('-', generation, uuid)
+        && TryFromString(generation, txId) && GetUuid(uuid, guid);
+}
+
+bool CheckDirectReplica(const TBlockStoreVolumeInfo& volume, TProposeResponse& result) {
+    if (volume.VolumeConfig.GetTabletVersion() != 3) {
+        return true;
+    }
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+    if (volume.ReplicaDiskId.empty() || volume.ReplicaDiskId != volume.VolumeConfig.GetDiskId()) {
+        result.SetError(NKikimrScheme::StatusPreconditionFailed, "Direct BlockStore volume has no matching replica disk identity");
+        return false;
+    }
+    return true;
+#else
+    result.SetError(NKikimrScheme::StatusPreconditionFailed, "Direct BlockStore replication requires embedded NBS");
+    return false;
+#endif
+}
 
 // NBSVState::TConfigureParts
 //

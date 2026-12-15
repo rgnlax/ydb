@@ -3750,6 +3750,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 volume->AlterVersion = rowset.GetValue<Schema::BlockStoreVolumes::AlterVersion>();
                 volume->MountToken = rowset.GetValue<Schema::BlockStoreVolumes::MountToken>();
                 volume->TokenVersion = rowset.GetValue<Schema::BlockStoreVolumes::TokenVersion>();
+                volume->ReplicaDiskId = rowset.GetValueOrDefault<Schema::BlockStoreVolumes::ReplicaDiskId>();
                 Self->BlockStoreVolumes.Set(pathId, volume);
 
                 auto it = nbsVolumeShards.find(pathId);

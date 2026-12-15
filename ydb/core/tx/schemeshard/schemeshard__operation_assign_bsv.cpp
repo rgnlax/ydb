@@ -1,3 +1,4 @@
+#include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
@@ -60,6 +61,9 @@ class TAssignBlockStoreVolume: public TSubOperationBase {
             return result;
         }
 
+        if (context.IsSchemeObjectEvent && !NBSVState::CheckDirectReplica(*volume, *result)) {
+            return result;
+        }
         if (context.IsSchemeObjectEvent && (!volume->MountToken.empty() || !mountToken.empty()
             || !assignment.HasTokenVersion() || Transaction.GetApplyIf().size() != 1
             || Transaction.GetApplyIf(0).GetPathId() != path.Base()->PathId.LocalPathId))

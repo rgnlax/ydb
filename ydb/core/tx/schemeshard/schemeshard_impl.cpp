@@ -4801,7 +4801,8 @@ void TSchemeShard::PersistBlockStoreVolume(NIceDb::TNiceDb& db, TPathId pathId, 
     db.Table<Schema::BlockStoreVolumes>().Key(pathId.LocalPathId).Update(
         NIceDb::TUpdate<Schema::BlockStoreVolumes::VolumeConfig>(volumeConfig),
         NIceDb::TUpdate<Schema::BlockStoreVolumes::AlterVersion>(volume->AlterVersion),
-        NIceDb::TUpdate<Schema::BlockStoreVolumes::MountToken>(volume->MountToken));
+        NIceDb::TUpdate<Schema::BlockStoreVolumes::MountToken>(volume->MountToken),
+        NIceDb::TUpdate<Schema::BlockStoreVolumes::ReplicaDiskId>(volume->ReplicaDiskId));
 }
 
 void TSchemeShard::PersistBlockStoreVolumeMountToken(NIceDb::TNiceDb& db, TPathId pathId, const TBlockStoreVolumeInfo::TPtr volume)

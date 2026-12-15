@@ -357,6 +357,9 @@ public:
         auto& config = *volume.MutableVolumeConfig();
         config.CopyFrom(event.GetBlockStoreVolumeAltered().GetConfig());
         config.DiscardUnknownFields();
+        if (current.GetVolumeConfig().GetTabletVersion() == 3) {
+            config.ClearDiskId();
+        }
         config.SetVersion(current.GetAlterVersion());
         config.ClearBlockSize();
         config.ClearStripeSize();
