@@ -773,6 +773,112 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT(blockedEnqueue.empty());
     }
 
+    enum class ETruncateInterruption {
+        DisableEvents,
+        DropTopic,
+        ReplaceTopic,
+    };
+
+    void CheckTruncateAfterAcceptance(ETruncateInterruption interruption) {
+        // given
+        using TEvents = NSchemeObjectEvents::TEvSchemeObjectEvents;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true).EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint64" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "Stream"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                SchemaChanges: true
+                UserAttributes { Key: "__async_replication" Value: '{"id":"1","path":"/Root/Replica","supports_truncate":true}' }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestTruncateTable(runtime, ++txId, "/MyRoot", "Table", {NKikimrScheme::StatusPreconditionFailed});
+        CreateEventsTopic(runtime, env, txId);
+        const auto topic = DescribePrivatePath(runtime, "/MyRoot/.metadata/scheme_object_events").GetPathDescription().GetSelf();
+        UNIT_ASSERT(topic.GetPathId());
+        const auto version = DescribeSelf(runtime, "/MyRoot/Table").GetVersion().GetTableSchemaVersion();
+
+        // when
+        TBlockEventEnqueue enqueue(runtime);
+        const ui64 truncateTxId = ++txId;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(runtime, [truncateTxId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == truncateTxId;
+        });
+        TestTruncateTable(runtime, truncateTxId, "/MyRoot", "Table");
+        runtime.WaitFor("accepted truncate", [&] { return !proposals.empty(); });
+        if (interruption == ETruncateInterruption::DisableEvents) {
+            runtime.GetAppData().FeatureFlags.SetEnableSchemeObjectEvents(false);
+        } else {
+            TestDropPQGroup(runtime, ++txId, "/MyRoot/.metadata", "scheme_object_events");
+            env.TestWaitNotification(runtime, txId);
+            if (interruption == ETruncateInterruption::ReplaceTopic) {
+                CreateTopicInMetadata(runtime, env, txId);
+            }
+        }
+        proposals.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("restored truncate", [&] { return !proposals.empty(); });
+        proposals.Stop().Unblock();
+        env.TestWaitNotification(runtime, truncateTxId);
+
+        // then
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
+        const auto& event = events.front();
+        CheckPathEntity(event, DescribeSelf(runtime, "/MyRoot/Table"), "/MyRoot/Table");
+        UNIT_ASSERT(event.HasTableTruncated());
+        UNIT_ASSERT(event.GetVersion());
+        UNIT_ASSERT_VALUES_EQUAL(event.GetTableTruncated().GetBarrierTxId(), truncateTxId);
+        UNIT_ASSERT_VALUES_EQUAL(event.GetTableTruncated().GetSourceSchemaVersion(), version + 1);
+        if (interruption == ETruncateInterruption::DisableEvents) {
+            UNIT_ASSERT(enqueue.empty());
+            runtime.GetAppData().FeatureFlags.SetEnableSchemeObjectEvents(true);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(enqueue.size(), 1);
+            const auto& destination = enqueue.front()->Get()->Records.front().Destination;
+            UNIT_ASSERT(destination);
+            UNIT_ASSERT_VALUES_EQUAL(destination.Topic, TPathId(topic.GetSchemeshardId(), topic.GetPathId()));
+            if (interruption == ETruncateInterruption::DropTopic) {
+                CreateTopicInMetadata(runtime, env, txId);
+            }
+        }
+
+        TBlockEvents<TEvents::TEvDelivered> delivered(runtime);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("truncate outbox replay", [&] { return !delivered.empty(); });
+        const auto& ack = *delivered.front()->Get();
+        const bool replaced = interruption != ETruncateInterruption::DisableEvents;
+        UNIT_ASSERT_VALUES_EQUAL(ack.Rejected, replaced);
+        UNIT_ASSERT_VALUES_EQUAL(ack.SeqNos.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(ack.SeqNos.front(), event.GetSeqNo());
+        delivered.Stop().Unblock();
+        env.SimulateSleep(runtime, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(ReadEventsOutbox(runtime).size(), replaced ? 1 : 0);
+    }
+
+    Y_UNIT_TEST(TruncateSurvivesDisabledSenderAtPlan) {
+        CheckTruncateAfterAcceptance(ETruncateInterruption::DisableEvents);
+    }
+
+    Y_UNIT_TEST(TruncateSurvivesMissingTopicAtPlan) {
+        CheckTruncateAfterAcceptance(ETruncateInterruption::DropTopic);
+    }
+
+    Y_UNIT_TEST(TruncateKeepsOriginalTopicGenerationAtPlan) {
+        CheckTruncateAfterAcceptance(ETruncateInterruption::ReplaceTopic);
+    }
+
     Y_UNIT_TEST(CoordinationNodeCreatedBeforeTopicDoesNotStartPublishingOnAlter) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));

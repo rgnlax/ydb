@@ -9,6 +9,7 @@
 #include <ydb/core/base/tablet_types.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
+#include <ydb/core/scheme_object_events/outbox.h>
 #include <ydb/core/tx/message_seqno.h>
 
 #include "schemeshard_identificators.h"  // for TStepId, TTxId, TShardIdx
@@ -83,6 +84,7 @@ struct TTxState {
     ETxState State = Invalid;
     TStepId MinStep = InvalidStepId;
     TStepId PlanStep = InvalidStepId;
+    NSchemeObjectEvents::TEventTopicIdentity SchemeObjectEventTopic;
 
     // TxCopy or TxRotateCdcStreamAtTable: Stores path for cdc stream to create in case of ContinuousBackup;
     // uses ExtraData through proto

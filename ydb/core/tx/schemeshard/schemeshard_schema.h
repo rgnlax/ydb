@@ -1234,6 +1234,10 @@ struct Schema : NIceDb::Schema {
         // (propagates LoadSplitLineageDepth at op completion). Absent (pre-upgrade
         // rows) = false = does not deepen.
         struct LoadSplitLineage : Column<18, NScheme::NTypeIds::Bool> {};
+        struct EventDomainOwnerId : Column<19, NScheme::NTypeIds::Uint64> {};
+        struct EventDomainLocalId : Column<20, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicOwnerId : Column<21, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicLocalId : Column<22, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<TxId, TxPartId>;
         using TColumns = TableColumns<
@@ -1254,7 +1258,11 @@ struct Schema : NIceDb::Schema {
             PlanStep,
             NeedUpdateObject,
             NeedSyncHive,
-            LoadSplitLineage
+            LoadSplitLineage,
+            EventDomainOwnerId,
+            EventDomainLocalId,
+            EventTopicOwnerId,
+            EventTopicLocalId
         >;
     };
 

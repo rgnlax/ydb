@@ -3990,6 +3990,12 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 txState.NeedUpdateObject = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::NeedUpdateObject>(false);
                 txState.NeedSyncHive = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::NeedSyncHive>(false);
                 txState.LoadSplitLineage = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::LoadSplitLineage>(false);
+                txState.SchemeObjectEventTopic = {
+                    TPathId(txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::EventDomainOwnerId>(0),
+                            txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::EventDomainLocalId>(0)),
+                    TPathId(txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::EventTopicOwnerId>(0),
+                            txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::EventTopicLocalId>(0)),
+                };
 
                 if (Self->TolerateOrphanedPaths) {
                     const bool orphanTarget = !Self->PathsById.contains(txState.TargetPathId);
