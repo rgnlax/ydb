@@ -159,6 +159,7 @@ public:
                 const auto resourcePath = TPath::Init(resourcesDomainId, context.SS);
                 if (!resourcePath.IsResolved() || resourcePath.IsDeleted() || resourcePath.IsUnderDeleting()
                     || !shared.DatabaseReplicationOwner || !shared.ConfirmedDatabaseOwner
+                    || shared.DatabaseOwnerState.GetPendingTxId() || shared.DatabaseOwnerState.GetRevoked()
                     || shared.ConfirmedDatabaseOwner != resourcePath.Base()->Owner)
                 {
                     result->SetError(NKikimrScheme::StatusPreconditionFailed, "Shared database replication ownership changed");

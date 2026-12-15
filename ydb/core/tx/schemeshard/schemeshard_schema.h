@@ -850,6 +850,7 @@ struct Schema : NIceDb::Schema {
         struct TiersLimit : Column<36, NScheme::NTypeIds::Uint64> {};
         struct DatabaseReplicationOwner : Column<37, NScheme::NTypeIds::String> {};
         struct ConfirmedDatabaseOwner : Column<38, NScheme::NTypeIds::String> {};
+        struct DatabaseOwnerState : Column<39, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<PathId>;
         using TColumns = TableColumns<
@@ -890,7 +891,8 @@ struct Schema : NIceDb::Schema {
             StorageSpaceExhausted,
             TiersLimit,
             DatabaseReplicationOwner,
-            ConfirmedDatabaseOwner
+            ConfirmedDatabaseOwner,
+            DatabaseOwnerState
         >;
     };
 

@@ -387,6 +387,10 @@ struct TSchemeShard::TTxInitTenantSchemeShard : public TSchemeShard::TRwTxBase {
                                                             processingParams.GetPlanResolution(),
                                                             processingParams.GetTimeCastBucketsPerMediator(),
                                                             resourcesDomainId);
+        if (record.GetDatabaseReplicationOwner()) {
+            subdomain->DatabaseReplicationOwner = record.GetDatabaseReplicationOwner();
+            subdomain->ConfirmedDatabaseOwner = owner;
+        }
 
         if (record.HasSharedHive()) {
             subdomain->SetSharedHive(TTabletId(record.GetSharedHive()));
