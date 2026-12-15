@@ -883,6 +883,8 @@ TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObject
                 decision.ChangedPathId = target->GetDstPathId().LocalPathId;
             } else if (event.HasTopicAltered() && AppData()->FeatureFlags.GetEnableTopicSchemaReplication()) {
                 decision.Action = EAction::Skip;
+            } else if (event.HasTableAltered() && !target->GetStreamSchemaChanges().has_value()) {
+                decision.Action = EAction::Wait;
             } else if (event.HasTableAltered() && !event.GetTableAltered().HasSettings()
                 && target->GetStreamSchemaChanges().value_or(false))
             {

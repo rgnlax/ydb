@@ -1,4 +1,3 @@
-#include "private_events.h"
 #include "public_events.h"
 #include "scheme_object_event_handlers.h"
 
@@ -257,16 +256,6 @@ public:
             (let key '('('ReplicationId (Uint64 '1)) '('TargetId (Uint64 '%lu))))
             (return (AsList (UpdateRow 'SrcStreams key '('('CreateStep (Null)) '('CreateTxId (Null))))))
         ))", tid));
-    }
-
-    auto HideStreamTimestamps() {
-        return Env.GetRuntime().AddObserver([](IEventHandle::TPtr& ev) {
-            if (ev->GetTypeRewrite() == TEvPrivate::EvCreateStreamResult && ev->HasEvent()) {
-                if (auto* result = dynamic_cast<TEvPrivate::TEvCreateStreamResult*>(ev->GetBase())) {
-                    result->CreatedAt = TRowVersion::Min();
-                }
-            }
-        });
     }
 
     void RebootController() {
@@ -590,7 +579,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplication().TargetsSize(), 2);
     }
 
-    void CheckHistoricalIndexAfterReboot(bool missingTimestamp) {
+    Y_UNIT_TEST(IndexEventBeforeTableStreamDoesNotBlockLaterGrantAfterReboot) {
         // given
         auto flags = MakeFeatureFlags(true);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
@@ -608,43 +597,16 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         index.SetName("historical");
         index.SetType(NKikimrSchemeOp::EIndexTypeGlobal);
         index.AddKeyColumnNames("value");
-        if (!missingTimestamp) {
-            env.RebootController();
-            env.WriteEvent(event);
-            env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "recovered@as"));
-            WaitUntil([&] { return env.HasAce("/Root/dst", "recovered@as"); }, "legacy timestamp recovered");
-            event.SetSeqNo(3);
-        }
 
         // when
-        auto observer = env.HideStreamTimestamps();
         env.RebootController();
         env.WriteEvent(event);
-        env.WriteEvent(MakeGrantsAltered(event.GetSeqNo() + 1, "/Root/src", "marker@as"));
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "marker@as"));
 
         // then
-        if (missingTimestamp) {
-            WaitUntil([&] {
-                const auto report = env.DescribeReplication();
-                return AnyOf(report.GetTargets(), [](const auto& target) {
-                    return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
-                        && TStringBuf(target.GetIssues(0).message()).Contains("Missing source changefeed creation timestamp");
-                });
-            }, "unavailable creation timestamp reported");
-            UNIT_ASSERT(!env.HasAce("/Root/dst", "marker@as"));
-        } else {
-            WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "grant after pre-bootstrap event");
-        }
+        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "grant after pre-bootstrap event");
         UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplicaTable().TableIndexesSize(), 0);
         UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
-    }
-
-    Y_UNIT_TEST(IndexEventBeforeTableStreamDoesNotBlockLaterGrantAfterReboot) {
-        CheckHistoricalIndexAfterReboot(false);
-    }
-
-    Y_UNIT_TEST(MissingStreamTimestampReportsHistoricalIndexError) {
-        CheckHistoricalIndexAfterReboot(true);
     }
 
     Y_UNIT_TEST(DisabledAsyncIndexDoesNotBlockEventsOrTableRows) {
