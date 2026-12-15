@@ -113,6 +113,21 @@ void TSchemeShard::Handle(TEvPrivate::TEvProgressHnswIndexBuild::TPtr& ev, const
     }
 }
 
+void TSchemeShard::Handle(TEvPrivate::TEvRetryColumnBuild::TPtr& ev, const TActorContext& ctx) {
+    const auto* build = IndexBuilds.FindPtr(TIndexBuildId(ev->Get()->BuildId));
+    if (!build || !(*build)->IsBuildColumns()) {
+        return;
+    }
+    const auto& info = **build;
+    using EState = TIndexBuildInfo::EState;
+    const bool unlocking = info.State == EState::Unlocking || info.State == EState::Cancellation_Unlocking
+        || info.State == EState::Rejection_Unlocking;
+    const bool dropping = info.State == EState::Cancellation_DroppingColumns || info.State == EState::Rejection_DroppingColumns;
+    if ((unlocking && !info.UnlockTxId) || (dropping && !info.DropColumnsTxId)) {
+        Execute(CreateTxProgress(info.Id), ctx);
+    }
+}
+
 void TSchemeShard::Handle(TEvPrivate::TEvIndexBuildingMakeABill::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxBilling(ev), ctx);
 }
@@ -310,6 +325,31 @@ void TSchemeShard::PersistBuildIndexInitiateTx(NIceDb::TNiceDb& db, const TIndex
         NIceDb::TUpdate<Schema::IndexBuild::InitiateTxId>(indexInfo.InitiateTxId),
         NIceDb::TUpdate<Schema::IndexBuild::InitiateTxStatus>(indexInfo.InitiateTxStatus),
         NIceDb::TUpdate<Schema::IndexBuild::InitiateTxDone>(indexInfo.InitiateTxDone));
+}
+
+void TSchemeShard::ConfirmColumnBuildProposalOnPlan(NIceDb::TNiceDb& db, TPathId tableId, TTxId txId) {
+    const auto* id = TxIdToIndexBuilds.FindPtr(txId);
+    const auto* build = id ? IndexBuilds.FindPtr(*id) : nullptr;
+    if (!build || !(*build)->IsBuildColumns() || (*build)->TablePathId != tableId) {
+        return;
+    }
+    auto& info = **build;
+    if (info.AlterMainTableTxId == txId && info.AlterMainTableTxStatus == NKikimrScheme::StatusSuccess) {
+        info.AlterMainTableTxStatus = NKikimrScheme::StatusAccepted;
+        PersistBuildIndexAlterMainTableTx(db, info);
+    } else if (info.InitiateTxId == txId && info.InitiateTxStatus == NKikimrScheme::StatusSuccess) {
+        info.InitiateTxStatus = NKikimrScheme::StatusAccepted;
+        PersistBuildIndexInitiateTx(db, info);
+    } else if (info.ApplyTxId == txId && info.ApplyTxStatus == NKikimrScheme::StatusSuccess) {
+        info.ApplyTxStatus = NKikimrScheme::StatusAccepted;
+        PersistBuildIndexApplyTx(db, info);
+    } else if (info.DropColumnsTxId == txId && info.DropColumnsTxStatus == NKikimrScheme::StatusSuccess) {
+        info.DropColumnsTxStatus = NKikimrScheme::StatusAccepted;
+        PersistBuildIndexDropColumnsTx(db, info);
+    } else if (info.UnlockTxId == txId && info.UnlockTxStatus == NKikimrScheme::StatusSuccess) {
+        info.UnlockTxStatus = NKikimrScheme::StatusAccepted;
+        PersistBuildIndexUnlockTx(db, info);
+    }
 }
 
 void TSchemeShard::PersistBuildIndexApplyTx(NIceDb::TNiceDb& db, const TIndexBuildInfo& indexInfo) {

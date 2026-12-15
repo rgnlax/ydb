@@ -6479,6 +6479,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvDataShard::TEvBuildIndexProgressResponse, Handle);
         HFuncTraced(TEvPrivate::TEvIndexBuildingMakeABill, Handle);
         HFuncTraced(TEvPrivate::TEvProgressHnswIndexBuild, Handle);
+        HFuncTraced(TEvPrivate::TEvRetryColumnBuild, Handle);
         HFuncTraced(TEvDataShard::TEvSampleKResponse, Handle);
         HFuncTraced(TEvDataShard::TEvReshuffleKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvRecomputeKMeansResponse, Handle);
@@ -8696,7 +8697,7 @@ void FillHnswPostingTableDescription(const TSchemeShard& ss, TPathId tableId,
 } // namespace
 
 TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, TMessageSeqNo seqNo,
-        bool columnConstraintsChanged) const
+        bool columnConstraintsChanged, ui64 replicaColumnBuildId) const
 {
     Y_VERIFY_S(Tables.contains(pathId), "Unknown table " << pathId);
     Y_VERIFY_S(PathsById.contains(pathId), "Unknown path " << pathId);
@@ -8748,6 +8749,10 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
             descr->SetNotNull(colInfo.NotNull);
             descr->SetSetNotNullInProgress(colInfo.SetNotNullInProgress);
             descr->SetIsBuildInProgress(colInfo.IsBuildInProgress);
+            if (replicaColumnBuildId && colInfo.IsBuildInProgress && colInfo.DefaultKind == ETableColumnDefaultKind::FromLiteral) {
+                descr->SetBuildIndexId(replicaColumnBuildId);
+                Y_ENSURE(descr->MutableDefaultFromLiteral()->ParseFromString(colInfo.DefaultValue));
+            }
             if (colInfo.DefaultKind == ETableColumnDefaultKind::FromSequence) {
                 descr->SetDefaultFromSequence(colInfo.DefaultValue);
             } else if (const auto* previous = tableInfo->Columns.FindPtr(colInfo.Id);

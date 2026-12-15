@@ -180,6 +180,10 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             || Kind == TReplication::ETargetKind::IndexTable;
     }
 
+    bool RecoveringIndexStream() const {
+        return DescribeOnly && Kind == TReplication::ETargetKind::IndexTable;
+    }
+
     enum class ETopicOperation {
         CreateConsumer,
         ConfigureConsumer,
@@ -317,13 +321,14 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         const auto& created = result.GetTopicDescription().GetCreationTimestamp();
         StreamCreatedAt = TRowVersion(created.PlanStep, created.TxId);
-        if (DescribeOnly) {
-            return DescribeStreamIdentity();
-        }
         const auto& consumers = result.GetTopicDescription().GetConsumers();
         const auto consumer = FindIf(consumers, [&](const auto& consumer) {
             return consumer.GetConsumerName() == SrcConsumerName;
         });
+
+        if (DescribeOnly && (!RecoveringIndexStream() || consumer != consumers.end())) {
+            return DescribeStreamIdentity();
+        }
 
         if (consumer != consumers.end() && VerifyConsumerSettings) {
             if (consumer->GetImportant() != ConsumerImportant || consumer->GetAvailabilityPeriod() != ConsumerAvailabilityPeriod) {
@@ -356,6 +361,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             return;
         }
         const auto& result = ev->Get()->Result;
+        bool confirmed = false;
         if (result.IsSuccess()) {
             using EType = NYdb::NScheme::ESchemeEntryType;
             const auto& entry = result.GetEntry();
@@ -364,9 +370,12 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
                 && (!StreamCreatedAt.Step || StreamCreatedAt.Step == entry.CreatedAt.PlanStep))
             {
                 StreamCreatedAt = TRowVersion(entry.CreatedAt.PlanStep, entry.CreatedAt.TxId);
+                confirmed = true;
             }
         }
-        if ((CatalogTableIdentity || SupportsIndexReplacement) && !StreamCreatedAt.TxId) {
+        if (((CatalogTableIdentity || SupportsIndexReplacement) && !StreamCreatedAt.TxId)
+            || (RecoveringIndexStream() && (!confirmed || !StreamCreatedAt.TxId)))
+        {
             if (!result.IsSuccess() && IsRetryableError(result)) {
                 return Retry();
             }
@@ -374,7 +383,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             issues.AddIssue("Source changefeed generation could not be verified");
             return Finish(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
         }
-        if (Kind == TReplication::ETargetKind::IndexTable) {
+        if (Kind == TReplication::ETargetKind::IndexTable && !DescribeOnly) {
             return Finish(NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()));
         }
         DescribeStreamTable();
@@ -397,9 +406,10 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     void DescribeStreamTable() {
         // Creation can replay an existing stream after the feature flag has
         // changed. Record its actual capability, not the requested setting.
+        const auto tablePath = RecoveringIndexStream() ? TString(ExtractParent(SrcStreamPath)) : SrcPath;
         Send(
             YdbProxy,
-            new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, NYdb::NTable::TDescribeTableSettings()),
+            new TEvYdbProxy::TEvDescribeTableRequest(tablePath, NYdb::NTable::TDescribeTableSettings()),
             0,
             ++RequestCookie);
         Become(&TThis::StateDescribeStreamTable);
@@ -430,14 +440,14 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         for (const auto& stream : result.GetTableDescription().GetChangefeedDescriptions()) {
             if (stream.GetName() == Changefeed.GetName()) {
-                if (CatalogTableIdentity) {
+                if (CatalogTableIdentity || RecoveringIndexStream()) {
                     // A legacy controller may have lost the feed timestamp. Do not
                     // learn a replacement's identity from the path alone on restart.
                     const auto created = NYdb::TProtoAccessor::GetProto(result.GetTableDescription()).self().created_at().tx_id();
                     const auto& attributes = stream.GetAttributes();
                     const auto marker = attributes.find("__async_replication");
                     NJson::TJsonValue attrs;
-                    if ((created && ToString(created) != CatalogTableIdentity)
+                    if ((CatalogTableIdentity && created && ToString(created) != CatalogTableIdentity)
                         || marker == attributes.end() || !NJson::ReadJsonFastTree(marker->second, &attrs) || !attrs.IsMap()
                         || attrs["id"].GetString() != ToString(ReplicationId) || attrs["path"].GetString() != DstPath)
                     {
@@ -460,7 +470,8 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
                         return Finish(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
                     }
                 }
-                return Finish(NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()), stream.GetSchemaChanges());
+                return Finish(NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()),
+                    Kind == TReplication::ETargetKind::Table && stream.GetSchemaChanges());
             }
         }
         NYdb::NIssue::TIssues issues;
@@ -650,7 +661,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         : TDuration::Seconds(AppData()->ReplicationConfig.GetConsumerAvailabilityPeriodSeconds());
 
     const bool hasObjectEvents = schemaChanges
-        && (IsSchemaSync(config) || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership())
+        && (IsSchemaSync(config) || config.GetNestedTableOnly() || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership())
         && AnyOf(replication->GetTargets(), [](const auto* item) {
             return item->GetKind() == TReplication::ETargetKind::SchemeObjectEvents
                 && item->GetDstState() != TReplication::EDstState::Error;

@@ -369,14 +369,16 @@ private:
                 conf.GetSrcConnectionParams().GetStaticCredentials().HasUser();
         };
 
-        if (desc.GetConfig().GetSchemaSync().GetEnabled() && newConf.HasSrcConnectionParams()) {
-            const auto& oldParams = desc.GetConfig().GetSrcConnectionParams();
+        const auto& config = desc.GetConfig();
+        if ((config.GetSchemaSync().GetEnabled() || config.GetNestedTableOnly()) && newConf.HasSrcConnectionParams()) {
+            const auto& oldParams = config.GetSrcConnectionParams();
             const auto& newParams = newConf.GetSrcConnectionParams();
             if ((newParams.HasEndpoint() && newParams.GetEndpoint() != oldParams.GetEndpoint())
                 || (newParams.HasDatabase() && newParams.GetDatabase() != oldParams.GetDatabase()))
             {
-                result.SetError(NKikimrScheme::StatusInvalidParameter,
-                    "Cannot change the source endpoint or database of a replication with schema sync");
+                result.SetError(NKikimrScheme::StatusInvalidParameter, config.GetNestedTableOnly()
+                    ? "Cannot change the source endpoint or database of a nested replication"
+                    : "Cannot change the source endpoint or database of a replication with schema sync");
                 return false;
             }
         }

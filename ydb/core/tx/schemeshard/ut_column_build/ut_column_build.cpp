@@ -316,6 +316,119 @@ Y_UNIT_TEST_SUITE(ColumnBuildTest) {
         UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/Table"), 3);
     }
 
+    Y_UNIT_TEST_FLAG(FailedDropDoesNotFinalizePartialColumnBuild, Cancel) {
+        // given
+        TColumnBuildFixture fixture;
+        auto& runtime = fixture.Runtime;
+        WriteRow(runtime, ++fixture.TxId, "/MyRoot/Table", 0, 1, "first");
+        WriteRow(runtime, ++fixture.TxId, "/MyRoot/Table", 1, 101, "second");
+        const auto shards = GetTableShards(runtime, TTestTxConfig::SchemeShard, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2);
+
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> second(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTabletId() == shards[1];
+        });
+        bool firstDone = false;
+        auto observe = runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetTabletId() == shards[0] && record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::DONE) {
+                firstDone = true;
+            }
+        });
+        Ydb::TypedValue literal;
+        literal.mutable_type()->set_type_id(Ydb::Type::UINT32);
+        literal.mutable_value()->set_uint32_value(42);
+        const auto created = fixture.CreateBuild("extra", literal, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(created.GetStatus(), Ydb::StatusIds::SUCCESS, created.DebugString());
+        const auto buildId = fixture.TxId;
+        runtime.WaitFor("one completed shard and one pending", [&] { return firstDone && !second.empty(); });
+        UNIT_ASSERT(second.front()->Get()->Record.GetSnapshotTxId());
+
+        // when
+        ui64 rejectedTxId = 0;
+        bool finalized = false;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> retry(runtime, [&](const auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (!record.TransactionSize()) {
+                return false;
+            }
+            auto& op = *record.MutableTransaction(0);
+            if (op.GetOperationType() == NKikimrSchemeOp::ESchemeOpCancelIndexBuild) {
+                finalized = true;
+            }
+            if (op.GetOperationType() != NKikimrSchemeOp::ESchemeOpDropColumnBuild) {
+                return false;
+            }
+            if (!rejectedTxId) {
+                runtime.EnableScheduleForActor(ev->Recipient);
+                rejectedTxId = record.GetTxId();
+                TPathId(TTestTxConfig::SchemeShard, 999).ToProto(op.MutableExpectedReplicationOwnerPathId());
+                return false;
+            }
+            return true;
+        });
+        if (Cancel) {
+            TestCancelBuildIndex(runtime, ++fixture.TxId, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        } else {
+            second.front()->Get()->Record.SetTargetName("");
+            second.Stop().Unblock();
+        }
+        runtime.WaitFor("retry failed DROP", [&] { return !retry.empty() || finalized; });
+        UNIT_ASSERT(!finalized);
+        UNIT_ASSERT_UNEQUAL(retry.front()->Get()->Record.GetTxId(), rejectedTxId);
+        if (Cancel) {
+            retry.clear();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            runtime.WaitFor("resume DROP after restart", [&] { return !retry.empty() || finalized; });
+        }
+
+        // then
+        UNIT_ASSERT(!finalized);
+        const auto pending = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(pending.GetIndexBuild().GetState(), Cancel
+            ? Ydb::Table::IndexBuildState::STATE_CANCELLATION : Ydb::Table::IndexBuildState::STATE_REJECTION, pending.DebugString());
+        UNIT_ASSERT_C(pending.GetIndexBuild().IssuesSize(), pending.DebugString());
+        const auto description = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_C(AnyOf(description.GetPathDescription().GetTable().GetColumns(), [](const auto& column) {
+            return column.GetName() == "extra" && column.GetIsBuildInProgress();
+        }), description.DebugString());
+        for (size_t i = 0; i < shards.size(); ++i) {
+            const auto data = ReadTable(runtime, shards[i], "Table", {"key"}, {"key", "extra"});
+            const auto rows = NClient::TValue::Create(data)["Result"]["List"];
+            UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1);
+            if (i) {
+                UNIT_ASSERT_C(rows[0]["extra"].IsNull(), data.DebugString());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(rows[0]["extra"]), 42u);
+            }
+        }
+        TVector<ui64> unlockTxIds;
+        auto observeUnlock = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (record.TransactionSize() && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock) {
+                unlockTxIds.push_back(record.GetTxId());
+                if (unlockTxIds.size() == 1) {
+                    runtime.EnableScheduleForActor(ev->Recipient);
+                    record.MutableTransaction(0)->MutableLockConfig()->SetName("");
+                }
+            }
+        });
+        retry.Stop().Unblock();
+        const auto finished = fixture.FinishBuild(buildId);
+        UNIT_ASSERT_VALUES_EQUAL(unlockTxIds.size(), 2u);
+        UNIT_ASSERT_UNEQUAL(unlockTxIds[0], unlockTxIds[1]);
+        UNIT_ASSERT_VALUES_EQUAL_C(finished.GetIndexBuild().GetState(), Cancel
+            ? Ydb::Table::IndexBuildState::STATE_CANCELLED : Ydb::Table::IndexBuildState::STATE_REJECTED, finished.DebugString());
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {
+            NLs::CheckColumns("Table", {"key", "value", "extra"}, {"extra"}, {"key"}, true),
+        });
+        TestAlterTable(runtime, ++fixture.TxId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "after_unlock" Type: "Uint32" }
+        )");
+        fixture.Env.TestWaitNotification(runtime, fixture.TxId);
+    }
+
     Y_UNIT_TEST(ValidDefaultValue) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
@@ -1424,6 +1537,7 @@ Y_UNIT_TEST_SUITE(ColumnBuildTest) {
     }
 
     Y_UNIT_TEST(Unlocking_Failed) {
+        // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
 
@@ -1440,26 +1554,27 @@ Y_UNIT_TEST_SUITE(ColumnBuildTest) {
         )");
         env.TestWaitNotification(runtime, txId, tenantSchemeShard);
 
-        // First drop lock belongs to Unlocking stage, second to Rejection_Unlocking
-        bool firstLock = true;
-        bool rejectionApplying = false;
-        bool rejectionDroppingColumns = false;
-
-        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> blocker(runtime, [&](auto& ev) {
-            auto& modifyScheme = *ev->Get()->Record.MutableTransaction(0);
-            if (firstLock && modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock) {
-                auto& op = *modifyScheme.MutableLockConfig();
-                // set invalid name to fail the operation
-                op.SetName("");
-                firstLock = false;
-            } else if (modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropColumnBuild) {
-                rejectionDroppingColumns = true;
-            } else if (rejectionDroppingColumns && modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpApplyIndexBuild) {
-                rejectionApplying = true;
+        WriteRow(runtime, tenantSchemeShard, ++txId, "/MyRoot/ServerLessDB/Table", 0, 1, "before");
+        TVector<ui64> unlockTxIds;
+        ui32 applied = 0;
+        auto observe = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            auto& record = ev->Get()->Record;
+            auto& op = *record.MutableTransaction(0);
+            UNIT_ASSERT_UNEQUAL(op.GetOperationType(), NKikimrSchemeOp::ESchemeOpDropColumnBuild);
+            UNIT_ASSERT_UNEQUAL(op.GetOperationType(), NKikimrSchemeOp::ESchemeOpCancelIndexBuild);
+            if (op.GetOperationType() == NKikimrSchemeOp::ESchemeOpApplyIndexBuild) {
+                ++applied;
             }
-            return false;
+            if (op.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock) {
+                unlockTxIds.push_back(record.GetTxId());
+                if (unlockTxIds.size() == 1) {
+                    runtime.EnableScheduleForActor(ev->Recipient);
+                    op.MutableLockConfig()->SetName("");
+                }
+            }
         });
 
+        // when
         const TString columnName = "default_value";
         Ydb::TypedValue columnDefaultValue;
         columnDefaultValue.mutable_type()->set_type_id(Ydb::Type::UINT64);
@@ -1468,21 +1583,74 @@ Y_UNIT_TEST_SUITE(ColumnBuildTest) {
         TestBuildColumn(runtime, ++txId, tenantSchemeShard, "/MyRoot/ServerLessDB", "/MyRoot/ServerLessDB/Table", columnName, columnDefaultValue);
         env.TestWaitNotification(runtime, txId, tenantSchemeShard);
 
-        blocker.Stop().Unblock();
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(applied, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(unlockTxIds.size(), 2u);
+        UNIT_ASSERT_UNEQUAL(unlockTxIds[0], unlockTxIds[1]);
+        const auto descr = TestGetBuildIndex(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB", txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(descr.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, descr.DebugString());
+        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB/Table"), {
+            NLs::PathExist,
+            NLs::IndexesCount(0),
+            NLs::PathVersionEqual(6),
+            NLs::CheckColumns("Table", {"key", "value", columnName}, {}, {"key"}, true),
+        });
+        const auto shards = GetTableShards(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB/Table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+        const auto data = ReadTable(runtime, shards[0], "Table", {"key"}, {"key", "value", columnName});
+        const auto rows = NClient::TValue::Create(data)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(rows.Size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(TString(rows[0]["value"]), "before");
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[0]["default_value"]), 10u);
+    }
 
-        // We have to skip Rejection_Applying state because Applying was successful
-        UNIT_ASSERT_C(!rejectionApplying, "There was Rejection_Applying state");
-        // We have to execute DroppingColumns (by Rejection_DroppingColumns) because AlterMainTable was successful
-        UNIT_ASSERT_C(rejectionDroppingColumns, "There was no Rejection_DroppingColumns state");
+    Y_UNIT_TEST_FLAG(ResumePlannedColumnBuildWithoutProposalReply, Rollback) {
+        // given
+        TColumnBuildFixture fixture;
+        auto& runtime = fixture.Runtime;
+        WriteRow(runtime, ++fixture.TxId, "/MyRoot/Table", 0, 1, "before");
+        ui64 proposedTxId = 0;
+        ui32 attempts = 0;
+        auto observe = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            const auto operation = Rollback ? NKikimrSchemeOp::ESchemeOpDropColumnBuild : NKikimrSchemeOp::ESchemeOpApplyIndexBuild;
+            if (record.TransactionSize() && record.GetTransaction(0).GetOperationType() == operation) {
+                ++attempts;
+                proposedTxId = record.GetTxId();
+            }
+        });
+        auto failScan = runtime.AddObserver<TEvDataShard::TEvBuildIndexCreateRequest>([](const auto& ev) {
+            if (Rollback) {
+                ev->Get()->Record.SetTargetName("");
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replies(runtime, [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return proposedTxId && record.GetTxId() == proposedTxId && record.GetStatus() == NKikimrScheme::StatusAccepted;
+        });
 
-        auto descr = TestGetBuildIndex(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB", txId);
-        UNIT_ASSERT_VALUES_EQUAL_C(descr.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, descr.DebugString());
+        // when
+        Ydb::TypedValue literal;
+        literal.mutable_type()->set_type_id(Ydb::Type::UINT32);
+        literal.mutable_value()->set_uint32_value(42);
+        const auto created = fixture.CreateBuild("extra", literal, false);
+        UNIT_ASSERT_VALUES_EQUAL_C(created.GetStatus(), Ydb::StatusIds::SUCCESS, created.DebugString());
+        runtime.WaitFor("lost proposal reply", [&] { return !replies.empty(); });
+        fixture.Env.TestWaitNotification(runtime, proposedTxId);
+        replies.Stop().clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
 
-        TestDescribeResult(DescribePath(runtime, tenantSchemeShard, "/MyRoot/ServerLessDB/Table"),
-                           {NLs::PathExist,
-                            NLs::IndexesCount(0),
-                            NLs::PathVersionEqual(7),
-                            NLs::CheckColumns("Table", {"key", "value", columnName}, {columnName}, {"key"}, true)});
+        // then
+        const auto finished = fixture.FinishBuild(fixture.TxId);
+        UNIT_ASSERT_VALUES_EQUAL(attempts, 1u);
+        UNIT_ASSERT_VALUES_EQUAL_C(finished.GetIndexBuild().GetState(), Rollback
+            ? Ydb::Table::IndexBuildState::STATE_REJECTED : Ydb::Table::IndexBuildState::STATE_DONE, finished.DebugString());
+        const auto description = DescribePath(runtime, "/MyRoot/Table");
+        const auto& columns = description.GetPathDescription().GetTable().GetColumns();
+        UNIT_ASSERT_VALUES_EQUAL(AnyOf(columns, [](const auto& column) {
+            return column.GetName() == "extra";
+        }), !Rollback);
+        UNIT_ASSERT(!AnyOf(columns, [](const auto& column) { return column.GetIsBuildInProgress(); }));
     }
 
     Y_UNIT_TEST(Unlocking_DisableFlag) {

@@ -13,6 +13,7 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
+#include <memory>
 #include <optional>
 
 namespace NKikimr {
@@ -338,6 +339,7 @@ struct TUserTable : public TThrRefBase {
         bool SetNotNullInProgress = false;
         bool IsBuildInProgress = false;
         ui64 BuildIndexId = 0;
+        std::shared_ptr<const Ydb::TypedValue> BuildDefault;
         // Set when the column default is a sequence: the path as written in the DDL
         // (possibly relative to the table). The data shard resolves it against its own
         // table path when it needs to address the sequence.

@@ -1372,7 +1372,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
             return;
         default:
-            return Error(NKikimrScheme::StatusPreconditionFailed, "Replica column or index build did not finish");
+            return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Replica column or index build did not finish, build id " << TxId
+                << ", state " << Ydb::Table::IndexBuildState::State_Name(build.GetState()));
         }
     }
 

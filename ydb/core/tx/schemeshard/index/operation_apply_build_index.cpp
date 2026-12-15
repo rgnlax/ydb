@@ -11,6 +11,8 @@
 
 #include <yql/essentials/minikql/mkql_type_ops.h>
 
+#include <algorithm>
+
 namespace NKikimr {
 namespace NSchemeShard {
 namespace {
@@ -280,6 +282,22 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         op->SetBuildIndexId(config.GetBuildIndexId());
 
         const auto* buildInfoPtr = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
+        if (indexName.empty()) {
+            const auto& info = *context.SS->Tables.at(table.Base()->PathId);
+            if (!buildInfoPtr || !*buildInfoPtr || !(*buildInfoPtr)->IsBuildColumns()
+                || (*buildInfoPtr)->TablePathId != table.Base()->PathId
+                || !(*buildInfoPtr)->DropColumnsTxDone
+                || AnyOf((*buildInfoPtr)->BuildColumns, [&](const auto& column) {
+                    return info.GetColumnIdByNameSlow(column.ColumnName) != TTableInfo::InvalidColumnId;
+                })
+                || AnyOf(info.Columns, [](const auto& column) {
+                    return !column.second.IsDropped() && column.second.IsBuildInProgress;
+                }))
+            {
+                return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed,
+                    "Cannot finalize a cancelled column build before its columns have been dropped")};
+            }
+        }
         if (buildInfoPtr && *buildInfoPtr && (*buildInfoPtr)->IsBuildVectorIndex()) {
             // Drop the delta scan snapshot if the build already took it.
             const auto tablePathId = table.Base()->PathId;
@@ -353,6 +371,36 @@ ISubOperation::TPtr DropBuildColumn(TOperationId id, const TTxTransaction& tx, T
 
     auto mainTableAlter = TransactionTemplate(tablePath.Parent().PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTable);
     *mainTableAlter.MutableLockGuard() = tx.GetLockGuard();
+
+    const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(config.GetBuildIndexId()));
+    if (build && *build && (*build)->IsBuildColumns() && (*build)->ApplyTxDone) {
+        return CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Cannot roll back published columns");
+    }
+    if (tx.HasExpectedReplicationOwnerPathId() || tablePath.IsAsyncReplicaTable()) {
+        const auto owner = TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId());
+        const auto checks = tablePath.Check();
+        checks.NotAsyncReplicaTableUnlessOwnedBy(owner, false);
+        if (!checks || !tx.GetInternal() || !owner || !tablePath.IsAsyncReplicaTable()
+            || !build || !*build || !(*build)->IsBuildColumns() || (*build)->ReplicationOwner != owner
+            || (*build)->TablePathId != tablePath.Base()->PathId || (*build)->DropColumnsTxId != id.GetTxId()
+            || ui64((*build)->LockTxId) != tx.GetLockGuard().GetOwnerTxId()
+            || ui64((*build)->InitiateTxId) != config.GetSnapshotTxId())
+        {
+            return CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Replica column build changed before rollback");
+        }
+        const auto& table = *context.SS->Tables.at(tablePath.Base()->PathId);
+        const auto& columns = config.GetSettings().Getcolumn();
+        if (!std::equal(columns.begin(), columns.end(), (*build)->BuildColumns.begin(), (*build)->BuildColumns.end(),
+            [&](const auto& column, const auto& expected) {
+                const auto* info = table.Columns.FindPtr(table.GetColumnIdByNameSlow(column.GetColumnName()));
+                return column.GetColumnName() == expected.ColumnName && info && info->IsBuildInProgress;
+            }))
+        {
+            return CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Replica column set changed before rollback");
+        }
+        mainTableAlter.SetInternal(true);
+        owner.ToProto(mainTableAlter.MutableExpectedReplicationOwnerPathId());
+    }
 
     auto op = mainTableAlter.MutableAlterTable();
     op->SetName(tablePath.LeafName());

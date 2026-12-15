@@ -121,6 +121,10 @@ bool TUserTable::FinishColumnBuilding() {
             auto& userColumn = Columns.at(column.GetId());
             userColumn.IsBuildInProgress = false;
             userColumn.BuildIndexId = 0;
+            if (userColumn.BuildDefault) {
+                userColumn.BuildDefault.reset();
+                column.ClearDefaultFromLiteral();
+            }
             column.SetIsBuildInProgress(false);
             column.ClearBuildIndexId();
             changed = true;
@@ -363,8 +367,12 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         }
         if (!column.IsBuildInProgress) {
             column.BuildIndexId = 0;
+            column.BuildDefault.reset();
         } else if (col.HasBuildIndexId()) {
             column.BuildIndexId = col.GetBuildIndexId();
+            column.BuildDefault = col.HasDefaultFromLiteral()
+                ? std::make_shared<const Ydb::TypedValue>(col.GetDefaultFromLiteral())
+                : nullptr;
         }
         switch (col.GetDefaultValueCase()) {
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence:
@@ -531,6 +539,9 @@ void TUserTable::AlterSchema() {
         descr->SetIsBuildInProgress(column.IsBuildInProgress);
         if (column.BuildIndexId) {
             descr->SetBuildIndexId(column.BuildIndexId);
+            if (column.BuildDefault) {
+                *descr->MutableDefaultFromLiteral() = *column.BuildDefault;
+            }
         }
         if (column.DefaultFromSequence) {
             descr->SetDefaultFromSequence(column.DefaultFromSequence);

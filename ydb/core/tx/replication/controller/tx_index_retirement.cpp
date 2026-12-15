@@ -347,8 +347,8 @@ void TController::ProgressIndexRetirements(const TActorContext& ctx) {
                 groups[target->GetSrcIndexPath()].push_back(target);
             }
         }
-        if (!groups.empty() && !replication->GetYdbProxy()) {
-            replication->ResolveIndexDrainSource(ctx);
+        if (!replication->GetYdbProxy() && (replication->DrainsGlobalWrites() || !groups.empty())) {
+            replication->ResolveGlobalDrainSource(ctx);
             if (!replication->GetYdbProxy()) {
                 continue;
             }

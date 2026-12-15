@@ -4,6 +4,24 @@
 
 namespace NKikimr::NReplication::NController {
 
+void TController::FailStreamGeneration(NIceDb::TNiceDb& db, TReplication& replication,
+        TReplication::ITarget& target, const TString& reason)
+{
+    const auto rid = replication.GetId();
+    target.SetDstState(TReplication::EDstState::Error);
+    target.SetIssue(TStringBuilder() << "Cannot verify the original replication changefeed generation for "
+        << target.GetStreamPath() << ": " << reason);
+    SetReplicationError(replication, target);
+    DeferredAlters.erase(rid);
+    db.Table<Schema::Targets>().Key(rid, target.GetId()).Update(
+        NIceDb::TUpdate<Schema::Targets::DstState>(target.GetDstState()),
+        NIceDb::TUpdate<Schema::Targets::Issue>(target.GetIssue()));
+    db.Table<Schema::Replications>().Key(rid).Update(
+        NIceDb::TUpdate<Schema::Replications::DeferredAlter>(false),
+        NIceDb::TUpdate<Schema::Replications::State>(replication.GetState()),
+        NIceDb::TUpdate<Schema::Replications::Issue>(replication.GetIssue()));
+}
+
 class TController::TTxCreateStreamResult: public TTxBase {
     TEvPrivate::TEvCreateStreamResult::TPtr Ev;
     TReplication::TPtr Replication;
@@ -53,7 +71,12 @@ public:
             return true;
         }
 
-        if (Replication->GetDesiredState() == TReplication::EState::Done) {
+        const bool discoveringMetadata = target->GetStreamState() == TReplication::EStreamState::Ready
+            && (target->GetKind() == TReplication::ETargetKind::Table || target->GetKind() == TReplication::ETargetKind::IndexTable)
+            && !target->GetStreamCreatedAt();
+        const bool recoveringDrain = discoveringMetadata && Replication->DrainsGlobalWrites()
+            && Replication->GetState() == TReplication::EState::Ready && Self->DeferredAlters.contains(rid);
+        if (Replication->GetDesiredState() == TReplication::EState::Done && !recoveringDrain) {
             const auto* object = Self->FindSchemaObject(*Replication, *target);
             if (object && object->TargetId && object->State != ESchemaObjectState::Active
                 && target->GetStreamState() == TReplication::EStreamState::Creating)
@@ -88,14 +111,21 @@ public:
             return true;
         }
 
-        const bool discoveringMetadata = target->GetStreamState() == TReplication::EStreamState::Ready
-            && target->GetKind() == TReplication::ETargetKind::Table
-            && !target->GetStreamCreatedAt();
         if (target->GetStreamState() != TReplication::EStreamState::Creating && !discoveringMetadata) {
             YDB_LOG_WARN_CTX(ctx, "Stream state mismatch",
                 {"rid", rid},
                 {"tid", tid},
                 {"state", target->GetStreamState()});
+            return true;
+        }
+
+        if (!Ev->Get()->IsSuccess() && discoveringMetadata
+            && (target->GetKind() == TReplication::ETargetKind::IndexTable || recoveringDrain))
+        {
+            const auto& status = Ev->Get()->Status;
+            NIceDb::TNiceDb db(txc.DB);
+            Self->FailStreamGeneration(db, *Replication, *target,
+                TStringBuilder() << status.GetStatus() << ", " << status.GetIssues().ToOneLineString());
             return true;
         }
 
@@ -169,6 +199,10 @@ public:
                 && target->GetDstState() == TReplication::EDstState::Error)
             {
                 Self->StopFailedEventsTarget(Replication->GetId(), *target, ctx);
+            } else if (target && target->GetDstState() == TReplication::EDstState::Error
+                && Replication->GetState() == TReplication::EState::Error)
+            {
+                Self->StopWorkersForMismatch(Replication->GetId(), ctx);
             }
             Replication->Progress(ctx);
             Self->ProgressIndexRetirements(ctx);

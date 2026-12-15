@@ -1,4 +1,5 @@
 #include "datashard_impl.h"
+#include "datashard_common_upload.h"
 #include "datashard_direct_transaction.h"
 #include "datashard_txs.h"
 
@@ -209,7 +210,8 @@ static bool AllowExecuteAtReplicated(TDataShard*, TEvRequest&) {
 }
 
 static bool AllowExecuteAtReplicated(TDataShard* self, TEvDataShard::TEvUploadRowsRequest::TPtr& ev) {
-    return self->IsImportingReplica() && ev->Get()->Record.GetWriteToTableShadow();
+    const auto& record = ev->Get()->Record;
+    return (self->IsImportingReplica() && record.GetWriteToTableShadow()) || IsReplicaColumnBuild(*self, record);
 }
 
 static bool AllowExecuteAtReplicated(TDataShard* self, TEvDataShard::TEvS3UploadRowsRequest::TPtr&) {
