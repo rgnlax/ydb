@@ -8,6 +8,7 @@ PEERDIR(
     ydb/core/engine/minikql
     ydb/core/kesus/tablet
     ydb/core/kqp/common/events
+    ydb/core/kqp/common/simple
     ydb/services/scheme_secret
     ydb/core/persqueue/public/schema
     ydb/core/protos
@@ -28,6 +29,7 @@ PEERDIR(
     ydb/library/yql/public/ydb_issue
     ydb/public/api/protos
     ydb/public/sdk/cpp/src/client/proto
+    ydb/public/sdk/cpp/src/client/value
     ydb/services/metadata
     yql/essentials/public/issue
     library/cpp/json
@@ -37,6 +39,7 @@ PEERDIR(
 
 SRCS(
     allocated_tx_ids.cpp
+    column_snapshot.cpp
     controller.cpp
     dst_alterer.cpp
     dst_creator.cpp

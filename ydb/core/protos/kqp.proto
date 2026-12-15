@@ -211,6 +211,7 @@ message TQueryRequest {
     optional bool ReportWmStateChanges = 44;
     // Raw internal x-ydb-mvcc-version metadata; validated by the session actor.
     optional string MvccVersion = 45;
+    optional NKqpProto.TKqpTableInfo ExpectedTable = 46;
 }
 
 message TVectorIndexKmeansTreeDescription {
