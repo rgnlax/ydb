@@ -1,6 +1,8 @@
 #include "controller_impl.h"
 #include "scheme_object_event_handlers.h"
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -15,13 +17,62 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
     std::optional<std::pair<ui64, ui64>> ResumeBarrier;
     std::optional<ui64> RefreshStream;
 
+    bool PredatesStream(const TString& name) const {
+        const auto predates = [&](const auto& change) {
+            return change.HasSubscribers() && !IsIn(change.GetSubscribers().GetStreamNames(), name);
+        };
+        return Event.HasChangefeedCreated() ? predates(Event.GetChangefeedCreated())
+            : Event.HasChangefeedAltered() ? predates(Event.GetChangefeedAltered()) : predates(Event.GetChangefeedDropped());
+    }
+
+    void BootstrapChangefeed(NIceDb::TNiceDb& db, ui64 tableId, ui64 txId) {
+        const auto& record = Ev->Get()->Record;
+        const auto worker = TWorkerId::Parse(record.GetWorker());
+        const auto key = std::make_pair(worker.ReplicationId(), worker.TargetId());
+        const auto& path = Event.GetEntity().GetPath().GetPathId();
+        if (!Event.GetProducerId() || path.GetOwnerId() != Event.GetProducerId() || !path.GetLocalId()) {
+            Decision->Action = EAction::Fail;
+            Decision->Error = "Missing source changefeed identity during bootstrap";
+            return;
+        }
+
+        auto [it, inserted] = Self->SchemaBarriers.try_emplace(key);
+        auto& barrier = it->second;
+        if (inserted) {
+            barrier.BootstrapTableId = tableId;
+            barrier.Phase = ESchemaBarrierPhase::Altering;
+            barrier.ObjectEvent = std::make_shared<NKikimrSchemeObjectEvents::TEvent>(Event);
+            TRowVersion(Event.GetVersion(), txId).ToProto(barrier.Schema.MutableVersion());
+            barrier.Schema.AddChangefeedIds(path.GetLocalId());
+            db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+                NIceDb::TUpdate<Schema::Targets::BootstrapTableId>(tableId),
+                NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
+                NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString()),
+                NIceDb::TUpdate<Schema::Targets::ObjectEvent>(Event.SerializeAsString()),
+                NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0));
+        } else if (barrier.BootstrapTableId != tableId || !barrier.ObjectEvent
+            || barrier.ObjectEvent->GetProducerId() != Event.GetProducerId()
+            || barrier.ObjectEvent->GetSeqNo() != Event.GetSeqNo())
+        {
+            Decision->Action = EAction::Fail;
+            Decision->Error = "Conflicting changefeed events during bootstrap";
+            return;
+        }
+        barrier.ObjectReporter.emplace(worker, record.GetOffset());
+        ResumeBarrier = key;
+    }
+
     void MatchSchemaBarrier(NIceDb::TNiceDb& db) {
         if (Decision->Action != EAction::Apply) {
             return;
         }
 
         const bool constraints = Event.HasColumnConstraintsChanged();
+        const bool feed = Event.HasChangefeedCreated() || Event.HasChangefeedAltered() || Event.HasChangefeedDropped();
         const auto txId = constraints ? Event.GetColumnConstraintsChanged().GetBarrierTxId()
+            : Event.HasChangefeedCreated() ? Event.GetChangefeedCreated().GetBarrierTxId()
+            : Event.HasChangefeedAltered() ? Event.GetChangefeedAltered().GetBarrierTxId()
+            : Event.HasChangefeedDropped() ? Event.GetChangefeedDropped().GetBarrierTxId()
             : Event.HasIndexCreated() ? Event.GetIndexCreated().GetBarrierTxId()
             : Event.GetIndexDropped().GetBarrierTxId();
         if (constraints && !txId) {
@@ -39,13 +90,25 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 Decision->Action = EAction::Wait;
                 return;
             }
+            if (feed && txId && !table->GetStreamName().empty() && PredatesStream(table->GetStreamName())) {
+                return BootstrapChangefeed(db, table->GetId(), txId);
+            }
+            if (feed && (!txId || !table->GetStreamSchemaChanges().value())) {
+                if (Replication->GetConfig().GetConsistencySettings().HasRow()) {
+                    Decision->Action = EAction::Apply;
+                    return;
+                }
+                Decision->Action = EAction::Fail;
+                Decision->Error = "Table object change requires a matching CDC schema record";
+                return;
+            }
 
             const TRowVersion expected(Event.GetVersion(), txId);
             const auto key = std::make_pair(Replication->GetId(), table->GetId());
             const auto found = txId ? Self->SchemaBarriers.find(key) : Self->SchemaBarriers.end();
             const auto actual = found != Self->SchemaBarriers.end()
                 ? TRowVersion::FromProto(found->second.Schema.GetVersion()) : TRowVersion::Min();
-            if (found == Self->SchemaBarriers.end() || actual < expected) {
+            if (!feed && (found == Self->SchemaBarriers.end() || actual < expected)) {
                 const auto createdAt = table->GetStreamCreatedAt();
                 if (!createdAt || !createdAt->Step || !createdAt->TxId) {
                     Decision->Action = EAction::Wait;
@@ -93,26 +156,42 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
             }
 
             auto& barrier = found->second;
+            if (feed) {
+                const auto& id = Event.GetEntity().GetPath().GetPathId();
+                if (actual > expected || barrier.IsDestinationSchemaReady()) {
+                    Decision->Action = EAction::Fail;
+                    Decision->Error = "Table CDC barrier passed an unacknowledged changefeed event";
+                    return;
+                }
+                if (!Event.GetProducerId() || id.GetOwnerId() != Event.GetProducerId()
+                    || !IsIn(barrier.Schema.GetChangefeedIds(), id.GetLocalId()))
+                {
+                    Decision->Action = EAction::Fail;
+                    Decision->Error = "Table CDC barrier cannot apply this scheme object change";
+                    return;
+                }
+            }
             if (constraints && (actual != expected || !barrier.Schema.GetColumnConstraintsChanged())) {
                 Decision->Action = EAction::Fail;
                 Decision->Error = "Missing matching column constraints marker in the table CDC barrier";
                 return;
             }
-            if (!constraints && (actual > expected || barrier.IsDestinationSchemaReady())) {
+            if (!feed && !constraints && (actual > expected || barrier.IsDestinationSchemaReady())) {
                 Decision->Action = EAction::Skip;
                 return;
             }
-            if ((!constraints && (!barrier.Schema.HasIndexes() || barrier.Schema.GetColumnConstraintsChanged()))
+            if ((!feed && !constraints && (!barrier.Schema.HasIndexes() || barrier.Schema.GetColumnConstraintsChanged()
+                    || barrier.Schema.ChangefeedIdsSize()))
                 || barrier.Phase == ESchemaBarrierPhase::Error
-                || (barrier.IsDestinationSchemaReady() && !barrier.IndexEvent))
+                || (barrier.IsDestinationSchemaReady() && !barrier.ObjectEvent))
             {
                 Decision->Action = EAction::Fail;
                 Decision->Error = "Table CDC barrier cannot apply the schema event";
                 return;
             }
-            if (barrier.IndexEvent && (barrier.IndexEvent->GetProducerId() != Event.GetProducerId()
-                || barrier.IndexEvent->GetSeqNo() != Event.GetSeqNo()
-                || barrier.IndexEvent->GetChangeCase() != Event.GetChangeCase()))
+            if (barrier.ObjectEvent && (barrier.ObjectEvent->GetProducerId() != Event.GetProducerId()
+                || barrier.ObjectEvent->GetSeqNo() != Event.GetSeqNo()
+                || barrier.ObjectEvent->GetChangeCase() != Event.GetChangeCase()))
             {
                 Decision->Action = EAction::Fail;
                 Decision->Error = "Conflicting schema events for the same table CDC barrier";
@@ -122,13 +201,13 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 Decision->Action = EAction::Skip;
                 return;
             }
-            if (!barrier.IndexEvent) {
-                barrier.IndexEvent = std::make_shared<NKikimrSchemeObjectEvents::TEvent>(Event);
+            if (!barrier.ObjectEvent) {
+                barrier.ObjectEvent = std::make_shared<NKikimrSchemeObjectEvents::TEvent>(Event);
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-                    NIceDb::TUpdate<Schema::Targets::IndexEvent>(Event.SerializeAsString()));
+                    NIceDb::TUpdate<Schema::Targets::ObjectEvent>(Event.SerializeAsString()));
             }
             const auto& record = Ev->Get()->Record;
-            barrier.IndexReporter.emplace(TWorkerId::Parse(record.GetWorker()), record.GetOffset());
+            barrier.ObjectReporter.emplace(TWorkerId::Parse(record.GetWorker()), record.GetOffset());
             barrier.WaitingForIndexEvent = false;
             ResumeBarrier = key;
             return;
@@ -137,6 +216,9 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
         if (constraints) {
             Decision->Action = EAction::Fail;
             Decision->Error = "Column constraints require a matching table target";
+        } else if (feed && Replication->GetConfig().GetConsistencySettings().HasGlobal()) {
+            Decision->Action = EAction::Fail;
+            Decision->Error = "GLOBAL changefeed event has no matching table target";
         }
     }
 
@@ -168,7 +250,9 @@ public:
 
         if (Event.ParseFromString(record.GetEvent())) {
             Decision = Self->SchemeObjectEventDispatcher.Decide(*Replication, id.TargetId(), Event);
-            if (Event.HasIndexCreated() || Event.HasIndexDropped() || Event.HasColumnConstraintsChanged()) {
+            if (Event.HasIndexCreated() || Event.HasIndexDropped() || Event.HasColumnConstraintsChanged()
+                || Event.HasChangefeedCreated() || Event.HasChangefeedAltered() || Event.HasChangefeedDropped())
+            {
                 NIceDb::TNiceDb db(txc.DB);
                 MatchSchemaBarrier(db);
                 if (Decision->Action != EAction::Fail && (Decision->Error || target->GetIssue())) {
@@ -395,6 +479,11 @@ void TController::FailSchemeObjectEventsTarget(NIceDb::TNiceDb& db, ui64 replica
     db.Table<Schema::Targets>().Key(replicationId, target.GetId()).Update(
         NIceDb::TUpdate<Schema::Targets::DstState>(target.GetDstState()),
         NIceDb::TUpdate<Schema::Targets::Issue>(target.GetIssue()));
+    for (auto& [key, barrier] : SchemaBarriers) {
+        if (key.first == replicationId && barrier.IsWaitingForChangefeed()) {
+            FailSchemaBarrier(barrier, key, db, error);
+        }
+    }
 }
 
 void TController::StopFailedEventsTarget(ui64 replicationId, const TReplication::ITarget& target, const TActorContext& ctx) {
@@ -410,13 +499,17 @@ void TController::StopFailedEventsTarget(ui64 replicationId, const TReplication:
 
     for (auto& [key, barrier] : SchemaBarriers) {
         if (key.first != replicationId || barrier.Phase != ESchemaBarrierPhase::Altering
-            || barrier.IndexEvent || barrier.DstAlterTxId || barrier.Schema.HasChecksumCheckpoint())
+            || barrier.ObjectEvent || barrier.DstAlterTxId || barrier.Schema.HasChecksumCheckpoint())
         {
             continue;
         }
         barrier.WaitingForIndexEvent = false;
         StopSchemaChangeDstAlter(key, ctx);
         StartSchemaChangeDstAlter(key, ctx);
+    }
+    if (auto replication = Find(replicationId); replication && replication->GetState() == TReplication::EState::Error) {
+        replication->Progress(ctx);
+        MaybeResumeDeferredAlter(replicationId, ctx);
     }
 }
 

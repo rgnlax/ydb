@@ -1,5 +1,7 @@
 #include "datashard_impl.h"
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NDataShard {
 
 class TDataShard::TTxRemoveSchemaSnapshots: public NTabletFlatExecutor::TTransactionBase<TDataShard> {
@@ -33,6 +35,18 @@ public:
             }
 
             if (snapshot->Schema->GetTableSchemaVersion() >= table->GetTableSchemaVersion()) {
+                Self->PendingSchemaSnapshotsToGc.pop_back();
+                continue;
+            }
+
+            if (table->IsReplicated() && txc.DB.GetScheme().GetTableInfo(table->LocalTid)
+                && AnyOf(txc.DB.GetOpenTxs(table->LocalTid), [&](ui64 writeTxId) {
+                    const auto* pending = Self->LockChangeRecords.FindPtr(writeTxId);
+                    return pending && AnyOf(pending->Changes, [&](const auto& change) {
+                        return TSchemaSnapshotKey(change.TableId, change.SchemaVersion) == key;
+                    });
+                }))
+            {
                 Self->PendingSchemaSnapshotsToGc.pop_back();
                 continue;
             }

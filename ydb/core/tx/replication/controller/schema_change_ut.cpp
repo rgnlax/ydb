@@ -6068,6 +6068,140 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         WaitForPaused(env, info);
     }
 
+    struct TChangefeedBarrierEnv: TTestEnv {
+        TReplicationTestInfo Info;
+        std::optional<TWorkerId> First;
+        std::optional<TWorkerId> Second;
+        std::optional<TWorkerId> Events;
+
+        static NTestHelpers::TFeatureFlags MakeFlags() {
+            NTestHelpers::TFeatureFlags flags;
+            flags.FeatureFlags.SetEnableSchemeObjectEvents(true);
+            flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+            return flags;
+        }
+
+        TChangefeedBarrierEnv()
+            : TTestEnv(MakeFlags())
+        {
+            MkDir("/Root", ".metadata");
+            UNIT_ASSERT_VALUES_EQUAL(CreateTopic("/Root/.metadata",
+                *MakeTopicDescription(TTestTopicDescription{.Name = "scheme_object_events"})), NMsgBusProxy::MSTATUS_OK);
+            Info = StartReplication(*this, 2, "root@builtin", true);
+            TVector<NKikimrReplication::TEvRunWorker> runs;
+            for (ui32 i = 0; i < 3; ++i) {
+                runs.push_back(GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(GetSender())->Get()->Record);
+            }
+            const auto replica = GetPathId("/Root/replica1");
+            for (const auto& run : runs) {
+                const auto& cmd = run.GetCommand();
+                const auto worker = TWorkerId::Parse(run.GetWorker());
+                if (cmd.HasSchemeObjectEventsWriter()) {
+                    Events = worker;
+                } else if (TPathId::FromProto(cmd.GetLocalTableWriter().GetPathId()) == replica) {
+                    First = worker;
+                } else {
+                    Second = worker;
+                }
+            }
+            UNIT_ASSERT(First && Second && Events);
+            AttachWorkers(*this, Info.ControllerId, {*First, *Second, *Events});
+            for (const auto& worker : {*First, *Second}) {
+                SendAsync(Info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
+            }
+            DescribeReplication(*this, Info);
+        }
+
+        void ReportMarker(ui64 n, ui64 step) {
+            auto schema = MakeSchemaChange(step, 11 + n, 2, false);
+            schema.AddChangefeedIds(21 + n);
+            SendAsync(Info.ControllerId, MakeSchemaChangeReport(n == 1 ? *First : *Second, schema));
+        }
+
+        void ReportCreate(ui64 n, ui64 step, bool unsupported = false) {
+            NKikimrSchemeObjectEvents::TEvent event;
+            event.SetProducerId(17);
+            event.SetSeqNo(n);
+            event.SetVersion(step);
+            auto* path = event.MutableEntity()->MutablePath();
+            path->SetPath(TStringBuilder() << "/Root/table" << n);
+            path->MutablePathId()->SetOwnerId(17);
+            path->MutablePathId()->SetLocalId(21 + n);
+            auto* change = event.MutableChangefeedCreated();
+            change->SetName("feed");
+            change->SetBarrierTxId(11 + n);
+            change->SetMode(NKikimrSchemeOp::ECdcStreamModeKeysOnly);
+            change->SetFormat(NKikimrSchemeOp::ECdcStreamFormatJson);
+            if (unsupported) {
+                change->SetPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange);
+            }
+            auto report = MakeHolder<TEvService::TEvSchemeObjectEventReport>();
+            Events->Serialize(*report->Record.MutableWorker());
+            report->Record.SetOffset(n);
+            report->Record.SetEvent(event.SerializeAsString());
+            SendAsync(Info.ControllerId, report.Release());
+        }
+    };
+
+    Y_UNIT_TEST(ChangefeedMarkersDrainEarlierGlobalWriteBeforeSecondEvent) {
+        // given
+        TChangefeedBarrierEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto assigned = env.Send<TEvService::TEvTxIdResult>(env.Info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        const auto& write = assigned->Get()->Record.GetVersionTxIds(0);
+        const auto end = write.GetVersion().GetStep();
+        const auto proxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(proxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+
+        // when
+        env.ReportMarker(1, end + 1);
+        env.ReportCreate(1, end + 1);
+        DescribeReplication(env, env.Info);
+        env.ReportMarker(2, end + 2);
+        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(commit);
+        UNIT_ASSERT_VALUES_EQUAL(commit->Get()->Record.GetTransaction().GetCommitWrites().GetWriteTxId(), write.GetTxId());
+        runtime.RegisterService(MakeTxProxyID(), proxy);
+        runtime.Send(commit->Forward(proxy));
+
+        // then
+        for (ui64 n : {1u, 2u}) {
+            if (n == 2) {
+                env.ReportCreate(n, end + n);
+            }
+            const auto ack = runtime.GrabEdgeEvent<TEvService::TEvSchemeObjectEventResult>(env.GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT(ack);
+            UNIT_ASSERT_VALUES_EQUAL(ack->Get()->Record.GetOffset(), n);
+            const TString path = TStringBuilder() << "/Root/replica" << n << "/feed";
+            UNIT_ASSERT_VALUES_EQUAL(env.GetDescription(path).GetSchemeStatus(), NKikimrScheme::StatusSuccess);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ChangefeedMarkerFailsWithEventsTarget, MarkerFirst) {
+        // given
+        TChangefeedBarrierEnv env;
+        if (MarkerFirst) {
+            env.ReportMarker(1, 100);
+            UNIT_ASSERT(WaitFor([&] { return HasSchemaBarrierWorker(env, env.Info.ControllerId, *env.First); }));
+        }
+
+        // when
+        env.ReportCreate(1, 100, true);
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadPersistedDstState(env.GetRuntime(), env.Info.ControllerId, *env.Events) == TReplication::EDstState::Error;
+        }));
+        if (!MarkerFirst) {
+            env.ReportMarker(1, 100);
+        }
+
+        // then
+        UNIT_ASSERT(WaitFor([&] { return DescribeReplication(env, env.Info)->Get()->Record.GetState().HasError(); }));
+        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, env.Info.ControllerId, *env.First), 4u);
+        UNIT_ASSERT_VALUES_UNEQUAL(env.GetDescription("/Root/replica1/feed").GetSchemeStatus(), NKikimrScheme::StatusSuccess);
+    }
+
     Y_UNIT_TEST(ShouldNotRecreateRemovedWorkerRowWhenBarrierResetsHeartbeats) {
         // given
         TEnv env;

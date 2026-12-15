@@ -661,6 +661,7 @@ message TSchemaChange {
         NKikimrChangeExchange.TCdcChecksumCheckpoint ChecksumCheckpoint = 7;
         NKikimrChangeExchange.TCdcChecksumResult ChecksumResult = 8;
     }
+    repeated uint64 ChangefeedIds = 10;
 }
 
 message TEvSchemaChangeReport {

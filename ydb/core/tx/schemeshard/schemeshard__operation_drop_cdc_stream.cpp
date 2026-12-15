@@ -60,6 +60,8 @@ public:
         {
             NKikimrSchemeObjectEvents::TChangefeedDropped change;
             change.SetName(path->Name);
+            change.SetBarrierTxId(ui64(OperationId.GetTxId()));
+            NCdcStreamAtTable::FillChangefeedSubscribers(path->ParentPathId, context, *change.MutableSubscribers());
             PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change), pathId);
         }
         context.SS->PersistRemoveCdcStream(db, pathId);
@@ -184,7 +186,7 @@ public:
 
             // Dropping the table must also remove its CDC streams.
             if (checks && !tablePath.IsUnderDeleting()) {
-                checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction));
+                checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction), false);
             }
 
             if (checks && !tablePath.IsInsideTableIndexPath()) {
@@ -270,6 +272,7 @@ protected:
         }
 
         Y_VERIFY_S(!streamPathIds.empty(), "No CDC streams planned for drop");
+        NCdcStreamAtTable::FillChangefeedBarrier(pathId, context, streamPathIds, *notice.MutableChangefeedBarrier());
 
         for (const auto& streamId : streamPathIds) {
             streamId.ToProto(notice.AddStreamPathId());
@@ -389,7 +392,7 @@ public:
                 .IsResolved()
                 .NotDeleted()
                 .IsTable()
-                .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction))
+                .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction), false)
                 .NotUnderDeleting()
                 .NotUnderOperation();
 
@@ -534,7 +537,7 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoDropStreamPathChecks(
             .IsResolved()
             .NotDeleted()
             .IsTable()
-            .NotAsyncReplicaTableUnlessOwnedBy(owner)
+            .NotAsyncReplicaTableUnlessOwnedBy(owner, false)
             .NotUnderDeleting()
             .NotUnderOperation();
 

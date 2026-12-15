@@ -829,6 +829,9 @@ class TLocalTableWriter
         }
 
         RefreshingSchema = true;
+        if (schema.ChangefeedIdsSize()) {
+            TxIds.clear();
+        }
         // A restarted worker may already have the post-DDL destination
         // version. Exact schema verification below is then the safety check;
         // requiring a newer version would park replay forever.

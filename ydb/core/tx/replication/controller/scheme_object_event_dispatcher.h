@@ -74,6 +74,7 @@ public:
 
     void PersistApplied(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId, ui64 producerId, ui64 seqNo);
     void SavePath(NIceDb::TNiceDb& db, const TWorkerId& worker, ui64 producerId, ui64 srcPathId, ui64 dstPathId);
+    ui64 FindPath(const TWorkerId& worker, ui64 producerId, ui64 srcPathId) const;
     void Cancel(ui64 replicationId, ui64 targetId);
     void RemoveTarget(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId);
 

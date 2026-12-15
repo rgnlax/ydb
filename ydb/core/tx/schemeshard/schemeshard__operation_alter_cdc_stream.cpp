@@ -63,6 +63,8 @@ public:
         if (!path->AsyncReplication.IsDefined() && stream->State == NKikimrSchemeOp::ECdcStreamStateDisabled) {
             NKikimrSchemeObjectEvents::TChangefeedAltered change;
             change.SetName(path->Name);
+            change.SetBarrierTxId(ui64(OperationId.GetTxId()));
+            NCdcStreamAtTable::FillChangefeedSubscribers(path->ParentPathId, context, *change.MutableSubscribers());
             PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change), pathId);
         }
 
@@ -147,7 +149,7 @@ public:
                 .IsResolved()
                 .NotDeleted()
                 .IsTable()
-                .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction))
+                .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction), false)
                 .NotUnderDeleting();
 
             // Allow CDC operations on tables that are under incremental backup/restore
@@ -278,6 +280,9 @@ protected:
 
             Y_ABORT_UNLESS(stream->AlterData);
             context.SS->DescribeCdcStream(childPathId, childName, stream->AlterData, *notice.MutableStreamDescription());
+            if (stream->AlterData->State == NKikimrSchemeOp::ECdcStreamStateDisabled) {
+                NCdcStreamAtTable::FillChangefeedBarrier(pathId, context, {childPathId}, *notice.MutableChangefeedBarrier());
+            }
         }
     }
 
@@ -389,7 +394,7 @@ public:
                 .IsResolved()
                 .NotDeleted()
                 .IsTable()
-                .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction))
+                .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction), false)
                 .NotUnderDeleting();
 
             // Allow CDC operations on tables that are under incremental backup/restore
@@ -521,7 +526,7 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoAlterStreamPathChecks(
             .IsResolved()
             .NotDeleted()
             .IsTable()
-            .NotAsyncReplicaTableUnlessOwnedBy(owner);
+            .NotAsyncReplicaTableUnlessOwnedBy(owner, false);
 
         // Allow CDC operations on tables that are under incremental backup/restore
         if (checks && tablePath.IsUnderOperation() &&

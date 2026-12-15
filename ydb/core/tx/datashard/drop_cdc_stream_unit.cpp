@@ -1,3 +1,4 @@
+#include "cdc_schema_change.h"
 #include "datashard_cdc_stream_common.h"
 #include "datashard_impl.h"
 #include "datashard_locks_db.h"
@@ -65,6 +66,8 @@ public:
             const TSnapshotKey key(pathId, snapshot.GetStep(), snapshot.GetTxId());
             DataShard.GetSnapshotManager().RemoveSnapshot(txc.DB, key);
         }
+
+        PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo, &params.GetChangefeedBarrier());
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
         op->Result()->SetStepOrderId(op->GetStepOrder().ToPair());
