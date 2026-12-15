@@ -8,14 +8,16 @@
 namespace NKikimr::NSchemeShard::NCdcStreamAtTable {
 
 TPathId GetReplicationOwner(const NKikimrSchemeOp::TModifyScheme& tx) {
-    if (tx.GetInternal() && tx.HasExpectedReplicationOwnerPathId() && AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
+    if (tx.GetInternal() && tx.HasExpectedReplicationOwnerPathId()
+        && (AppData()->FeatureFlags.GetEnableSchemeObjectEvents() || tx.GetAlterCdcStream().HasGetReady()))
+    {
         return TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId());
     }
     return {};
 }
 
 void SetReplicationOwner(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& owner) {
-    if (owner != TPathId{} && owner.OwnerId && owner.LocalPathId) {
+    if (owner && owner.OwnerId && owner.LocalPathId) {
         owner.ToProto(tx.MutableExpectedReplicationOwnerPathId());
         tx.SetInternal(true);
     }
@@ -198,7 +200,7 @@ void CheckSrcDirOnPropose(
         .NotUnderDeleting();
 
     if (checks) {
-        if (!internal || !path.IsImportingReplica()) {
+        if (!internal || owner || !path.IsImportingReplica()) {
             checks.NotAsyncReplicaTableUnlessOwnedBy(owner);
         }
 

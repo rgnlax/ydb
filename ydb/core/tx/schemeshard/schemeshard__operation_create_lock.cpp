@@ -142,7 +142,7 @@ public:
                 .NotUnderOperation()
                 .IsTable();
 
-            if (checks && (!Transaction.GetInternal() || !tablePath.IsImportingReplica())) {
+            if (checks && (!Transaction.GetInternal() || Transaction.HasExpectedReplicationOwnerPathId() || !tablePath.IsImportingReplica())) {
                 checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction));
             }
 

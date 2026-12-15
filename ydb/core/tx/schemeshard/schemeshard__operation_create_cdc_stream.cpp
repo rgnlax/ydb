@@ -179,7 +179,7 @@ public:
                 .NotBackupTable()
                 .NotUnderDeleting();
 
-            if (checks && (!Transaction.GetInternal() || !tablePath.IsImportingReplica())) {
+            if (checks && (!Transaction.GetInternal() || Transaction.HasExpectedReplicationOwnerPathId() || !tablePath.IsImportingReplica())) {
                 checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction));
             }
 
@@ -1004,7 +1004,7 @@ ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, co
         .NotUnderDeleting()
         .NotUnderOperation();
 
-    if (checks && (!internal || !tablePath.IsImportingReplica())) {
+    if (checks && (!internal || owner || !tablePath.IsImportingReplica())) {
         checks.NotAsyncReplicaTableUnlessOwnedBy(owner);
     }
 
@@ -1141,7 +1141,10 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
     });
 
-    const auto owner = isAsyncReplication ? TPathId{} : NCdcStreamAtTable::GetReplicationOwner(tx);
+    const auto owner = NCdcStreamAtTable::GetReplicationOwner(tx);
+    if (tx.HasExpectedReplicationOwnerPathId() && (isAsyncReplication || !owner || !owner.OwnerId || !owner.LocalPathId)) {
+        return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "Invalid owner for replicated changefeed")};
+    }
     const auto checksResult = DoNewStreamPathChecks(
         context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal(), isAsyncReplication, owner);
     if (std::holds_alternative<ISubOperation::TPtr>(checksResult)) {
