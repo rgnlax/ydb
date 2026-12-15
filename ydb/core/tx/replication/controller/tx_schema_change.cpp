@@ -25,7 +25,7 @@ namespace {
 using TFamily = NKikimrReplication::TSchemaChange::TFamily;
 
 bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
-    if (schema.HasPreviousPrimaryKeySize() && (!schema.GetPreviousPrimaryKeySize()
+    if (schema.HasPreviousPrimaryKeySize() && (schema.HasReplacedIndex() || !schema.GetPreviousPrimaryKeySize()
         || schema.GetPreviousPrimaryKeySize() >= schema.PrimaryKeyColumnNamesSize()
         || !schema.GetVersion().GetStep() || !schema.GetVersion().GetTxId()
         || schema.GetColumnConstraintsChanged() || schema.ChangefeedIdsSize() || schema.HasTruncatedTableId()
@@ -44,6 +44,14 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
                 || schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
     }
     if (!schema.HasVersion() || TRowVersion::FromProto(schema.GetVersion()).IsMax() || !schema.GetSourceSchemaVersion()) {
+        return false;
+    }
+
+    if (schema.HasReplacedIndex() && (schema.GetReplacedIndex().empty() || !schema.GetIndexes().ItemsSize()
+        || schema.GetReplacedIndex() == "." || schema.GetReplacedIndex() == ".."
+        || schema.GetReplacedIndex().Contains('/') || schema.ChangefeedIdsSize()
+        || schema.HasTruncatedTableId() || schema.GetColumnConstraintsChanged()))
+    {
         return false;
     }
 
@@ -410,6 +418,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
                 NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                NIceDb::TUpdate<Schema::Targets::IndexDropTxId>(0),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
             Self->SchemaBarriers.erase(it);
             it = Self->SchemaBarriers.end();
@@ -448,6 +457,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::ObjectEvent>(TString()),
                 NIceDb::TUpdate<Schema::Targets::AppliedChangefeeds>(0),
                 NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                NIceDb::TUpdate<Schema::Targets::IndexDropTxId>(0),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString())
             );
 
@@ -618,7 +628,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     void RemoveDroppedIndexTargets(const std::pair<ui64, ui64>& key,
             const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db)
     {
-        if (!schema.HasIndexes() || schema.ChangefeedIdsSize() || schema.HasTruncatedTableId() || schema.HasPreviousPrimaryKeySize()) {
+        if (!schema.HasIndexes() || schema.ChangefeedIdsSize() || schema.HasTruncatedTableId() || schema.HasPreviousPrimaryKeySize() || schema.HasReplacedIndex()) {
             return;
         }
 
@@ -647,36 +657,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 continue;
             }
 
-            // Persist exclusion with the first accepted base-table report.
-            // The source DROP has already removed the index stream.
-            target->SetDstState(TReplication::EDstState::Removing);
-            target->SetStreamState(TReplication::EStreamState::Removed);
-            const auto actor = Self->IndexReadyActors.find(std::make_pair(key.first, target->GetId()));
-            if (actor != Self->IndexReadyActors.end()) {
-                StoppedIndexActors.push_back(actor->second);
-                Self->IndexReadyActors.erase(actor);
-            }
-            db.Table<Schema::Targets>().Key(key.first, target->GetId()).Update(
-                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
-            );
-            db.Table<Schema::SrcStreams>().Key(key.first, target->GetId()).Update(
-                NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState())
-            );
-
-            for (const auto wid : target->GetWorkers()) {
-                const TWorkerId id(key.first, target->GetId(), wid);
-                Self->WorkersWithHeartbeat.erase(id);
-                Self->PendingHeartbeats.erase(id);
-                Self->BootQueue.erase(id);
-                for (auto it = Self->WorkersByHeartbeat.begin(); it != Self->WorkersByHeartbeat.end();) {
-                    it->second.erase(id);
-                    if (it->second.empty()) {
-                        it = Self->WorkersByHeartbeat.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            }
+            Self->RetireIndexTarget(key.first, *target, db, StoppedIndexActors);
             ProgressRemovedIndexes = true;
             RecheckHeartbeats = true;
         }
@@ -1048,6 +1029,15 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     {
         return;
     }
+    if (barrier.Schema.HasReplacedIndex() && !barrier.DstAlterTxId) {
+        const auto src = CanonizePath(ChildPath(SplitPath(target->GetSrcPath()), barrier.Schema.GetReplacedIndex()));
+        if (AnyOf(replication->GetTargets(), [&](const auto* member) {
+            return member->GetKind() == TReplication::ETargetKind::IndexTable
+                && member->GetSrcIndexPath() == src;
+        })) {
+            return;
+        }
+    }
     const bool feed = requireEvent && barrier.Schema.ChangefeedIdsSize();
     ui64 feedPathId = 0;
     bool pendingScanWrites = false;
@@ -1071,6 +1061,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     }
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
+        .IndexDropTxId = it->second.IndexDropTxId,
         .StopBeforeTableChange = feed ? pendingScanWrites : global && !exact
             && !GlobalWriteTxs.GetAssignedTxIds().empty() && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
@@ -1125,14 +1116,20 @@ public:
             return true;
         }
 
-        TxId = it->second.DstAlterTxId;
+        auto& barrier = it->second;
+        if (Event->Get()->IndexDrop && (!barrier.Schema.HasReplacedIndex() || barrier.DstAlterTxId)) {
+            return true;
+        }
+        auto& saved = Event->Get()->IndexDrop ? barrier.IndexDropTxId : barrier.DstAlterTxId;
+        TxId = saved;
         if (!TxId) {
             TxId = Event->Get()->TxId;
-            it->second.DstAlterTxId = TxId;
+            saved = TxId;
             NIceDb::TNiceDb db(txc.DB);
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(it->second.Phase)),
-                NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(TxId));
+                NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(barrier.DstAlterTxId),
+                NIceDb::TUpdate<Schema::Targets::IndexDropTxId>(barrier.IndexDropTxId));
         }
 
         return true;
@@ -1163,6 +1160,7 @@ void TController::EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, 
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
         NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+        NIceDb::TUpdate<Schema::Targets::IndexDropTxId>(0),
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
     if (const auto alterer = SchemaChangeDstAlterers.find(key); alterer != SchemaChangeDstAlterers.end()) {
         Send(alterer->second, new TEvents::TEvPoison());

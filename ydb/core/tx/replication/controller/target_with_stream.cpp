@@ -121,7 +121,7 @@ class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
 
     void DescribeReplica() {
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
-            new NSchemeShard::TEvSchemeShard::TEvDescribeScheme(DstPathId), DstPathId.OwnerId));
+            new NSchemeShard::TEvSchemeShard::TEvDescribeScheme(ReplicaTableId), ReplicaTableId.OwnerId));
         Become(&TThis::StateConfirmReplica);
     }
 
@@ -142,8 +142,9 @@ class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
 
         const auto& config = record.GetPathDescription().GetTable().GetReplicationConfig();
         using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+        const auto level = ConsistencySettings.HasGlobal() ? TConfig::CONSISTENCY_LEVEL_GLOBAL : TConfig::CONSISTENCY_LEVEL_ROW;
         if (!ReplicationPathId || !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) != ReplicationPathId
-            || config.GetMode() != TConfig::REPLICATION_MODE_READ_ONLY || config.GetConsistencyLevel() != TConfig::CONSISTENCY_LEVEL_ROW)
+            || config.GetMode() != TConfig::REPLICATION_MODE_READ_ONLY || config.GetConsistencyLevel() != level)
         {
             return PassAway();
         }
@@ -195,6 +196,7 @@ public:
             const TString& srcStreamConsumerName,
             const TPathId& dstPathId,
             const TPathId& replicationPathId,
+            const TPathId& replicaTableId,
             TRowVersion streamCreatedAt,
             bool catalogTable,
             const TReplication::ITarget::IConfig::TPtr& config,
@@ -212,6 +214,7 @@ public:
         , SrcStreamConsumerName(srcStreamConsumerName)
         , DstPathId(dstPathId)
         , ReplicationPathId(replicationPathId)
+        , ReplicaTableId(replicaTableId)
         , StreamCreatedAt(streamCreatedAt)
         , CatalogTable(catalogTable)
         , LogPrefix(CreateActorLogPrefix("TableWorkerRegistar", ReplicationId, TargetId))
@@ -251,6 +254,7 @@ private:
     const TString SrcStreamConsumerName;
     const TPathId DstPathId;
     const TPathId ReplicationPathId;
+    const TPathId ReplicaTableId;
     const TRowVersion StreamCreatedAt;
     const bool CatalogTable;
     TEvYdbProxy::TEvDescribeTopicResponse::TPtr PendingTopic;
@@ -557,8 +561,11 @@ TTargetWithStreamCounters* TTargetWithStream::GetCountersImpl() {
 IActor* TTargetWithStream::CreateWorkerRegistar(const TActorContext& ctx) const {
     auto replication = GetReplication();
     const auto& config = replication->GetConfig();
-    const bool confirmReplica = GetKind() == TReplication::ETargetKind::Table && GetStreamSchemaChanges().value_or(false)
-        && !config.GetConsistencySettings().HasGlobal() && AnyOf(replication->GetTargets(), [](const auto* sibling) {
+    const auto* base = GetKind() == TReplication::ETargetKind::IndexTable && config.GetConsistencySettings().HasGlobal()
+        ? replication->FindBaseTableTarget(*this) : nullptr;
+    const auto replicaTableId = base ? base->GetDstPathId() : GetDstPathId();
+    const bool confirmReplica = replicaTableId && (base || (GetKind() == TReplication::ETargetKind::Table
+        && GetStreamSchemaChanges().value_or(false))) && AnyOf(replication->GetTargets(), [](const auto* sibling) {
             return sibling->GetKind() == TReplication::ETargetKind::SchemeObjectEvents
                 && sibling->GetDstState() != TReplication::EDstState::Error;
         });
@@ -566,7 +573,7 @@ IActor* TTargetWithStream::CreateWorkerRegistar(const TActorContext& ctx) const 
     return new TWorkerRegistar(ctx.SelfID, replication->GetYdbProxy(),
         config.GetSrcConnectionParams(), config.GetConsistencySettings(),
         replication->GetId(), GetId(), GetStreamPath(), GetStreamConsumerName(), GetDstPathId(),
-        confirmReplica ? replication->GetPathId() : TPathId(), GetStreamCreatedAt().value_or(TRowVersion::Min()),
+        confirmReplica ? replication->GetPathId() : TPathId(), replicaTableId, GetStreamCreatedAt().value_or(TRowVersion::Min()),
         GetKind() == TReplication::ETargetKind::Table && IsSchemaSync(config), GetConfig(),
         config.GetTransferSpecific().GetBatching(), replication->GetDatabase(), config.GetMetricsConfig(),
         replication->GetLocation());

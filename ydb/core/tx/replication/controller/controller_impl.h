@@ -88,6 +88,7 @@ private:
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
+        ui64 IndexDropTxId = 0;
         std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> ObjectEvent;
         std::optional<std::pair<TWorkerId, ui64>> ObjectReporter;
         ui32 AppliedChangefeeds = 0;
@@ -333,6 +334,7 @@ private:
     class TTxHeartbeat;
     class TTxIndexBuild;
     class TTxIndexReady;
+    class TTxIndexRetired;
     class TTxCommitChanges;
     class TTxRunWorker;
     class TTxRemoveWorker;
@@ -370,6 +372,9 @@ private:
     void RunTxWorkerError(const TWorkerId& id, const TString& error, const TActorContext& ctx, bool sourceOffsetMismatch = false, TMaybe<ui64> sourceCommittedOffset = Nothing());
     TString QueueExactWriteTxIds(const TEvService::TEvGetTxId::TPtr& request, const TWorkerId& worker, const TRowVersion& from);
     void RunTxAssignTxId(const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvIndexRetired::TPtr& ev, const TActorContext& ctx);
+    void ProgressIndexRetirements(const TActorContext& ctx);
+    void RetireIndexTarget(ui64 rid, TReplication::ITarget& target, NIceDb::TNiceDb& db, TVector<TActorId>& stopped);
     void RunTxHeartbeat(const TActorContext& ctx);
     void RunTxIndexBuild(const TActorContext& ctx);
     void RunTxIndexReadyTxId(TEvPrivate::TEvSchemaChangeDstAlterTxId::TPtr& ev, const TActorContext& ctx);
@@ -540,6 +545,7 @@ private:
     THashMap<ui64, std::pair<ui64, ui64>> IndexCommits;
     THashSet<ui64> CompletedIndexCommits;
     THashMap<std::pair<ui64, ui64>, TActorId> IndexReadyActors;
+    THashMap<std::pair<ui64, TString>, TActorId> IndexRetirements;
     bool IndexBuildTxInFlight = false;
     TMap<ui64, TRowVersion> CommittedVersions; // Completed global frontier per replication.
     TGlobalWriteTxs GlobalWriteTxs{GlobalWriteTxsConfig, AllocatedTxIds}; // tx ids assigned to version

@@ -1,4 +1,5 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
+#include <ydb/core/tx/schemeshard/schemeshard__operation_drop_cdc_stream.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -105,6 +106,10 @@ public:
                         txState->SourcePathId.ToProto(remap->MutableSrcPathId());
                         txState->TargetPathId.ToProto(remap->MutableDstPathId());
                         auto targetIndexName = context.SS->PathsById.at(txState->TargetPathId);
+                        if (NCdcStreamAtTable::SupportsIndexReplacement(*context.SS, srcPath)) {
+                            notice->SetReplacedIndex(srcPath.LeafName().StartsWith("__ydb_rebuild_")
+                                ? targetIndexName->Name : srcPath.LeafName());
+                        }
 
                         for (const auto& [_, childPathId] : path->GetChildren()) {
                             Y_ABORT_UNLESS(context.SS->PathsById.contains(childPathId));
@@ -483,7 +488,14 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
         }
     }
 
-    if (NCdcStreamAtTable::HasCdcStreamOnImplTables(srcIndexPath)) {
+    const bool rebuild = tx.GetInternal() && allowOverwrite && srcIndex.StartsWith("__ydb_rebuild_");
+    if (!rebuild && NCdcStreamAtTable::SupportsIndexReplacement(*context.SS, srcIndexPath)) {
+        if (auto reject = CheckRowIdIndexDrop(nextId, srcIndexPath, context)) {
+            return {reject};
+        }
+    }
+    if (rebuild ? NCdcStreamAtTable::HasCdcStreamOnImplTables(srcIndexPath)
+                : !NCdcStreamAtTable::CanMoveIndexStreams(*context.SS, srcIndexPath)) {
         return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot move index with cdc streams")};
     }
 
@@ -525,10 +537,14 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
                     << "exists, but overwrite flag has not been set";
                 return {CreateReject(nextId, NKikimrScheme::StatusSchemeError, errStr)};
             }
-            if (NCdcStreamAtTable::HasCdcStreamOnImplTables(dstIndexPath)) {
+            if ((!rebuild && NCdcStreamAtTable::SupportsIndexReplacement(*context.SS, srcIndexPath))
+                || !NCdcStreamAtTable::CanMoveIndexStreams(*context.SS, dstIndexPath))
+            {
                 return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot replace index with cdc streams")};
             }
-            AddDropIndex(result, nextId, dstIndexPath);
+            if (auto reject = AddDropIndex(result, nextId, dstIndexPath)) {
+                return {reject};
+            }
         }
     }
 
@@ -549,6 +565,16 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
 
         result.push_back(CreateMoveTable(NextPartId(nextId, result), MoveTableTask(srcImplTable, dstImplTable)));
         AddMoveSequences(nextId, result, srcImplTable, dstImplTable.PathString(), GetLocalSequences(context, srcImplTable));
+        TVector<TPath> streams;
+        for (const auto& [name, _] : srcImplTable->GetChildren()) {
+            auto child = srcImplTable.Child(name);
+            if (!child.IsDeleted() && child.IsCdcStream()) {
+                streams.push_back(child);
+            }
+        }
+        if (streams) {
+            NCdc::DropStreamPaths(result, nextId, srcImplTable, streams, context);
+        }
     }
 
     return result;

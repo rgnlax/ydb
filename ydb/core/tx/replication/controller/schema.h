@@ -109,6 +109,7 @@ struct TControllerSchema: NIceDb::Schema {
         struct ObjectEvent: Column<23, NScheme::NTypeIds::String> {};
         struct AppliedChangefeeds: Column<24, NScheme::NTypeIds::Uint32> {};
         struct BootstrapTableId: Column<25, NScheme::NTypeIds::Uint64> {};
+        struct IndexDropTxId: Column<26, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -136,7 +137,8 @@ struct TControllerSchema: NIceDb::Schema {
             HeldError,
             ObjectEvent,
             AppliedChangefeeds,
-            BootstrapTableId
+            BootstrapTableId,
+            IndexDropTxId
         >;
     };
 

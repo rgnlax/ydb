@@ -171,6 +171,7 @@ public:
                 Self->StopFailedEventsTarget(Replication->GetId(), *target, ctx);
             }
             Replication->Progress(ctx);
+            Self->ProgressIndexRetirements(ctx);
         }
         Self->MaybeResumeDeferredAlter(Ev->Get()->ReplicationId, ctx);
     }

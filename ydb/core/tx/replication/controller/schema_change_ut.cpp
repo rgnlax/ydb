@@ -907,6 +907,8 @@ struct TSchemaAltererTestEnv {
         if (withIndex) {
             auto* index = table->AddTableIndexes();
             index->SetName("by_value");
+            index->SetPathOwnerId(DstPathId.OwnerId);
+            index->SetLocalPathId(7);
             index->SetType(NKikimrSchemeOp::EIndexTypeGlobal);
             index->SetState(NKikimrSchemeOp::EIndexStateReady);
             index->AddKeyColumnNames("value");
@@ -3872,6 +3874,73 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             UNIT_ASSERT(result->Get()->IsSuccess());
             env.ExpectUnlink();
         }
+    }
+
+    Y_UNIT_TEST(RecoverIndexReplacementBetweenDropAndCreate) {
+        // given
+        const TPathId owner(1, 25);
+        auto schema = MakeSyncIndexSchemaChange();
+        schema.SetReplacedIndex("by_value");
+        schema.MutableIndexes()->MutableItems(0)->SetName("renamed");
+        auto event = std::make_shared<NKikimrSchemeObjectEvents::TEvent>();
+        event->SetVersion(schema.GetVersion().GetStep());
+        auto& created = *event->MutableIndexCreated();
+        created.SetBarrierTxId(schema.GetVersion().GetTxId());
+        created.SetReplacedIndex("wrong");
+        auto& index = *created.MutableDefinition();
+        index.SetName("renamed");
+        index.SetType(NKikimrSchemeOp::EIndexTypeGlobal);
+        index.AddKeyColumnNames("value");
+        TSchemaChangeDstAlterSettings settings{
+            .GlobalConsistency = true,
+            .RequireIndexEvent = true,
+            .IndexEvent = event,
+            .ReplicationPathId = owner,
+        };
+        {
+            TSchemaAltererTestEnv env(schema, settings);
+            env.ReplyMatchingDescription(false, true, false, owner);
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT(!result->Get()->IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "index replacement does not match");
+            env.ExpectUnlink();
+        }
+
+        // when
+        created.SetReplacedIndex("by_value");
+        {
+            TSchemaAltererTestEnv env(schema, settings);
+            env.ReplyMatchingDescription(false, true, false, owner);
+            const auto save = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterTxId>(env.Parent);
+            UNIT_ASSERT(save->Get()->IndexDrop);
+            settings.IndexDropTxId = save->Get()->TxId;
+            env.Runtime.Send(env.Alterer, env.Parent, new TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved(settings.IndexDropTxId));
+            const auto drop = env.GrabAlter();
+            UNIT_ASSERT_VALUES_EQUAL(drop.GetDropIndex().GetIndexName(), "by_value");
+            UNIT_ASSERT_VALUES_EQUAL(drop.GetApplyIf(0).GetPathId(), 7);
+            UNIT_ASSERT(TPathId::FromProto(drop.GetExpectedReplicationOwnerPathId()) == owner);
+        }
+
+        // then
+        TSchemaAltererTestEnv env(schema, settings);
+        env.ReplyMatchingDescription(false, false, false, owner);
+        const auto subscription = env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
+        UNIT_ASSERT_VALUES_EQUAL(subscription->Get()->Ev->Type(),
+            NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion::EventType);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion*>(
+            subscription->Get()->Ev.Get())->Record.GetTxId(), settings.IndexDropTxId);
+        env.CompleteAlter(settings.IndexDropTxId);
+        env.Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(env.Allocator);
+        NTxProxy::TTxProxyServices services;
+        services.LeaderPipeCache = env.PipeCache;
+        env.Runtime.Send(env.Alterer, env.Allocator, new TEvTxUserProxy::TEvAllocateTxIdResult(101, services, {}));
+        env.ReplyMatchingDescription(false, false, false, owner);
+        const auto save = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterTxId>(env.Parent);
+        UNIT_ASSERT(!save->Get()->IndexDrop);
+        UNIT_ASSERT_VALUES_EQUAL(save->Get()->TxId, 101);
+        env.Runtime.Send(env.Alterer, env.Parent, new TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved(101));
+        const auto build = env.GrabAlter();
+        UNIT_ASSERT_VALUES_EQUAL(build.GetInitiateIndexBuild().GetIndex().GetName(), "renamed");
     }
 
     Y_UNIT_TEST(DropIndexUsesInternalDdlAndReconcilesAfterCompletion) {

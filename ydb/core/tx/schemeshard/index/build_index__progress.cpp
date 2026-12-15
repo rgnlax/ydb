@@ -1044,9 +1044,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> PrepareVectorIndexPropose(
     return propose;
 }
 
-static bool RebuiltIndexHasCdcStream(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
+static bool RebuiltIndexHasIncompatibleStreams(TSchemeShard* ss, const TIndexBuildInfo& buildInfo) {
     const auto indexPath = TPath::Init(buildInfo.TablePathId, ss).Dive(buildInfo.IndexName);
-    return indexPath.IsResolved() && !indexPath.IsDeleted() && NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath);
+    return indexPath.IsResolved() && !indexPath.IsDeleted() && !NCdcStreamAtTable::CanMoveIndexStreams(*ss, indexPath);
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> ApplyPropose(
@@ -3596,7 +3596,7 @@ public:
             } else if (!buildInfo.LockTxDone) {
                 Send(Self->SelfId(), MakeHolder<TEvSchemeShard::TEvNotifyTxCompletion>(ui64(buildInfo.LockTxId)));
             } else {
-                if (buildInfo.IsRebuild && RebuiltIndexHasCdcStream(Self, buildInfo)) {
+                if (buildInfo.IsRebuild && RebuiltIndexHasIncompatibleStreams(Self, buildInfo)) {
                     // A stream created before the lock would be dropped by the replacing move.
                     NIceDb::TNiceDb db(txc.DB);
                     Self->PersistBuildIndexAddIssue(db, buildInfo, "Cannot rebuild index with cdc streams");
