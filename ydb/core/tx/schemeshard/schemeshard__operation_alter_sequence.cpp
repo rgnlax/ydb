@@ -234,6 +234,7 @@ std::optional<NKikimrSchemeOp::TSequenceDescription> GetAlterSequenceDescription
         TString& errStr) {
 
     NKikimrSchemeOp::TSequenceDescription result = sequence;
+    result.ClearSetVal();
 
     i64 minValue = result.GetMinValue();
     i64 maxValue = result.GetMaxValue();
