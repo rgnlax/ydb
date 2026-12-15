@@ -117,8 +117,8 @@ public:
         virtual bool IsExpectedStreamCreator(const TActorId& actorId) const = 0;
 
         virtual std::optional<bool> GetStreamSchemaChanges() const = 0;
-        virtual TRowVersion GetStreamCreatedAt() const = 0;
-        virtual void SetStreamMetadata(bool schemaChanges, TRowVersion createdAt) = 0;
+        virtual std::optional<TRowVersion> GetStreamCreatedAt() const = 0;
+        virtual void SetStreamMetadata(bool schemaChanges, std::optional<TRowVersion> createdAt) = 0;
 
         virtual const TString& GetIssue() const = 0;
         virtual void SetIssue(const TString& value) = 0;

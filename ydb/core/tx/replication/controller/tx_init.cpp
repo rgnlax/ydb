@@ -286,9 +286,8 @@ class TController::TTxInit: public TTxBase {
                 const bool needsDiscovery = state == TReplication::EStreamState::Ready
                     && target->GetKind() == TReplication::ETargetKind::Table && withEvents.contains(rid)
                     && (!createdAt.Step || !createdAt.TxId);
-                if (!needsDiscovery) {
-                    target->SetStreamMetadata(rowset.GetValue<Schema::SrcStreams::SchemaChanges>(), createdAt);
-                }
+                target->SetStreamMetadata(rowset.GetValue<Schema::SrcStreams::SchemaChanges>(),
+                    needsDiscovery ? std::nullopt : std::make_optional(createdAt));
             }
 
             if (!rowset.Next()) {

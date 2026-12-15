@@ -31,19 +31,29 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 return;
             }
 
-            const auto createdAt = table->GetStreamCreatedAt();
-            if (!createdAt.Step || !createdAt.TxId) {
-                Decision->Action = EAction::Fail;
-                Decision->Error = TStringBuilder() << "Missing source changefeed creation timestamp for " << table->GetSrcPath();
-                return;
-            }
             const TRowVersion expected(Event.GetVersion(), txId);
-            if (expected.Step && (expected.Step < createdAt.Step || (txId && expected <= createdAt))) {
-                Decision->Action = EAction::Skip;
-                return;
-            }
-            if (!txId) {
-                return;
+            const auto key = std::make_pair(Replication->GetId(), table->GetId());
+            const auto found = txId ? Self->SchemaBarriers.find(key) : Self->SchemaBarriers.end();
+            const auto actual = found != Self->SchemaBarriers.end()
+                ? TRowVersion::FromProto(found->second.Schema.GetVersion()) : TRowVersion::Min();
+            if (found == Self->SchemaBarriers.end() || actual < expected) {
+                const auto createdAt = table->GetStreamCreatedAt();
+                if (!createdAt) {
+                    Decision->Action = EAction::Wait;
+                    return;
+                }
+                if (!createdAt->Step || !createdAt->TxId) {
+                    Decision->Action = EAction::Fail;
+                    Decision->Error = TStringBuilder() << "Missing source changefeed creation timestamp for " << table->GetSrcPath();
+                    return;
+                }
+                if (expected.Step && (expected.Step < createdAt->Step || (txId && expected <= *createdAt))) {
+                    Decision->Action = EAction::Skip;
+                    return;
+                }
+                if (!txId) {
+                    return;
+                }
             }
             Decision->Action = EAction::Wait;
             if (!table->GetStreamSchemaChanges().value()) {
@@ -52,14 +62,11 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 return;
             }
 
-            const auto key = std::make_pair(Replication->GetId(), table->GetId());
-            auto found = Self->SchemaBarriers.find(key);
             if (found == Self->SchemaBarriers.end()) {
                 return;
             }
 
             auto& barrier = found->second;
-            const auto actual = TRowVersion::FromProto(barrier.Schema.GetVersion());
             if (actual > expected || (actual == expected && barrier.IsDestinationSchemaReady())) {
                 Decision->Action = EAction::Skip;
             } else if (actual == expected) {
