@@ -247,6 +247,7 @@ message TEvInitTenantSchemeShard {
     optional NKikimrSubDomains.EServerlessComputeResourcesMode ServerlessComputeResourcesMode = 19;
 
     optional NKikimrSchemeOp.TTableDetailedMetricsSettings.EMetricsLevel TablesMetricsLevel = 20;
+    optional string DatabaseReplicationOwner = 21;
 }
 
 message TEvInitTenantSchemeShardResult {
@@ -379,6 +380,14 @@ message TEvPublishTenantResult {
     optional fixed64 TenantSchemeShard = 1;
 }
 
+message TDatabaseOwnerState {
+    optional uint64 Generation = 1;
+    optional uint64 Revision = 2;
+    optional uint64 PendingTxId = 3;
+    optional bool Revoked = 4;
+    optional uint64 CommittedTxId = 5;
+}
+
 message TEvSyncTenantSchemeShard {
     optional fixed64 DomainSchemeShard = 1;
     optional fixed64 DomainPathId = 2;
@@ -397,6 +406,8 @@ message TEvSyncTenantSchemeShard {
     optional fixed64 TenantWasmCompileController = 14;
 
     optional string TenantRootACL = 10;
+    optional TDatabaseOwnerState DatabaseOwnerState = 15;
+    optional string DatabaseReplicationOwner = 16;
 }
 
 message TEvUpdateTenantSchemeShard {
@@ -430,7 +441,9 @@ message TEvUpdateTenantSchemeShard {
     optional NKikimrSubDomains.EServerlessComputeResourcesMode ServerlessComputeResourcesMode = 17;
 
     optional NKikimrSchemeOp.TTableDetailedMetricsSettings.EMetricsLevel TablesMetricsLevel = 21;
-    optional string DatabaseReplicationOwner = 23;
+    reserved 23;
+    optional TDatabaseOwnerState PreparedDatabaseOwner = 24;
+    optional EStatus DatabaseOwnerStatus = 25;
 }
 
 message TEvFindTabletSubDomainPathId {

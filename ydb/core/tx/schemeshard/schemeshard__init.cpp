@@ -1706,6 +1706,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     Self->SubDomains.Set(pathId, domainInfo);
                     domainInfo->DatabaseReplicationOwner = rowset.GetValueOrDefault<Schema::SubDomains::DatabaseReplicationOwner>(TString());
                     domainInfo->ConfirmedDatabaseOwner = rowset.GetValueOrDefault<Schema::SubDomains::ConfirmedDatabaseOwner>(TString());
+                    if (rowset.HaveValue<Schema::SubDomains::DatabaseOwnerState>()) {
+                        Y_ABORT_UNLESS(domainInfo->DatabaseOwnerState.ParseFromString(rowset.GetValue<Schema::SubDomains::DatabaseOwnerState>()));
+                    }
 
                     TTabletId sharedHiveId = rowset.GetValue<Schema::SubDomains::SharedHiveId>();
                     domainInfo->SetSharedHive(sharedHiveId);

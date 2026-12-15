@@ -287,6 +287,9 @@ public:
 
     TParentDomainLink ParentDomainLink;
     TSubDomainsLinks SubDomainsLinks;
+    ui64 DatabaseOwnerRevision = 0;
+    ui64 PendingDatabaseOwnerTxId = 0;
+    TEvSchemeShard::TEvModifySchemeTransaction::TPtr PendingDatabaseOwnerRequest;
 
     TVector<TString> RootPathElements;
 
@@ -787,6 +790,8 @@ public:
 
     bool CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TModifyScheme& scheme, const TPath& path) const;
     bool CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TReplicateDatabase& guard, const TPath& path) const;
+    bool IsDatabaseReplica(const TPath& path) const;
+    void PersistDatabaseOwnerState(NIceDb::TNiceDb& db, const TPathId& pathId, const NKikimrScheme::TDatabaseOwnerState& state);
     bool CheckApplyIf(const NKikimrSchemeOp::TModifyScheme& scheme, TString& errStr, std::optional<TPathElement::EPathType> pathType = {});
     bool CheckLocks(const TPathId pathId, const TTxId lockTxId, TString& errStr) const;
     bool CheckLocks(const TPathId pathId, const NKikimrSchemeOp::TModifyScheme& scheme, TString& errStr) const;
@@ -1349,7 +1354,7 @@ public:
     NTabletFlatExecutor::ITransaction* CreateTxScheduleConditionalErase(TVector<TEvDataShard::TEvConditionalEraseRowsResponse::TPtr>&& responses, const TInstant batchStartTime);
 
     struct TTxSyncTenant;
-    NTabletFlatExecutor::ITransaction* CreateTxSyncTenant(TPathId tabletId);
+    NTabletFlatExecutor::ITransaction* CreateTxSyncTenant(TPathId pathId, TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev);
     struct TTxUpdateTenant;
     NTabletFlatExecutor::ITransaction* CreateTxUpdateTenant(TEvSchemeShard::TEvUpdateTenantSchemeShard::TPtr& ev);
 
@@ -1362,7 +1367,8 @@ public:
     NTabletFlatExecutor::ITransaction* CreateTxRemoveDeliveredSchemeObjectEvents(TVector<ui64>&& seqNos, bool rejected);
 
     struct TTxOperationPropose;
-    NTabletFlatExecutor::ITransaction* CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev);
+    NTabletFlatExecutor::ITransaction* CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev,
+        std::optional<NKikimrScheme::EStatus> ownerStatus = std::nullopt);
 
     struct TTxOperationProposeCancelTx;
     NTabletFlatExecutor::ITransaction* CreateTxOperationPropose(TEvSchemeShard::TEvCancelTx::TPtr& ev);
@@ -1688,6 +1694,7 @@ public:
     void Handle(TEvSchemeShard::TEvProcessingRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvSchemeShard::TEvUpdateTenantSchemeShard::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvDatabaseOwnerTimeout::TPtr& ev, const TActorContext& ctx);
 
     void Handle(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck::TPtr& ev, const TActorContext& ctx);
 

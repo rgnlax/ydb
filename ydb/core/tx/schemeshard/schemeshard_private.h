@@ -67,6 +67,7 @@ namespace TEvPrivate {
         EvKesusSemaphoresDescribeResult,
         EvImportKesusResult,
         EvProgressHnswIndexBuild,
+        EvDatabaseOwnerTimeout,
         EvEnd
     };
 
@@ -344,6 +345,14 @@ namespace TEvPrivate {
     };
 
     struct TEvConsoleConfigsTimeout: public TEventLocal<TEvConsoleConfigsTimeout, EvConsoleConfigsTimeout> {
+    };
+
+    struct TEvDatabaseOwnerTimeout: public TEventLocal<TEvDatabaseOwnerTimeout, EvDatabaseOwnerTimeout> {
+        const ui64 Revision;
+
+        explicit TEvDatabaseOwnerTimeout(ui64 revision)
+            : Revision(revision)
+        {}
     };
 
     struct TEvRunCdcStreamScan: public TEventLocal<TEvRunCdcStreamScan, EvRunCdcStreamScan> {
