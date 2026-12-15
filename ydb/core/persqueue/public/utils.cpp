@@ -63,6 +63,10 @@ TReplicatedConfigVersion::TReplicatedConfigVersion(const NKikimrPQ::TPQTabletCon
     }
 }
 
+bool TReplicatedConfigVersion::HasSource() const {
+    return HasTopicPathId(SourcePathId);
+}
+
 bool TReplicatedConfigVersion::MatchesSource(const NKikimrProto::TPathID& source) const {
     return MatchesReplicationSource(SourcePathId, source);
 }
@@ -77,7 +81,7 @@ bool TReplicatedConfigVersion::NeedsUpdate(const NKikimrPQ::TPQTabletConfig& sou
     if (source.GetVersion() != *Version) {
         return source.GetVersion() > *Version;
     }
-    return !HasTopicPathId(SourcePathId) && HasTopicPathId(source.GetTopicPathId());
+    return !HasSource() && HasTopicPathId(source.GetTopicPathId());
 }
 
 bool SplitMergeEnabled(const NKikimrPQ::TPQTabletConfig& config) {

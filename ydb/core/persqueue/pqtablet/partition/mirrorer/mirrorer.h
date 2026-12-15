@@ -134,6 +134,7 @@ public:
     void TryToRead(const TActorContext& ctx);
     void TryToWrite(const TActorContext& ctx);
     void TryToSplitMerge(const TActorContext& ctx);
+    void SetOffsetsSource(const NKikimrProto::TPathID& source);
     void TryToSendReplicationData(const TActorContext& ctx);
     void HandleInitCredentials(TEvPQ::TEvInitCredentials::TPtr& ev, const TActorContext& ctx);
     void HandleCredentialsCreated(TEvPQ::TEvCredentialsCreated::TPtr& ev, const TActorContext& ctx);
@@ -197,6 +198,7 @@ private:
     ui64 ReadFuturesInFlight = 0;
     TInstant LastReadEventTime;
 
+    NKikimrProto::TPathID OffsetsSourcePathId;
     y_absl::flat_hash_map<TString, ui64> OffsetsByConsumers;
     y_absl::flat_hash_map<TString, ui64> ReplicatedOffsetsByConsumers;
     TInstant LastReplicationDataTimestamp;

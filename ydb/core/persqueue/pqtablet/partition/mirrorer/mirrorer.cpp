@@ -451,6 +451,9 @@ void TMirrorer::Handle(TEvPQ::TEvUpdateCounters::TPtr& /*ev*/, const TActorConte
 void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, const TActorContext& ctx) {
     const auto& tabletConfig = ev->Get()->Config;
     AppliedConfig = TReplicatedConfigVersion(tabletConfig);
+    if (AppliedConfig.HasSource()) {
+        SetOffsetsSource(tabletConfig.GetAfterReplicationConfig().GetSourcePathId());
+    }
     if (NewTabletConfig && !AppliedConfig.NeedsUpdate(*NewTabletConfig)) {
         NewTabletConfig = Nothing();
     }
@@ -550,6 +553,15 @@ void TMirrorer::TryToSplitMerge(const TActorContext& ctx) {
     EndPartitionSessionEvent = std::nullopt;
 }
 
+void TMirrorer::SetOffsetsSource(const NKikimrProto::TPathID& source) {
+    if (TPathId::FromProto(OffsetsSourcePathId) == TPathId::FromProto(source)) {
+        return;
+    }
+    OffsetsSourcePathId = source;
+    OffsetsByConsumers.clear();
+    ReplicatedOffsetsByConsumers.clear();
+}
+
 void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
     const bool schemaReplicationEnabled = AppData(ctx)->FeatureFlags.GetEnableTopicSchemaReplication();
     if (!schemaReplicationEnabled) {
@@ -557,18 +569,20 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         ConfigSent = false;
     }
     const bool sendConfig = schemaReplicationEnabled && NewTabletConfig && !ConfigSent;
-    if (OffsetsByConsumers.empty() && !MirroredOffsetToSend && !sendConfig) {
+    const bool awaitingSource = schemaReplicationEnabled && HasTopicPathId(OffsetsSourcePathId) && !AppliedConfig.HasSource();
+    if ((awaitingSource || OffsetsByConsumers.empty()) && !MirroredOffsetToSend && !sendConfig) {
         return;
     }
 
     y_absl::flat_hash_map<TString, ui64> offsetsByConsumersToSend;
-    for (auto& [consumer, offset] : OffsetsByConsumers) {
-        auto offsetToSend = Min(offset, Max(EndOffset, ConfirmedEndOffset));
-        if (ReplicatedOffsetsByConsumers.contains(consumer) && ReplicatedOffsetsByConsumers[consumer] == offsetToSend) {
-            continue;
+    if (!awaitingSource) {
+        for (auto& [consumer, offset] : OffsetsByConsumers) {
+            auto offsetToSend = Min(offset, Max(EndOffset, ConfirmedEndOffset));
+            if (ReplicatedOffsetsByConsumers.contains(consumer) && ReplicatedOffsetsByConsumers[consumer] == offsetToSend) {
+                continue;
+            }
+            offsetsByConsumersToSend[consumer] = offsetToSend;
         }
-
-        offsetsByConsumersToSend[consumer] = offsetToSend;
     }
 
     if (offsetsByConsumersToSend.empty() && !MirroredOffsetToSend && !sendConfig) {
@@ -829,6 +843,7 @@ void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceive
                     || (NewTabletConfig && !MatchesReplicationSource(NewTabletConfig->GetTopicPathId(), SessionSourcePathId))) {
                     continue;
                 }
+                SetOffsetsSource(SessionSourcePathId);
                 LastReplicationDataTimestamp = TActivationContext::Now();
                 LOG_D("Received replication data", {"replicationData", replicationData.DebugString()});
 
