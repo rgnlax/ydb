@@ -25,6 +25,15 @@ std::optional<NKikimrBlockStore::TVolumeConfig> MakePortableBlockStoreConfig(NKi
         return std::nullopt;
     }
     config.ClearStoragePoolName();
+    if (config.GetBaseDiskId().empty() && config.GetBaseDiskCheckpointId().empty() && !config.GetBaseDiskTabletId()) {
+        config.ClearBaseDiskId();
+        config.ClearBaseDiskCheckpointId();
+        config.ClearBaseDiskTabletId();
+    }
+    if (config.GetPlacementGroupId().empty() && !config.GetPlacementPartitionIndex()) {
+        config.ClearPlacementGroupId();
+        config.ClearPlacementPartitionIndex();
+    }
     if (!IsPortableBlockStoreConfig(config)) {
         return std::nullopt;
     }
