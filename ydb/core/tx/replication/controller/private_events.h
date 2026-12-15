@@ -56,11 +56,20 @@ struct TEvPrivate {
         EvSchemeObjectEventApplied,
         EvColumnSession,
         EvColumnSessionSaved,
+        EvIndexRetired,
 
         EvEnd,
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE)");
+
+    struct TEvIndexRetired: public TEventLocal<TEvIndexRetired, EvIndexRetired> {
+        std::pair<ui64, TString> Key;
+        TVector<ui64> TargetIds;
+        TRowVersion Cutoff = TRowVersion::Min();
+        bool WasBuilding = false;
+        TString Error;
+    };
 
     struct TEvDiscoveryTargetsResult: public TEventLocal<TEvDiscoveryTargetsResult, EvDiscoveryTargetsResult> {
         struct TAddEntry {
@@ -312,6 +321,7 @@ struct TEvPrivate {
         const ui64 ReplicationId;
         const ui64 TargetId;
         const ui64 TxId;
+        bool IndexDrop = false;
 
         TEvSchemaChangeDstAlterTxId(ui64 rid, ui64 tid, ui64 txId);
         TString ToString() const override;

@@ -83,6 +83,7 @@ STFUNC(TController::StateWork) {
         HFunc(TEvPrivate::TEvCreateDstResult, Handle);
         HFunc(TEvPrivate::TEvAlterDstResult, Handle);
         HFunc(TEvPrivate::TEvSchemaChangeDstAlterResult, Handle);
+        HFunc(TEvPrivate::TEvIndexRetired, Handle);
         HFunc(TEvPrivate::TEvSchemaChangeDstAlterTxId, Handle);
         HFunc(TEvPrivate::TEvDropDstResult, Handle);
         HFunc(TEvPrivate::TEvResolveSecretResult, Handle);
@@ -141,6 +142,11 @@ void TController::Cleanup(const TActorContext& ctx) {
         Send(actorId, new TEvents::TEvPoison());
     }
     IndexReadyActors.clear();
+
+    for (const auto& [_, actor] : IndexRetirements) {
+        Send(actor, new TEvents::TEvPoison());
+    }
+    IndexRetirements.clear();
 
     SchemeObjectEventDispatcher.Shutdown(ctx);
 

@@ -91,6 +91,7 @@ SRCS(
     tx_drop_stream_result.cpp
     tx_heartbeat.cpp
     tx_index_build.cpp
+    tx_index_retirement.cpp
     tx_init.cpp
     tx_checksum.cpp
     tx_schema_change.cpp

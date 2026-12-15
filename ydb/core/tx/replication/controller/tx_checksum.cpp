@@ -242,6 +242,7 @@ bool TController::TTargetChecksums::ShouldReleaseBarrier(const TSchemaBarrier& b
 }
 
 void TController::ProgressChecksumsAndAlters(const TActorContext& ctx) {
+    ProgressIndexRetirements(ctx);
     ui64 inProgress = 0;
     ui64 matches = 0;
     ui64 mismatches = 0;
