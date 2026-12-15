@@ -677,6 +677,7 @@ message TSchemaChange {
     optional uint64 SourceSchemaVersion = 2;
     repeated TColumn Columns = 3;
     repeated string PrimaryKeyColumnNames = 4;
+    optional uint32 PreviousPrimaryKeySize = 11;
     // Empty for records written before family metadata was introduced.
     repeated TFamily Families = 5;
     // Presence distinguishes a known empty set from legacy snapshots.

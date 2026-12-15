@@ -421,7 +421,7 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
     }
     return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
         replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName(), srcIdentity,
-        catalogDstPath, target->GetStreamCreatedAt().TxId);
+        catalogDstPath, target->GetStreamCreatedAt().value_or(TRowVersion::Min()).TxId);
 }
 
 IActor* CreateStreamRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,

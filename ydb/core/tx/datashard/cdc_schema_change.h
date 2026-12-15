@@ -7,6 +7,7 @@ namespace NKikimr::NDataShard {
 struct TTableSchemaChange {
     bool ColumnConstraintsChanged = false;
     bool Truncate = false;
+    ui32 PreviousPrimaryKeySize = 0;
 };
 
 // Persist one complete schema event per schema-enabled CDC stream in the current transaction.

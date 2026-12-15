@@ -269,6 +269,12 @@ message TTableAltered {
 message TTableDropped {
 }
 
+message TPrimaryKeyExtended {
+    optional uint64 BarrierTxId = 1;
+    optional uint32 PreviousPrimaryKeySize = 2;
+    repeated string KeyColumnNames = 3;
+}
+
 message TStatisticsCreated {
     optional NKikimrSchemeOp.TMultiColumnStatisticsDescription Statistics = 1;
 }
@@ -669,6 +675,7 @@ message TEvent {
         TTableCreated TableCreated = 132;
         TTableAltered TableAltered = 133;
         TTableDropped TableDropped = 134;
+        TPrimaryKeyExtended PrimaryKeyExtended = 230;
         TTableTruncated TableTruncated = 237;
         TStatisticsCreated StatisticsCreated = 135;
         TStatisticsDropped StatisticsDropped = 136;

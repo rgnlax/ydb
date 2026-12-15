@@ -116,6 +116,8 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TTableTruncated>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kTableDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TTableDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kPrimaryKeyExtended:
+        return TEventTraits<NKikimrSchemeObjectEvents::TPrimaryKeyExtended>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kStatisticsCreated:
         return TEventTraits<NKikimrSchemeObjectEvents::TStatisticsCreated>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kStatisticsDropped:

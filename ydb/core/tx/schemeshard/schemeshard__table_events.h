@@ -25,6 +25,8 @@ void PublishIndexCreated(TOperationContext& context, NIceDb::TNiceDb& db, const 
 void PublishIndexDropped(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId);
 void PublishIndexRenamed(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& from, const TPath& to, TStepId step);
 
+void PublishPrimaryKeyExtended(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path,
+    const TTableInfo& table, TStepId step, TTxId txId, const NSchemeObjectEvents::TEventTopicIdentity& topic);
 bool HasReplicationStream(TOperationContext& context, const TPath& path, bool requireSchemaChanges = false);
 void PublishTableCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table,
     const NSchemeObjectEvents::TEventTopicIdentity& acceptedTopic = {});
