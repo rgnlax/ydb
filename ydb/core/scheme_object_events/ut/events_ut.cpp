@@ -200,6 +200,45 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
     }
 
+    Y_UNIT_TEST(PlainVolumeOmitsEmptyBaseDiskAndPlacementBindings) {
+        NKikimrBlockStore::TVolumeConfig config;
+        config.SetTabletVersion(2);
+        config.SetDiskId("plain");
+        config.SetBlockSize(4096);
+        config.AddPartitions()->SetBlockCount(32768);
+        config.SetBaseDiskId("");
+        config.SetBaseDiskCheckpointId("");
+        config.SetBaseDiskTabletId(0);
+        config.SetPlacementGroupId("");
+        config.SetPlacementPartitionIndex(0);
+
+        const auto portable = MakePortableBlockStoreConfig(config);
+        UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
+        UNIT_ASSERT(portable && IsPortableBlockStoreConfig(*portable));
+        UNIT_ASSERT_VALUES_EQUAL(portable->GetDiskId(), "plain");
+        UNIT_ASSERT_VALUES_EQUAL(portable->GetPartitions(0).GetBlockCount(), 32768);
+        UNIT_ASSERT(!portable->HasBaseDiskId());
+        UNIT_ASSERT(!portable->HasBaseDiskCheckpointId());
+        UNIT_ASSERT(!portable->HasBaseDiskTabletId());
+        UNIT_ASSERT(!portable->HasPlacementGroupId());
+        UNIT_ASSERT(!portable->HasPlacementPartitionIndex());
+
+        config.SetBaseDiskId("base");
+        UNIT_ASSERT(!MakePortableBlockStoreConfig(config));
+        config.SetBaseDiskId("");
+        config.SetBaseDiskCheckpointId("checkpoint");
+        UNIT_ASSERT(!MakePortableBlockStoreConfig(config));
+        config.SetBaseDiskCheckpointId("");
+        config.SetBaseDiskTabletId(1);
+        UNIT_ASSERT(!MakePortableBlockStoreConfig(config));
+        config.SetBaseDiskTabletId(0);
+        config.SetPlacementGroupId("group");
+        UNIT_ASSERT(!MakePortableBlockStoreConfig(config));
+        config.SetPlacementGroupId("");
+        config.SetPlacementPartitionIndex(1);
+        UNIT_ASSERT(!MakePortableBlockStoreConfig(config));
+    }
+
     Y_UNIT_TEST(DirectPartitionUsesLocalDDiskPoolOnly) {
         // given
         NKikimrBlockStore::TVolumeConfig config;
