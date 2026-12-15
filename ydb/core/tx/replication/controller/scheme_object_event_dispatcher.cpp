@@ -43,7 +43,7 @@ using TPathsTable = TControllerSchema::SchemeObjectEventPaths;
 using TCatalogGuard = TSchemeObjectEventDispatcher::TCatalogGuard;
 using TDecision = TSchemeObjectEventDispatcher::TDecision;
 using EAction = TSchemeObjectEventDispatcher::EAction;
-using NConsole::TEvConsole;
+namespace TEvConsole = NConsole::TEvConsole;
 
 bool IsDatabaseChange(const NKikimrSchemeObjectEvents::TEvent& event) {
     return event.HasDatabaseSettingsChanged() || event.HasDatabaseGrantsAltered()
@@ -131,7 +131,6 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         if (const auto error = MapDatabaseResources(AppData()->ReplicationConfig, SourceEndpoint, Event, DstPath, operation)) {
             return Fail(NKikimrScheme::StatusPreconditionFailed, error);
         }
-        OperationShard = MakeConsoleID();
         auto request = MakeHolder<TEvConsole::TEvReplicateDatabaseRequest>();
         request->Record.SetUserToken(DatabaseUserToken);
         request->Record.SetReplicationOwner(DatabaseOwner(Event.GetEntity().GetPath().GetPathId()));
@@ -143,6 +142,15 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         } else {
             *request->Record.MutableRemove() = std::move(std::get<Ydb::Cms::RemoveDatabaseRequest>(operation));
         }
+        SendDatabaseRequest(std::move(request));
+    }
+
+    void SendDatabaseRequest(THolder<TEvConsole::TEvReplicateDatabaseRequest> request) {
+        if (OperationShard != SchemeShardId && OperationShard != MakeConsoleID()) {
+            Send(PipeCache, new TEvPipeCache::TEvUnlink(OperationShard));
+        }
+        OperationShard = MakeConsoleID();
+        DatabaseOperationId.clear();
         Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), OperationShard, true));
         Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup(++DatabaseRequest));
         Become(&TThis::StateDatabase);
@@ -168,7 +176,6 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         auto request = MakeHolder<TEvConsole::TEvGetOperationRequest>();
         request->Record.SetUserToken(DatabaseUserToken);
         request->Record.MutableRequest()->set_id(DatabaseOperationId);
-        DatabaseOperationId.clear();
         Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), OperationShard, true));
         Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup(++DatabaseRequest));
     }
@@ -223,8 +230,22 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         return DstPath;
     }
 
+    void SetDatabaseSource(NKikimrSchemeOp::TReplicateDatabase& guard) const {
+        const auto& source = Event.GetEntity().GetPath();
+        guard.MutableSourceId()->CopyFrom(source.GetPathId());
+        guard.SetSourceDatabase(source.GetPath());
+        guard.SetSourceEndpoint(SourceEndpoint);
+    }
+
     void DescribeDst() {
         auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(ObjectPath());
+        if (IsDatabaseChange(Event)) {
+            if (Event.GetProducerId() == MakeConsoleID()) {
+                request->Record.SetExpectedDatabaseReplicationOwner(DatabaseOwner(Event.GetEntity().GetPath().GetPathId()));
+            } else {
+                SetDatabaseSource(*request->Record.MutableExpectedDatabaseMapping());
+            }
+        }
         if (Event.HasChangefeedAltered() || Event.HasChangefeedDropped() || Event.HasIndexAltered()) {
             request->Record.MutableOptions()->SetShowPrivateTable(true);
         }
@@ -244,6 +265,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
 
     void Handle(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
         const auto& record = ev->Get()->GetRecord();
+        if (IsDatabaseChange(Event) && record.GetStatus() == NKikimrScheme::StatusSuccess && !record.GetDatabaseReplicationOwnerConfirmed()) {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, "Destination database owner or generation does not match");
+        }
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusSuccess:
         case NKikimrScheme::StatusPathDoesNotExist:
@@ -351,17 +375,18 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         {
             return false;
         }
-        auto& fence = *tx.AddApplyIf();
-        fence.SetPathOwnerId(destination.OwnerId);
-        fence.SetPathId(destination.LocalPathId);
+        if (OperationShard == destination.OwnerId) {
+            auto& fence = *tx.AddApplyIf();
+            fence.SetPathOwnerId(destination.OwnerId);
+            fence.SetPathId(destination.LocalPathId);
+        }
         auto& guard = NSchemeObjectEvents::SetDatabaseReplicationOwner(tx, {});
-        guard.MutableSourceId()->CopyFrom(source.GetPathId());
-        guard.SetSourceDatabase(source.GetPath());
-        guard.SetSourceEndpoint(SourceEndpoint);
-        if (NSchemeObjectEvents::FindExistingDatabaseMapping(config, guard, DstPath, destination)) {
+        destination.ToProto(guard.MutableDestinationId());
+        SetDatabaseSource(guard);
+        if (Event.GetProducerId() != MakeConsoleID() && NSchemeObjectEvents::FindExistingDatabaseMapping(config, guard, DstPath, destination)) {
             return true;
         }
-        if (ExtractBase(source.GetPath()) != ExtractBase(DstPath)) {
+        if (Event.GetProducerId() != MakeConsoleID() || ExtractBase(source.GetPath()) != ExtractBase(DstPath)) {
             return false;
         }
         for (const auto& mapping : config.GetDatabaseMappings()) {
@@ -389,7 +414,18 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             {
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Expected an identified tenant database");
             }
+            DestinationDatabaseId = TPathId(domain.GetSchemeShard(), domain.GetPathId());
             OperationShard = domain.GetSchemeShard();
+            if (Event.HasDatabaseOwnerAltered() || Event.HasDatabaseGrantsAltered()) {
+                if (SchemeShardId != domain.GetSchemeShard()) {
+                    OperationShard = SchemeShardId;
+                } else if (pathType == NKikimrSchemeOp::EPathTypeExtSubDomain) {
+                    OperationShard = dst.GetDomainDescription().GetProcessingParams().GetSchemeShard();
+                    if (!OperationShard) {
+                        return Fail(NKikimrScheme::StatusNotAvailable, "Tenant SchemeShard is not configured");
+                    }
+                }
+            }
         } else if (Event.HasOwnerAltered() || Event.HasGrantsAltered() || Event.HasUserAttributesAltered()) {
             if (subdomain) {
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Database metadata requires an authenticated database event");
@@ -402,8 +438,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         auto& tx = *ev->Record.AddTransaction();
         tx = std::move(std::get<NKikimrSchemeOp::TModifyScheme>(operation));
         if (IsDatabaseChange(Event)) {
-            const auto& domain = dst.GetDomainDescription().GetDomainKey();
-            if (!GuardDatabaseChange(tx, TPathId(domain.GetSchemeShard(), domain.GetPathId()))) {
+            if (!GuardDatabaseChange(tx, DestinationDatabaseId)) {
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Database mapping or generation does not match");
             }
             ev->Record.SetOwner(DatabasePrincipal);
@@ -510,6 +545,46 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Invalid source object identity");
             }
         }
+        if ((Event.HasDatabaseSettingsChanged() || Event.HasDatabaseUserAttributesAltered())
+            && SchemeShardId == DestinationDatabaseId.OwnerId && pathType == NKikimrSchemeOp::EPathTypeExtSubDomain)
+        {
+            const auto tenant = dst.GetDomainDescription().GetProcessingParams().GetSchemeShard();
+            if (!tenant) {
+                return Fail(NKikimrScheme::StatusNotAvailable, "Tenant SchemeShard is not configured");
+            }
+            auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(DstPath);
+            *request->Record.MutableExpectedDatabaseMapping() = *NSchemeObjectEvents::GetDatabaseReplicationGuard(tx);
+            PendingDatabaseChange = std::move(ev);
+            OperationShard = tenant;
+            Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), OperationShard, true));
+            Become(&TThis::StateVerifyTenant);
+            return;
+        }
+        SendOperation(std::move(ev));
+    }
+
+    STATEFN(StateVerifyTenant) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, VerifyTenant);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void VerifyTenant(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        const auto& record = ev->Get()->GetRecord();
+        if (record.GetStatus() != NKikimrScheme::StatusSuccess) {
+            return Fail(record.GetStatus(), record.GetReason());
+        }
+        if (!record.GetDatabaseReplicationOwnerConfirmed()) {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed");
+        }
+        Send(PipeCache, new TEvPipeCache::TEvUnlink(OperationShard));
+        OperationShard = SchemeShardId;
+        SendOperation(std::move(PendingDatabaseChange));
+    }
+
+    void SendOperation(THolder<TEvSchemeShard::TEvModifySchemeTransaction> ev) {
         Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), OperationShard, true));
         Become(&TThis::StateExecute);
     }
@@ -559,8 +634,24 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
 
     void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
         if (ev->Get()->Record.GetTxId() == TxId) {
-            Reply(NKikimrScheme::StatusSuccess);
+            CompleteSchemeChange();
         }
+    }
+
+    void CompleteSchemeChange() {
+        if (!Event.HasDatabaseUserAttributesAltered()) {
+            return Reply(NKikimrScheme::StatusSuccess);
+        }
+        Accepted = false;
+        auto request = MakeHolder<TEvConsole::TEvReplicateDatabaseRequest>();
+        request->Record.SetUserToken(DatabaseUserToken);
+        if (Event.GetProducerId() == MakeConsoleID()) {
+            request->Record.SetReplicationOwner(DatabaseOwner(Event.GetEntity().GetPath().GetPathId()));
+        }
+        auto& sync = *request->Record.MutableSyncAttributes();
+        sync.SetDatabase(DstPath);
+        DestinationDatabaseId.ToProto(sync.MutableDestinationId());
+        SendDatabaseRequest(std::move(request));
     }
 
     void Handle(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
@@ -589,13 +680,20 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
 
     void Finish(NKikimrScheme::EStatus status, const TString& reason) {
         if (status == NKikimrScheme::StatusSuccess || IsAlreadyApplied(OperationType, status)) {
-            return Reply(NKikimrScheme::StatusSuccess);
+            return CompleteSchemeChange();
         }
 
         Fail(status, reason);
     }
 
     void Fail(NKikimrScheme::EStatus status, const TString& reason) {
+        if (Event.GetProducerId() == MakeConsoleID() && IsDatabaseChange(Event)
+            && status == NKikimrScheme::StatusPreconditionFailed && reason.Contains("Database replication owner or generation changed")
+            && CatalogRetries < MaxMissingPathRetries)
+        {
+            ++CatalogRetries;
+            return Retry();
+        }
         if (Catalog && status == NKikimrScheme::StatusPreconditionFailed && reason.Contains("ApplyIf")
             && CatalogRetries < MaxMissingPathRetries)
         {
@@ -704,6 +802,8 @@ private:
     const ui64 ExpectedNodeId;
     const TString SourceEndpoint;
     TString DatabasePrincipal;
+    TPathId DestinationDatabaseId;
+    THolder<TEvSchemeShard::TEvModifySchemeTransaction> PendingDatabaseChange;
     TString DatabaseUserToken;
     ui64 DatabaseRequest = 0;
     TString DatabaseOperationId;
@@ -942,7 +1042,7 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         return {.Action = EAction::Skip};
     }
 
-    if (event.HasDatabaseCreated() || event.HasDatabaseDropped()) {
+    if (event.HasDatabaseCreated() || event.HasDatabaseDropped() || (IsDatabaseChange(event) && event.GetProducerId() == MakeConsoleID())) {
         const auto srcDatabase = CanonizePath(GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase()));
         if (replication.GetSchemeShardId() != AppData()->DomainsInfo->GetDomain()->SchemeRoot || !replication.GetPathId()
             || srcDatabase != "/" + TString(ExtractDomain(event.GetEntity().GetPath().GetPath()))
@@ -962,12 +1062,12 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         }
         const auto& endpoint = replication.GetConfig().GetSrcConnectionParams().GetEndpoint();
         const auto& config = AppData()->ReplicationConfig;
-        const bool existing = AnyOf(config.GetExistingDatabaseMappings(), [&](const auto& mapping) {
+        const bool existing = event.GetProducerId() != MakeConsoleID() && AnyOf(config.GetExistingDatabaseMappings(), [&](const auto& mapping) {
             return mapping.GetSourceEndpoint() == endpoint && mapping.GetSourceDatabase() == source.GetPath()
                 && mapping.GetDestinationDatabase() == *dstPath && mapping.GetDestinationOwner()
                 && TPathId::FromProto(mapping.GetSourceId()) == TPathId::FromProto(source.GetPathId());
         });
-        const bool managed = AnyOf(config.GetDatabaseMappings(), [&](const auto& mapping) {
+        const bool managed = event.GetProducerId() == MakeConsoleID() && AnyOf(config.GetDatabaseMappings(), [&](const auto& mapping) {
             return mapping.GetSourceEndpoint() == endpoint && mapping.GetSourceDirectory() == ExtractParent(source.GetPath())
                 && mapping.GetDestinationDirectory() == ExtractParent(*dstPath) && ExtractBase(source.GetPath()) == ExtractBase(*dstPath);
         });
@@ -1028,7 +1128,7 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         }
     }
 
-    if (handler->RequiresDatabaseRoot()) {
+    if (handler->RequiresDatabaseRoot() && !(event.HasDatabaseSettingsChanged() && event.GetProducerId() == MakeConsoleID())) {
         const auto srcDatabase = CanonizePath(GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase()));
         if (CanonizePath(event.GetEntity().GetPath().GetPath()) != srcDatabase
             || CanonizePath(*dstPath) != CanonizePath(replication.GetDatabase()))

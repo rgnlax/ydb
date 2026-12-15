@@ -465,6 +465,11 @@ void TSideEffects::DoUpdateTenant(TSchemeShard* ss, NTabletFlatExecutor::TTransa
 
         bool hasChanges = false;
 
+        if (subDomain->DatabaseReplicationOwner) {
+            message->Record.SetDatabaseReplicationOwner(subDomain->DatabaseReplicationOwner);
+            hasChanges = true;
+        }
+
         if (tenantLink.TenantRootACL && tenantRoot.Base()->ACL) {
             // KIKIMR-10699: transfer tenants root ACL from GSS to the TSS
             // here GSS sees the ACL from TSS

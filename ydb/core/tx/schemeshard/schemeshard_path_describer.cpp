@@ -1841,11 +1841,11 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
     }
 
     if (Params.HasExpectedDatabaseReplicationOwner()) {
-        const auto* domain = Self->SubDomains.FindPtr(path.Base()->PathId);
-        Result->Record.SetDatabaseReplicationOwnerConfirmed(domain && !path.Base()->IsRoot()
-            && (*domain)->DatabaseReplicationOwner
-            && (*domain)->DatabaseReplicationOwner == Params.GetExpectedDatabaseReplicationOwner()
-            && (*domain)->ConfirmedDatabaseOwner && (*domain)->ConfirmedDatabaseOwner == path.Base()->Owner);
+        NKikimrSchemeOp::TReplicateDatabase guard;
+        guard.SetReplicationOwner(Params.GetExpectedDatabaseReplicationOwner());
+        Result->Record.SetDatabaseReplicationOwnerConfirmed(Self->CheckDatabaseReplicationOwner(guard, path));
+    } else if (Params.HasExpectedDatabaseMapping()) {
+        Result->Record.SetDatabaseReplicationOwnerConfirmed(Self->CheckDatabaseReplicationOwner(Params.GetExpectedDatabaseMapping(), path));
     }
     Result->Record.SetStatus(NKikimrScheme::StatusSuccess);
     return std::move(Result);

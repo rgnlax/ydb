@@ -1,3 +1,5 @@
+#include <ydb/core/cms/console/events/console.h>
+#include <ydb/core/scheme_object_events/database.h>
 #include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/scheme_object_events/outbox.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -120,6 +122,88 @@ void RunPublishingOperations(TTestActorRuntime& runtime, TTestEnv& env, ui64& tx
 }
 
 Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
+
+    Y_UNIT_TEST(ManagedDatabaseSnapshotReplaysUnconfirmedSettingsAfterReboot) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true).EnableAlterDatabase(true));
+        runtime.GetAppData().ReplicationConfig.AddDatabaseMappings()->SetSourceDirectory("/MyRoot/dbsrc");
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TBlockEvents<NConsole::TEvConsole::TEvPublishDatabaseAlterRequest> blocked(runtime);
+        ui64 txId = 100;
+        const auto propose = [&](TEvTx* request, bool replica) {
+            if (replica) {
+                request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+                request->Record.SetOwner("admin@builtin");
+                NSchemeObjectEvents::SetDatabaseReplicationOwner(*request->Record.MutableTransaction(0), "mirror:1");
+            }
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResult(runtime, txId, NKikimrScheme::StatusAccepted);
+            env.TestWaitNotification(runtime, txId);
+        };
+        for (const bool replica : {false, true}) {
+            const TString name = replica ? "dbdst" : "dbsrc";
+            CreateRootDir(runtime, env, txId, name);
+            const TString parent = "/MyRoot/" + name;
+            propose(CreateExtSubDomainRequest(++txId, parent, R"(Name: "tenant")"), replica);
+            propose(AlterExtSubDomainRequest(++txId, parent, R"(
+                Name: "tenant" PlanResolution: 50 Coordinators: 1 Mediators: 1
+                TimeCastBucketsPerMediator: 2 ExternalSchemeShard: true
+                StoragePools { Name: "pool:hdd" Kind: "hdd" }
+            )"), replica);
+        }
+        TestAlterExtSubDomain(runtime, ++txId, "/MyRoot/dbsrc", R"(
+            Name: "tenant" SchemeLimits { MaxPaths: 1234567 MaxChildrenInDir: 12345 }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto snapshot = [&]() -> const NKikimrConsole::TPublishDatabaseAlterRequest* {
+            for (const auto& ev : blocked) {
+                const auto& record = ev.Get()->Get()->Record;
+                NKikimrSchemeObjectEvents::TDatabaseAltered settings;
+                if (record.GetDatabase() == "/MyRoot/dbsrc/tenant" && record.HasChange()
+                    && settings.ParseFromString(record.GetChange()) && settings.GetMaxPaths() == 1234567)
+                {
+                    return &record;
+                }
+            }
+            return nullptr;
+        };
+        runtime.WaitFor("unacknowledged database settings", [&] { return snapshot() != nullptr; });
+        const auto before = *snapshot();
+
+        // when
+        blocked.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("database settings recovered from SchemeShard", [&] { return snapshot() != nullptr; });
+        const auto after = *snapshot();
+        UNIT_ASSERT_VALUES_EQUAL(after.GetVersion(), before.GetVersion());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetSettingsVersion(), before.GetSettingsVersion());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetChange(), before.GetChange());
+        UNIT_ASSERT_VALUES_EQUAL(TPathId::FromProto(after.GetDatabaseId()), TPathId::FromProto(before.GetDatabaseId()));
+        NKikimrSchemeObjectEvents::TDatabaseAltered settings;
+        UNIT_ASSERT(settings.ParseFromString(after.GetChange()));
+        UNIT_ASSERT(settings.HasMaxShards() && settings.HasMaxShardsInPath() && settings.HasTablesMetricsLevel());
+        const NSchemeObjectEvents::TPathKey key{TPathId::FromProto(after.GetDatabaseId()), after.GetDatabase(), 0,
+            NKikimrSchemeOp::EPathTypeExtSubDomain};
+        const auto event = NSchemeObjectEvents::MakeEvent(key, after.GetSettingsVersion(), settings);
+        const auto* handler = NReplication::NController::FindSchemeObjectEventHandler(event.GetChangeCase());
+        UNIT_ASSERT(handler);
+        const TString target = "/MyRoot/dbdst/tenant";
+        const auto dst = DescribePath(runtime, target);
+        auto request = MakeHolder<TEvTx>(++txId, TTestTxConfig::SchemeShard);
+        *request->Record.AddTransaction() = std::get<NKikimrSchemeOp::TModifyScheme>(
+            handler->BuildOperation(event, target, dst.GetPathDescription()));
+        propose(request.Release(), true);
+
+        // then
+        const auto applied = DescribePath(runtime, target);
+        const auto& limits = applied.GetPathDescription().GetDomainDescription().GetSchemeLimits();
+        UNIT_ASSERT_VALUES_EQUAL(limits.GetMaxPaths(), 1234567);
+        UNIT_ASSERT_VALUES_EQUAL(limits.GetMaxChildrenInDir(), 12345);
+        UNIT_ASSERT_VALUES_EQUAL(limits.GetMaxShards(), settings.GetMaxShards());
+        UNIT_ASSERT_VALUES_EQUAL(limits.GetMaxShardsInPath(), settings.GetMaxShardsInPath());
+    }
 
     Y_UNIT_TEST(SecretEventPreservesLocalValue) {
         // given

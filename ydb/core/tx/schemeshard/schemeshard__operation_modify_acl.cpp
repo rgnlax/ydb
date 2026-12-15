@@ -138,7 +138,7 @@ public:
 
                 auto pathEl = context.SS->PathsById.at(pathId);
 
-                if (pathEl->IsDomainRoot() && !pathEl->IsRoot() && pathEl->Owner != owner) {
+                if (pathEl->IsDomainRoot() && (!pathEl->IsRoot() || !context.SS->IsDomainSchemeShard) && pathEl->Owner != owner) {
                     auto& domain = *context.SS->SubDomains.at(pathId);
                     domain.ConfirmedDatabaseOwner = NSchemeObjectEvents::GetDatabaseReplicationGuard(Transaction) ? owner : TString();
                     if (auto alter = domain.GetAlter()) {

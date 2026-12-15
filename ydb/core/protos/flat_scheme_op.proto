@@ -2062,6 +2062,7 @@ message TReplicateDatabase {
     optional NKikimrProto.TPathID SourceId = 3;
     optional string SourceEndpoint = 4;
     optional string SourceDatabase = 5;
+    optional NKikimrProto.TPathID DestinationId = 6;
 }
 
 message TApplyIf {
@@ -2365,6 +2366,7 @@ message TDescribePath {
 
     optional TDescribeOptions Options = 7;
     optional string ExpectedDatabaseReplicationOwner = 8;
+    optional TReplicateDatabase ExpectedDatabaseMapping = 9;
 }
 
 // Must be sync with Ydb::EntryType

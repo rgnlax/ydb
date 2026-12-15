@@ -419,6 +419,7 @@ message TEvUpdateTenantSchemeShard {
     optional NKikimrSubDomains.EServerlessComputeResourcesMode ServerlessComputeResourcesMode = 17;
 
     optional NKikimrSchemeOp.TTableDetailedMetricsSettings.EMetricsLevel TablesMetricsLevel = 21;
+    optional string DatabaseReplicationOwner = 23;
 }
 
 message TEvFindTabletSubDomainPathId {

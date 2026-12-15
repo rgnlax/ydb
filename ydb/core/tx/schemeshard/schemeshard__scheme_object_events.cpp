@@ -1,8 +1,15 @@
 #include "schemeshard__scheme_object_events.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/tabletid.h>
+#include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/cms/console/events/console.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/scheme_object_events/sender.h>
 #include <ydb/core/sys_view/common/path.h>
+#include <ydb/library/actors/core/actor_bootstrapped.h>
+
+#include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -18,6 +25,138 @@ bool IsInsideDirectory(TStringBuf path, TStringBuf directory) {
     return path.SkipPrefix(directory) && (path.empty() || path.StartsWith('/'));
 }
 
+using TPublishRequest = NConsole::TEvConsole::TEvPublishDatabaseAlterRequest;
+using TPublishResponse = NConsole::TEvConsole::TEvPublishDatabaseAlterResponse;
+
+class TDatabaseSnapshotSender final: public TActorBootstrapped<TDatabaseSnapshotSender> {
+    const TActorId Parent;
+    THashMap<TPathId, NKikimrConsole::TPublishDatabaseAlterRequest> Pending;
+    bool RetryScheduled = false;
+
+    void Publish(const NKikimrConsole::TPublishDatabaseAlterRequest& snapshot) {
+        auto request = MakeHolder<TPublishRequest>();
+        request->Record.CopyFrom(snapshot);
+        Send(MakePipePerNodeCacheID(EPipePerNodeCache::Leader),
+            new TEvPipeCache::TEvForward(request.Release(), MakeConsoleID(), false));
+        if (!RetryScheduled) {
+            RetryScheduled = true;
+            Schedule(TDuration::Seconds(5), new TEvents::TEvWakeup());
+        }
+    }
+
+    void Handle(TPublishRequest::TPtr& ev) {
+        if (ev->Sender != Parent) {
+            return;
+        }
+        auto& next = ev->Get()->Record;
+        auto& current = Pending[TPathId::FromProto(next.GetDatabaseId())];
+        if (current.GetVersion() < next.GetVersion()) {
+            current.Swap(&next);
+            Publish(current);
+        }
+    }
+
+    void Handle(TPublishResponse::TPtr& ev) {
+        const auto& ack = ev->Get()->Record;
+        const auto it = Pending.find(TPathId::FromProto(ack.GetDatabaseId()));
+        if (ack.GetAccepted() && it != Pending.end() && it->second.GetVersion() == ack.GetVersion()) {
+            Pending.erase(it);
+        }
+    }
+
+    void Retry() {
+        RetryScheduled = false;
+        for (const auto& entry : Pending) {
+            Publish(entry.second);
+        }
+    }
+
+public:
+    explicit TDatabaseSnapshotSender(const TActorId& parent)
+        : Parent(parent)
+    {}
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+    }
+
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TPublishRequest, Handle);
+            hFunc(TPublishResponse, Handle);
+            sFunc(TEvents::TEvWakeup, Retry);
+            sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+};
+
+THolder<TPublishRequest> MakeDatabaseSnapshot(TSchemeShard* ss, const TPath& path) {
+    if (!path.IsResolved() || path.IsDeleted() || path.IsUnderDeleting()
+        || !path.Base()->IsDomainRoot() || (ss->IsDomainSchemeShard && path.Base()->IsRoot())
+        || !IsDatabaseSnapshotSource(path.PathString()))
+    {
+        return {};
+    }
+    const auto& base = *path.Base();
+    const auto& domain = *ss->SubDomains.at(base.PathId);
+    const auto domainId = ss->GetDomainKey(base.PathId);
+    if (domain.DatabaseReplicationOwner || !domainId || !domain.GetVersion()) {
+        return {};
+    }
+    auto request = MakeHolder<TPublishRequest>();
+    auto& snapshot = request->Record;
+    snapshot.SetDatabase(path.PathString());
+    domainId.ToProto(snapshot.MutableDatabaseId());
+    if (ss->IsDomainSchemeShard) {
+        const auto& limits = domain.GetSchemeLimits();
+        NKikimrSchemeObjectEvents::TDatabaseAltered settings;
+        settings.SetMaxPaths(limits.MaxPaths);
+        settings.SetMaxShards(limits.MaxShards);
+        settings.SetMaxShardsInPath(limits.MaxShardsInPath);
+        settings.SetMaxChildrenInDir(limits.MaxChildrenInDir);
+        settings.SetTablesMetricsLevel(domain.GetTablesMetricsLevel());
+        snapshot.SetChange(settings.SerializeAsString());
+        snapshot.SetSettingsVersion(domain.GetVersion() + 1);
+        NKikimrSchemeObjectEvents::TUserAttributesAltered attributes;
+        for (const auto& [key, value] : base.UserAttrs->Attrs) {
+            if (!key.StartsWith("__")) {
+                auto& item = *attributes.AddAttributes();
+                item.SetKey(key);
+                item.SetValue(value);
+            }
+        }
+        snapshot.SetAttributes(attributes.SerializeAsString());
+        snapshot.SetAttributesVersion(ui64(base.UserAttrs->AlterVersion) + 1);
+    }
+    if (!ss->IsDomainSchemeShard || base.IsPlainSubDomainRoot()) {
+        snapshot.SetGrants(MakeGrantsAltered({}, base.ACL).SerializeAsString());
+        snapshot.SetGrantsVersion(ui64(base.ACLVersion) + 1);
+        snapshot.SetOwner(MakeOwnerAltered(base.Owner).SerializeAsString());
+        snapshot.SetOwnerVersion(ui64(base.DirAlterVersion) + 1);
+    }
+    snapshot.SetVersion(snapshot.GetSettingsVersion() + snapshot.GetAttributesVersion()
+        + snapshot.GetGrantsVersion() + snapshot.GetOwnerVersion());
+    return request;
+}
+
+}
+
+bool IsDatabaseSnapshotSource(const TString& path) {
+    return AppData()->FeatureFlags.GetEnableSchemeObjectEvents()
+        && AnyOf(AppData()->ReplicationConfig.GetDatabaseMappings(), [&](const auto& mapping) {
+            return mapping.GetSourceDirectory() && mapping.GetSourceDirectory() == ExtractParent(path);
+        });
+}
+
+bool PublishDatabaseSnapshot(TSchemeShard* ss, TSideEffects& effects, const TPath& path) {
+    if (!ss->DatabaseSnapshotSender) {
+        return false;
+    }
+    if (auto request = MakeDatabaseSnapshot(ss, path)) {
+        effects.Send(ss->DatabaseSnapshotSender, request.Release());
+        return true;
+    }
+    return !path.DomainInfo()->DatabaseReplicationOwner.empty();
 }
 
 NKikimrSchemeObjectEvents::TGrantsAltered MakeGrantsAltered(const TString& diffAcl, const TString& acl) {
@@ -88,6 +227,14 @@ void TSchemeShard::StartSchemeObjectEventSender(const TActorContext& ctx, TVecto
         }
     }
     SchemeObjectEventSender = Register(NSchemeObjectEvents::CreateEventSender(SelfId(), TabletID(), topicPath, std::move(records)));
+    if (AppData()->ReplicationConfig.DatabaseMappingsSize()) {
+        DatabaseSnapshotSender = Register(new TDatabaseSnapshotSender(SelfId()));
+        for (const auto& entry : SubDomains) {
+            if (auto request = MakeDatabaseSnapshot(this, TPath::Init(entry.first, this))) {
+                ctx.Send(DatabaseSnapshotSender, request.Release());
+            }
+        }
+    }
 }
 
 bool TSchemeShard::AreSchemeObjectEventsEnabledFor(const TPath& path) {

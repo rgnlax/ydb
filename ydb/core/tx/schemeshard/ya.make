@@ -391,6 +391,7 @@ PEERDIR(
     ydb/core/blob_depot
     ydb/core/blobstorage/base
     ydb/core/blockstore/core
+    ydb/core/cms/console/events
     ydb/core/engine
     ydb/core/engine/minikql
     ydb/core/external_sources

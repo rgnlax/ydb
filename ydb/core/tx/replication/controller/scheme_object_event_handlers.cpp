@@ -1056,13 +1056,17 @@ public:
 class TDatabaseAlteredHandler: public TDatabaseEventHandler {
 public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
-        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const override
     {
-        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterExtSubDomain, dstPath);
+        const bool plain = dst.GetSelf().GetPathType() == NKikimrSchemeOp::EPathTypeSubDomain
+            && dst.GetSelf().GetSchemeshardId() == dst.GetDomainDescription().GetDomainKey().GetSchemeShard();
+        auto tx = MakeOperation(plain ? NKikimrSchemeOp::ESchemeOpAlterSubDomain : NKikimrSchemeOp::ESchemeOpAlterExtSubDomain, dstPath);
         auto& domain = *tx.MutableSubDomain();
         domain.SetName(TString(ExtractBase(dstPath)));
         const auto& change = event.GetDatabaseSettingsChanged();
-        if (change.HasTablesMetricsLevel()) {
+        if (change.HasTablesMetricsLevel() && (!change.HasMaxPaths() || !dst.HasDomainDescription()
+            || change.GetTablesMetricsLevel() != dst.GetDomainDescription().GetTablesMetricsLevel()))
+        {
             domain.SetTablesMetricsLevel(change.GetTablesMetricsLevel());
         }
         if (change.HasMaxPaths()) {

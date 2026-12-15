@@ -15,11 +15,21 @@ namespace NKikimr::NSchemeShard {
 NKikimrSchemeObjectEvents::TGrantsAltered MakeGrantsAltered(const TString& diffAcl, const TString& acl);
 NKikimrSchemeObjectEvents::TOwnerAltered MakeOwnerAltered(const TString& owner);
 NKikimrSchemeObjectEvents::TUserAttributesAltered MakeUserAttributesAltered(const TUserAttributes& previous, const TUserAttributes& current);
+bool IsDatabaseSnapshotSource(const TString& path);
+bool PublishDatabaseSnapshot(TSchemeShard* ss, TSideEffects& effects, const TPath& path);
 
 template <class TChange>
 ui64 PublishSchemeObjectEvent(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, ui64 version, TChange change,
         std::optional<TPathId> objectId = std::nullopt)
 {
+    if constexpr (std::is_same_v<TChange, NKikimrSchemeObjectEvents::TGrantsAltered>
+        || std::is_same_v<TChange, NKikimrSchemeObjectEvents::TOwnerAltered>
+        || std::is_same_v<TChange, NKikimrSchemeObjectEvents::TUserAttributesAltered>)
+    {
+        if (path.Base()->IsDomainRoot() && PublishDatabaseSnapshot(context.SS, context.OnComplete, path)) {
+            return 0;
+        }
+    }
     if (!context.SS->AreSchemeObjectEventsEnabledFor(path)) {
         return 0;
     }

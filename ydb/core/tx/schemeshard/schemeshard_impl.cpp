@@ -1720,22 +1720,35 @@ bool TSchemeShard::CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TModifyS
     if (!guard) {
         return true;
     }
-    if (!path.IsResolved() || path.IsDeleted() || !path.Base()->IsDomainRoot() || path.Base()->IsRoot()
+    if (path.IsResolved() && path.Base()->IsRoot()
+        && (!guard->HasDestinationId() || scheme.GetOperationType() != NKikimrSchemeOp::ESchemeOpModifyACL))
+    {
+        return false;
+    }
+    return CheckDatabaseReplicationOwner(*guard, path);
+}
+
+bool TSchemeShard::CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TReplicateDatabase& guard, const TPath& path) const {
+    if (!path.IsResolved() || path.IsDeleted() || !path.Base()->IsDomainRoot() || (path.Base()->IsRoot() && IsDomainSchemeShard)
         || !SubDomains.contains(path.Base()->PathId))
     {
         return false;
     }
 
+    const auto destinationId = GetDomainKey(path.Base()->PathId);
+    if (guard.HasDestinationId() && TPathId::FromProto(guard.GetDestinationId()) != destinationId) {
+        return false;
+    }
     const auto& domain = *SubDomains.at(path.Base()->PathId);
     if (domain.DatabaseReplicationOwner) {
-        return domain.DatabaseReplicationOwner == guard->GetReplicationOwner()
+        return domain.DatabaseReplicationOwner == guard.GetReplicationOwner()
             && domain.ConfirmedDatabaseOwner && domain.ConfirmedDatabaseOwner == path.Base()->Owner;
     }
-    if (guard->GetReplicationOwner()) {
+    if (guard.GetReplicationOwner()) {
         return false;
     }
     const auto* mapping = NSchemeObjectEvents::FindExistingDatabaseMapping(AppData()->ReplicationConfig,
-        *guard, path.PathString(), path.Base()->PathId);
+        guard, path.PathString(), destinationId);
     return mapping && path.Base()->Owner == (domain.ConfirmedDatabaseOwner
         ? domain.ConfirmedDatabaseOwner : mapping->GetDestinationOwner());
 }
@@ -5968,6 +5981,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     }
     if (SchemeObjectEventSender) {
         ctx.Send(SchemeObjectEventSender, new TEvents::TEvPoisonPill());
+    }
+    if (DatabaseSnapshotSender) {
+        ctx.Send(DatabaseSnapshotSender, new TEvents::TEvPoison());
     }
     for (TActorId schemeUploader : RunningExportSchemeUploaders) {
         ctx.Send(schemeUploader, new TEvents::TEvPoisonPill());
