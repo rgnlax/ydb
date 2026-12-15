@@ -594,6 +594,16 @@ public:
         return Env.GetDescription(path).GetPathDescription().GetSolomonDescription().GetPartitionCount();
     }
 
+    std::optional<ui32> ExternalThreshold(const TString& path) {
+        const auto description = Env.GetDescription(path);
+        for (const auto& family : description.GetPathDescription().GetTable().GetPartitionConfig().GetColumnFamilies()) {
+            if (family.GetId() == 0 && family.GetStorageConfig().HasExternalThreshold()) {
+                return family.GetStorageConfig().GetExternalThreshold();
+            }
+        }
+        return std::nullopt;
+    }
+
     NKikimrSchemeOp::TDirEntry DescribeSelf(const TString& path) {
         return Env.GetDescription(path).GetPathDescription().GetSelf();
     }
@@ -1047,6 +1057,39 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `dropped@as`;");
         WaitUntil([&] { return env.HasAce("/Root/dst/table", "dropped@as"); }, "event after feed removal");
         UNIT_ASSERT(!env.Exists(path));
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST_TWIN(AlterStoreExternalBlobsPreservesRows, GlobalConsistency) {
+        // given
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnablePublicApiExternalBlobs(true);
+        TSchemeObjectEventsEnv env(flags, GlobalConsistency);
+        env.WaitForCatalog();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "before"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "initial row");
+
+        // when
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` SET (STORE_EXTERNAL_BLOBS = ENABLED);");
+        UNIT_ASSERT(env.ExternalThreshold("/Root/src/table") == 512u * 1024);
+        WaitUntil([&] { return env.ExternalThreshold("/Root/dst/table") == 512u * 1024; }, "external blobs enabled");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (2u, "during"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "row with external blobs enabled");
+        env.RebootController();
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` SET (STORE_EXTERNAL_BLOBS = DISABLED);");
+        UNIT_ASSERT(env.ExternalThreshold("/Root/src/table") == 0u);
+        WaitUntil([&] { return env.ExternalThreshold("/Root/dst/table") == 0u; }, "explicitly disabled external blobs");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (3u, "after"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 3u; }, "row after disabling external blobs");
+
+        // then
+        const auto result = env.ExecuteDataQuery("SELECT value FROM `/Root/dst/table` ORDER BY key;");
+        NYdb::TResultSetParser rows(result.GetResultSet(0));
+        for (const auto* expected : {"before", "during", "after"}) {
+            UNIT_ASSERT(rows.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("value").GetOptionalUtf8().value(), expected);
+        }
+        UNIT_ASSERT(!rows.TryNextRow());
         UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
     }
 
