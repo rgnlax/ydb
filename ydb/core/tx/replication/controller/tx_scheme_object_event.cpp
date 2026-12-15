@@ -1,5 +1,6 @@
 #include "controller_impl.h"
 #include "scheme_object_event_handlers.h"
+#include "target_scheme_object_events.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -145,6 +146,14 @@ public:
             if (const auto& changed = Ev->Get()->ChangedPathId) {
                 Self->SchemeObjectEventDispatcher.SavePath(db, InFlight->Worker, InFlight->ProducerId,
                     InFlight->SrcPathId, *changed);
+                if (auto& table = InFlight->ColumnTable; table && *changed) {
+                    table->DstPathId = *changed;
+                    using TPaths = Schema::SchemeObjectEventPaths;
+                    db.Table<TPaths>().Key(rid, tid, InFlight->ProducerId, InFlight->SrcPathId).Update(
+                        NIceDb::TUpdate<TPaths::ColumnCreateTxId>(table->CreateTxId),
+                        NIceDb::TUpdate<TPaths::ColumnSrcPath>(table->SrcPath),
+                        NIceDb::TUpdate<TPaths::ColumnDstPath>(table->DstPath));
+                }
             }
             Self->SchemeObjectEventDispatcher.PersistApplied(db, rid, tid, InFlight->ProducerId, InFlight->SeqNo);
             return true;
@@ -165,6 +174,16 @@ public:
         }
 
         if (Ev->Get()->IsSuccess()) {
+            if (InFlight->AlteredColumnTable || (InFlight->ColumnTable && Ev->Get()->ChangedPathId)) {
+                if (auto* events = dynamic_cast<TTargetSchemeObjectEvents*>(Replication->FindTarget(Ev->Get()->TargetId))) {
+                    if (InFlight->AlteredColumnTable) {
+                        events->InvalidateColumnReplica(InFlight->AlteredColumnTable);
+                    } else {
+                        events->SetColumnReplica(std::move(*InFlight->ColumnTable));
+                    }
+                    events->ProgressColumnReplicas(ctx);
+                }
+            }
             return Self->SendSchemeObjectEventResult(InFlight->Worker, InFlight->Offset, ctx);
         }
 
