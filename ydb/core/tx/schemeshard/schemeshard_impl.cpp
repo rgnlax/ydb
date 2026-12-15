@@ -8549,7 +8549,9 @@ void FillHnswPostingTableDescription(const TSchemeShard& ss, TPathId tableId,
 
 } // namespace
 
-TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, TMessageSeqNo seqNo) const {
+TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, TMessageSeqNo seqNo,
+        bool columnConstraintsChanged) const
+{
     Y_VERIFY_S(Tables.contains(pathId), "Unknown table " << pathId);
     Y_VERIFY_S(PathsById.contains(pathId), "Unknown path " << pathId);
 
@@ -8561,6 +8563,9 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
 
     NKikimrTxDataShard::TFlatSchemeTransaction tx;
     FillSeqNo(tx, seqNo);
+    if (columnConstraintsChanged) {
+        tx.SetColumnConstraintsChanged(true);
+    }
     auto* proto = tx.MutableAlterTable();
     FillTableSchemaVersion(alterData->AlterVersion, proto);
     proto->SetName(path->Name);

@@ -317,11 +317,12 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
         DataShard.AddSchemaSnapshot(tableId, version, op->GetStep(), op->GetTxId(), txc, ctx);
     }
 
-    const bool schemaChanged = FamilySchemaChanged(*oldInfo, *newInfo)
+    const bool schemaChanged = schemeTx.GetColumnConstraintsChanged()
+        || FamilySchemaChanged(*oldInfo, *newInfo)
         || HasNewVisibleColumns(*oldInfo, *newInfo)
         || HasNewVisibleColumns(*newInfo, *oldInfo);
     if (schemaChanged) {
-        PersistCdcSchemaChange(DataShard, txc, op, tableId, *newInfo);
+        PersistCdcSchemaChange(DataShard, txc, op, tableId, *newInfo, schemeTx.GetColumnConstraintsChanged());
     }
 
     BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);

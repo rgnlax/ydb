@@ -1188,6 +1188,24 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
+    Y_UNIT_TEST(SchemaChangesKeepColumnConstraintsBarrier) {
+        for (const TString marker : {"true", "false", "42", "\"true\""}) {
+            const TString body = TStringBuilder() << R"json({"ts":[10,20],"tableChanges":[{"table":{
+                "schemaVersion":3,"primaryKeyColumnNames":["key"],
+                "columns":{"key":{"type":"Uint64"}},"columnConstraintsChanged":)json" << marker << "}}]}";
+            auto record = TChangeRecordBuilder().WithBody(body).Build();
+            NKikimrReplication::TSchemaChange schema;
+            TString error;
+            if (marker == "true") {
+                UNIT_ASSERT_C(record->TryGetSchemaChange(schema, error), error);
+                UNIT_ASSERT(schema.GetColumnConstraintsChanged());
+            } else {
+                UNIT_ASSERT(!record->TryGetSchemaChange(schema, error));
+                UNIT_ASSERT_STRING_CONTAINS(error, "invalid column constraints barrier");
+            }
+        }
+    }
+
     Y_UNIT_TEST(SchemaChangeRejectsDuplicateFamilyNames) {
         auto record = TChangeRecordBuilder()
             .WithBody(R"json({

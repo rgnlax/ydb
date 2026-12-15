@@ -2717,6 +2717,8 @@ struct Schema : NIceDb::Schema {
 
         struct DomainOwnerId :          Column<16, NScheme::NTypeIds::Uint64> { using Type = TOwnerId; };
         struct DomainLocalId :          Column<17, NScheme::NTypeIds::Uint64> { using Type = TLocalPathId; };
+        struct ReplicationOwnerId :     Column<18, NScheme::NTypeIds::Uint64> { using Type = TOwnerId; };
+        struct ReplicationLocalId :     Column<19, NScheme::NTypeIds::Uint64> { using Type = TLocalPathId; };
 
         using TKey = TableKey<OperationId>;
         using TColumns = TableColumns<
@@ -2736,7 +2738,9 @@ struct Schema : NIceDb::Schema {
             IsCancelled,
             CancellationReason,
             DomainOwnerId,
-            DomainLocalId
+            DomainLocalId,
+            ReplicationOwnerId,
+            ReplicationLocalId
         >;
     };
 

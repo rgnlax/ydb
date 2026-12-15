@@ -72,10 +72,12 @@ NKikimrSchemeObjectEvents::TTableSettings ChangedSettings(const NKikimrSchemeOp:
     return result;
 }
 
-bool HasReplicationStream(TOperationContext& context, const TPath& path) {
+bool HasReplicationStream(TOperationContext& context, const TPath& path, bool requireSchemaChanges = false) {
     for (const auto& [_, id] : path.Base()->GetChildren()) {
         const auto& child = context.SS->PathsById.at(id);
-        if (!child->Dropped() && child->IsCdcStream() && child->AsyncReplication.IsDefined()) {
+        if (!child->Dropped() && child->IsCdcStream() && child->AsyncReplication.IsDefined()
+            && (!requireSchemaChanges || context.SS->CdcStreams.at(id)->SchemaChanges))
+        {
             return true;
         }
     }
@@ -93,6 +95,71 @@ bool CanPublishIndex(TOperationContext& context, const TPath& table, const TPath
         && context.SS->Indexes.at(path.Base()->PathId)->State == NKikimrSchemeOp::EIndexStateReady;
 }
 
+}
+
+NKikimrSchemeObjectEvents::TColumnConstraintsChanged ColumnConstraintsChange(
+    TOperationContext& context, const TPathId& tableId, bool finishingBuild)
+{
+    NKikimrSchemeObjectEvents::TColumnConstraintsChanged change;
+    const auto path = TPath::Init(tableId, context.SS);
+    const auto& table = *context.SS->Tables.at(tableId);
+    if (table.IsAsyncReplica() || table.IsBackup || table.IsRestore || table.IsTemporary || !IsUserTablePath(path)
+        || !HasReplicationStream(context, path, true))
+    {
+        return change;
+    }
+
+    const auto& columns = finishingBuild ? table.Columns : table.AlterData->Columns;
+    for (const auto& [id, column] : columns) {
+        if (column.IsDropped() || column.IsBuildInProgress != finishingBuild || column.Name.StartsWith("__ydb_")) {
+            continue;
+        }
+        const auto* old = finishingBuild ? nullptr : table.Columns.FindPtr(id);
+        const bool changedNotNull = old ? old->NotNull != column.NotNull : column.NotNull;
+        const bool changedDefault = old ? old->DefaultKind != column.DefaultKind || old->DefaultValue != column.DefaultValue
+            : column.DefaultKind != ETableColumnDefaultKind::None;
+        if (!changedNotNull && !changedDefault) {
+            continue;
+        }
+        auto& changed = *change.AddColumns();
+        changed.SetName(column.Name);
+        changed.SetType(NScheme::TypeName(column.PType, column.PTypeMod));
+        if (changedNotNull) {
+            changed.SetNotNull(column.NotNull);
+            if (old && column.NotNull) {
+                change.SetValidateNotNull(true);
+            }
+        }
+        if (changedDefault) {
+            switch (column.DefaultKind) {
+            case ETableColumnDefaultKind::FromLiteral:
+                Y_ENSURE(changed.MutableDefaultFromLiteral()->ParseFromString(column.DefaultValue));
+                break;
+            case ETableColumnDefaultKind::FromSequence:
+                changed.SetDefaultFromSequence(column.DefaultValue);
+                break;
+            case ETableColumnDefaultKind::None:
+                changed.SetDropDefault(true);
+                break;
+            case ETableColumnDefaultKind::FromExpression:
+                return {};
+            }
+        }
+    }
+    if (finishingBuild && change.ColumnsSize()) {
+        change.SetBackfill(true);
+    }
+    return change;
+}
+
+void PublishColumnConstraintsChange(TOperationContext& context, NIceDb::TNiceDb& db, const TPathId& tableId,
+    TStepId step, TTxId txId, bool finishingBuild)
+{
+    auto change = ColumnConstraintsChange(context, tableId, finishingBuild);
+    if (change.ColumnsSize()) {
+        change.SetBarrierTxId(ui64(txId));
+        EnqueueSchemeObjectEvent(context, db, TPath::Init(tableId, context.SS), ui64(step), std::move(change));
+    }
 }
 
 void PublishIndexCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId) {

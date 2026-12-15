@@ -37,6 +37,7 @@ message TDataChange {
 }
 
 message TSchemaChange {
+    optional bool ColumnConstraintsChanged = 1;
 }
 
 message TCdcHeartbeat {

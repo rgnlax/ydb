@@ -5681,6 +5681,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         operationInfo->AddIssue(TStringBuilder() << "Table path id not found: " << operationInfo->TablePathId.ToString());
                     }
 
+                    operationInfo->ReplicationOwner = TPathId(
+                        rowset.GetValueOrDefault<Schema::SetColumnConstraint::ReplicationOwnerId>(InvalidOwnerId),
+                        rowset.GetValueOrDefault<Schema::SetColumnConstraint::ReplicationLocalId>(InvalidLocalPathId));
                     TString serializedColumns = rowset.GetValue<Schema::SetColumnConstraint::SerializedColumnNames>();
                     operationInfo->SetNotNullColumns = DeserializeSetColumnConstraintColumnNames(serializedColumns);
 
