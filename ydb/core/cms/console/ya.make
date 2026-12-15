@@ -105,6 +105,7 @@ PEERDIR(
     ydb/core/scheme_object_events
     ydb/core/tablet
     ydb/core/tablet_flat
+    ydb/core/tx/scheme_cache
     ydb/core/util
     ydb/library/aclib
     ydb/library/protobuf_printer

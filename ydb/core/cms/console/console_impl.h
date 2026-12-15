@@ -130,6 +130,7 @@ private:
             FFunc(TEvConsole::EvRemoveConfigSubscriptionsRequest, ForwardToConfigsManager);
             FFunc(TEvConsole::EvRemoveTenantRequest, ForwardToTenantsManager);
             FFunc(TEvConsole::EvReplicateDatabaseRequest, ForwardToTenantsManager);
+            FFunc(TEvConsole::EvPublishDatabaseAlterRequest, ForwardToTenantsManager);
             FFunc(TEvConsole::EvReplaceConfigSubscriptionsRequest, ForwardToConfigsManager);
             HFuncTraced(TEvConsole::TEvSetConfigRequest, Handle);
             FFunc(TEvConsole::EvToggleConfigValidatorRequest, ForwardToConfigsManager);

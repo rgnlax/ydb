@@ -357,6 +357,7 @@ public:
         bool Borrowed;
         TString Issue;
         TActorId Worker;
+        bool Allocating = false;
         size_t GroupFitErrors = 0;
         TVector<ui32> GroupsToDecommit;
     };
@@ -558,6 +559,14 @@ public:
         TString CreateIdempotencyKey;
         TString AlterIdempotencyKey;
         TString ReplicationOwner;
+        struct TPublishedVersions {
+            ui64 Settings = 0;
+            ui64 Grants = 0;
+            ui64 Owner = 0;
+            ui64 Attributes = 0;
+        };
+        TPublishedVersions Published;
+        NSchemeObjectEvents::TEventTopicIdentity EventTopic;
     };
 
     struct TRemovedTenant {
@@ -611,6 +620,7 @@ public:
             EvPoolDeleted,
             EvPoolShrinking,
             EvGroupsDecommitted,
+            EvDatabaseAttributesRead,
 
             EvEnd
         };
@@ -618,6 +628,14 @@ public:
         static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE)");
 
         struct TEvStateLoaded : public TEventLocal<TEvStateLoaded, EvStateLoaded> {};
+
+        struct TEvDatabaseAttributesRead : TEventLocal<TEvDatabaseAttributesRead, EvDatabaseAttributesRead> {
+            TTenant::TPtr Tenant;
+            ui64 Generation = 0;
+            TEvConsole::TEvReplicateDatabaseRequest::TPtr Request;
+            NKikimrSchemeOp::TAlterUserAttributes Attributes;
+            bool Confirmed = false;
+        };
 
         struct TEvSubdomainFailed : public TEventLocal<TEvSubdomainFailed, EvSubdomainFailed> {
             TEvSubdomainFailed(TTenant::TPtr tenant,
@@ -661,15 +679,17 @@ public:
         };
 
         struct TEvSubdomainReady : public TEventLocal<TEvSubdomainReady, EvSubdomainReady> {
-        TEvSubdomainReady(TTenant::TPtr tenant,
-                          ui64 version)
+            TEvSubdomainReady(TTenant::TPtr tenant, ui64 version,
+                    NSchemeObjectEvents::TEventTopicIdentity eventTopic = {})
                 : Tenant(tenant)
                 , Version(version)
+                , EventTopic(eventTopic)
             {
             }
 
             TTenant::TPtr Tenant;
             ui64 Version;
+            NSchemeObjectEvents::TEventTopicIdentity EventTopic;
         };
 
         struct TEvSubdomainRemoved : public TEventLocal<TEvSubdomainRemoved, EvSubdomainRemoved> {
@@ -764,7 +784,11 @@ public:
     class TTxUpdateTenantState;
     class TTxUpdateTenantPoolConfig;
     class TTxDecommitGroups;
+    class TTxSyncDatabaseAttributes;
+    class TTxPublishDatabaseAlter;
     class TTxRemoveDeliveredSchemeObjectEvents;
+
+    bool CanPublishDatabaseEvent(const TTenant& tenant) const;
 
     TVector<NSchemeObjectEvents::TOutboxRecord> PublishDatabaseEvent(
         TTransactionContext& txc, TTenant::TPtr tenant, TTenant::EAction action);
@@ -850,6 +874,7 @@ public:
     void OnTenantSlotBrokerPipeDestroyed(const TActorContext &ctx);
     void AllocateTenantPools(TTenant::TPtr tenant, const TActorContext &ctx);
     void DeleteTenantPools(TTenant::TPtr tenant, const TActorContext &ctx);
+    bool FinishAllocationDuringRemoval(TTenant::TPtr tenant, TStoragePool::TPtr pool, const TActorContext &ctx);
     void RequestTenantResources(TTenant::TPtr tenant, const TActorContext &ctx);
     void RequestTenantSlotsState(TTenant::TPtr tenant, const TActorContext &ctx);
     void RequestTenantSlotsStats(const TActorContext &ctx);
@@ -982,6 +1007,7 @@ public:
     void Handle(TEvConsole::TEvAlterTenantRequest::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvConsole::TEvCreateTenantRequest::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvConsole::TEvReplicateDatabaseRequest::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvConsole::TEvPublishDatabaseAlterRequest::TPtr &ev, const TActorContext &ctx);
     void VerifyReplicatedTenant(TTenant::TPtr tenant, const TActorId& recipient, ui64 cookie,
         THolder<TEvConsole::TEvReplicateDatabaseResponse> response, const TActorContext& ctx);
     void Handle(TEvConsole::TEvDescribeTenantOptionsRequest::TPtr &ev, const TActorContext &ctx);
@@ -1002,6 +1028,7 @@ public:
     void Handle(TEvPrivate::TEvSubdomainKey::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvSubdomainReady::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvSubdomainRemoved::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvPrivate::TEvDatabaseAttributesRead::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvPrivate::TEvGroupsDecommitted::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr &ev, const TActorContext &ctx);
@@ -1016,6 +1043,7 @@ public:
             HFuncTraced(TEvConsole::TEvAlterTenantRequest, Handle);
             HFuncTraced(TEvConsole::TEvCreateTenantRequest, Handle);
             HFuncTraced(TEvConsole::TEvReplicateDatabaseRequest, Handle);
+            HFuncTraced(TEvConsole::TEvPublishDatabaseAlterRequest, Handle);
             HFuncTraced(TEvConsole::TEvDescribeTenantOptionsRequest, Handle);
             HFuncTraced(TEvConsole::TEvGetOperationRequest, Handle);
             HFuncTraced(TEvConsole::TEvGetTenantStatusRequest, Handle);
@@ -1035,6 +1063,7 @@ public:
             HFuncTraced(TEvPrivate::TEvSubdomainKey, Handle);
             HFuncTraced(TEvPrivate::TEvSubdomainReady, Handle);
             HFuncTraced(TEvPrivate::TEvSubdomainRemoved, Handle);
+            HFuncTraced(TEvPrivate::TEvDatabaseAttributesRead, Handle);
             HFuncTraced(TEvTabletPipe::TEvClientConnected, Handle);
             HFuncTraced(TEvTabletPipe::TEvClientDestroyed, Handle);
             HFuncTraced(TEvTenantSlotBroker::TEvSlotStats, Handle);

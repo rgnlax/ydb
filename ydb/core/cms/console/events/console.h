@@ -107,6 +107,7 @@ namespace TEvConsole {
         EvGetConfigurationVersionRequest,
         EvGetNodeConfigurationVersionRequest,
         EvReplicateDatabaseRequest,
+        EvPublishDatabaseAlterRequest,
         // responses
         EvCreateTenantResponse = EvCreateTenantRequest + 1024,
         EvAlterTenantResponse,
@@ -157,6 +158,7 @@ namespace TEvConsole {
         EvGetNodeConfigurationVersionResponse,
 
         EvReplicateDatabaseResponse,
+        EvPublishDatabaseAlterResponse,
         EvEnd
     };
 
@@ -169,6 +171,10 @@ namespace TEvConsole {
     struct TEvReplicateDatabaseRequest : public TEventShortDebugPB<TEvReplicateDatabaseRequest, NKikimrConsole::TReplicateDatabaseRequest, EvReplicateDatabaseRequest> {};
 
     struct TEvReplicateDatabaseResponse : public TEventShortDebugPB<TEvReplicateDatabaseResponse, NKikimrConsole::TReplicateDatabaseResponse, EvReplicateDatabaseResponse> {};
+
+    struct TEvPublishDatabaseAlterRequest : public TEventShortDebugPB<TEvPublishDatabaseAlterRequest, NKikimrConsole::TPublishDatabaseAlterRequest, EvPublishDatabaseAlterRequest> {};
+
+    struct TEvPublishDatabaseAlterResponse : public TEventShortDebugPB<TEvPublishDatabaseAlterResponse, NKikimrConsole::TPublishDatabaseAlterResponse, EvPublishDatabaseAlterResponse> {};
 
     struct TEvCreateTenantRequest : public TEventShortDebugPB<TEvCreateTenantRequest, NKikimrConsole::TCreateTenantRequest, EvCreateTenantRequest> {};
 
