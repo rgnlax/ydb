@@ -911,6 +911,22 @@ Y_UNIT_TEST_SUITE(TOlap) {
         checkSchema();
     }
 
+    Y_UNIT_TEST(ShouldPreserveStorageConfigWhenStoreReloads) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        TestCreateOlapStore(runtime, ++txId, "/MyRoot", defaultStoreSchema + " StorageConfig { DataChannelCount: 3 }");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        // then
+        const auto store = DescribePath(runtime, "/MyRoot/OlapStore").GetPathDescription().GetColumnStoreDescription();
+        UNIT_ASSERT_VALUES_EQUAL(store.GetStorageConfig().GetDataChannelCount(), 3);
+    }
+
     Y_UNIT_TEST(CreateStore) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
