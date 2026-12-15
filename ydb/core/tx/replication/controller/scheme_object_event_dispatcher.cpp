@@ -1660,6 +1660,8 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
             return name && name != "." && name != ".." && !name.Contains('/') && !NNaming::IsInternalName(name);
         };
         if ((event.HasIndexCreated() && !validName(event.GetIndexCreated().GetDefinition().GetName()))
+            || (event.GetIndexCreated().HasReplacedIndex() && (!validName(event.GetIndexCreated().GetReplacedIndex())
+                || !event.GetIndexCreated().GetBarrierTxId()))
             || (event.HasIndexDropped() && !validName(event.GetIndexDropped().GetName()))
             || (event.HasIndexRenamed() && (!validName(event.GetIndexRenamed().GetName())
                 || !validName(event.GetIndexRenamed().GetNewName())))
