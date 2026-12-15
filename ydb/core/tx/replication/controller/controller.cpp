@@ -238,6 +238,7 @@ void TController::Reset() {
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();
     SchemaBarriers.clear();
+    PendingIndexReplacements.clear();
     ChecksumStates.clear();
     DeferredAlters.clear();
     SchemeObjectEventDispatcher.Clear();
@@ -309,8 +310,11 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     if (!replication || replication->GetDesiredState() != TReplication::EState::Done) {
         return false;
     }
-    if (replication->DrainsGlobalWrites() && replication->GetState() == TReplication::EState::Ready
-        && HasPendingGlobalWrites(*replication))
+    if (replication->GetState() == TReplication::EState::Ready
+        && ((replication->DrainsGlobalWrites() && HasPendingGlobalWrites(*replication))
+            || AnyOf(PendingIndexReplacements, [replicationId](const auto& item) {
+                return item.first.first == replicationId;
+            })))
     {
         return true;
     }

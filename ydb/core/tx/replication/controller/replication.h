@@ -183,6 +183,7 @@ public:
     bool DrainsGlobalWrites() const;
     ui64 GetDoneDrainStep() const;
     void SetDoneDrainStep(ui64 step);
+    void ResolveIndexDrainSource(const TActorContext& ctx);
     bool WaitsForCatalogWalk() const;
     TVector<TString> GetTargetTablePaths() const;
     bool CanReplicateColumnConstraints() const;

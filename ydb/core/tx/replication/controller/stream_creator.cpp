@@ -366,7 +366,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
                 StreamCreatedAt = TRowVersion(entry.CreatedAt.PlanStep, entry.CreatedAt.TxId);
             }
         }
-        if (CatalogTableIdentity && !StreamCreatedAt.TxId) {
+        if ((CatalogTableIdentity || SupportsIndexReplacement) && !StreamCreatedAt.TxId) {
             if (!result.IsSuccess() && IsRetryableError(result)) {
                 return Retry();
             }
@@ -374,10 +374,16 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             issues.AddIssue("Source changefeed generation could not be verified");
             return Finish(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
         }
+        if (Kind == TReplication::ETargetKind::IndexTable) {
+            return Finish(NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()));
+        }
         DescribeStreamTable();
     }
 
     void Reply(NYdb::TStatus&& status) {
+        if (status.IsSuccess() && SupportsIndexReplacement && !StreamCreatedAt.TxId) {
+            return DescribeStreamIdentity();
+        }
         if (status.IsSuccess() && Kind == TReplication::ETargetKind::Table) {
             if (SupportsPrimaryKeyExtension || CatalogTableIdentity) {
                 return DescribeStreamIdentity();
@@ -550,6 +556,7 @@ public:
         , NeedCreate(settings.NeedCreate)
         , DescribeOnly(settings.DescribeOnly)
         , SupportsPrimaryKeyExtension(settings.SupportsPrimaryKeyExtension)
+        , SupportsIndexReplacement(settings.SupportsIndexReplacement)
         , LogPrefix(CreateActorLogPrefix("StreamCreator", ReplicationId, TargetId))
     {
     }
@@ -603,6 +610,7 @@ private:
     const bool NeedCreate;
     const bool DescribeOnly;
     const bool SupportsPrimaryKeyExtension;
+    const bool SupportsIndexReplacement;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
 }; // TStreamCreator

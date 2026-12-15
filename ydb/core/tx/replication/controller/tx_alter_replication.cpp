@@ -392,6 +392,11 @@ public:
 
         Result->Record.SetStatus(NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
 
+        if (Self->FailUnsafeIndexDrain(db, *Replication)) {
+            ResumeGlobalWrites = false;
+            return true;
+        }
+
         const bool recoverReady = ResetFailedSchemaBarriers && desiredState == TReplication::EState::Ready;
         if (!recoverReady && Self->HasPendingAlter(Replication->GetId())) {
             Self->DeferredAlters.insert(Replication->GetId());
@@ -487,6 +492,7 @@ public:
         if (ResumeGlobalWrites) {
             Self->RunTxHeartbeat(ctx);
         }
+        Self->ProgressIndexRetirements(ctx);
         Self->RunTxIndexBuild(ctx);
 
         for (const auto& id : BarrierWorkersToRestart) {

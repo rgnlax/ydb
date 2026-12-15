@@ -374,6 +374,7 @@ private:
     void RunTxAssignTxId(const TActorContext& ctx);
     void Handle(TEvPrivate::TEvIndexRetired::TPtr& ev, const TActorContext& ctx);
     void ProgressIndexRetirements(const TActorContext& ctx);
+    bool FailUnsafeIndexDrain(NIceDb::TNiceDb& db, TReplication& replication);
     void RetireIndexTarget(ui64 rid, TReplication::ITarget& target, NIceDb::TNiceDb& db, TVector<TActorId>& stopped);
     void RunTxHeartbeat(const TActorContext& ctx);
     void RunTxIndexBuild(const TActorContext& ctx);
@@ -547,6 +548,7 @@ private:
     THashSet<ui64> CompletedIndexCommits;
     THashMap<std::pair<ui64, ui64>, TActorId> IndexReadyActors;
     THashMap<std::pair<ui64, TString>, TActorId> IndexRetirements;
+    THashMap<std::pair<ui64, ui64>, TRowVersion> PendingIndexReplacements;
     bool IndexBuildTxInFlight = false;
     TMap<ui64, TRowVersion> CommittedVersions; // Completed global frontier per replication.
     TGlobalWriteTxs GlobalWriteTxs{GlobalWriteTxsConfig, AllocatedTxIds}; // tx ids assigned to version

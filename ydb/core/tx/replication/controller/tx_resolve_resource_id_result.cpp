@@ -55,6 +55,9 @@ public:
                 {"error", Ev->Get()->Error});
             Replication->SetState(TReplication::EState::Error, Ev->Get()->Error);
 
+            if (Replication->GetDesiredState() == TReplication::EState::Done && Self->DeferredAlters.erase(rid)) {
+                db.Table<Schema::Replications>().Key(rid).Update<Schema::Replications::DeferredAlter>(false);
+            }
             db.Table<Schema::Replications>().Key(Replication->GetId()).Update(
                 NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
                 NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
@@ -70,6 +73,7 @@ public:
 
         if (Replication) {
             Replication->Progress(ctx);
+            Self->ProgressIndexRetirements(ctx);
         }
     }
 
