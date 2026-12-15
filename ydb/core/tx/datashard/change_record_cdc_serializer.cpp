@@ -524,8 +524,15 @@ protected:
     }
 
     void SerializeSchemaChange(NJson::TJsonValue& json, const TChangeRecord& record) {
+        NKikimrChangeExchange::TChangeRecord proto;
+        record.Serialize(proto);
+        const bool truncate = proto.GetCdcSchemaChange().GetTruncate();
         auto& tableChange = json["tableChanges"].AppendValue({});
-        auto& table = tableChange["table"];
+        auto& table = tableChange[truncate ? "truncateTable" : "table"];
+        if (truncate) {
+            table["ownerId"] = record.GetTableId().OwnerId;
+            table["pathId"] = record.GetTableId().LocalPathId;
+        }
         table["schemaVersion"] = record.GetSchemaVersion();
         if (record.GetBodySize()) {
             NKikimrChangeExchange::TChangeRecord proto;

@@ -494,12 +494,17 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
     }
 
     const auto& change = changes.GetArray().front();
-    if (!change.IsMap() || !change.Has("table") || !change["table"].IsMap()) {
-        error = "schema record has no table snapshot";
+    if (!change.IsMap() || change.Has("table") == change.Has("truncateTable")) {
+        error = "schema record must contain exactly one table snapshot";
         return false;
     }
 
-    const auto& table = change["table"];
+    const bool truncate = change.Has("truncateTable");
+    const auto& table = change[truncate ? "truncateTable" : "table"];
+    if (!table.IsMap()) {
+        error = "schema record has no table snapshot";
+        return false;
+    }
     if (!table.Has("schemaVersion") || !table["schemaVersion"].IsUInteger()
         || table["schemaVersion"].GetUInteger() == 0
         || !table.Has("columns") || !table["columns"].IsMap()
@@ -510,6 +515,17 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
     }
 
     schema.Clear();
+    if (truncate) {
+        if (!timestamp.GetArray()[0].GetUInteger() || !timestamp.GetArray()[1].GetUInteger()
+            || !table["ownerId"].IsUInteger() || !table["ownerId"].GetUInteger()
+            || !table["pathId"].IsUInteger() || !table["pathId"].GetUInteger())
+        {
+            error = "truncate record has no source table identity";
+            return false;
+        }
+        schema.MutableTruncatedTableId()->SetOwnerId(table["ownerId"].GetUInteger());
+        schema.MutableTruncatedTableId()->SetLocalId(table["pathId"].GetUInteger());
+    }
     schema.SetSourceSchemaVersion(table["schemaVersion"].GetUInteger());
     if (table.Has("columnConstraintsChanged")) {
         if (!table["columnConstraintsChanged"].IsBoolean() || !table["columnConstraintsChanged"].GetBoolean()) {

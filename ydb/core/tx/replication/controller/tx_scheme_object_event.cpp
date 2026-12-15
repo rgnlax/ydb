@@ -2,6 +2,8 @@
 #include "scheme_object_event_handlers.h"
 #include "target_scheme_object_events.h"
 
+#include <ydb/core/base/path.h>
+
 #include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -68,9 +70,11 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
             return;
         }
 
+        const bool truncate = Event.HasTableTruncated();
         const bool constraints = Event.HasColumnConstraintsChanged();
         const bool feed = Event.HasChangefeedCreated() || Event.HasChangefeedAltered() || Event.HasChangefeedDropped();
-        const auto txId = constraints ? Event.GetColumnConstraintsChanged().GetBarrierTxId()
+        const auto txId = truncate ? Event.GetTableTruncated().GetBarrierTxId()
+            : constraints ? Event.GetColumnConstraintsChanged().GetBarrierTxId()
             : Event.HasChangefeedCreated() ? Event.GetChangefeedCreated().GetBarrierTxId()
             : Event.HasChangefeedAltered() ? Event.GetChangefeedAltered().GetBarrierTxId()
             : Event.HasChangefeedDropped() ? Event.GetChangefeedDropped().GetBarrierTxId()
@@ -82,11 +86,28 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
             return;
         }
 
+        if (truncate) {
+            const auto& path = Event.GetEntity().GetPath();
+            if (!txId || !Event.GetVersion() || !Event.GetTableTruncated().GetSourceSchemaVersion()
+                || !path.GetCreateTxId() || !path.GetPathId().GetLocalId() || !Event.GetProducerId()
+                || path.GetPathId().GetOwnerId() != Event.GetProducerId())
+            {
+                Decision->Action = EAction::Fail;
+                Decision->Error = "Incomplete TRUNCATE event identity";
+                return;
+            }
+        }
+
         for (auto* table : Replication->GetTargets()) {
             if (table->GetKind() != TReplication::ETargetKind::Table || table->GetDstPath() != Decision->DstPath) {
                 continue;
             }
 
+            if (truncate && CanonizePath(table->GetSrcPath()) != CanonizePath(Event.GetEntity().GetPath().GetPath())) {
+                Decision->Action = EAction::Fail;
+                Decision->Error = "TRUNCATE source path differs from the replication target";
+                return;
+            }
             if (table->GetDstState() != TReplication::EDstState::Ready || !table->GetStreamSchemaChanges().has_value()) {
                 Decision->Action = EAction::Wait;
                 return;
@@ -138,17 +159,19 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
             if (!table->GetStreamSchemaChanges().value()) {
                 Decision->Action = EAction::Fail;
                 Decision->Error = constraints ? "Column constraints require schema records in the table changefeed"
+                    : truncate ? "TRUNCATE requires schema records in the table changefeed"
                     : "Index changes require schema records in the table changefeed";
                 return;
             }
 
             if (found == Self->SchemaBarriers.end() || actual < expected) {
-                if (constraints) {
+                if (constraints || truncate) {
                     for (const auto wid : table->GetWorkers()) {
                         const auto* worker = Self->Workers.FindPtr(TWorkerId(key.first, key.second, wid));
                         if (worker && worker->HasHeartbeat() && worker->GetHeartbeat() > expected) {
                             Decision->Action = EAction::Fail;
-                            Decision->Error = "Table changefeed passed the column constraints event without a CDC barrier";
+                            Decision->Error = truncate ? "Table changefeed passed TRUNCATE without a CDC barrier"
+                                : "Table changefeed passed the column constraints event without a CDC barrier";
                             break;
                         }
                     }
@@ -181,7 +204,17 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 Decision->Action = EAction::Skip;
                 return;
             }
-            if ((!feed && !constraints && (!barrier.Schema.HasIndexes() || barrier.Schema.GetColumnConstraintsChanged()
+            if (truncate != barrier.Schema.HasTruncatedTableId()
+                || (truncate && (TPathId::FromProto(barrier.Schema.GetTruncatedTableId())
+                        != TPathId::FromProto(Event.GetEntity().GetPath().GetPathId())
+                    || barrier.Schema.GetSourceSchemaVersion() != Event.GetTableTruncated().GetSourceSchemaVersion()
+                    || barrier.Schema.GetColumnConstraintsChanged() || barrier.Schema.ChangefeedIdsSize())))
+            {
+                Decision->Action = EAction::Fail;
+                Decision->Error = "Table CDC barrier does not match the schema event";
+                return;
+            }
+            if ((!feed && !constraints && !truncate && (!barrier.Schema.HasIndexes() || barrier.Schema.GetColumnConstraintsChanged()
                     || barrier.Schema.ChangefeedIdsSize()))
                 || barrier.Phase == ESchemaBarrierPhase::Error
                 || (barrier.IsDestinationSchemaReady() && !barrier.ObjectEvent))
@@ -214,7 +247,9 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
             return;
         }
 
-        if (constraints) {
+        if (truncate) {
+            Decision->Action = EAction::Skip;
+        } else if (constraints) {
             Decision->Action = EAction::Fail;
             Decision->Error = "Column constraints require a matching table target";
         } else if (feed && Replication->GetConfig().GetConsistencySettings().HasGlobal()) {
@@ -251,7 +286,7 @@ public:
 
         if (Event.ParseFromString(record.GetEvent())) {
             Decision = Self->SchemeObjectEventDispatcher.Decide(*Replication, id.TargetId(), Event);
-            if (Event.HasIndexCreated() || Event.HasIndexDropped() || Event.HasColumnConstraintsChanged()
+            if (Event.HasIndexCreated() || Event.HasIndexDropped() || Event.HasColumnConstraintsChanged() || Event.HasTableTruncated()
                 || Event.HasChangefeedCreated() || Event.HasChangefeedAltered() || Event.HasChangefeedDropped())
             {
                 NIceDb::TNiceDb db(txc.DB);

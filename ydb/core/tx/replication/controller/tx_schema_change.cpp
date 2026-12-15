@@ -609,7 +609,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     void RemoveDroppedIndexTargets(const std::pair<ui64, ui64>& key,
             const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db)
     {
-        if (!schema.HasIndexes() || schema.ChangefeedIdsSize()) {
+        if (!schema.HasIndexes() || schema.ChangefeedIdsSize() || schema.HasTruncatedTableId()) {
             return;
         }
 
@@ -1048,6 +1048,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         .ChangefeedPathId = feedPathId,
         .ReplicationPathId = replication->GetPathId(),
         .Database = replication->GetDatabase(),
+        .DstPath = target->GetDstPath(),
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
         key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));
@@ -1293,7 +1294,7 @@ public:
         auto replication = Self->Find(key.first);
         if (replication && IsSchemaSync(replication->GetConfig())
             && it->second.Schema.HasIndexes() && !it->second.Schema.GetColumnConstraintsChanged()
-            && !it->second.Schema.ChangefeedIdsSize())
+            && !it->second.Schema.ChangefeedIdsSize() && !it->second.Schema.HasTruncatedTableId())
         {
             auto* base = replication->FindTarget(key.second);
             auto* object = base && base->GetKind() == TReplication::ETargetKind::Table

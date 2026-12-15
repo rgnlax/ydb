@@ -254,6 +254,11 @@ message TTableCreated {
     optional TTableSettings Settings = 3;
 }
 
+message TTableTruncated {
+    optional uint64 BarrierTxId = 1;
+    optional uint64 SourceSchemaVersion = 2;
+}
+
 message TTableAltered {
     optional TTableSettings Settings = 1;
     repeated TColumn Added = 2;
@@ -664,6 +669,7 @@ message TEvent {
         TTableCreated TableCreated = 132;
         TTableAltered TableAltered = 133;
         TTableDropped TableDropped = 134;
+        TTableTruncated TableTruncated = 237;
         TStatisticsCreated StatisticsCreated = 135;
         TStatisticsDropped StatisticsDropped = 136;
         TExternalDataSourceCreated ExternalDataSourceCreated = 126;

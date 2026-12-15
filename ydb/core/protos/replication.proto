@@ -688,6 +688,7 @@ message TSchemaChange {
         NKikimrChangeExchange.TCdcChecksumResult ChecksumResult = 8;
     }
     repeated uint64 ChangefeedIds = 10;
+    optional NKikimrProto.TPathID TruncatedTableId = 12;
 }
 
 message TEvSchemaChangeReport {

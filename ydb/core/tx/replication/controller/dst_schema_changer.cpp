@@ -300,7 +300,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         Alter.SetInternal(true);
         DstPathId.ToProto(Alter.MutableAlterTable()->MutablePathId());
 
-        const bool hasFamilies = DesiredSchema.FamiliesSize();
+        const bool hasFamilies = DesiredSchema.FamiliesSize() && !DesiredSchema.HasTruncatedTableId();
         THashMap<ui32, TStringBuf> familyNames;
         if (hasFamilies) {
             familyNames.emplace(0, DefaultFamilyName);
@@ -695,9 +695,48 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         return true;
     }
 
+    bool CheckAndBuildTruncate(const NKikimrSchemeOp::TPathDescription& dst, const TString& path, TString& error) {
+        const auto& table = dst.GetTable();
+        const auto& config = table.GetReplicationConfig();
+        if (GlobalConsistency || !RequireIndexEvent) {
+            error = "TRUNCATE requires ROW consistency and SchemeObjectEvents";
+            return false;
+        }
+        if (!ReplicationPathId || !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) != ReplicationPathId
+            || config.GetMode() != NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
+            || config.GetConsistencyLevel() != NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW
+            || dst.GetSelf().GetSchemeshardId() != DstPathId.OwnerId || dst.GetSelf().GetPathId() != DstPathId.LocalPathId
+            || CanonizePath(path) != CanonizePath(DstPath) || !table.GetTableSchemaVersion() || HasTableChanges())
+        {
+            error = "TRUNCATE destination identity, owner or schema differs from the table barrier";
+            return false;
+        }
+        if (!IndexEvent) {
+            WaitingForIndexEvent = true;
+            return true;
+        }
+        const auto& change = IndexEvent->GetTableTruncated();
+        if (!IndexEvent->HasTableTruncated() || change.GetSourceSchemaVersion() != DesiredSchema.GetSourceSchemaVersion()
+            || IndexEvent->GetVersion() != DesiredSchema.GetVersion().GetStep()
+            || change.GetBarrierTxId() != DesiredSchema.GetVersion().GetTxId()
+            || TPathId::FromProto(IndexEvent->GetEntity().GetPath().GetPathId()) != TPathId::FromProto(DesiredSchema.GetTruncatedTableId()))
+        {
+            error = "TRUNCATE event does not match the table barrier";
+            return false;
+        }
+        if (TxId && config.GetLastTruncateTxId() == TxId) {
+            return true;
+        }
+        const auto* handler = FindSchemeObjectEventHandler(IndexEvent->GetChangeCase());
+        Alter = std::get<NKikimrSchemeOp::TModifyScheme>(handler->BuildOperation(*IndexEvent, path, dst));
+        ReplicationPathId.ToProto(Alter.MutableExpectedReplicationOwnerPathId());
+        return true;
+    }
+
     bool HasTableChanges() const {
         const auto& alter = Alter.GetAlterTable();
-        return alter.ColumnsSize()
+        return Alter.HasTruncateTable()
+            || alter.ColumnsSize()
             || alter.DropColumnsSize()
             || alter.GetPartitionConfig().ColumnFamiliesSize();
     }
@@ -913,7 +952,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return Error(NKikimrScheme::StatusPreconditionFailed, error);
         }
 
-        if (DesiredSchema.GetColumnConstraintsChanged()) {
+        if (DesiredSchema.HasTruncatedTableId()) {
+            if (!CheckAndBuildTruncate(record.GetPathDescription(), record.GetPath(), error)) {
+                return Error(NKikimrScheme::StatusPreconditionFailed, error);
+            }
+        } else if (DesiredSchema.GetColumnConstraintsChanged()) {
             if (!CheckColumnConstraints(table, record.GetPath(), error)) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, error);
             }
@@ -1298,6 +1341,7 @@ public:
         , ChangefeedPathId(settings.ChangefeedPathId)
         , ReplicationPathId(settings.ReplicationPathId)
         , Database(settings.Database)
+        , DstPath(settings.DstPath)
         , StartedWithTxId(settings.TxId != 0)
     {
     }
@@ -1343,6 +1387,7 @@ private:
     ui64 DstChangefeedPathId = 0;
     const TPathId ReplicationPathId;
     const TString Database;
+    const TString DstPath;
     TString AsyncTablePath;
     bool WaitingForIndexEvent = false;
     bool WaitingForRename = false;

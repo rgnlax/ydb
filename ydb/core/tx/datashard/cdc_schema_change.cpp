@@ -9,15 +9,18 @@ namespace NKikimr::NDataShard {
 
 void PersistCdcSchemaChange(TDataShard& dataShard, NTabletFlatExecutor::TTransactionContext& txc,
     TOperation::TPtr op, const TPathId& tableId, const TUserTable& table,
-    const NKikimrTxDataShard::TChangefeedBarrier* barrier, bool columnConstraintsChanged)
+    const NKikimrTxDataShard::TChangefeedBarrier* barrier, TTableSchemaChange changeKind)
 {
     if (table.GetSchemaChangesCdcStreams().empty()) {
         return;
     }
 
     NKikimrChangeExchange::TSchemaChange change;
-    if (columnConstraintsChanged) {
+    if (changeKind.ColumnConstraintsChanged) {
         change.SetColumnConstraintsChanged(true);
+    }
+    if (changeKind.Truncate) {
+        change.SetTruncate(true);
     }
     if (barrier) {
         if (!barrier->StreamIdsSize() || !barrier->ChangefeedIdsSize()) {
@@ -27,7 +30,6 @@ void PersistCdcSchemaChange(TDataShard& dataShard, NTabletFlatExecutor::TTransac
         Sort(*change.MutableChangefeedIds());
     }
     const auto body = change.SerializeAsString();
-
     NIceDb::TNiceDb db(txc.DB);
     for (const auto& streamPathId : table.GetSchemaChangesCdcStreams()) {
         if (barrier && !IsIn(barrier->GetStreamIds(), streamPathId.LocalPathId)) {

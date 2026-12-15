@@ -25,6 +25,7 @@ struct TSchemaChangeDstAlterSettings {
     ui64 ChangefeedPathId = 0;
     TPathId ReplicationPathId;
     TString Database;
+    TString DstPath;
 };
 
 // Reconciles an OLTP replica table with a complete source schema snapshot.
