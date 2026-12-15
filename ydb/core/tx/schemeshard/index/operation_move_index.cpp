@@ -339,7 +339,7 @@ public:
                 .NotDeleted()
                 .NotUnderDeleting()
                 .IsTable()
-                .NotAsyncReplicaTable()
+                .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction), false)
                 .NotUnderOperation()
                 .IsCommonSensePath();
 
@@ -445,7 +445,7 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
             .IsResolved()
             .NotDeleted()
             .IsTable()
-            .NotAsyncReplicaTable()
+            .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(tx), false)
             .NotUnderDeleting()
             .NotUnderOperation()
             .IsCommonSensePath();
@@ -501,6 +501,7 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
     {
         auto mainTableAlter = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterTable);
         *mainTableAlter.MutableLockGuard() = tx.GetLockGuard();
+        NCdcStreamAtTable::SetReplicationOwner(mainTableAlter, NCdcStreamAtTable::GetReplicationOwner(tx));
         auto operation = mainTableAlter.MutableAlterTable();
         operation->SetName(mainTablePath.LeafName());
         result.push_back(new TUpdateMainTableOnIndexMove(NextPartId(nextId, result), mainTableAlter));
@@ -531,7 +532,9 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveIndex(TOperationId nextId, cons
         }
     }
 
-    result.push_back(CreateMoveTableIndex(NextPartId(nextId, result), MoveTableIndexTask(srcIndexPath, dstIndexPath)));
+    auto move = MoveTableIndexTask(srcIndexPath, dstIndexPath);
+    NCdcStreamAtTable::SetReplicationOwner(move, NCdcStreamAtTable::GetReplicationOwner(tx));
+    result.push_back(CreateMoveTableIndex(NextPartId(nextId, result), move));
 
     for(const auto& implTable : srcIndexPath.Base()->GetChildren()) {
         TString srcImplTableName = implTable.first;

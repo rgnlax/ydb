@@ -189,6 +189,30 @@ public:
         }, message);
     }
 
+    NKikimrSchemeOp::TTableDescription DescribeReplicaTable() {
+        return Env.GetDescription("/Root/dst/table").GetPathDescription().GetTable();
+    }
+
+    bool HasIndex(const TString& name, NKikimrSchemeOp::EIndexType type) {
+        const auto table = DescribeReplicaTable();
+        return AnyOf(table.GetTableIndexes(), [&](const auto& index) {
+            return index.GetName() == name && index.GetType() == type && index.GetState() == NKikimrSchemeOp::EIndexStateReady;
+        });
+    }
+
+    bool AsyncIndexHasRow(const TString& name, const TString& value, ui32 key) {
+        auto session = TableClient.CreateSession().ExtractValueSync();
+        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+        const auto result = session.GetSession().ExecuteDataQuery(
+            Sprintf("SELECT key FROM `/Root/dst/table` VIEW %s WHERE value = '%s'u;", name.c_str(), value.c_str()),
+            NYdb::NTable::TTxControl::BeginTx(NYdb::NTable::TTxSettings::StaleRO()).CommitTx()).ExtractValueSync();
+        if (!result.IsSuccess() || result.GetResultSet(0).RowsCount() != 1) {
+            return false;
+        }
+        NYdb::TResultSetParser parser(result.GetResultSet(0));
+        return parser.TryNextRow() && parser.ColumnParser("key").GetOptionalUint32() == key;
+    }
+
     bool Exists(const TString& path) {
         return Env.GetDescription(path).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
     }
@@ -485,6 +509,79 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL(after.GetReplicationSourceConsumer(), before.GetReplicationSourceConsumer());
         UNIT_ASSERT_VALUES_EQUAL(after.GetPartitionConfig().GetMirrorFrom().GetConsumer(),
             before.GetPartitionConfig().GetMirrorFrom().GetConsumer());
+    }
+
+    Y_UNIT_TEST(LocalBloomSurvivesColumnBarrier) {
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        flags.FeatureFlags.SetEnableLocalBloomFilterIndex(true);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] { return env.FindEventsConsumer().has_value(); }, "events consumer");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "older"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "first row");
+
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ADD INDEX prefix_bloom LOCAL USING bloom_filter
+            ON (key) WITH (false_positive_probability=0.03);)");
+        WaitUntil([&] { return env.HasIndex("prefix_bloom", NKikimrSchemeOp::EIndexTypeLocalBloomFilter); }, "local index");
+        const auto table = env.DescribeReplicaTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).GetKeyColumnNames(0), "key");
+        UNIT_ASSERT_DOUBLES_EQUAL(table.GetTableIndexes(0).GetBloomFilterDescription().GetFalsePositiveProbability(), 0.03, 1e-6);
+
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ADD COLUMN stamp Uint32;)");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, stamp) VALUES (11u, 42u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "data after a column barrier");
+        UNIT_ASSERT(env.HasIndex("prefix_bloom", NKikimrSchemeOp::EIndexTypeLocalBloomFilter));
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` DROP INDEX prefix_bloom;)");
+        WaitUntil([&] { return !env.DescribeReplicaTable().TableIndexesSize(); }, "local index drop");
+        UNIT_ASSERT(env.CountRows("/Root/dst/table") == 2u);
+    }
+
+    Y_UNIT_TEST(AsyncIndexBuildAndRenameWithRows) {
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableAsyncIndexReplication(true);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] { return env.FindEventsConsumer().has_value(); }, "events consumer");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "row before backfill");
+
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ADD INDEX by_value GLOBAL ASYNC ON (value);)");
+        WaitUntil([&] { return env.HasIndex("by_value", NKikimrSchemeOp::EIndexTypeGlobalAsync); }, "async index ready");
+        WaitUntil([&] { return env.AsyncIndexHasRow("by_value", "old", 1); }, "index backfill");
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` RENAME INDEX by_value TO by_alias;)");
+        WaitUntil([&] { return env.HasIndex("by_alias", NKikimrSchemeOp::EIndexTypeGlobalAsync); }, "renamed async index");
+        UNIT_ASSERT(!env.HasIndex("by_value", NKikimrSchemeOp::EIndexTypeGlobalAsync));
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (2u, "new"u);)");
+        WaitUntil([&] { return env.AsyncIndexHasRow("by_alias", "new", 2); }, "writes after rename");
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` DROP INDEX by_alias;)");
+        WaitUntil([&] { return !env.DescribeReplicaTable().TableIndexesSize(); }, "async index drop");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplication().TargetsSize(), 2);
+    }
+
+    Y_UNIT_TEST(UniqueIndexJoinsGlobalCommit) {
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
+        TSchemeObjectEventsEnv env(flags, true);
+        WaitUntil([&] { return env.FindEventsConsumer().has_value(); }, "events consumer");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "row before unique index");
+
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ADD INDEX by_value GLOBAL UNIQUE ON (value);)");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "new"u), (20u, "more"u);)");
+        WaitUntil([&] { return env.HasIndex("by_value", NKikimrSchemeOp::EIndexTypeGlobalUnique); }, "unique index ready");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "rows after unique index");
+        const auto rows = env.ExecuteDataQuery(R"(SELECT key FROM `/Root/dst/table` VIEW by_value WHERE value = "new"u;)");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetResultSet(0).RowsCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplication().TargetsSize(), 3);
+
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` DROP INDEX by_value;)");
+        WaitUntil([&] { return !env.DescribeReplicaTable().TableIndexesSize(); }, "unique index removal");
+        WaitUntil([&] { return env.DescribeReplication().TargetsSize() == 2; }, "unique index stream removal");
     }
 
     Y_UNIT_TEST(NoTargetWithoutFlag) {
