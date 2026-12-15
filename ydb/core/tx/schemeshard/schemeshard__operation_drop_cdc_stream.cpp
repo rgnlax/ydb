@@ -2,6 +2,7 @@
 
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_cdc_stream_common.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -54,6 +55,13 @@ public:
         NIceDb::TNiceDb db(context.GetDB());
 
         context.SS->PersistDropStep(db, pathId, step, OperationId);
+        if (!path->AsyncReplication.IsDefined()
+            && context.SS->CdcStreams.at(pathId)->Mode != NKikimrSchemeOp::ECdcStreamModeRestoreIncrBackup)
+        {
+            NKikimrSchemeObjectEvents::TChangefeedDropped change;
+            change.SetName(path->Name);
+            PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change));
+        }
         context.SS->PersistRemoveCdcStream(db, pathId);
 
         Y_ABORT_UNLESS(context.SS->PathsById.contains(path->ParentPathId));
