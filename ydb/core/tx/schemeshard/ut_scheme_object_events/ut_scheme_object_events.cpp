@@ -119,6 +119,46 @@ void RunPublishingOperations(TTestActorRuntime& runtime, TTestEnv& env, ui64& tx
 
 Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
 
+    Y_UNIT_TEST(LoginEventsOnlyContainPrincipalMetadata) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        const auto hashes = MakeTestPasswordHashes("outbox-test-only");
+
+        // when
+        CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", "reader27", hashes.HashedPassword);
+        ChangeIsEnabledUser(runtime, ++txId, "/MyRoot", "reader27", false);
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "team27");
+        AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "reader27", "team27");
+        AlterLoginRemoveGroupMembership(runtime, ++txId, "/MyRoot", "reader27", "team27");
+        CreateAlterLoginRemoveGroup(runtime, ++txId, "/MyRoot", "team27");
+        CreateAlterLoginRemoveUser(runtime, ++txId, "/MyRoot", "reader27");
+
+        // then
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(events[0].GetUserCreated().GetUser(), "reader27");
+        UNIT_ASSERT(events[0].GetUserCreated().GetCanLogin());
+        UNIT_ASSERT_VALUES_EQUAL(events[1].GetUserAltered().GetUser(), "reader27");
+        UNIT_ASSERT(!events[1].GetUserAltered().GetCanLogin());
+        UNIT_ASSERT_VALUES_EQUAL(events[2].GetGroupCreated().GetGroup(), "team27");
+        UNIT_ASSERT_VALUES_EQUAL(events[3].GetGroupAltered().GetMember(), "reader27");
+        UNIT_ASSERT(events[3].GetGroupAltered().GetAdd());
+        UNIT_ASSERT_VALUES_EQUAL(events[4].GetGroupAltered().GetMember(), "reader27");
+        UNIT_ASSERT(!events[4].GetGroupAltered().GetAdd());
+        UNIT_ASSERT_VALUES_EQUAL(events[5].GetGroupDropped().GetGroup(), "team27");
+        UNIT_ASSERT_VALUES_EQUAL(events[6].GetUserDropped().GetUser(), "reader27");
+        for (const auto& event : events) {
+            UNIT_ASSERT_VALUES_EQUAL(event.GetEntity().GetPath().GetPath(), "/MyRoot");
+            const TString body = event.SerializeAsString();
+            UNIT_ASSERT(!body.Contains(hashes.HashedPassword));
+            UNIT_ASSERT(!body.Contains("outbox-test-only"));
+        }
+    }
+
     Y_UNIT_TEST(GrantPublishesDiffAclAndVersion) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));

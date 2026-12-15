@@ -41,12 +41,46 @@ message TDirectoryCreated {
 message TDirectoryDropped {
 }
 
+message TUserCreated {
+    optional string User = 1;
+    optional bool CanLogin = 2;
+}
+
+message TUserAltered {
+    optional string User = 1;
+    optional bool CanLogin = 2;
+}
+
+message TUserDropped {
+    optional string User = 1;
+}
+
+message TGroupCreated {
+    optional string Group = 1;
+}
+
+message TGroupAltered {
+    optional string Group = 1;
+    optional string Member = 2;
+    optional bool Add = 3;
+}
+
+message TGroupDropped {
+    optional string Group = 1;
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TUserCreated UserCreated = 105;
+        TUserAltered UserAltered = 106;
+        TUserDropped UserDropped = 107;
+        TGroupCreated GroupCreated = 108;
+        TGroupAltered GroupAltered = 109;
+        TGroupDropped GroupDropped = 110;
         TGrantsAltered GrantsAltered = 100;
         TOwnerAltered OwnerAltered = 101;
         TUserAttributesAltered UserAttributesAltered = 102;

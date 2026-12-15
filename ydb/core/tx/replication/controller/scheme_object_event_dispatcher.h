@@ -52,6 +52,7 @@ public:
     std::optional<TInFlight> Finish(ui64 replicationId, ui64 targetId, const TActorId& applier);
 
     void PersistApplied(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId, ui64 producerId, ui64 seqNo);
+    void Cancel(ui64 replicationId, ui64 targetId);
     void RemoveTarget(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId);
 
 private:
