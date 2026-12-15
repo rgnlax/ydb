@@ -47,6 +47,35 @@ TGlobalWriteTxs MakeWriteTxs(ui64 maxOpenWriteTxs, const TVector<ui64>& txIds) {
 }
 
 Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
+    Y_UNIT_TEST(ExactAssignmentsSurviveOutOfOrderRequestsRefillAndRestart) {
+        auto ids = MakeAllocatedTxIds({1, 2, 3, 4, 5, 6});
+        auto txs = MakeWriteTxsWithAllocatedTxIds(5, ids);
+        const TRowVersion ddl(123, 42);
+        const auto suffix = txs.AssignExactWriteTx(ddl.Next().Next(), 0);
+        const auto equal = txs.AssignExactWriteTx(ddl.Next(), 0);
+        UNIT_ASSERT(suffix && equal);
+        UNIT_ASSERT_VALUES_UNEQUAL(suffix->WriteTxId, equal->WriteTxId);
+        for (ui64 txId = 1; txId <= 4; ++txId) {
+            UNIT_ASSERT(txs.AssignExactWriteTx(TRowVersion(123, txId).Next(), 0));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(txs.GetAssignedTxIds().size(), 6);
+        UNIT_ASSERT(!txs.AssignExactWriteTx(ddl, 0));
+        ids->Add({7});
+        UNIT_ASSERT(txs.AssignExactWriteTx(ddl, 0));
+        TGlobalWriteTxs restored({.MaxOpenWriteTxs = 5}, ids, txs.GetAssignedTxIds());
+        UNIT_ASSERT_VALUES_EQUAL(restored.AssignExactWriteTx(ddl.Next(), 0)->WriteTxId, equal->WriteTxId);
+        UNIT_ASSERT(!restored.AssignExactWriteTx(ddl.Next(), equal->WriteTxId));
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetAssignedTxIds().size(), 7);
+        while (const auto next = restored.GetWriteTxToCommit()) {
+            if (next->Version > ddl.Next()) {
+                break;
+            }
+            restored.ConfirmWriteTxCommit(next->WriteTxId);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetAssignedTxIds().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetWriteTxToCommit()->WriteTxId, suffix->WriteTxId);
+    }
+
     Y_UNIT_TEST(ShouldReturnAssignedWriteTxWhenVersionWasAssigned) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1, 2});

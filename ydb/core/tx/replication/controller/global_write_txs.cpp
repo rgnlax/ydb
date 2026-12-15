@@ -85,6 +85,20 @@ TGlobalWriteTxs::TGlobalWriteTxs(
     Y_ABORT_UNLESS(Config.MaxOpenWriteTxs > 0);
 }
 
+std::optional<TAssignedWriteTx> TGlobalWriteTxs::AssignExactWriteTx(const TRowVersion& end, ui64 committingWriteTxId) {
+    // All participants share exactly [end.Prev(), end). Never extend a range:
+    // a DDL marker may still be in another partition's unread suffix.
+    if (const auto assigned = FindWriteTxCoveringVersion(AssignedTxIds, end)) {
+        if (assigned->WriteTxId == committingWriteTxId) {
+            return std::nullopt;
+        }
+        return assigned;
+    }
+    // A writer sends its resolved timestamp only after its whole batch is
+    // staged. Limiting open versions to the allocator batch would deadlock.
+    return OpenWriteTx(end);
+}
+
 TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     const TPendingWriteVersions& pendingVersions,
     const TIndexBuilds& indexBuilds,

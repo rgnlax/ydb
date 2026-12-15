@@ -468,6 +468,13 @@ public:
     void SetConfig(NKikimrReplication::TReplicationConfig&& config) {
         KeepResourceId(Config, config);
         config.SetInitialScan(Config.GetInitialScan());
+        // A rolling upgrade, credentials change or PAUSE must not change the
+        // interpretation of in-flight TxIds or existing stream capabilities.
+        if (Config.GetConsistencySettings().GetGlobal().GetExactSchemaVersions()) {
+            config.MutableConsistencySettings()->MutableGlobal()->SetExactSchemaVersions(true);
+        } else if (config.GetConsistencySettings().HasGlobal()) {
+            config.MutableConsistencySettings()->MutableGlobal()->ClearExactSchemaVersions();
+        }
         if (Config.HasSchemaSync()) {
             config.MutableSchemaSync()->CopyFrom(Config.GetSchemaSync());
         } else {
@@ -554,6 +561,7 @@ private:
     EState State = EState::Ready;
     TString Issue;
     EState DesiredState = EState::Ready;
+    ui64 DoneDrainStep = 0;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
     THashSet<ui64> PendingAlterTargets;
@@ -658,6 +666,22 @@ bool TReplication::HasTableTargets() const {
 
 bool TReplication::HasGlobalCatalog() const {
     return IsSchemaSync(Impl->Config) && Impl->Config.GetConsistencySettings().HasGlobal();
+}
+
+bool TReplication::HasExactSchemaVersions() const {
+    return Impl->Config.GetConsistencySettings().GetGlobal().GetExactSchemaVersions();
+}
+
+bool TReplication::DrainsGlobalWrites() const {
+    return Impl->DesiredState == EState::Done && (HasGlobalCatalog() || HasExactSchemaVersions());
+}
+
+ui64 TReplication::GetDoneDrainStep() const {
+    return Impl->DoneDrainStep;
+}
+
+void TReplication::SetDoneDrainStep(ui64 step) {
+    Impl->DoneDrainStep = step;
 }
 
 bool TReplication::WaitsForCatalogWalk() const {

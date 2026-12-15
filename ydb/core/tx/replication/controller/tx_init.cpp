@@ -84,6 +84,7 @@ class TController::TTxInit: public TTxBase {
             }
             replication->SetNextTargetId(nextTid);
             replication->SetDesiredState(desiredState);
+            replication->SetDoneDrainStep(rowset.GetValueOrDefault<Schema::Replications::DoneDrainStep>(0));
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
@@ -581,6 +582,9 @@ public:
                 Self->PrepareGlobalCommit(db, *replication, *tx);
             }
             Self->DiscardOrphanedWrites(db, *replication);
+            if (replication->DrainsGlobalWrites() && Self->DeferredAlters.contains(replication->GetId())) {
+                Self->FreezeDoneDrainStep(db, *replication);
+            }
         }
         return true;
     }

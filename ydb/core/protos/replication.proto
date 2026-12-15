@@ -75,6 +75,8 @@ message TReplicationDefaults {
     optional uint32 ChecksumHistoryLimit = 13 [default = 10];
     repeated TDatabaseMapping DatabaseMappings = 14;
     repeated TExistingDatabaseMapping ExistingDatabaseMappings = 15;
+    optional bool EnableExactGlobalSchemaVersions = 16 [default = false];
+    optional uint32 MaxExactGlobalWriteVersions = 17 [default = 65536];
 }
 
 message TStaticCredentials {
@@ -113,6 +115,8 @@ message TConsistencySettings {
 
     message TGlobalConsistency {
         optional uint64 CommitIntervalMilliSeconds = 1 [default = 10000]; // 10s
+        // Fixed at CREATE. CommitInterval still controls the source resolved timestamps.
+        optional bool ExactSchemaVersions = 2 [default = false];
     }
 
     oneof Level {
@@ -441,6 +445,8 @@ message TEvStatus {
     repeated TWorkerIdentity Workers = 1;
     optional bool SupportsSourceOffsets = 2 [default = false];
     optional bool SupportsTxIdCookie = 3 [default = false];
+    optional bool SupportsExactSchemaVersions = 4 [default = false];
+    optional bool SupportsGlobalDrain = 5 [default = false];
 }
 
 message TEvSourceOffsetReport {
@@ -624,6 +630,8 @@ message TEvTxIdResult {
     optional TControllerIdentity Controller = 1;
     repeated TVersionTxId VersionTxIds = 2;
     optional TWorkerIdentity Worker = 3;
+    optional string Error = 4;
+    optional uint64 DrainAtStep = 5;
 }
 
 message TEvHeartbeat {

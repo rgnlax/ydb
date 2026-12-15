@@ -43,7 +43,7 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
             && (!schema.HasChecksumResult()
                 || schema.GetChecksumResult().GetStatus() != Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
     }
-    if (!schema.HasVersion() || !schema.GetSourceSchemaVersion()) {
+    if (!schema.HasVersion() || TRowVersion::FromProto(schema.GetVersion()).IsMax() || !schema.GetSourceSchemaVersion()) {
         return false;
     }
 
@@ -253,7 +253,7 @@ bool TController::AdvanceCollectingSchemaBarrier(
 
     NKikimrReplicationController::TSchemaBarrierFlushTxIds snapshot;
     const auto replication = Find(key.first);
-    if (replication && IsGlobalConsistency(*replication)
+    if (replication && IsGlobalConsistency(*replication) && !replication->HasExactSchemaVersions()
         && (!barrier.Schema.HasIndexes() || barrier.Schema.ChangefeedIdsSize()))
     {
         const auto& ids = barrier.FreezeWriteTxIdsBeforeSchemaChange(GlobalWriteTxs.GetAssignedTxIds());
@@ -728,12 +728,14 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                     NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Applied>(false),
                     NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Completed>(false),
                     NIceDb::TUpdate<Schema::SchemaBarrierWorkers::Offset>(record.GetOffset()));
-            if (barrier.Schema.ChangefeedIdsSize()) {
-                const auto replication = Self->Find(key.first);
-                if (replication && IsGlobalConsistency(*replication)) {
-                    RecordNewerSchemaAsHeartbeat(id, barrier.Schema, db);
-                    RecheckHeartbeats = true;
-                }
+            const auto replication = Self->Find(key.first);
+            if (replication && replication->HasExactSchemaVersions()) {
+                // Use the persisted report itself. Keep resolved timestamps
+                // separate from the inclusive position of this CDC marker.
+                RecheckHeartbeats = true;
+            } else if (replication && IsGlobalConsistency(*replication) && barrier.Schema.ChangefeedIdsSize()) {
+                RecordNewerSchemaAsHeartbeat(id, barrier.Schema, db);
+                RecheckHeartbeats = true;
             }
         }
 
@@ -898,6 +900,20 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        if (replication->DrainsGlobalWrites()) {
+            if (!Self->DeferredAlters.contains(key.first)) {
+                return true;
+            }
+            if (schema.GetVersion().GetStep() >= replication->GetDoneDrainStep()) {
+                if (GetSchemaReportStage(record) == ESchemaReportStage::Observed && Self->Workers.contains(id)
+                    && Self->IsReadingWorker(id) && Self->IsHeartbeatParticipant(id))
+                {
+                    RecordNewerSchemaAsHeartbeat(id, schema, db);
+                    RecheckHeartbeats = true;
+                }
+                return true;
+            }
+        }
         if (schema.HasChecksumResult()) {
             HandleChecksumResultReport(key, record, db, ctx.Now());
             return true;
@@ -1024,6 +1040,13 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
 
     const bool global = IsGlobalConsistency(*replication);
     const auto& barrier = it->second;
+    const bool exact = replication->HasExactSchemaVersions();
+    if (exact && barrier.IsPendingTableDdl() && !barrier.DstAlterTxId
+        && (CommittedVersions.Value(key.first, TRowVersion::Min()) < barrier.ExclusiveEnd()
+            || !CanCloseSchemaCut(*replication, barrier.ExclusiveEnd())))
+    {
+        return;
+    }
     const bool feed = requireEvent && barrier.Schema.ChangefeedIdsSize();
     ui64 feedPathId = 0;
     bool pendingScanWrites = false;
@@ -1032,7 +1055,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
             return;
         }
         const auto& event = *barrier.ObjectEvent;
-        if (global && HasUncommittedWriteTxBeforeSchemaChange(barrier)) {
+        if (global && !exact && HasUncommittedWriteTxBeforeSchemaChange(barrier)) {
             const auto next = GlobalWriteTxs.GetWriteTxToCommit();
             if (AllWritersAtChangefeedBarrier(barrier)
                 || (next && next->Version <= TRowVersion::FromProto(barrier.Schema.GetVersion())))
@@ -1047,7 +1070,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     }
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
-        .StopBeforeTableChange = feed ? pendingScanWrites : global
+        .StopBeforeTableChange = feed ? pendingScanWrites : global && !exact
             && !GlobalWriteTxs.GetAssignedTxIds().empty() && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
         .RequireIndexEvent = requireEvent,
@@ -1411,7 +1434,8 @@ public:
             Self->WorkersByHeartbeat.clear();
             for (auto& [workerId, worker] : Self->Workers) {
                 const auto* parked = Self->SchemaBarriers.FindPtr(std::make_pair(workerId.ReplicationId(), workerId.TargetId()));
-                if (parked && parked->IsWaitingForChangefeed() && parked->ReportedWorkers.contains(workerId)
+                if (parked && (replication->HasExactSchemaVersions() ? parked->IsPendingTableDdl() : parked->IsWaitingForChangefeed())
+                    && parked->ReportedWorkers.contains(workerId)
                     && !removedWorkerRows.contains(workerId)
                     && worker.HasHeartbeat() && worker.GetHeartbeat() > TRowVersion::FromProto(barrier.Schema.GetVersion()))
                 {
