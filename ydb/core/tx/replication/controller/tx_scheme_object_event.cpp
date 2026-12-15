@@ -287,7 +287,7 @@ public:
                 Event.GetProducerId(), Event.GetSeqNo());
             break;
         case EAction::Apply:
-            Self->SchemeObjectEventDispatcher.Begin(id, record.GetOffset(), Event, Decision->DstPath);
+            Self->SchemeObjectEventDispatcher.Begin(id, record.GetOffset(), Event, Decision->DstPath, record.GetEvent());
             break;
         case EAction::Fail:
             Self->FailSchemeObjectEventsTarget(db, id.ReplicationId(), *target, Decision->Error);
@@ -371,7 +371,7 @@ public:
         if (Ev->Get()->IsSuccess()) {
             if (const auto& changed = Ev->Get()->ChangedPathId) {
                 Self->SchemeObjectEventDispatcher.SavePath(db, InFlight->Worker, InFlight->ProducerId,
-                    InFlight->SrcPathId, *changed);
+                    InFlight->SrcPathId, *changed, Ev->Get()->ObservedDirectory);
             }
             Self->SchemeObjectEventDispatcher.PersistApplied(db, rid, tid, InFlight->ProducerId, InFlight->SeqNo);
             return true;
