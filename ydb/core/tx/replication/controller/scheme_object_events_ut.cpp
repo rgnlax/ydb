@@ -1,3 +1,4 @@
+#include "private_events.h"
 #include "public_events.h"
 #include "scheme_object_event_handlers.h"
 
@@ -12,6 +13,7 @@
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/replication/ut_helpers/write_topic.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
@@ -24,6 +26,7 @@
 #include <util/generic/algorithm.h>
 #include <util/string/printf.h>
 
+#include <atomic>
 #include <optional>
 
 namespace NKikimr::NReplication::NController {
@@ -69,6 +72,7 @@ NTestHelpers::TFeatureFlags MakeTopicCatalogFlags(bool native) {
 NTestHelpers::TFeatureFlags MakeStaticTopicFlags() {
     auto flags = MakeTopicCatalogFlags(true);
     flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(false);
+    flags.FeatureFlags.SetEnableTopicSourceIdMappingById(false);
     return flags;
 }
 
@@ -170,6 +174,10 @@ public:
         UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
         const auto result = session.GetSession().ExecuteSchemeQuery(query).ExtractValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    auto& GetRuntime() {
+        return Env.GetRuntime();
     }
 
     NYdb::NTable::TDataQueryResult ExecuteDataQuery(const TString& query) {
@@ -320,9 +328,9 @@ public:
         const auto src = DescribeSelf("/Root/src/dir/topic");
         WaitUntil([&] {
             const auto config = TopicConfig("/Root/dst/topic");
-            const auto& sourceId = config.GetAfterReplicationConfig().GetSourceTopicId();
+            const auto& sourceId = config.GetAfterReplicationConfig().GetSourcePathId();
             return Exists("/Root/dst/table") && config.HasReplicatedConfigVersion()
-                && sourceId.GetOwnerId() == src.GetSchemeshardId() && sourceId.GetId() == src.GetPathId();
+                && sourceId.GetOwnerId() == src.GetSchemeshardId() && sourceId.GetLocalId() == src.GetPathId();
         }, "static topic mirror with the source identity");
     }
 
@@ -644,6 +652,38 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(env.TopicConfig("/Root/dst/topic").GetReplicatedConfigVersion() < version);
     }
 
+    Y_UNIT_TEST_TWIN(StaticTopicMirrorWaitsForIdentityAfterUpgrade, NewerVersion) {
+        // given
+        TSchemeObjectEventsEnv env(MakeStaticTopicFlags());
+        env.WaitForStaticMirror();
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `before@as`;");
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "before@as"); }, "static replication ready");
+        const auto version = env.TopicVersion("/Root/src/dir/topic") + 1;
+        std::atomic<bool> retried = false;
+        auto legacy = env.GetRuntime().AddObserver<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>([&](auto& ev) {
+            if (!retried && ev->Get()->GetRecord().GetPath() == "/Root/dst/topic") {
+                auto* config = ev->Get()->MutableRecord()->MutablePathDescription()->MutablePersQueueGroup()->MutablePQTabletConfig();
+                config->SetReplicatedConfigVersion(NewerVersion ? version - 1 : version);
+                config->MutableAfterReplicationConfig()->ClearSourcePathId();
+            }
+        });
+        auto retry = env.GetRuntime().AddObserver<TEvPrivate::TEvSchemeObjectEventApplied>([&](auto& ev) {
+            if (ev->Get()->Status == NKikimrScheme::StatusNotAvailable) {
+                retried = true;
+            }
+        });
+
+        // when
+        env.ExecuteSchemeQuery("ALTER TOPIC `/Root/src/dir/topic` SET (retention_period = Interval('PT2H'));");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `after@as`;");
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "after@as"); }, "mirror identity restored");
+        UNIT_ASSERT(retried.load());
+        UNIT_ASSERT_VALUES_EQUAL(env.TopicVersion("/Root/src/dir/topic"), version);
+        UNIT_ASSERT_VALUES_EQUAL(env.TopicConfig("/Root/dst/topic").GetPartitionConfig().GetLifetimeSeconds(), 7200);
+    }
+
     Y_UNIT_TEST(StaticTopicMirrorRejectsLowerVersionFromNewGeneration) {
         // given
         TSchemeObjectEventsEnv env(MakeStaticTopicFlags());
@@ -666,7 +706,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
 
         // then
         const auto replacement = env.DescribeSelf("/Root/src/dir/topic");
-        UNIT_ASSERT_UNEQUAL(replacement.GetPathId(), original.GetAfterReplicationConfig().GetSourceTopicId().GetId());
+        UNIT_ASSERT_UNEQUAL(replacement.GetPathId(), original.GetAfterReplicationConfig().GetSourcePathId().GetLocalId());
         UNIT_ASSERT(env.TopicVersion("/Root/src/dir/topic") < original.GetReplicatedConfigVersion());
         WaitUntil([&] {
             const auto report = env.DescribeReplication();

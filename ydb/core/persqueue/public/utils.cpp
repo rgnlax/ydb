@@ -45,6 +45,21 @@ bool ReplicationEnabled(const NKikimrPQ::TPQTabletConfig& config) {
     return MirroringEnabled(config) && config.GetPartitionConfig().GetMirrorFrom().GetMirrorConsumerOffsets();
 }
 
+bool HasTopicPathId(const NKikimrProto::TPathID& pathId) {
+    return pathId.GetOwnerId() && pathId.GetLocalId();
+}
+
+bool NeedsReplicationConfigUpdate(const NKikimrPQ::TPQTabletConfig& destination, const NKikimrPQ::TPQTabletConfig& source) {
+    if (!destination.HasReplicatedConfigVersion()) {
+        return true;
+    }
+    if (source.GetVersion() != destination.GetReplicatedConfigVersion()) {
+        return source.GetVersion() > destination.GetReplicatedConfigVersion();
+    }
+    return !HasTopicPathId(destination.GetAfterReplicationConfig().GetSourcePathId())
+        && HasTopicPathId(source.GetTopicPathId());
+}
+
 bool SplitMergeEnabled(const NKikimrPQ::TPQTabletConfig& config) {
     return config.has_partitionstrategy() && config.partitionstrategy().has_partitionstrategytype() && config.partitionstrategy().partitionstrategytype() != ::NKikimrPQ::TPQTabletConfig_TPartitionStrategyType::TPQTabletConfig_TPartitionStrategyType_DISABLED;
 }
