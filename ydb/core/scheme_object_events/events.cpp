@@ -80,6 +80,22 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TExternalTableAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kExternalTableDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TExternalTableDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kTableCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TTableCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kTableAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TTableAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kTableDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TTableDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kStatisticsCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TStatisticsCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kStatisticsDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TStatisticsDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kChangefeedCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TChangefeedCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kChangefeedAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TChangefeedAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kChangefeedDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TChangefeedDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::CHANGE_NOT_SET:
         return std::nullopt;
     }

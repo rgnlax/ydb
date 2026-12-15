@@ -2,6 +2,7 @@
 
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
@@ -90,6 +91,22 @@ public:
 
         context.SS->PersistCdcStream(db, pathId);
         context.SS->CdcStreams.Set(pathId, stream->AlterData);
+        const auto& settings = *context.SS->CdcStreams.at(pathId);
+        if (!path->AsyncReplication.IsDefined() && settings.State == NKikimrSchemeOp::ECdcStreamStateReady
+            && settings.Mode != NKikimrSchemeOp::ECdcStreamModeRestoreIncrBackup)
+        {
+            NKikimrSchemeObjectEvents::TChangefeedCreated change;
+            change.SetName(path->Name);
+            change.SetMode(settings.Mode);
+            change.SetFormat(settings.Format);
+            change.SetVirtualTimestamps(settings.VirtualTimestamps);
+            change.SetResolvedTimestampsIntervalMs(settings.ResolvedTimestamps.MilliSeconds());
+            change.SetSchemaChanges(settings.SchemaChanges);
+            change.SetUserSIDs(settings.UserSIDs);
+            change.SetTraceIds(settings.TraceIds);
+            change.SetPartitioningMode(settings.PartitioningMode);
+            PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change));
+        }
 
         context.SS->TabletCounters->Simple()[COUNTER_CDC_STREAMS_COUNT].Add(1);
         context.SS->ClearDescribePathCaches(path);
