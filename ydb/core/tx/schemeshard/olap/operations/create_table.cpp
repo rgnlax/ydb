@@ -5,6 +5,8 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard__scheme_object_events.h>
+#include <ydb/core/scheme_object_events/column_tables.h>
 #include <ydb/core/tx/schemeshard/schemeshard__op_traits.h>
 
 #include <ydb/core/base/subdomain.h>
@@ -383,6 +385,10 @@ public:
 
         context.SS->PersistColumnTableAlterRemove(db, pathId);
         context.SS->PersistColumnTable(db, pathId, *table);
+        const auto tablePath = TPath::Init(pathId, context.SS);
+        if (context.SS->AreSchemeObjectEventsEnabledFor(tablePath)) {
+            PublishSchemeObjectEvent(context, db, tablePath, ui64(step), NSchemeObjectEvents::MakeColumnTableCreated(table->Description));
+        }
 
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
         if (parentDir->IsLikeDirectory()) {
@@ -610,7 +616,15 @@ public:
                 return result;
             }
 
-            if (auto olapStorePath = parentPath.FindOlapStore()) {
+            auto olapStorePath = parentPath.FindOlapStore();
+            if (Transaction.GetInternal() && Transaction.HasExpectedReplicationOwnerPathId()
+                && (bool(olapStorePath) != createDescription.HasColumnStorePathId()
+                    || (olapStorePath && olapStorePath->PathId != TPathId::FromProto(createDescription.GetColumnStorePathId()))))
+            {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Unexpected column store for replicated table");
+                return result;
+            }
+            if (olapStorePath) {
                 storeInfo = context.SS->OlapStores.at(olapStorePath->PathId);
                 Y_ABORT_UNLESS(storeInfo, "Unexpected failure to find an tablestore info");
 

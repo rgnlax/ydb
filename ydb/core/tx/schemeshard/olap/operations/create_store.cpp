@@ -2,6 +2,8 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard__scheme_object_events.h>
+#include <ydb/core/scheme_object_events/column_tables.h>
 #include <ydb/core/tx/schemeshard/schemeshard__op_traits.h>
 
 #include <ydb/core/base/subdomain.h>
@@ -161,6 +163,11 @@ public:
 
         context.SS->PersistOlapStoreAlterRemove(db, pathId);
         context.SS->PersistOlapStore(db, pathId, *store);
+        const auto storePath = TPath::Init(pathId, context.SS);
+        if (context.SS->AreSchemeObjectEventsEnabledFor(storePath)) {
+            PublishSchemeObjectEvent(context, db, storePath, ui64(step),
+                NSchemeObjectEvents::MakeColumnStoreCreated(store->GetDescription(), store->GetStorageConfig()));
+        }
 
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
         if (parentDir->IsLikeDirectory()) {

@@ -207,6 +207,40 @@ message TTableSettings {
     optional NKikimrSchemeOp.TTableDetailedMetricsSettings DetailedMetricsSettings = 9;
 }
 
+message TColumnStoreCreated {
+    optional uint32 ColumnShardCount = 1;
+    optional NKikimrSchemeOp.TColumnStorageConfig StorageConfig = 2;
+    repeated NKikimrSchemeOp.TColumnTableSchemaPreset SchemaPresets = 3;
+}
+
+message TColumnStoreAltered {
+    repeated NKikimrSchemeOp.TAlterColumnTableSchemaPreset AlterSchemaPresets = 1;
+}
+
+message TColumnStoreDropped {
+}
+
+message TColumnTableCreated {
+    optional NKikimrSchemeOp.TColumnTableSchema Schema = 1;
+    optional string SchemaPresetName = 2;
+    optional uint32 ColumnShardCount = 3;
+    optional NKikimrSchemeOp.TColumnTableSharding Sharding = 4;
+    optional NKikimrSchemeOp.TColumnStorageConfig StorageConfig = 5;
+    optional NKikimrSchemeOp.TColumnDataLifeCycle TtlSettings = 6;
+    repeated NKikimrSchemeOp.TMultiColumnStatisticsDescription Statistics = 7;
+    optional uint64 SourceStoreId = 8;
+}
+
+message TColumnTableAltered {
+    optional NKikimrSchemeOp.TAlterColumnTableSchema AlterSchema = 1;
+    optional NKikimrSchemeOp.TColumnDataLifeCycle AlterTtlSettings = 2;
+    repeated NKikimrSchemeOp.TMultiColumnStatisticsDescription UpsertStatistics = 3;
+    repeated string DropStatistics = 4;
+}
+
+message TColumnTableDropped {
+}
+
 message TTableCreated {
     repeated TColumn Columns = 1;
     repeated string Keys = 2;
@@ -404,6 +438,12 @@ message TEvent {
         TChangefeedCreated ChangefeedCreated = 137;
         TChangefeedAltered ChangefeedAltered = 138;
         TChangefeedDropped ChangefeedDropped = 139;
+        TColumnStoreCreated ColumnStoreCreated = 180;
+        TColumnStoreAltered ColumnStoreAltered = 181;
+        TColumnStoreDropped ColumnStoreDropped = 182;
+        TColumnTableCreated ColumnTableCreated = 183;
+        TColumnTableAltered ColumnTableAltered = 184;
+        TColumnTableDropped ColumnTableDropped = 185;
         TTableCreated TableCreated = 132;
         TTableAltered TableAltered = 133;
         TTableDropped TableDropped = 134;

@@ -1,6 +1,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard__scheme_object_events.h>
 
 #include <ydb/core/base/subdomain.h>
 
@@ -275,6 +276,7 @@ private:
                        "no parent with id: " << path->ParentPathId << " for node with id: " << path->PathId);
             auto parentDir = path.Parent();
 
+            PublishSchemeObjectEvent(context, db, path, ui64(txState->PlanStep), NKikimrSchemeObjectEvents::TColumnTableDropped{});
             path->SetDropped(txState->PlanStep, OperationId.GetTxId());
             context.SS->PersistDropStep(db, path->PathId, txState->PlanStep, OperationId);
 

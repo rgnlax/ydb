@@ -242,6 +242,16 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
                 << "Refusing to modify an unowned catalog path " << DstPath);
         }
+        if (OperationType == NKikimrSchemeOp::ESchemeOpCreateColumnTable) {
+            ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
+            if (tx.GetCreateColumnTable().HasSchemaPresetName()) {
+                if (!ExpectedPathId) {
+                    return Fail(NKikimrScheme::StatusPreconditionFailed, "Unowned destination column store");
+                }
+                TPathId(SchemeShardId, ExpectedPathId).ToProto(tx.MutableCreateColumnTable()->MutableColumnStorePathId());
+                tx.AddApplyIf()->SetPathId(ExpectedPathId);
+            }
+        }
         switch (OperationType) {
         case NKikimrSchemeOp::ESchemeOpAlterExtSubDomain:
             tx.AddApplyIf()->SetPathId(dst.GetDomainDescription().GetDomainKey().GetPathId());
@@ -260,6 +270,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrSchemeOp::ESchemeOpMkDir:
         case NKikimrSchemeOp::ESchemeOpCreateReplication:
         case NKikimrSchemeOp::ESchemeOpCreateCdcStream:
+        case NKikimrSchemeOp::ESchemeOpCreateColumnTable:
+        case NKikimrSchemeOp::ESchemeOpCreateColumnStore:
         case NKikimrSchemeOp::ESchemeOpCreateTable:
         case NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup:
         case NKikimrSchemeOp::ESchemeOpCreateView:
@@ -288,6 +300,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrSchemeOp::ESchemeOpDropReplication:
         case NKikimrSchemeOp::ESchemeOpDropCdcStream:
         case NKikimrSchemeOp::ESchemeOpRmDir:
+        case NKikimrSchemeOp::ESchemeOpDropColumnTable:
+        case NKikimrSchemeOp::ESchemeOpDropColumnStore:
         case NKikimrSchemeOp::ESchemeOpDropTable:
         case NKikimrSchemeOp::ESchemeOpDropPersQueueGroup:
         case NKikimrSchemeOp::ESchemeOpDropView:
@@ -305,6 +319,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 return Reply(NKikimrScheme::StatusSuccess);
             }
             [[fallthrough]];
+        case NKikimrSchemeOp::ESchemeOpAlterColumnTable:
+        case NKikimrSchemeOp::ESchemeOpAlterColumnStore:
         case NKikimrSchemeOp::ESchemeOpAlterTransfer:
         case NKikimrSchemeOp::ESchemeOpAlterReplication:
         case NKikimrSchemeOp::ESchemeOpAlterCdcStream:
@@ -321,6 +337,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         }
 
         if (CreatingPath || ChangedPathId.has_value() || tx.GetReplaceIfExists()
+            || OperationType == NKikimrSchemeOp::ESchemeOpAlterColumnTable
+            || OperationType == NKikimrSchemeOp::ESchemeOpAlterColumnStore
             || OperationType == NKikimrSchemeOp::ESchemeOpAlterCdcStream)
         {
             const auto& id = Event.GetEntity().GetPath().GetPathId();
@@ -544,6 +562,23 @@ bool HasInternalName(const TString& path) {
     });
 }
 
+std::optional<TString> MapByRoot(const TReplication& replication, const TString& database, const TString& path) {
+    std::optional<std::pair<TString, TString>> best;
+    for (const auto& root : replication.GetConfig().GetSpecific().GetTargets()) {
+        const auto src = ToSourcePath(root.GetSrcPath(), database);
+        const bool covers = path == src || src == "/" || path.StartsWith(src + "/");
+        if (covers && (!best || src.size() > best->first.size())) {
+            best.emplace(src, root.GetDstPath());
+        }
+    }
+
+    if (!best) {
+        return std::nullopt;
+    }
+
+    return CanonizePath(TStringBuilder() << best->second << '/' << path.substr(best->first.size()));
+}
+
 std::optional<TString> MapToDst(const TReplication& replication, const NKikimrSchemeObjectEvents::TEvent& event) {
     const auto database = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
     const auto path = ToSourcePath(event.GetEntity().GetPath().GetPath(), database);
@@ -571,20 +606,32 @@ std::optional<TString> MapToDst(const TReplication& replication, const NKikimrSc
         }
     }
 
-    std::optional<std::pair<TString, TString>> best;
-    for (const auto& root : replication.GetConfig().GetSpecific().GetTargets()) {
-        const auto src = ToSourcePath(root.GetSrcPath(), database);
-        const bool covers = path == src || src == "/" || path.StartsWith(src + "/");
-        if (covers && (!best || src.size() > best->first.size())) {
-            best.emplace(src, root.GetDstPath());
+    return MapByRoot(replication, database, path);
+}
+
+bool RemapColumnTableTiers(const TReplication& replication, NKikimrSchemeOp::TColumnDataLifeCycle& ttl) {
+    if (!ttl.HasEnabled()) {
+        return true;
+    }
+    const auto database = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
+    for (auto& tier : *ttl.MutableEnabled()->MutableTiers()) {
+        if (!tier.HasEvictToExternalStorage()) {
+            continue;
         }
+        auto& eviction = *tier.MutableEvictToExternalStorage();
+        const auto source = ToSourcePath(eviction.GetStorage(), database);
+        if (!eviction.GetStorage() || HasInternalName(source)
+            || AnyOf(SplitPath(source), [](const auto& part) { return part == "." || part == ".."; }))
+        {
+            return false;
+        }
+        const auto dst = MapByRoot(replication, database, source);
+        if (!dst) {
+            return false;
+        }
+        eviction.SetStorage(*dst);
     }
-
-    if (!best) {
-        return std::nullopt;
-    }
-
-    return CanonizePath(TStringBuilder() << best->second << '/' << path.substr(best->first.size()));
+    return true;
 }
 
 TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObjectEvents::TEvent& event,
@@ -723,7 +770,7 @@ void TSchemeObjectEventDispatcher::Shutdown(const TActorContext& ctx) {
 }
 
 TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
-        TReplication& replication, ui64 targetId, const NKikimrSchemeObjectEvents::TEvent& event) const
+        TReplication& replication, ui64 targetId, NKikimrSchemeObjectEvents::TEvent& event) const
 {
     const auto rid = replication.GetId();
     const auto* last = LastSeqNo.FindPtr(std::make_tuple(rid, targetId, event.GetProducerId()));
@@ -752,6 +799,14 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     auto dstPath = MapToDst(replication, event);
     if (!dstPath) {
         return {.Action = EAction::Skip};
+    }
+
+    if ((event.GetColumnTableCreated().HasTtlSettings()
+            && !RemapColumnTableTiers(replication, *event.MutableColumnTableCreated()->MutableTtlSettings()))
+        || (event.GetColumnTableAltered().HasAlterTtlSettings()
+            && !RemapColumnTableTiers(replication, *event.MutableColumnTableAltered()->MutableAlterTtlSettings())))
+    {
+        return {.Action = EAction::Fail, .Error = "Column table tier is outside the replication mapping"};
     }
 
     if (event.HasChangefeedCreated()
@@ -847,7 +902,12 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
         return;
     }
 
-    const ui64 lookupId = event.HasTransferCreated() ? event.GetTransferCreated().GetOutputId() : it->second.SrcPathId;
+    ui64 lookupId = it->second.SrcPathId;
+    if (event.HasTransferCreated()) {
+        lookupId = event.GetTransferCreated().GetOutputId();
+    } else if (event.HasColumnTableCreated()) {
+        lookupId = event.GetColumnTableCreated().GetSourceStoreId();
+    }
     const auto key = std::make_tuple(replication.GetId(), targetId, it->second.ProducerId, lookupId);
     const auto* expected = CreatedPaths.FindPtr(key);
     ui64 expectedNodeId = 0;
