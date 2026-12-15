@@ -50,11 +50,12 @@ void CreateRootDir(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId, const 
     env.TestWaitNotification(runtime, txId);
 }
 
-TVector<NKikimrSchemeObjectEvents::TEvent> ReadEventsOutbox(TTestActorRuntime& runtime) {
+TVector<NKikimrSchemeObjectEvents::TEvent> ReadEventsOutbox(TTestActorRuntime& runtime,
+        const NSchemeObjectEvents::TEventTopicIdentity& constraintTopic = {}) {
     const auto result = LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"(
         (
             (let range '('('SeqNo (Null) (Void))))
-            (let fields '('SeqNo 'Body))
+            (let fields '('SeqNo 'Body 'DomainOwnerId 'DomainLocalId 'TopicOwnerId 'TopicLocalId))
             (return (AsList
                 (SetResult 'Result (SelectRange 'SchemeObjectEventsOutbox range fields '()))
             ))
@@ -67,6 +68,12 @@ TVector<NKikimrSchemeObjectEvents::TEvent> ReadEventsOutbox(TTestActorRuntime& r
         auto& event = events.emplace_back();
         UNIT_ASSERT(event.ParseFromString(TString(rows[i]["Body"])));
         UNIT_ASSERT_VALUES_EQUAL(event.GetSeqNo(), static_cast<ui64>(rows[i]["SeqNo"]));
+        if (constraintTopic && event.HasColumnConstraintsChanged()) {
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[i]["DomainOwnerId"]), constraintTopic.Domain.OwnerId);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[i]["DomainLocalId"]), constraintTopic.Domain.LocalPathId);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[i]["TopicOwnerId"]), constraintTopic.Topic.OwnerId);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[i]["TopicLocalId"]), constraintTopic.Topic.LocalPathId);
+        }
     }
 
     return events;
@@ -166,6 +173,9 @@ void CheckPendingValidationAfterRestart(bool beforeValidation, bool oldStream) {
     TBlockEventEnqueue blockedEnqueue(runtime);
     ui64 txId = 100;
     CreateReplicatedTableForValidation(runtime, env, txId);
+    UNIT_ASSERT(!blockedEnqueue.empty());
+    const auto topic = blockedEnqueue.front()->Get()->Records.front().Destination;
+    UNIT_ASSERT(topic);
     TBlockEvents<TEvTx> pendingAlter(runtime, [&](const auto& ev) {
         for (const auto& tx : ev->Get()->Record.GetTransaction()) {
             for (const auto& column : tx.GetAlterTable().GetColumns()) {
@@ -186,12 +196,15 @@ void CheckPendingValidationAfterRestart(bool beforeValidation, bool oldStream) {
     // when
     runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationColumnConstraints(false);
     if (oldStream) {
+        ReplaceEventsTopic(runtime, env, txId);
         const auto stream = DescribePrivatePath(runtime, "/MyRoot/Table/Stream");
         LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, Sprintf(R"((
             (let key '('('PathId (Uint64 '%lu)) '('AttrName (Utf8 '__async_replication))))
             (let value '('('AttrValue (Utf8 '"{\"supports_column_constraints\":true}"))))
             (return (AsList (UpdateRow 'UserAttributes key value)))
         ))", stream.GetPathDescription().GetSelf().GetPathId()));
+    } else {
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeObjectEvents(false);
     }
     TBlockEvents<TEvDataShard::TEvValidateRowConditionRequest> validation(runtime);
     RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
@@ -211,7 +224,7 @@ void CheckPendingValidationAfterRestart(bool beforeValidation, bool oldStream) {
         return column.GetName() == "value" && column.GetNotNull() && !column.GetSetNotNullInProgress();
     }));
     size_t changes = 0;
-    for (const auto& event : ReadEventsOutbox(runtime)) {
+    for (const auto& event : ReadEventsOutbox(runtime, topic)) {
         if (event.HasColumnConstraintsChanged()) {
             ++changes;
             const auto& change = event.GetColumnConstraintsChanged();
@@ -279,6 +292,138 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
 
     Y_UNIT_TEST_FLAGS(ResumePendingNotNullAfterRestart, BeforeValidation, OldStream) {
         CheckPendingValidationAfterRestart(BeforeValidation, OldStream);
+    }
+
+    Y_UNIT_TEST_FLAG(AlterDefaultKeepsAcceptedTopic, DropDefault) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        TBlockEventEnqueue enqueue(runtime);
+        ui64 txId = 100;
+        CreateReplicatedTableForValidation(runtime, env, txId);
+        UNIT_ASSERT(!enqueue.empty());
+        const auto topic = enqueue.front()->Get()->Records.front().Destination;
+        UNIT_ASSERT(topic);
+        const TString setDefault = R"(
+            Name: "Table"
+            Columns {
+                Name: "value"
+                DefaultFromLiteral {
+                    type { type_id: UTF8 }
+                    value { text_value: "changed" }
+                }
+            }
+        )";
+        const TString dropDefault = R"(
+            Name: "Table"
+            Columns { Name: "value" EmptyDefault: NULL_VALUE }
+        )";
+        if (DropDefault) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", setDefault);
+            env.TestWaitNotification(runtime, txId);
+        }
+
+        // when
+        const ui64 alterId = ++txId;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(runtime, [alterId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == alterId;
+        });
+        TestAlterTable(runtime, alterId, "/MyRoot", DropDefault ? dropDefault : setDefault);
+        runtime.WaitFor("accepted default alteration", [&] { return !proposals.empty(); });
+        ReplaceEventsTopic(runtime, env, txId);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeObjectEvents(false);
+        proposals.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, alterId);
+
+        // then
+        size_t changes = 0;
+        for (const auto& event : ReadEventsOutbox(runtime, topic)) {
+            if (!event.HasColumnConstraintsChanged() || event.GetColumnConstraintsChanged().GetBarrierTxId() != alterId) {
+                continue;
+            }
+            ++changes;
+            const auto& change = event.GetColumnConstraintsChanged();
+            UNIT_ASSERT_VALUES_EQUAL(change.ColumnsSize(), 1);
+            const auto& column = change.GetColumns(0);
+            UNIT_ASSERT_VALUES_EQUAL(column.GetName(), "value");
+            if (DropDefault) {
+                UNIT_ASSERT(column.GetDropDefault());
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromLiteral().value().text_value(), "changed");
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(changes, 1);
+    }
+
+    Y_UNIT_TEST_FLAG(ColumnBuildKeepsAcceptedTopicThroughFinalize, BeforeAlter) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true).EnableAddColumsWithDefaults(true));
+        TBlockEventEnqueue enqueue(runtime);
+        ui64 txId = 100;
+        CreateReplicatedTableForValidation(runtime, env, txId);
+        UNIT_ASSERT(!enqueue.empty());
+        const auto topic = enqueue.front()->Get()->Records.front().Destination;
+        UNIT_ASSERT(topic);
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 7, "before");
+        const ui64 buildId = ++txId;
+        const auto applyBuild = [buildId](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [buildId](const auto& tx) {
+                return tx.GetApplyIndexBuild().GetBuildIndexId() == buildId;
+            });
+        };
+        TBlockEvents<TEvTx> pending(runtime, [&](const auto& ev) {
+            if (!BeforeAlter) {
+                return applyBuild(ev);
+            }
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return AnyOf(tx.GetAlterTable().GetColumns(), [](const auto& column) {
+                    return column.GetIsBuildInProgress();
+                });
+            });
+        });
+        Ydb::TypedValue literal;
+        literal.mutable_type()->set_type_id(Ydb::Type::UINT32);
+        literal.mutable_value()->set_uint32_value(42);
+        TestBuildColumn(runtime, buildId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", "extra", literal);
+        runtime.WaitFor("pending column build", [&] { return !pending.empty(); });
+
+        // when
+        ReplaceEventsTopic(runtime, env, txId);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeObjectEvents(false);
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationColumnConstraints(false);
+        pending.Stop();
+        TBlockEvents<TEvTx> apply(runtime, applyBuild);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("resumed column build", [&] { return !apply.empty(); });
+        const ui64 finalizeId = apply.front()->Get()->Record.GetTxId();
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(runtime, [finalizeId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == finalizeId;
+        });
+        apply.Stop().Unblock();
+        runtime.WaitFor("accepted column build finalization", [&] { return !proposals.empty(); });
+        proposals.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, buildId);
+
+        // then
+        const auto finished = TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL(finished.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        size_t changes = 0;
+        for (const auto& event : ReadEventsOutbox(runtime, topic)) {
+            if (!event.HasColumnConstraintsChanged()) {
+                continue;
+            }
+            ++changes;
+            const auto& change = event.GetColumnConstraintsChanged();
+            UNIT_ASSERT_VALUES_EQUAL(change.GetBarrierTxId(), finalizeId);
+            UNIT_ASSERT(change.GetBackfill());
+            UNIT_ASSERT_VALUES_EQUAL(change.ColumnsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(change.GetColumns(0).GetName(), "extra");
+            UNIT_ASSERT_VALUES_EQUAL(change.GetColumns(0).GetDefaultFromLiteral().value().uint32_value(), 42);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(changes, 1);
     }
 
     Y_UNIT_TEST(RejectNotNullBeforeValidationWithMixedStreams) {
