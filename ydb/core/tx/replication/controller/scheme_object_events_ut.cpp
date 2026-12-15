@@ -654,13 +654,13 @@ public:
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
-    void ClearTableStreamTimestamp() {
+    void ClearStreamTimestamp(const TString& srcPath) {
         const auto controller = Env.GetDescription("/Root/replication")
             .GetPathDescription().GetReplicationDescription().GetControllerId();
         const auto report = DescribeReplication();
         const auto& targets = report.GetTargets();
-        const auto table = FindIf(targets, [](const auto& target) {
-            return target.GetSrcPath() == "/Root/src/table";
+        const auto table = FindIf(targets, [&](const auto& target) {
+            return target.GetSrcPath() == srcPath;
         });
         UNIT_ASSERT(table != targets.end());
         const ui64 tid = table->GetId();
@@ -668,6 +668,26 @@ public:
             (let key '('('ReplicationId (Uint64 '1)) '('TargetId (Uint64 '%lu))))
             (return (AsList (UpdateRow 'SrcStreams key '('('CreateStep (Null)) '('CreateTxId (Null))))))
         ))", tid));
+    }
+
+    ui64 ReadStreamTxId(ui64 tid) {
+        const auto controller = Env.GetDescription("/Root/replication")
+            .GetPathDescription().GetReplicationDescription().GetControllerId();
+        const auto result = NTestHelpers::ReadControllerQuery(Env.GetRuntime(), controller, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '1)) '('TargetId (Uint64 '%lu))))
+            (return (AsList (SetResult 'Stream (SelectRow 'SrcStreams key '('CreateTxId)))))
+        ))", tid));
+        return result.GetValue().GetStruct(0).GetOptional().GetOptional().GetStruct(0).GetOptional().GetUint64();
+    }
+
+    bool ReadDeferredAlter() {
+        const auto controller = Env.GetDescription("/Root/replication")
+            .GetPathDescription().GetReplicationDescription().GetControllerId();
+        const auto result = NTestHelpers::ReadControllerQuery(Env.GetRuntime(), controller, R"((
+            (let key '('('Id (Uint64 '1))))
+            (return (AsList (SetResult 'Replication (SelectRow 'Replications key '('DeferredAlter)))))
+        ))");
+        return result.GetValue().GetStruct(0).GetOptional().GetOptional().GetStruct(0).GetOptional().GetBool();
     }
 
     std::pair<ui32, bool> ReadTableBarrier(ui64 tid) {
@@ -1748,7 +1768,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         }
         env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (10u);");
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "worker retry on the original feed");
-        env.ClearTableStreamTimestamp();
+        env.ClearStreamTimestamp("/Root/src/table");
         env.RebootController();
         env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (11u);");
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 3u; }, "recover a legacy stream timestamp");
@@ -2771,7 +2791,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer().has_value(); }, "replica and consumer");
         env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "ready"u);)");
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "table stream ready");
-        env.ClearTableStreamTimestamp();
+        env.ClearStreamTimestamp("/Root/src/table");
 
         auto event = MakeEvent(1, "/Root/src/table");
         event.SetVersion(1);
@@ -2962,6 +2982,257 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
 
     Y_UNIT_TEST(ForceDoneWithHiddenIndexAfterRestart) {
         CheckIndexReplacementBehindChangefeed(false, true);
+    }
+
+    void CheckForceDoneWithPendingGlobalWrite(bool exact, bool missing) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags(), true, {.ExactGlobalPair = exact});
+        env.WaitForCatalog();
+        const auto table = env.WaitForTableTarget("/Root/src/table");
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (10u);");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "first global write");
+        const auto original = env.ReadStreamTxId(table.GetId());
+        UNIT_ASSERT(original);
+        auto delayed = std::make_shared<std::atomic<bool>>(false);
+        auto assigned = std::make_shared<std::atomic<bool>>(false);
+        auto& runtime = env.GetRuntime();
+        auto attempts = std::make_shared<std::atomic<ui32>>(0);
+        auto failDescribe = std::make_shared<std::atomic<bool>>(false);
+        const TString path = "/Root/src/table/" + table.GetSrcStreamName();
+        auto describe = runtime.AddObserver<TEvYdbProxy::TEvDescribeTopicRequest>([=, &runtime](auto& ev) {
+            if (failDescribe->load() && std::get<TString>(ev->Get()->GetArgs()) == path) {
+                ++*attempts;
+                auto* failure = new TEvYdbProxy::TEvDescribeTopicResponse(
+                    NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, {}), Ydb::Topic::DescribeTopicResult());
+                runtime.SendAsync(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), failure, 0, ev->Cookie), 0);
+                ev.Reset();
+            }
+        });
+        {
+            auto hold = runtime.AddObserver([tid = table.GetId(), delayed, assigned](IEventHandle::TPtr& ev) {
+                if (ev->GetTypeRewrite() == TEvService::EvHeartbeat
+                    && ev->Get<TEvService::TEvHeartbeat>()->Record.GetWorker().GetTargetId() == tid)
+                {
+                    *delayed = true;
+                    ev.Reset();
+                } else if (ev->GetTypeRewrite() == TEvService::EvTxIdResult
+                    && ev->Get<TEvService::TEvTxIdResult>()->Record.VersionTxIdsSize())
+                {
+                    *assigned = true;
+                }
+            });
+            WaitUntil([&] { return delayed->load(); }, "hold table heartbeat");
+            *assigned = false;
+            env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (20u);");
+            WaitUntil([&] { return assigned->load(); }, "assigned write before FORCE DONE");
+
+            // when
+            env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+            UNIT_ASSERT(!env.DescribeReplication().GetState().HasDone());
+            UNIT_ASSERT(env.CountRows("/Root/dst/table") == 1u);
+            UNIT_ASSERT(env.ReadDeferredAlter());
+            *failDescribe = missing;
+            env.RebootController();
+        }
+
+        // then
+        if (missing) {
+            WaitUntil([&] { return env.DescribeReplication().GetState().HasError(); }, "missing feed during GLOBAL drain");
+            UNIT_ASSERT_VALUES_EQUAL(attempts->load(), 2u);
+            UNIT_ASSERT_STRING_CONTAINS(env.DescribeReplication().ShortDebugString(), "original replication changefeed generation");
+            UNIT_ASSERT(!env.ReadDeferredAlter());
+            env.RebootController();
+            UNIT_ASSERT(env.DescribeReplication().GetState().HasError());
+            UNIT_ASSERT_VALUES_EQUAL(env.ReadStreamTxId(table.GetId()), original);
+            UNIT_ASSERT(!env.ReadDeferredAlter());
+            UNIT_ASSERT_VALUES_EQUAL(env.CountRows("/Root/dst/table"), 1u);
+            return;
+        }
+        WaitUntil([&] { return env.DescribeReplication().GetState().HasDone(); }, "commit after feed revalidation");
+        UNIT_ASSERT(env.CountRows("/Root/dst/table") == 2u);
+    }
+
+    Y_UNIT_TEST_TWIN(ForceDoneRecoversPendingGlobalWriteWithoutIndexes, Exact) {
+        CheckForceDoneWithPendingGlobalWrite(Exact, false);
+    }
+
+    Y_UNIT_TEST_TWIN(ForceDoneDetectsMissingGlobalStreamAfterReboot, Exact) {
+        CheckForceDoneWithPendingGlobalWrite(Exact, true);
+    }
+
+    void CheckLegacyGlobalIndexStream(bool missing, bool replaced) {
+        // given
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
+        TSchemeObjectEventsEnv env(flags, true, {.ExactGlobalPair = true});
+        env.WaitForCatalog();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "first row");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` ADD INDEX old_idx GLOBAL SYNC ON (value);");
+        WaitUntil([&] { return env.HasIndex("old_idx", NKikimrSchemeOp::EIndexTypeGlobal); }, "ready index");
+        const auto report = env.DescribeReplication();
+        const auto& targets = report.GetTargets();
+        const auto index = FindIf(targets, [](const auto& target) {
+            return target.GetSrcPath() == "/Root/src/table/old_idx";
+        });
+        UNIT_ASSERT(index != targets.end());
+        const auto tid = index->GetId();
+        const auto original = env.ReadStreamTxId(tid);
+        UNIT_ASSERT(original);
+        env.ClearStreamTimestamp(index->GetSrcPath());
+        auto& runtime = env.GetRuntime();
+        auto attempts = std::make_shared<std::atomic<ui32>>(0);
+        auto started = std::make_shared<std::atomic<bool>>(false);
+        auto run = runtime.AddObserver<TEvService::TEvRunWorker>([tid, started](auto& ev) {
+            if (TWorkerId::Parse(ev->Get()->Record.GetWorker()).TargetId() == tid) {
+                *started = true;
+            }
+        });
+        auto describe = runtime.AddObserver<TEvYdbProxy::TEvDescribeTopicRequest>([=, &runtime](auto& ev) {
+            if (std::get<TString>(ev->Get()->GetArgs()).StartsWith("/Root/src/table/old_idx/")) {
+                const auto attempt = ++*attempts;
+                if (missing || (replaced && attempt > 1)) {
+                    Ydb::Topic::DescribeTopicResult topic;
+                    if (replaced) {
+                        topic.mutable_self()->mutable_created_at()->set_tx_id(original + 1);
+                        topic.add_partitions()->set_partition_id(0);
+                    }
+                    auto* response = new TEvYdbProxy::TEvDescribeTopicResponse(
+                        NYdb::TStatus(missing ? NYdb::EStatus::SCHEME_ERROR : NYdb::EStatus::SUCCESS, {}), std::move(topic));
+                    runtime.SendAsync(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), response, 0, ev->Cookie), 0);
+                    ev.Reset();
+                }
+            }
+        });
+
+        // when
+        env.RebootController();
+
+        // then
+        WaitUntil([&] { return attempts->load() > 0; }, "describe the original index stream");
+        if (missing || replaced) {
+            WaitUntil([&] { return env.DescribeReplication().GetState().HasError(); }, "missing or replaced index feed");
+            UNIT_ASSERT_STRING_CONTAINS(env.DescribeReplication().ShortDebugString(), "original replication changefeed generation");
+            if (replaced) {
+                UNIT_ASSERT_VALUES_EQUAL(attempts->load(), 3u);
+                UNIT_ASSERT_VALUES_EQUAL(env.ReadStreamTxId(tid), original);
+            }
+            UNIT_ASSERT(!started->load());
+            env.RebootController();
+            UNIT_ASSERT(env.DescribeReplication().GetState().HasError());
+            UNIT_ASSERT(!started->load());
+            UNIT_ASSERT(env.HasIndex("old_idx", NKikimrSchemeOp::EIndexTypeGlobal));
+            UNIT_ASSERT(env.CountRows("/Root/dst/table") == 1u);
+            return;
+        }
+        WaitUntil([&] { return env.ReadStreamTxId(tid) == original; }, "persist the original index feed generation");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (20u, "new"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "global writes resume");
+        WaitUntil([&] { return env.AsyncIndexHasRow("old_idx", "new", 20); }, "recovered index receives the write");
+    }
+
+    Y_UNIT_TEST_TWIN(RecoverLegacyGlobalIndexStream, Missing) {
+        CheckLegacyGlobalIndexStream(Missing, false);
+    }
+
+    Y_UNIT_TEST(RejectChangedIndexFeedAfterLegacyRecovery) {
+        CheckLegacyGlobalIndexStream(false, true);
+    }
+
+    Y_UNIT_TEST_TWIN(WaitForDelayedDropBeforeReusingGlobalIndexName, Unique) {
+        // given
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
+        TSchemeObjectEventsEnv env(flags, true, {.ExactGlobalPair = true});
+        env.WaitForCatalog();
+        const auto table = env.WaitForTableTarget("/Root/src/table");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "first row");
+        const auto add = Unique ? "ALTER TABLE `/Root/src/table` ADD INDEX old_idx GLOBAL UNIQUE ON (value);"
+                                : "ALTER TABLE `/Root/src/table` ADD INDEX old_idx GLOBAL SYNC ON (value);";
+        const auto type = Unique ? NKikimrSchemeOp::EIndexTypeGlobalUnique : NKikimrSchemeOp::EIndexTypeGlobal;
+        env.ExecuteSchemeQuery(add);
+        WaitUntil([&] { return env.HasIndex("old_idx", type); }, "ready old index");
+        const auto oldId = env.DescribeReplicaTable().GetTableIndexes(0).GetLocalPathId();
+        const auto report = env.DescribeReplication();
+        const auto& targets = report.GetTargets();
+        const auto index = FindIf(targets, [](const auto& target) {
+            return target.GetSrcPath() == "/Root/src/table/old_idx";
+        });
+        UNIT_ASSERT(index != targets.end());
+        const auto tid = index->GetId();
+        const auto original = env.ReadStreamTxId(tid);
+        UNIT_ASSERT(original);
+        auto& runtime = env.GetRuntime();
+        auto delayed = std::make_shared<std::atomic<bool>>(false);
+        auto hold = runtime.AddObserver<TEvService::TEvSchemaChangeReport>([delayed, base = table.GetId()](auto& ev) {
+            const auto& report = ev->Get()->Record;
+            if (report.GetWorker().GetTargetId() == base && report.GetSchema().HasIndexes()
+                && !report.GetSchema().GetIndexes().ItemsSize())
+            {
+                *delayed = true;
+                ev.Reset();
+            }
+        });
+
+        // when
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` DROP INDEX old_idx;");
+        WaitUntil([&] { return delayed->load(); }, "hold the base table DROP marker");
+        env.ExecuteSchemeQuery(add);
+        auto started = std::make_shared<std::atomic<bool>>(false);
+        auto inspected = std::make_shared<std::atomic<bool>>(false);
+        auto retried = std::make_shared<std::atomic<bool>>(false);
+        auto observe = runtime.AddObserver([=](IEventHandle::TPtr& ev) {
+            if (ev->GetTypeRewrite() == TEvYdbProxy::EvDescribeTableRequest) {
+                const auto& request = ev->Get<TEvYdbProxy::TEvDescribeTableRequest>()->GetArgs();
+                if (std::get<TString>(request).StartsWith("/Root/src/table/old_idx/")) {
+                    *inspected = true;
+                }
+            } else if (ev->GetTypeRewrite() == TEvYdbProxy::EvDescribeTopicRequest && inspected->load()) {
+                const auto& request = ev->Get<TEvYdbProxy::TEvDescribeTopicRequest>()->GetArgs();
+                if (std::get<TString>(request).StartsWith("/Root/src/table/old_idx/")) {
+                    *retried = true;
+                }
+            } else if (ev->GetTypeRewrite() == TEvService::EvRunWorker
+                && ev->Get<TEvService::TEvRunWorker>()->Record.GetWorker().GetTargetId() == tid)
+            {
+                *started = true;
+            }
+        });
+        env.RebootController();
+        WaitUntil([&] {
+            return retried->load() || env.DescribeReplication().GetState().HasError();
+        }, "retry after checking index generation");
+
+        // then
+        UNIT_ASSERT(!env.DescribeReplication().GetState().HasError());
+        UNIT_ASSERT(retried->load());
+        UNIT_ASSERT(!started->load());
+        UNIT_ASSERT_VALUES_EQUAL(env.ReadStreamTxId(tid), original);
+        const auto beforeDrop = env.DescribeReplicaTable();
+        UNIT_ASSERT_VALUES_EQUAL(beforeDrop.TableIndexesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(beforeDrop.GetTableIndexes(0).GetLocalPathId(), oldId);
+        hold.Remove();
+        WaitUntil([&] {
+            const auto replica = env.DescribeReplicaTable();
+            return replica.TableIndexesSize() == 1 && replica.GetTableIndexes(0).GetLocalPathId() != oldId
+                && replica.GetTableIndexes(0).GetName() == "old_idx" && replica.GetTableIndexes(0).GetType() == type
+                && replica.GetTableIndexes(0).GetState() == NKikimrSchemeOp::EIndexStateReady;
+        }, "new index after the delayed DROP");
+        const auto updated = env.DescribeReplication();
+        const auto replacement = FindIf(updated.GetTargets(), [](const auto& target) {
+            return target.GetSrcPath() == "/Root/src/table/old_idx";
+        });
+        UNIT_ASSERT(replacement != updated.GetTargets().end());
+        UNIT_ASSERT_UNEQUAL(replacement->GetId(), tid);
+        const auto current = env.ReadStreamTxId(replacement->GetId());
+        UNIT_ASSERT(current);
+        UNIT_ASSERT_UNEQUAL(current, original);
+        WaitUntil([&] { return env.AsyncIndexHasRow("old_idx", "old", 10); }, "new index contains old row");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (20u, "live"u);)");
+        WaitUntil([&] { return env.AsyncIndexHasRow("old_idx", "live", 20); }, "new index consumes changes");
+        UNIT_ASSERT(!started->load());
+        UNIT_ASSERT(env.EventsHealthy());
     }
 
     Y_UNIT_TEST_TWIN(ForceDoneWithPendingWriteBeforeIndexReplacement, Reboot) {

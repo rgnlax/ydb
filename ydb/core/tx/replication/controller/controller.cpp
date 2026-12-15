@@ -390,6 +390,9 @@ void TController::Handle(TEvPrivate::TEvRunSchemaSyncRound::TPtr& ev, const TAct
     if (auto replication = Find(ev->Get()->ReplicationId)) {
         if (ev->Get()->Request) {
             if (const auto tid = ev->Get()->StreamTargetId) {
+                if (replication->GetDesiredState() == TReplication::EState::Done) {
+                    return;
+                }
                 const auto* target = replication->FindTarget(tid);
                 auto* object = replication->GetSchemaSync().FindByTargetId(tid);
                 if (!target || !target->IsExpectedWorkerRegistar(ev->Sender) || target->CanStartWorkers()
@@ -1364,6 +1367,11 @@ void TController::Handle(TEvService::TEvHeartbeat::TPtr& ev, const TActorContext
     }
     const auto replication = Find(id.ReplicationId());
     if (replication && replication->HasExactSchemaVersions() && (!HasWorkerSession(id, nodeId) || !IsValidWorker(id))) {
+        return;
+    }
+    if (const auto* target = FindTarget(id); target && !target->CanStartWorkers()
+        && (StoppingWorkers.contains(id) || !HasWorkerSession(id, nodeId)))
+    {
         return;
     }
     const auto version = TRowVersion::FromProto(record.GetVersion());

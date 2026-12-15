@@ -185,11 +185,17 @@ bool TTargetBase::IsExpectedWorkerRegistar(const TActorId& actorId) const {
     return actorId && WorkerRegistar == actorId;
 }
 
+bool TTargetBase::RequiresStreamConfirmation() const {
+    if (Kind == ETargetKind::IndexTable) {
+        return !StreamCreatedAt || (StreamCreatedAt->TxId && Replication->GetConfig().GetConsistencySettings().HasGlobal());
+    }
+    return Kind == ETargetKind::Table && (IsSchemaSync(Replication->GetConfig()) || Replication->HasExactSchemaVersions());
+}
+
 bool TTargetBase::CanStartWorkers() const {
     // A persisted worker set describes barrier membership. Only a live registrar
     // can confirm the source changefeed at a path that may have been reused.
-    return Kind != ETargetKind::Table || !IsSchemaSync(Replication->GetConfig())
-        || (WorkerRegistar && WorkerRegistar == ConfirmedRegistar);
+    return !RequiresStreamConfirmation() || (WorkerRegistar && WorkerRegistar == ConfirmedRegistar);
 }
 
 void TTargetBase::ConfirmStreamRegistration(const TActorId& sender) {
@@ -199,9 +205,7 @@ void TTargetBase::ConfirmStreamRegistration(const TActorId& sender) {
 }
 
 void TTargetBase::RecheckStreamOnRestart(const TActorContext& ctx) {
-    if (Kind == ETargetKind::Table && IsSchemaSync(Replication->GetConfig())
-        && WorkerRegistar && WorkerRegistar == ConfirmedRegistar)
-    {
+    if (RequiresStreamConfirmation() && WorkerRegistar && WorkerRegistar == ConfirmedRegistar) {
         Reset(WorkerRegistar);
         if (Replication->GetYdbProxy()) {
             Progress(ctx);

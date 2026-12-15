@@ -46,9 +46,7 @@ public:
             // Split/merge children have no command and are started by the controller.
             const auto replication = Self->Find(Id.ReplicationId());
             const auto* target = replication->FindTarget(Id.TargetId());
-            if (target->GetKind() == TReplication::ETargetKind::Table && IsSchemaSync(replication->GetConfig())
-                && !target->IsExpectedWorkerRegistar(Event->Sender))
-            {
+            if (target->RequiresStreamConfirmation() && !target->IsExpectedWorkerRegistar(Event->Sender)) {
                 return true;
             }
         }
@@ -208,6 +206,7 @@ void TController::RunTxRemoveWorker(const TWorkerId& id, const TActorContext& ct
 class TController::TTxCompleteWorkerSet: public TTxBase {
     TEvPrivate::TEvCompleteWorkerSet::TPtr Event;
     bool Accepted = false;
+    bool Failed = false;
 
 public:
     TTxCompleteWorkerSet(TController* self, TEvPrivate::TEvCompleteWorkerSet::TPtr& ev)
@@ -222,15 +221,39 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         const auto key = std::make_pair(Event->Get()->ReplicationId, Event->Get()->TargetId);
         const auto replication = Self->Find(key.first);
-        const auto* target = replication ? replication->FindTarget(key.second) : nullptr;
-        if (!target || (target->GetKind() == TReplication::ETargetKind::Table && IsSchemaSync(replication->GetConfig())
-            && !target->IsExpectedWorkerRegistar(Event->Sender)))
-        {
+        auto* target = replication ? replication->FindTarget(key.second) : nullptr;
+        if (!target || (target->RequiresStreamConfirmation() && !target->IsExpectedWorkerRegistar(Event->Sender))) {
             // A late registrar completion must not recreate a removed target.
             return true;
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        if (Event->Get()->StreamMismatch) {
+            if (target->CanStartWorkers() || target->GetDstState() != TReplication::EDstState::Ready
+                || target->GetStreamState() != TReplication::EStreamState::Ready
+                || replication->GetState() != TReplication::EState::Ready
+                || replication->IsTargetHeld(key.second)
+                || Self->ReplicationsWithSourceOffsetMismatch.contains(key.first))
+            {
+                return true;
+            }
+            if (replication->GetDesiredState() == TReplication::EState::Done) {
+                if (!replication->DrainsGlobalWrites() || !Self->DeferredAlters.contains(key.first)
+                    || !Self->HasPendingGlobalWrites(*replication))
+                {
+                    return true;
+                }
+            } else if (target->GetKind() == TReplication::ETargetKind::Table && IsSchemaSync(replication->GetConfig())) {
+                return true;
+            }
+            const auto* build = Self->IndexBuilds.FindPtr(key);
+            if (build && Self->IsCancelledIndexBuild(*build)) {
+                return true;
+            }
+            Self->FailStreamGeneration(db, *replication, *target, "Changefeed missing or replaced");
+            Failed = true;
+            return true;
+        }
         db.Table<Schema::Targets>().Key(key.first, key.second).Update(
             NIceDb::TUpdate<Schema::Targets::WorkerSetComplete>(true));
         Accepted = true;
@@ -238,6 +261,11 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
+        if (Failed) {
+            Self->StopWorkersForMismatch(Event->Get()->ReplicationId, ctx);
+            Self->ProgressIndexRetirements(ctx);
+            return;
+        }
         if (Accepted) {
             Self->CompleteWorkerSets.insert({Event->Get()->ReplicationId, Event->Get()->TargetId});
             const auto replication = Self->Find(Event->Get()->ReplicationId);

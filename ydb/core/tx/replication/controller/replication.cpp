@@ -115,7 +115,7 @@ class TReplication::TImpl: public TLagProvider {
     bool CanApplyResolvedCredentials() const {
         // DROP still needs source credentials to remove retained streams after DONE.
         return State != EState::Done && (DesiredState != EState::Done || State == EState::Removing
-            || (State == EState::Ready && ResolvingIndexDrain))
+            || (State == EState::Ready && ResolvingGlobalDrain))
             && (State != EState::Removing || HasSourceStreams());
     }
 
@@ -330,7 +330,7 @@ public:
             return;
         }
 
-        if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused) && !ResolvingIndexDrain) {
+        if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused) && !ResolvingGlobalDrain) {
             // Forced DONE only needs local destination cleanup. In particular,
             // unresolved source credentials must not prevent it after restart.
             if (!YdbProxy && HasSchemaSyncStreamWork()) {
@@ -389,8 +389,8 @@ public:
             }
         }
 
-        if (ResolvingIndexDrain) {
-            ResolvingIndexDrain = false;
+        if (ResolvingGlobalDrain) {
+            ResolvingGlobalDrain = false;
             return ProgressTargets(ctx);
         }
 
@@ -442,7 +442,7 @@ public:
 
     void SetState(EState state, TString issue = {}) {
         if (state != EState::Ready) {
-            ResolvingIndexDrain = false;
+            ResolvingGlobalDrain = false;
         }
         State = state;
         Issue = TruncatedIssue(issue);
@@ -513,7 +513,7 @@ public:
     }
 
     void ResetCredentials(const TActorContext& ctx) {
-        ResolvingIndexDrain = false;
+        ResolvingGlobalDrain = false;
         ++CredentialsRevision;
         TargetDiscoveryComplete = false;
         StopTargetDescribers(ctx);
@@ -578,7 +578,7 @@ private:
     TString Issue;
     EState DesiredState = EState::Ready;
     ui64 DoneDrainStep = 0;
-    bool ResolvingIndexDrain = false;
+    bool ResolvingGlobalDrain = false;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
     THashSet<ui64> PendingAlterTargets;
@@ -701,9 +701,9 @@ void TReplication::SetDoneDrainStep(ui64 step) {
     Impl->DoneDrainStep = step;
 }
 
-void TReplication::ResolveIndexDrainSource(const TActorContext& ctx) {
+void TReplication::ResolveGlobalDrainSource(const TActorContext& ctx) {
     if (!Impl->YdbProxy && Impl->DesiredState == EState::Done && Impl->State == EState::Ready) {
-        Impl->ResolvingIndexDrain = true;
+        Impl->ResolvingGlobalDrain = true;
         Impl->Progress(ctx);
     }
 }
@@ -812,7 +812,7 @@ void TReplication::SetDesiredState(EState state) {
         ++Impl->CredentialsRevision;
     }
     if (state != EState::Done) {
-        Impl->ResolvingIndexDrain = false;
+        Impl->ResolvingGlobalDrain = false;
     }
     Impl->DesiredState = state;
 }

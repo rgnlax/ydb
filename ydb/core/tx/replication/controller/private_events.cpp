@@ -240,6 +240,7 @@ TString TEvPrivate::TEvCompleteWorkerSet::ToString() const {
     return TStringBuilder() << ToStringHeader() << " {"
         << " ReplicationId: " << ReplicationId
         << " TargetId: " << TargetId
+        << " StreamMismatch: " << StreamMismatch
     << " }";
 }
 

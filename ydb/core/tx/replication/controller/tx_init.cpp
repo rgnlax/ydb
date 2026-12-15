@@ -291,14 +291,17 @@ class TController::TTxInit: public TTxBase {
             target->SetStreamName(name);
             target->SetStreamState(state);
             target->SetStreamConsumerName(consumerName);
-            if (rowset.HaveValue<Schema::SrcStreams::SchemaChanges>()) {
+            const bool index = target->GetKind() == TReplication::ETargetKind::IndexTable;
+            if (index || rowset.HaveValue<Schema::SrcStreams::SchemaChanges>()) {
                 const TRowVersion createdAt(rowset.GetValueOrDefault<Schema::SrcStreams::CreateStep>(0),
                     rowset.GetValueOrDefault<Schema::SrcStreams::CreateTxId>(0));
-                const bool needsDiscovery = state == TReplication::EStreamState::Ready
-                    && target->GetKind() == TReplication::ETargetKind::Table
+                const bool missingTable = target->GetKind() == TReplication::ETargetKind::Table
                     && (withEvents.contains(rid) || IsSchemaSync(replication->GetConfig()))
                     && (!createdAt.Step || !createdAt.TxId);
-                target->SetStreamMetadata(rowset.GetValue<Schema::SrcStreams::SchemaChanges>(),
+                const bool missingIndex = index && withEvents.contains(rid)
+                    && replication->GetConfig().GetConsistencySettings().HasGlobal() && !createdAt.TxId;
+                const bool needsDiscovery = state == TReplication::EStreamState::Ready && (missingTable || missingIndex);
+                target->SetStreamMetadata(rowset.GetValueOrDefault<Schema::SrcStreams::SchemaChanges>(false),
                     needsDiscovery ? std::nullopt : std::make_optional(createdAt));
             }
 
