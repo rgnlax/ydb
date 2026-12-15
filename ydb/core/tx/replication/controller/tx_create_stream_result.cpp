@@ -101,8 +101,7 @@ public:
 
         if (Ev->Get()->IsSuccess()) {
             target->SetStreamState(TReplication::EStreamState::Ready);
-            target->SetStreamMetadata(Ev->Get()->SchemaChanges,
-                discoveringCapability ? target->GetStreamCreatedAt() : Ev->Get()->CreatedAt);
+            target->SetStreamMetadata(Ev->Get()->SchemaChanges, Ev->Get()->CreatedAt);
 
             YDB_LOG_NOTICE_CTX(ctx, "Stream ready",
                 {"rid", rid},

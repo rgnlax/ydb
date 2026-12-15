@@ -1,3 +1,4 @@
+#include "private_events.h"
 #include "public_events.h"
 #include "scheme_object_event_handlers.h"
 
@@ -8,10 +9,12 @@
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/replication/ut_helpers/write_topic.h>
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -238,6 +241,32 @@ public:
         NYdb::NScheme::TSchemeClient client(Env.GetDriver());
         const auto result = client.RemoveDirectory("/Root/src/dir").ExtractValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    void ClearTableStreamTimestamp() {
+        const auto controller = Env.GetDescription("/Root/replication")
+            .GetPathDescription().GetReplicationDescription().GetControllerId();
+        const auto report = DescribeReplication();
+        const auto& targets = report.GetTargets();
+        const auto table = FindIf(targets, [](const auto& target) {
+            return target.GetSrcPath() == "/Root/src/table";
+        });
+        UNIT_ASSERT(table != targets.end());
+        const ui64 tid = table->GetId();
+        NTestHelpers::ReadControllerQuery(Env.GetRuntime(), controller, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '1)) '('TargetId (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'SrcStreams key '('('CreateStep (Null)) '('CreateTxId (Null))))))
+        ))", tid));
+    }
+
+    auto HideStreamTimestamps() {
+        return Env.GetRuntime().AddObserver([](IEventHandle::TPtr& ev) {
+            if (ev->GetTypeRewrite() == TEvPrivate::EvCreateStreamResult && ev->HasEvent()) {
+                if (auto* result = dynamic_cast<TEvPrivate::TEvCreateStreamResult*>(ev->GetBase())) {
+                    result->CreatedAt = TRowVersion::Min();
+                }
+            }
+        });
     }
 
     void RebootController() {
@@ -561,12 +590,15 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplication().TargetsSize(), 2);
     }
 
-    Y_UNIT_TEST(IndexEventBeforeTableStreamDoesNotBlockLaterGrantAfterReboot) {
+    void CheckHistoricalIndexAfterReboot(bool missingTimestamp) {
+        // given
         auto flags = MakeFeatureFlags(true);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
         TSchemeObjectEventsEnv env(flags);
         WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer().has_value(); }, "replica and consumer");
-        env.RebootController();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "ready"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "table stream ready");
+        env.ClearTableStreamTimestamp();
 
         auto event = MakeEvent(1, "/Root/src/table");
         event.SetVersion(1);
@@ -576,12 +608,43 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         index.SetName("historical");
         index.SetType(NKikimrSchemeOp::EIndexTypeGlobal);
         index.AddKeyColumnNames("value");
-        env.WriteEvent(event);
-        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "marker@as"));
+        if (!missingTimestamp) {
+            env.RebootController();
+            env.WriteEvent(event);
+            env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "recovered@as"));
+            WaitUntil([&] { return env.HasAce("/Root/dst", "recovered@as"); }, "legacy timestamp recovered");
+            event.SetSeqNo(3);
+        }
 
-        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "grant after pre-bootstrap event");
+        // when
+        auto observer = env.HideStreamTimestamps();
+        env.RebootController();
+        env.WriteEvent(event);
+        env.WriteEvent(MakeGrantsAltered(event.GetSeqNo() + 1, "/Root/src", "marker@as"));
+
+        // then
+        if (missingTimestamp) {
+            WaitUntil([&] {
+                const auto report = env.DescribeReplication();
+                return AnyOf(report.GetTargets(), [](const auto& target) {
+                    return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                        && TStringBuf(target.GetIssues(0).message()).Contains("Missing source changefeed creation timestamp");
+                });
+            }, "unavailable creation timestamp reported");
+            UNIT_ASSERT(!env.HasAce("/Root/dst", "marker@as"));
+        } else {
+            WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "grant after pre-bootstrap event");
+        }
         UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplicaTable().TableIndexesSize(), 0);
         UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST(IndexEventBeforeTableStreamDoesNotBlockLaterGrantAfterReboot) {
+        CheckHistoricalIndexAfterReboot(false);
+    }
+
+    Y_UNIT_TEST(MissingStreamTimestampReportsHistoricalIndexError) {
+        CheckHistoricalIndexAfterReboot(true);
     }
 
     Y_UNIT_TEST(DisabledAsyncIndexDoesNotBlockEventsOrTableRows) {
