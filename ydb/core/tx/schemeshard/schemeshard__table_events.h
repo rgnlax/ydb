@@ -15,9 +15,10 @@ inline bool SupportsColumnConstraints(const TPathElement& stream, bool pendingVa
         || (pendingValidation && attrs["supports_column_constraints"].GetBoolean()));
 }
 
+bool ResolveColumnConstraintTopic(TSchemeShard& ss, const TPath& path, NSchemeObjectEvents::TEventTopicIdentity& topic);
 NKikimrSchemeObjectEvents::TColumnConstraintsChanged ColumnConstraintsChange(
     TOperationContext& context, const TPathId& tableId, bool finishingBuild);
-void PublishColumnConstraintsChange(TOperationContext& context, NIceDb::TNiceDb& db, const TPathId& tableId,
+void PublishColumnConstraintsChange(TOperationContext& context, NIceDb::TNiceDb& db, const TTxState& txState,
     TStepId step, TTxId txId, bool finishingBuild);
 
 void PublishIndexCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId);

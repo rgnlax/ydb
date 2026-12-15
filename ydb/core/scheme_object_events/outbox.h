@@ -12,9 +12,22 @@ namespace NKikimr::NSchemeObjectEvents {
 template <class TChange>
 struct TEventTraits;
 
+struct TEventTopicIdentity {
+    TPathId Domain;
+    TPathId Topic;
+
+    bool operator==(const TEventTopicIdentity&) const = default;
+
+    explicit operator bool() const {
+        return Domain && Domain.OwnerId && Domain.LocalPathId && Topic && Topic.OwnerId && Topic.LocalPathId;
+    }
+};
+
 struct TOutboxRecord {
     ui64 SeqNo = 0;
     TString Body;
+    TEventTopicIdentity Destination = {};
+    bool Rejected = false;
 };
 
 struct TEvSchemeObjectEvents {
@@ -43,9 +56,11 @@ struct TEvSchemeObjectEvents {
 
     struct TEvDelivered: public TEventLocal<TEvDelivered, EvDelivered> {
         TVector<ui64> SeqNos;
+        const bool Rejected;
 
-        explicit TEvDelivered(TVector<ui64> seqNos)
+        explicit TEvDelivered(TVector<ui64> seqNos, bool rejected = false)
             : SeqNos(std::move(seqNos))
+            , Rejected(rejected)
         {}
     };
 };
@@ -55,9 +70,9 @@ class TOutboxDb {
     using TOutboxTable = typename TSchema::SchemeObjectEventsOutbox;
     using TStateTable = typename TSchema::SchemeObjectEventsOutboxState;
 
+public:
     static constexpr ui32 StateRowId = 1;
 
-public:
     explicit TOutboxDb(NIceDb::TNiceDb& db)
         : Db(db)
     {}
@@ -69,13 +84,21 @@ public:
             return false;
         }
 
-        nextSeqNo = state.IsValid() ? state.template GetValue<typename TStateTable::NextSeqNo>() : 1;
+        nextSeqNo = state.IsValid() ? state.template GetValueOrDefault<typename TStateTable::NextSeqNo>(1) : 1;
 
         records.clear();
         while (!rowset.EndOfSet()) {
+            // Keep rejected creates visible to the owner's dependency checks on restart.
             records.push_back(TOutboxRecord{
                 .SeqNo = rowset.template GetValue<typename TOutboxTable::SeqNo>(),
                 .Body = rowset.template GetValue<typename TOutboxTable::Body>(),
+                .Destination = {
+                    TPathId(rowset.template GetValueOrDefault<typename TOutboxTable::DomainOwnerId>(0),
+                            rowset.template GetValueOrDefault<typename TOutboxTable::DomainLocalId>(0)),
+                    TPathId(rowset.template GetValueOrDefault<typename TOutboxTable::TopicOwnerId>(0),
+                            rowset.template GetValueOrDefault<typename TOutboxTable::TopicLocalId>(0)),
+                },
+                .Rejected = rowset.template GetValueOrDefault<typename TOutboxTable::Rejected>(false),
             });
             if (!rowset.Next()) {
                 return false;
@@ -87,7 +110,12 @@ public:
 
     void PersistRecord(const TOutboxRecord& record) {
         Db.Table<TOutboxTable>().Key(record.SeqNo).Update(
-            NIceDb::TUpdate<typename TOutboxTable::Body>(record.Body));
+            NIceDb::TUpdate<typename TOutboxTable::Body>(record.Body),
+            NIceDb::TUpdate<typename TOutboxTable::DomainOwnerId>(record.Destination.Domain.OwnerId),
+            NIceDb::TUpdate<typename TOutboxTable::DomainLocalId>(record.Destination.Domain.LocalPathId),
+            NIceDb::TUpdate<typename TOutboxTable::TopicOwnerId>(record.Destination.Topic.OwnerId),
+            NIceDb::TUpdate<typename TOutboxTable::TopicLocalId>(record.Destination.Topic.LocalPathId),
+            NIceDb::TUpdate<typename TOutboxTable::Rejected>(false));
     }
 
     void PersistNextSeqNo(ui64 nextSeqNo) {
@@ -98,6 +126,12 @@ public:
     void RemoveRecords(const TVector<ui64>& seqNos) {
         for (const ui64 seqNo : seqNos) {
             Db.Table<TOutboxTable>().Key(seqNo).Delete();
+        }
+    }
+
+    void RejectRecords(const TVector<ui64>& seqNos) {
+        for (const ui64 seqNo : seqNos) {
+            Db.Table<TOutboxTable>().Key(seqNo).Update(NIceDb::TUpdate<typename TOutboxTable::Rejected>(true));
         }
     }
 
@@ -126,7 +160,8 @@ public:
     }
 
     template <class TSchema, class TChange>
-    TOutboxRecord Publish(NIceDb::TNiceDb& db, const typename TEventTraits<TChange>::TKey& key, ui64 version, TChange change) {
+    TOutboxRecord Publish(NIceDb::TNiceDb& db, const typename TEventTraits<TChange>::TKey& key, ui64 version, TChange change,
+            const TEventTopicIdentity& destination) {
         Y_ENSURE(Initialized);
 
         auto event = MakeEvent(key, version, std::move(change));
@@ -136,6 +171,7 @@ public:
         TOutboxRecord record{
             .SeqNo = event.GetSeqNo(),
             .Body = event.SerializeAsString(),
+            .Destination = destination,
         };
 
         TOutboxDb<TSchema> outboxDb(db);

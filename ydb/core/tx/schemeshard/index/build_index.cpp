@@ -135,6 +135,7 @@ void TSchemeShard::PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuil
         NIceDb::TUpdate<Schema::IndexBuild::BuildKind>(ui32(info.BuildKind)),
         NIceDb::TUpdate<Schema::IndexBuild::StartTime>(info.StartTime.Seconds())
     );
+    info.PersistEventTopic<Schema::IndexBuild>(db);
     if (info.ReplicationOwner) {
         persistedBuildIndex.Update(
             NIceDb::TUpdate<Schema::IndexBuild::ReplicationOwnerId>(info.ReplicationOwner.OwnerId),

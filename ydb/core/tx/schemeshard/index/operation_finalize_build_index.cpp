@@ -178,7 +178,7 @@ public:
         const TTableInfo::TPtr tableInfo = context.SS->Tables.at(txState->TargetPathId);
         tableInfo->AlterVersion += 1;
         if (!txState->BuildIndexOutcome) {
-            PublishColumnConstraintsChange(context, db, tableId, step, OperationId.GetTxId(), true);
+            PublishColumnConstraintsChange(context, db, *txState, step, OperationId.GetTxId(), true);
         }
 
         for(auto& column: tableInfo->Columns) {
@@ -396,6 +396,10 @@ public:
 
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxFinalizeBuildIndex, tablePathId);
         txState.BuildIndexId = TTxId(finalizeMainTable.GetBuildIndexId());
+        const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(ui64(txState.BuildIndexId)));
+        if (build && *build && (*build)->IsBuildColumns() && (*build)->TablePathId == tablePathId) {
+            txState.SchemeObjectEventTopic = (*build)->SchemeObjectEventTopic;
+        }
 
         if (finalizeMainTable.HasOutcome()) {
             txState.BuildIndexOutcome = std::make_shared<NKikimrSchemeOp::TBuildIndexOutcome>();

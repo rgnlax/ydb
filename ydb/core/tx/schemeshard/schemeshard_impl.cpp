@@ -17,6 +17,7 @@
 #include <ydb/core/base/logoblob.h>
 #include <ydb/core/base/metadata.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/scheme_object_events/database.h>
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/engine/mkql_proto.h>
@@ -1714,10 +1715,51 @@ TString TSchemeShard::PathToString(TPathElement::TPtr item) {
     return path.PathString();
 }
 
+bool TSchemeShard::CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TModifyScheme& scheme, const TPath& path) const {
+    const auto* guard = NSchemeObjectEvents::GetDatabaseReplicationGuard(scheme);
+    if (!guard) {
+        return true;
+    }
+    if (path.IsResolved() && path.Base()->IsRoot()
+        && (!guard->HasDestinationId() || scheme.GetOperationType() != NKikimrSchemeOp::ESchemeOpModifyACL))
+    {
+        return false;
+    }
+    return CheckDatabaseReplicationOwner(*guard, path);
+}
+
+bool TSchemeShard::CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TReplicateDatabase& guard, const TPath& path) const {
+    if (!path.IsResolved() || path.IsDeleted() || !path.Base()->IsDomainRoot() || (path.Base()->IsRoot() && IsDomainSchemeShard)
+        || !SubDomains.contains(path.Base()->PathId))
+    {
+        return false;
+    }
+
+    const auto destinationId = GetDomainKey(path.Base()->PathId);
+    if (guard.HasDestinationId() && TPathId::FromProto(guard.GetDestinationId()) != destinationId) {
+        return false;
+    }
+    const auto& domain = *SubDomains.at(path.Base()->PathId);
+    if (domain.DatabaseReplicationOwner) {
+        return domain.DatabaseReplicationOwner == guard.GetReplicationOwner()
+            && domain.ConfirmedDatabaseOwner && domain.ConfirmedDatabaseOwner == path.Base()->Owner;
+    }
+    if (guard.GetReplicationOwner()) {
+        return false;
+    }
+    const auto* mapping = NSchemeObjectEvents::FindExistingDatabaseMapping(AppData()->ReplicationConfig,
+        guard, path.PathString(), destinationId);
+    return mapping && path.Base()->Owner == (domain.ConfirmedDatabaseOwner
+        ? domain.ConfirmedDatabaseOwner : mapping->GetDestinationOwner());
+}
+
 bool TSchemeShard::CheckApplyIf(const NKikimrSchemeOp::TModifyScheme& scheme, TString& errStr, std::optional<TPathElement::EPathType> pathType) {
     const auto& conditions = scheme.GetApplyIf();
 
     for (const auto& item: conditions) {
+        if (item.HasReplicateDatabase() && item.HasPathId() && !item.GetPathId()) {
+            continue;
+        }
         if (item.HasPathOwnerId() && !item.HasPathId()) {
             errStr = "fail user constraint in ApplyIf section: PathOwnerId requires PathId";
             return false;
@@ -2807,6 +2849,8 @@ void TSchemeShard::PersistSubDomain(NIceDb::TNiceDb& db, const TPathId& pathId, 
 
     db.Table<Schema::SubDomains>().Key(pathId.LocalPathId).Update(
         NIceDb::TUpdate<Schema::SubDomains::AlterVersion>(subDomain.GetVersion()),
+        NIceDb::TUpdate<Schema::SubDomains::DatabaseReplicationOwner>(subDomain.DatabaseReplicationOwner),
+        NIceDb::TUpdate<Schema::SubDomains::ConfirmedDatabaseOwner>(subDomain.ConfirmedDatabaseOwner),
         NIceDb::TUpdate<Schema::SubDomains::PlanResolution>(subDomain.GetPlanResolution()),
         NIceDb::TUpdate<Schema::SubDomains::TimeCastBuckets>(subDomain.GetTCB()),
         NIceDb::TUpdate<Schema::SubDomains::ResourcesDomainOwnerPathId>(subDomain.GetResourcesDomainId().OwnerId),
@@ -5158,6 +5202,8 @@ void TSchemeShard::PersistKesusInfo(NIceDb::TNiceDb& db, TPathId pathId, const T
     if (IsLocalId((pathId))) {
         db.Table<Schema::KesusInfos>().Key(pathId.LocalPathId).Update(
             NIceDb::TUpdate<Schema::KesusInfos::Config>(config),
+            NIceDb::TUpdate<Schema::KesusInfos::CreationTopicOwnerId>(kesus->CreationEventTopic.OwnerId),
+            NIceDb::TUpdate<Schema::KesusInfos::CreationTopicLocalId>(kesus->CreationEventTopic.LocalPathId),
             NIceDb::TUpdate<Schema::KesusInfos::Version>(kesus->Version));
     } else {
         db.Table<Schema::MigratedKesusInfos>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
@@ -5939,6 +5985,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     }
     if (SchemeObjectEventSender) {
         ctx.Send(SchemeObjectEventSender, new TEvents::TEvPoisonPill());
+    }
+    if (DatabaseSnapshotSender) {
+        ctx.Send(DatabaseSnapshotSender, new TEvents::TEvPoison());
     }
     for (TActorId schemeUploader : RunningExportSchemeUploaders) {
         ctx.Send(schemeUploader, new TEvents::TEvPoisonPill());
