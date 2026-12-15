@@ -172,6 +172,12 @@ public:
         return Env.GetDescription(path).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
     }
 
+    bool FeedReady(const TString& path) {
+        const auto result = Env.GetDescription(path);
+        return result.GetSchemeStatus() == NKikimrScheme::StatusSuccess
+            && result.GetPathDescription().GetCdcStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady;
+    }
+
     void WaitForCatalog() {
         WaitUntil([&] {
             return DescribeReplication().GetSchemaSync().GetInitialRoundDone() && FindEventsConsumer().has_value()
@@ -281,6 +287,29 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         for (const auto& target : result.GetTargets()) {
             UNIT_ASSERT_VALUES_EQUAL(target.IssuesSize(), 0);
         }
+    }
+
+    Y_UNIT_TEST(InitialChangefeedScanOnOwnedTable) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "initial data");
+
+        // when
+        env.ExecuteSchemeQuery(R"(
+            ALTER TABLE `/Root/src/table` ADD CHANGEFEED feed
+            WITH (MODE = 'KEYS_ONLY', FORMAT = 'JSON', INITIAL_SCAN = TRUE);
+        )");
+        WaitUntil([&] { return env.FeedReady("/Root/dst/table/feed"); }, "initial changefeed scan");
+        env.RebootController();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (20u, "new"u);)");
+
+        // then
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "write with a changefeed");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` DROP CHANGEFEED feed;");
+        WaitUntil([&] { return !env.Exists("/Root/dst/table/feed"); }, "replicated drop");
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
     }
 
     Y_UNIT_TEST(DropThenRemoveDirectorySurvivesReboot) {
