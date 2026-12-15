@@ -280,10 +280,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct ColumnCreateTxId: Column<6, NScheme::NTypeIds::Uint64> {};
         struct ColumnSrcPath: Column<7, NScheme::NTypeIds::String> {};
         struct ColumnDstPath: Column<8, NScheme::NTypeIds::String> {};
+        struct ColumnSessionId: Column<9, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<ReplicationId, TargetId, ProducerId, SrcPathId>;
         using TColumns = TableColumns<ReplicationId, TargetId, ProducerId, SrcPathId, DstPathId,
-            ColumnCreateTxId, ColumnSrcPath, ColumnDstPath>;
+            ColumnCreateTxId, ColumnSrcPath, ColumnDstPath, ColumnSessionId>;
     };
 
     using TTables = SchemaTables<
