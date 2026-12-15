@@ -36,7 +36,6 @@ struct TEvSchemeObjectEvents {
         EvDelivered,
         EvCheckNodePublished,
         EvNodePublished,
-        EvTopicReplaced,
         EvEnd,
     };
 
@@ -44,7 +43,6 @@ struct TEvSchemeObjectEvents {
 
     struct TEvCheckNodePublished: TEventPB<TEvCheckNodePublished, NKikimrProto::TPathID, EvCheckNodePublished> {};
     struct TEvNodePublished: TEventPB<TEvNodePublished, NKikimrProto::TPathID, EvNodePublished> {};
-    struct TEvTopicReplaced: TEventLocal<TEvTopicReplaced, EvTopicReplaced> {};
 
     struct TEvEnqueue: public TEventLocal<TEvEnqueue, EvEnqueue> {
         TVector<TOutboxRecord> Records;

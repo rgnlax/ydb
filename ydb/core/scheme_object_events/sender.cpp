@@ -28,13 +28,12 @@ constexpr TDuration RetryInterval = TDuration::Seconds(1);
 class TEventSender: public TActorBootstrapped<TEventSender> {
 public:
     TEventSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records,
-        TPathId waitForNode, TEventTopicIdentity expectedTopic)
+        TPathId waitForNode)
         : Owner(owner)
         , ProducerId(producerId)
         , SourceId(ToString(producerId))
         , TopicPath(topicPath)
         , WaitForNode(waitForNode)
-        , ExpectedTopic(expectedTopic)
     {
         Enqueue(records);
     }
@@ -63,11 +62,6 @@ private:
         for (auto& record : records) {
             if (record.Rejected) {
                 continue;
-            }
-            // The classifier publisher verifies the identity of its entire batch.
-            // Tablet outboxes instead store an independent destination on each row.
-            if (ExpectedTopic && record.Destination == TEventTopicIdentity{}) {
-                record.Destination = ExpectedTopic;
             }
             Pending.emplace(record.SeqNo, std::move(record));
         }
@@ -158,13 +152,7 @@ private:
         if (Pending.begin()->second.Destination != WriterTopic) {
             return Resolve();
         }
-        if (WriterTopic != TEventTopicIdentity{entry.DomainInfo->DomainKey, entry.TableId.PathId}
-            || (ExpectedTopic && ExpectedTopic != WriterTopic))
-        {
-            if (ExpectedTopic) {
-                Send(Owner, new TEvSchemeObjectEvents::TEvTopicReplaced());
-                return PassAway();
-            }
+        if (WriterTopic != TEventTopicIdentity{entry.DomainInfo->DomainKey, entry.TableId.PathId}) {
             RejectPrefix();
             return Resolve();
         }
@@ -324,7 +312,6 @@ private:
     const TString SourceId;
     const TString TopicPath;
     TPathId WaitForNode;
-    const TEventTopicIdentity ExpectedTopic;
     TEventTopicIdentity WriterTopic;
 
     TMap<ui64, TOutboxRecord> Pending;
@@ -342,9 +329,9 @@ private:
 }
 
 IActor* CreateEventSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records,
-    TPathId waitForNode, TEventTopicIdentity expectedTopic)
+    TPathId waitForNode)
 {
-    return new TEventSender(owner, producerId, topicPath, std::move(records), waitForNode, expectedTopic);
+    return new TEventSender(owner, producerId, topicPath, std::move(records), waitForNode);
 }
 
 }
