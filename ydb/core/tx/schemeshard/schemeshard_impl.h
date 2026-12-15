@@ -304,6 +304,8 @@ public:
     TVector<IDbRefMap*> DbRefMaps;
 
     TDbRefMap<TTableInfo::TPtr> Tables{"Tables", this, DbRefMaps};
+    THashSet<TPathId> TablesWithSequenceDefaults;
+    void UpdateSequenceDefaults(const TPathId& tableId, const TTableInfo& table);
     THashMap<TPathId, TTableInfo::TPtr> TTLEnabledTables;
 
     // Batch processing for conditional erase responses

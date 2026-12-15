@@ -384,7 +384,9 @@ message TColumnConstraintsChanged {
             Ydb.TypedValue DefaultFromLiteral = 4;
             string DefaultFromSequence = 5;
             bool DropDefault = 6;
+            bool DropSequenceColumn = 8;
         }
+        optional NKikimrProto.TPathID SequencePathId = 7;
     }
 
     optional uint64 BarrierTxId = 1;

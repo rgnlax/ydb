@@ -24,6 +24,7 @@ struct TSchemaChangeDstAlterSettings {
     std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> IndexEvent;
     std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> ChangefeedEvent;
     ui64 ChangefeedPathId = 0;
+    THashMap<TString, ui64> SequencePathIds;
     TPathId ReplicationPathId;
     TString Database;
     TString DstPath;

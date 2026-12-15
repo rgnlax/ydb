@@ -86,7 +86,7 @@ public:
         const TTxId snapshotTxId = ResolveFinalizeSnapshotTxId(context.SS, pathId, txState->BuildIndexId);
         const TStepId snapshotStepId = context.SS->SnapshotsStepIds.at(snapshotTxId);
         const bool changedConstraints = !txState->BuildIndexOutcome
-            && ColumnConstraintsChange(context, pathId, true).ColumnsSize();
+            && ColumnConstraintsChange(context, *txState, true).ColumnsSize();
 
         for (ui32 i = 0; i < txState->Shards.size(); ++i) {
             TShardIdx shardIdx = txState->Shards[i].Idx;

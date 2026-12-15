@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__table_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/subdomain.h>
@@ -704,6 +705,11 @@ public:
                 result->SetError(checks.GetStatus(), checks.GetError());
                 return result;
             }
+        }
+
+        if (IsReplicatedSequenceDefault(context, srcPath)) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Sequence is a default for a replicated column");
+            return result;
         }
 
         {

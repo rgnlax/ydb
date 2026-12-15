@@ -471,7 +471,7 @@ public:
         UNIT_ASSERT_VALUES_EQUAL_C(stale.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED, stale.GetIssues().ToString());
     }
 
-    bool ExtendSourceKey() {
+    bool ExtendSourceKey(const TVector<TString>& previous = {"key"}, const TVector<TString>& suffix = {"region", "suffix"}) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const auto schemeShard = Env.GetSchemeshardId("/Root/src");
         const auto txId = ++NextAlterTxId;
@@ -481,14 +481,17 @@ public:
         tx.SetWorkingDir("/Root/src");
         auto& table = *tx.MutableAlterTable();
         table.SetName("table");
-        for (const auto* name : {"suffix", "region"}) {
+        for (auto it = suffix.rbegin(); it != suffix.rend(); ++it) {
             auto* column = table.AddColumns();
-            column->SetName(name);
+            column->SetName(*it);
             column->SetType("Uint32");
         }
-        table.AddKeyColumnNames("key");
-        table.AddKeyColumnNames("region");
-        table.AddKeyColumnNames("suffix");
+        for (const auto& name : previous) {
+            table.AddKeyColumnNames(name);
+        }
+        for (const auto& name : suffix) {
+            table.AddKeyColumnNames(name);
+        }
         const auto result = Env.Send<TEvSchemeShard::TEvModifySchemeTransactionResult>(schemeShard, std::move(alter));
         if (result->Get()->Record.GetStatus() == NKikimrScheme::StatusPreconditionFailed) {
             return false;
@@ -1256,6 +1259,56 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 3u; }, "delete only the old null-suffix key");
         const auto retained = env.ExecuteDataQuery(R"(SELECT key FROM `/Root/dst/table` WHERE key = 10u AND region IS NOT NULL;)");
         UNIT_ASSERT_VALUES_EQUAL(retained.GetResultSet(0).RowsCount(), 2);
+    }
+
+    Y_UNIT_TEST(ExtendKeyTwiceAroundColumnConstraints) {
+        // given
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+        TSchemeObjectEventsEnv env(flags, false, {.SourcePartitions = 2});
+        env.WaitForCatalog();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u), (3000000000u, "keep"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "original keys");
+        WaitUntil([&] { return env.ExtendSourceKey({"key"}, {"new_key"}); }, "first key extension");
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ALTER COLUMN value SET DEFAULT "first"u;)");
+        env.ExecuteDataQuery(R"(INSERT INTO `/Root/src/table` (key, new_key) VALUES (10u, 1u);)");
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ALTER COLUMN value SET NOT NULL;)");
+        WaitUntil([&] {
+            const auto table = env.DescribeReplicaTable();
+            return table.KeyColumnNamesSize() == 2 && AnyOf(table.GetColumns(), [](const auto& column) {
+                return column.GetName() == "value" && column.GetNotNull() && column.HasDefaultFromLiteral();
+            }) && env.CountRows("/Root/dst/table") == 3u;
+        }, "default and validated non-null value");
+        env.RestartSchemeShardAndController();
+
+        // when
+        WaitUntil([&] { return env.ExtendSourceKey({"key", "new_key"}, {"region", "suffix"}); }, "second key extension");
+        env.ExecuteDataQuery(R"(INSERT INTO `/Root/src/table` (key, new_key, region, suffix, value)
+            VALUES (10u, 1u, 3u, 7u, "one"u), (10u, 1u, 7u, 3u, "two"u);)");
+        env.ExecuteDataQuery(R"(DELETE FROM `/Root/src/table`
+            WHERE key = 10u AND new_key IS NULL AND region IS NULL AND suffix IS NULL;)");
+        env.ExecuteDataQuery(R"(UPDATE `/Root/src/table` SET value = "updated"u
+            WHERE key = 10u AND new_key = 1u AND region = 7u AND suffix = 3u;)");
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ALTER COLUMN value DROP NOT NULL;)");
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ALTER COLUMN value DROP DEFAULT;)");
+        env.ExecuteDataQuery(R"(INSERT INTO `/Root/src/table` (key, new_key, region, suffix) VALUES (20u, 1u, 2u, 3u);)");
+
+        // then
+        WaitUntil([&] {
+            const auto table = env.DescribeReplicaTable();
+            return table.KeyColumnNamesSize() == 4 && AnyOf(table.GetColumns(), [](const auto& column) {
+                return column.GetName() == "value" && !column.GetNotNull() && !column.HasDefaultFromLiteral();
+            }) && env.CountRows("/Root/dst/table") == 5u;
+        }, "all four key components and restored nullability");
+        const auto rows = env.ExecuteDataQuery(R"(
+            SELECT key FROM `/Root/dst/table` WHERE
+                (key = 3000000000u AND new_key IS NULL AND region IS NULL AND suffix IS NULL AND value = "keep"u) OR
+                (key = 10u AND new_key = 1u AND region IS NULL AND suffix IS NULL AND value = "first"u) OR
+                (key = 10u AND new_key = 1u AND region = 3u AND suffix = 7u AND value = "one"u) OR
+                (key = 10u AND new_key = 1u AND region = 7u AND suffix = 3u AND value = "updated"u) OR
+                (key = 20u AND new_key = 1u AND region = 2u AND suffix = 3u AND value IS NULL);
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetResultSet(0).RowsCount(), 5);
     }
 
     Y_UNIT_TEST(GlobalCatalogReplicatesNonEmptyLateTableAndLaterTransactions) {
@@ -2386,6 +2439,104 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
             SELECT key FROM `/Root/dst/table` WHERE (key = 10u AND counter IS NULL) OR (key = 11u AND counter = 100);
         )");
         UNIT_ASSERT_VALUES_EQUAL(rows.GetResultSet(0).RowsCount(), 2);
+
+        env.RestartSchemeShardAndController();
+        const auto local = TSchemeObjectEventsEnv::EOrigin::Local;
+        auto drop = MakeEvent(3, "/Root/src/seq");
+        drop.MutableSequenceDropped();
+        for (const TString& path : {TString("/Root/src/seq"), TString("/Root/dst/seq")}) {
+            const auto result = env.ProposeWithoutController(drop, path, local);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NKikimrScheme::StatusPreconditionFailed, result.ShortDebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetReason(), "default for a replicated column");
+        }
+        env.ExecuteSchemeQuery(RelativePaths
+            ? "ALTER TABLE `/Root/src/table` ALTER COLUMN counter SET DEFAULT 305l;"
+            : "ALTER TABLE `/Root/src/table` ALTER COLUMN counter DROP DEFAULT;");
+        const auto result = env.ProposeWithoutController(drop, "/Root/src/seq", local);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NKikimrScheme::StatusAccepted, result.ShortDebugString());
+        env.ExecuteDataQuery(R"(INSERT INTO `/Root/src/table` (key, value) VALUES (12u, "after"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 3u; }, "row after removing sequence reference");
+        WaitUntil([&] { return !env.Exists("/Root/dst/seq"); }, "sequence released after changing the default");
+        const auto after = env.ExecuteDataQuery(RelativePaths
+            ? "SELECT key FROM `/Root/dst/table` WHERE key = 12u AND counter = 305;"
+            : "SELECT key FROM `/Root/dst/table` WHERE key = 12u AND counter IS NULL;");
+        UNIT_ASSERT_VALUES_EQUAL(after.GetResultSet(0).RowsCount(), 1);
+    }
+
+    Y_UNIT_TEST(DropSequenceImmediatelyAfterItsColumn) {
+        // given
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+        flags.FeatureFlags.SetEnableRelativePaths(false);
+        TSchemeObjectEventsEnv env(flags);
+        env.WaitForCatalog();
+        env.CreateSourceSequence();
+        env.AddSequenceColumn("seq");
+        env.ExecuteDataQuery(R"(INSERT INTO `/Root/src/table` (key, value) VALUES (10u, "before"u);)");
+        WaitUntil([&] {
+            const auto table = env.DescribeReplicaTable();
+            return AnyOf(table.GetColumns(), [](const auto& column) {
+                return column.GetName() == "counter" && column.GetDefaultFromSequence() == "/Root/dst/seq";
+            }) && env.CountRows("/Root/dst/table") == 1u;
+        }, "row with sequence default");
+
+        // when
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` DROP COLUMN counter;");
+        auto drop = MakeEvent(3, "/Root/src/seq");
+        drop.MutableSequenceDropped();
+        const auto result = env.ProposeWithoutController(drop, "/Root/src/seq", TSchemeObjectEventsEnv::EOrigin::Local);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NKikimrScheme::StatusAccepted, result.ShortDebugString());
+        env.RebootController();
+        env.ExecuteDataQuery(R"(INSERT INTO `/Root/src/table` (key, value) VALUES (11u, "after"u);)");
+
+        // then
+        WaitUntil([&] {
+            const auto table = env.DescribeReplicaTable();
+            return !env.Exists("/Root/dst/seq")
+                && !AnyOf(table.GetColumns(), [](const auto& column) { return column.GetName() == "counter"; })
+                && env.CountRows("/Root/dst/table") == 2u && env.EventsHealthy();
+        }, "column and sequence removed in order");
+        const auto rows = env.ExecuteDataQuery(R"(
+            SELECT key FROM `/Root/dst/table` WHERE (key = 10u AND value = "before"u) OR (key = 11u AND value = "after"u);
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetResultSet(0).RowsCount(), 2);
+    }
+
+    Y_UNIT_TEST(AddedColumnRejectsReplacedDefaultSequence) {
+        // given
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+        flags.FeatureFlags.SetEnableRelativePaths(false);
+        TSchemeObjectEventsEnv env(flags);
+        env.WaitForCatalog();
+        env.CreateSourceSequence();
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `afterseq@as`;");
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "afterseq@as"); }, "sequence ownership committed");
+        const TString path = "/Root/dst/seq";
+        const auto originalId = env.DescribeSelf(path).GetPathId();
+        auto drop = MakeEvent(3, "/Root/src/seq");
+        drop.MutableSequenceDropped();
+        const auto local = TSchemeObjectEventsEnv::EOrigin::Local;
+        UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(drop, path, local).GetStatus(), NKikimrScheme::StatusAccepted);
+        UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(MakeSequenceEvent(4, true), path, local).GetStatus(),
+            NKikimrScheme::StatusAccepted);
+        const auto replacement = env.DescribeSelf(path).GetPathId();
+        UNIT_ASSERT_UNEQUAL(originalId, replacement);
+        env.RestartSchemeShardAndController();
+
+        // when
+        env.AddSequenceColumn("seq");
+
+        // then
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return report.GetState().HasError() && AnyOf(report.GetTargets(), [](const auto& target) {
+                return target.IssuesSize() && TStringBuf(target.GetIssues(0).message()).Contains("default sequence");
+            });
+        }, "stale sequence generation rejected");
+        const auto table = env.DescribeReplicaTable();
+        UNIT_ASSERT(!AnyOf(table.GetColumns(), [](const auto& column) { return column.GetName() == "counter"; }));
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf(path).GetPathId(), replacement);
     }
 
     Y_UNIT_TEST(LocalBloomSurvivesColumnBarrier) {

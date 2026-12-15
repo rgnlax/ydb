@@ -1010,9 +1010,25 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
 
     bool requireEvent = false;
     TString eventIssue;
+    THashMap<TString, ui64> sequencePathIds;
     for (const auto* candidate : replication->GetTargets()) {
         if (candidate->GetKind() == TReplication::ETargetKind::SchemeObjectEvents) {
             requireEvent = true;
+            if (const auto& event = it->second.ObjectEvent; event && event->HasColumnConstraintsChanged()) {
+                const TWorkerId eventsWorker(key.first, candidate->GetId(), 0);
+                for (const auto& column : event->GetColumnConstraintsChanged().GetColumns()) {
+                    if (!column.HasDefaultFromSequence()) {
+                        continue;
+                    }
+                    const auto& src = column.GetSequencePathId();
+                    const auto mapped = src.GetOwnerId() == event->GetProducerId() && src.GetLocalId()
+                        ? SchemeObjectEventDispatcher.FindPath(eventsWorker, src.GetOwnerId(), src.GetLocalId()) : 0;
+                    const auto [pos, inserted] = sequencePathIds.emplace(column.GetDefaultFromSequence(), mapped);
+                    if (!inserted && pos->second != mapped) {
+                        pos->second = 0;
+                    }
+                }
+            }
             if (candidate->GetDstState() == TReplication::EDstState::Error) {
                 eventIssue = TStringBuilder() << "Cannot receive the required schema event: " << candidate->GetIssue();
             }
@@ -1070,6 +1086,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         .IndexEvent = feed ? nullptr : barrier.ObjectEvent,
         .ChangefeedEvent = feed ? barrier.ObjectEvent : nullptr,
         .ChangefeedPathId = feedPathId,
+        .SequencePathIds = std::move(sequencePathIds),
         .ReplicationPathId = replication->GetPathId(),
         .Database = replication->GetDatabase(),
         .DstPath = target->GetDstPath(),
