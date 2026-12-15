@@ -1185,8 +1185,10 @@ TVector<ISubOperation::TPtr> CreateCompatibleAlterExtSubDomain(TOperationId id, 
     auto subdomainInfo = context.SS->SubDomains.at(basenameId);
     Y_ABORT_UNLESS(subdomainInfo);
 
-    if (!context.SS->CheckDatabaseReplicationOwner(tx, path)) {
-        return errorResult(NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed");
+    if (const auto [status, reason] = context.SS->CheckDatabaseReplicationOwner(tx, path);
+        status != NKikimrScheme::StatusSuccess)
+    {
+        return errorResult(status, reason);
     }
 
     if (subdomainInfo->GetAlter()) {
