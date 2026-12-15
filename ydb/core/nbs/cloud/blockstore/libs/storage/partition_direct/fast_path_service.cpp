@@ -102,14 +102,16 @@ TVector<TRegionPtr> CreateRegions(
     const TVChunkConfigs& vChunkConfigs,
     ITouchedProvider* touchedProvider,
     const TDirtyMapStateProtos& dirtyMapStates,
-    const TStorageConfig& storageConfig)
+    const TStorageConfig& storageConfig,
+    size_t firstRegion = 0)
 {
     blockSize = CheckedBlockSize(blockSize, storageConfig);
     const size_t regionCount =
         GetRegionCount(blockCount, blockSize, storageConfig.GetVChunkSize());
-    TVector<TRegionPtr> regions(regionCount);
-    for (size_t i = 0; i < regionCount; i++) {
-        regions[i] = std::make_shared<TRegion>(
+    TVector<TRegionPtr> regions;
+    regions.reserve(regionCount - firstRegion);
+    for (size_t i = firstRegion; i < regionCount; i++) {
+        regions.push_back(std::make_shared<TRegion>(
             TActorContext::ActorSystem(),
             traceService,
             partitionDirectService,
@@ -121,7 +123,7 @@ TVector<TRegionPtr> CreateRegions(
             dirtyMapStates,
             storageConfig.GetSyncRequestsBatchSize(),
             blockSize,
-            storageConfig.GetVChunkSize());
+            storageConfig.GetVChunkSize()));
     }
 
     return regions;
@@ -302,13 +304,9 @@ NThreading::TFuture<TReadBlocksLocalResponse> TFastPathService::ReadBlocksLocal(
     const size_t regionIndex =
         GetRegionIndex(*request->Headers.VolumeConfig, request->Headers.Range);
 
-    Y_ABORT_UNLESS(
-        regionIndex < Regions.size(),
-        "Region index out of bound: %" PRISZT " >= %" PRISZT,
-        regionIndex,
-        Regions.size());
-
-    auto result = Regions[regionIndex]->ReadBlocksLocal(
+    auto region = GetRegion(regionIndex);
+    Y_ABORT_UNLESS(region);
+    auto result = region->ReadBlocksLocal(
         std::move(callContext),
         std::move(request),
         span->GetTraceId());
@@ -354,13 +352,9 @@ TFastPathService::WriteBlocksLocal(
     const size_t regionIndex =
         GetRegionIndex(*request->Headers.VolumeConfig, request->Headers.Range);
 
-    Y_ABORT_UNLESS(
-        regionIndex < Regions.size(),
-        "Region index out of bound: %" PRISZT " >= %" PRISZT,
-        regionIndex,
-        Regions.size());
-
-    auto result = Regions[regionIndex]->WriteBlocksLocal(
+    auto region = GetRegion(regionIndex);
+    Y_ABORT_UNLESS(region);
+    auto result = region->WriteBlocksLocal(
         std::move(callContext),
         std::move(request),
         span->GetTraceId());
@@ -402,7 +396,47 @@ void TFastPathService::ReportIOError()
 
 TVolumeConfigPtr TFastPathService::GetVolumeConfig() const
 {
+    auto guard = Guard(GeometryLock);
     return VolumeConfig;
+}
+
+TRegionPtr TFastPathService::GetRegion(size_t regionIndex) const
+{
+    auto guard = Guard(GeometryLock);
+    return regionIndex < Regions.size() ? Regions[regionIndex] : nullptr;
+}
+
+void TFastPathService::Grow(
+    ui64 blockCount,
+    ITouchedProvider* touchedProvider,
+    const TVChunkConfigs& vChunkConfigs)
+{
+    const auto current = GetVolumeConfig();
+    Y_ABORT_UNLESS(blockCount >= current->BlockCount);
+    auto regions = CreateRegions(
+        this,
+        this,
+        DiskDescription,
+        blockCount,
+        current->BlockSize,
+        DirectBlockGroups,
+        vChunkConfigs,
+        touchedProvider,
+        {},
+        *StorageConfig,
+        Regions.size());
+    for (const auto& region: regions) {
+        region->Run();
+    }
+    auto next = std::make_shared<TVolumeConfig>(TVolumeConfig{
+        .DiskId = current->DiskId,
+        .BlockSize = current->BlockSize,
+        .BlockCount = blockCount,
+        .BlocksPerStripe = current->BlocksPerStripe,
+        .VChunkSize = current->VChunkSize});
+    auto guard = Guard(GeometryLock);
+    Regions.insert(Regions.end(), regions.begin(), regions.end());
+    VolumeConfig = std::move(next);
 }
 
 NWilson::TSpan TFastPathService::CreateRootSpan(TStringBuf name)
@@ -646,11 +680,12 @@ TFastPathService::GatherVChunkMonSnapshot(ui32 vchunkIndex) const
         MakeFuture<std::optional<TVChunkSnapshot>>(std::nullopt);
 
     const size_t regionIndex = GetRegionIndexByVChunk(vchunkIndex);
-    if (regionIndex >= Regions.size()) {
+    auto region = GetRegion(regionIndex);
+    if (!region) {
         return notFound;
     }
     const size_t vChunkIndexInRegion = GetVChunkIndexInRegion(vchunkIndex);
-    auto vchunk = Regions[regionIndex]->GetVChunk(vChunkIndexInRegion);
+    auto vchunk = region->GetVChunk(vChunkIndexInRegion);
     if (!vchunk) {
         return notFound;
     }

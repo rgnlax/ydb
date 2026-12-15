@@ -71,6 +71,7 @@ private:
     {
         // First bulk allocation that creates the direct block groups.
         InitialAllocation,
+        Grow,
         // Add one host to an existing direct block group.
         AddHost,
         // Remove one host from an existing direct block group.
@@ -84,6 +85,7 @@ private:
     THashMap<ui64, EBscRequest> BscRequestsInFlight;
 
     NActors::TActorId LoadActorAdapter;
+    NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr VolumeUpdate;
     size_t PendingVolumeConfigStores = 0;
     bool DDiskBlockGroupAllocated = false;
     bool InitialAllocationRetryScheduled = false;
@@ -217,7 +219,17 @@ private:
 
     void AllocateDDiskBlockGroup(const NActors::TActorContext& ctx);
 
-    void RetryInitialAllocation(const NActors::TActorContext& ctx);
+    void RetryAllocation(
+        const NActors::TEvents::TEvWakeup::TPtr& ev,
+        const NActors::TActorContext& ctx);
+    void ApplyVolumeUpdate(const NActors::TActorContext& ctx);
+    void ScheduleVolumeUpdateRetry(const NActors::TActorContext& ctx);
+    void CompleteVolumeUpdate(const NActors::TActorContext& ctx);
+    void ConfirmVolumeUpdate(const NActors::TActorContext& ctx);
+    ui32 GetRequestedVChunksPerGroup() const;
+    void HandleGrowResult(
+        const NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult& result,
+        const NActors::TActorContext& ctx);
 
     [[nodiscard]] std::unique_ptr<
         NKikimr::TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>
@@ -268,7 +280,7 @@ private:
         NKikimrBlockStore::EStatus status);
 
     void HandleUpdateVolumeConfig(
-        const NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr& ev,
+        NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr& ev,
         const NActors::TActorContext& ctx);
 
     // Answers NBS1 StatVolume from the stored VolumeConfig. Volume gets

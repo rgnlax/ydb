@@ -31,7 +31,7 @@ TResultOrError<TString> TPartitionRegistry::Register(
             E_ARGUMENT,
             "Missing partition control or session target");
     }
-    const auto& diskId = session->GetVolumeMetadata().GetDiskId();
+    const auto diskId = session->GetVolumeMetadata()->GetDiskId();
     const TString registrationId = session->GetRegistrationId();
     with_lock (WriterMutex) {
         auto next = MakeIntrusive<TPartitions>(*Partitions.AtomicLoad());

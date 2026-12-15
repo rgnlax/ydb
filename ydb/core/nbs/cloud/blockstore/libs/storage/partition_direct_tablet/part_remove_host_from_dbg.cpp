@@ -327,6 +327,10 @@ bool TPartitionActor::ValidateRemoveHostFromDBGRequest(
         dbgId,
         dbgCount);
 
+    if (VolumeUpdate && (PendingVolumeConfigStores || !BscRequestsInFlight.empty())) {
+        RejectRemoveHost(ctx, dbgId, hostIndex, "Volume update in progress");
+        return false;
+    }
     if (AddHostInFlight.has_value()) {
         RejectRemoveHost(
             ctx,
