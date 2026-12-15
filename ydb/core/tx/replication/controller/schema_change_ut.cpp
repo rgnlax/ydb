@@ -7223,7 +7223,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         }));
         for (const auto& worker : {first, second}) {
             const auto joined = ReadIndexBuild(env, controllerId, worker);
-            UNIT_ASSERT_VALUES_EQUAL(joined.GetPhase(), TBuild::JOINING);
+            UNIT_ASSERT(joined.GetPhase() == TBuild::JOINING);
             UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(joined.GetJoinVersion()), TRowVersion(30000, 0));
         }
         const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
