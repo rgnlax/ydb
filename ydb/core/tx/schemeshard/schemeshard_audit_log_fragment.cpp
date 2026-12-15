@@ -7,6 +7,7 @@
 #include <ydb/core/protos/subdomains.pb.h>
 
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <util/string/builder.h>
 
