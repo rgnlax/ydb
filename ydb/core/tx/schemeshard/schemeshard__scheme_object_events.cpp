@@ -1,6 +1,8 @@
 #include "schemeshard__scheme_object_events.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/scheme_object_events/sender.h>
 #include <ydb/core/sys_view/common/path.h>
 
@@ -97,6 +99,24 @@ bool TSchemeShard::AreSchemeObjectEventsEnabledFor(const TPath& path) {
 
     const TString database = CanonizePath(RootPathElements);
     const TString pathString = path.PathString();
+    if (path.IsResolved() && (path->IsReplication() || path->IsTransfer())) {
+        using TMapping = NKikimrReplication::TReplicationDefaults::TNestedJobMapping;
+        const auto kind = path->IsTransfer() ? TMapping::TRANSFER : TMapping::ASYNC_REPLICATION;
+        bool selected = false;
+        for (const auto& mapping : AppData()->ReplicationConfig.GetNestedJobMappings()) {
+            if (mapping.GetDestinationPath() == pathString) {
+                return {};
+            }
+            if (mapping.GetKind() == kind && mapping.GetSourcePath() == pathString
+                && !mapping.GetSourceEndpoint().empty() && !mapping.GetDestinationPath().empty())
+            {
+                selected = true;
+            }
+        }
+        if (!selected) {
+            return {};
+        }
+    }
     if (IsInsideDirectory(pathString, TStringBuilder() << database << "/" << MetadataDirName)
         || IsInsideDirectory(pathString, TStringBuilder() << database << "/" << NSysView::SysPathName))
     {

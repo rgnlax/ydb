@@ -49,6 +49,20 @@ message TReplicationDefaults {
     optional uint32 SchemaSyncWalkIntervalSeconds = 12 [default = 600];
     // Completed checksum comparisons retained per target. Zero disables pruning.
     optional uint32 ChecksumHistoryLimit = 13 [default = 10];
+
+    message TNestedJobMapping {
+        enum EKind {
+            UNSPECIFIED = 0;
+            ASYNC_REPLICATION = 1;
+            TRANSFER = 2;
+        }
+        optional EKind Kind = 1;
+        optional string SourceEndpoint = 2;
+        optional string SourcePath = 3;
+        optional string DestinationPath = 4;
+    }
+
+    repeated TNestedJobMapping NestedJobMappings = 19;
 }
 
 message TStaticCredentials {
