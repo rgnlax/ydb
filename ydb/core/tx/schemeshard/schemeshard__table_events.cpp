@@ -1,4 +1,5 @@
 #include "schemeshard__table_events.h"
+#include "schemeshard_cdc_stream_common.h"
 
 #include <google/protobuf/util/message_differencer.h>
 
@@ -227,13 +228,18 @@ void PublishColumnConstraintsChange(TOperationContext& context, NIceDb::TNiceDb&
     }
 }
 
-void PublishIndexCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId) {
+void PublishIndexCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId,
+        const TString& replacedIndex)
+{
     const auto table = path.Parent();
     if (table.Base()->CreateTxId == txId || !CanPublishIndex(context, table, path)) {
         return;
     }
     const auto& index = *context.SS->Indexes.at(path.Base()->PathId);
     NKikimrSchemeObjectEvents::TIndexCreated change;
+    if (replacedIndex) {
+        change.SetReplacedIndex(replacedIndex);
+    }
     auto& definition = *change.MutableDefinition();
     definition.SetName(path.LeafName());
     definition.SetType(index.Type);
@@ -261,6 +267,12 @@ void PublishIndexDropped(TOperationContext& context, NIceDb::TNiceDb& db, const 
         return;
     }
     const auto& index = *context.SS->Indexes.at(path.Base()->PathId);
+    const auto* main = context.SS->FindTx(TOperationId(txId, 0));
+    if (main && main->TxType == TTxState::TxUpdateMainTableOnIndexMove
+        && NCdcStreamAtTable::SupportsIndexReplacement(*context.SS, path))
+    {
+        return;
+    }
     NKikimrSchemeObjectEvents::TIndexDropped change;
     change.SetName(path.LeafName());
     change.SetType(index.Type);
@@ -272,7 +284,15 @@ void PublishIndexDropped(TOperationContext& context, NIceDb::TNiceDb& db, const 
 
 void PublishIndexRenamed(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& from, const TPath& to, TStepId step) {
     const auto table = from.Parent();
-    if (table.Base()->PathId != to.Parent().Base()->PathId || !CanPublishIndex(context, table, from)) {
+    if (table.Base()->PathId != to.Parent().Base()->PathId) {
+        return;
+    }
+    if (NCdcStreamAtTable::SupportsIndexReplacement(*context.SS, from)) {
+        NCdcStreamAtTable::RecordIndexRetirement(context, db, to, step);
+        return PublishIndexCreated(context, db, to, step, to->CreateTxId,
+            from.LeafName().StartsWith("__ydb_rebuild_") ? to.LeafName() : from.LeafName());
+    }
+    if (!CanPublishIndex(context, table, from)) {
         return;
     }
     NKikimrSchemeObjectEvents::TIndexRenamed change;

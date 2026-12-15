@@ -534,6 +534,17 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
         schema.MutableTruncatedTableId()->SetLocalId(table["pathId"].GetUInteger());
     }
     schema.SetSourceSchemaVersion(table["schemaVersion"].GetUInteger());
+    if (table.Has("replacedIndex")) {
+        const auto& name = table["replacedIndex"];
+        if (!name.IsString() || !name.GetString() || name.GetString() == "." || name.GetString() == ".."
+            || name.GetString().Contains('/') || !table.Has("indexes")
+            || truncate || table.Has("changefeedIds") || table.Has("columnConstraintsChanged") || table.Has("previousPrimaryKeySize"))
+        {
+            error = "invalid index replacement barrier";
+            return false;
+        }
+        schema.SetReplacedIndex(name.GetString());
+    }
     if (table.Has("columnConstraintsChanged")) {
         if (!table["columnConstraintsChanged"].IsBoolean() || !table["columnConstraintsChanged"].GetBoolean()) {
             error = "invalid column constraints barrier";

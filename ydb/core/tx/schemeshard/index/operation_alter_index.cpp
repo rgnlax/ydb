@@ -163,7 +163,7 @@ public:
                 .IsTableIndex()
                 .NotUnderOperation();
 
-            if (!context.IsAllowedPrivateTables) {
+            if (!context.IsAllowedPrivateTables && !Transaction.HasExpectedReplicationOwnerPathId()) {
                 checks.IsCommonSensePath();
             }
 

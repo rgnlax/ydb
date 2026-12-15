@@ -85,6 +85,7 @@ TSchemeOperationFactory MakeAlterLogin;
 TSchemeOperationFactory MakeCreateSequence;
 TSchemeOperationFactory MakeAlterSequence;
 TSchemeOperationFactory MakeDropSequence;
+TSchemeOperationFactory MakeRetireReplicaIndex;
 TSchemeOperationFactory MakeApplyIndexBuild;
 TSchemeOperationFactory MakeInitiateBuildIndexImplTable;
 TSchemeOperationFactory MakePrepareIndexValidation;
@@ -217,8 +218,7 @@ inline constexpr TSchemeOperationInfo SchemeOperations[] = {
     {NKikimrSchemeOp::ESchemeOpAlterSequence, &NOperationFactories::MakeAlterSequence},
     {NKikimrSchemeOp::ESchemeOpDropSequence, &NOperationFactories::MakeDropSequence},
     {NKikimrSchemeOp::ESchemeOpApplyIndexBuild, &NOperationFactories::MakeApplyIndexBuild},
-    {NKikimrSchemeOp::ESchemeOpAlterTableIndex,
-        nullptr, ESchemeOperationSupport::Internal, "multipart operations are handled before, also they require transaction details"},
+    {NKikimrSchemeOp::ESchemeOpAlterTableIndex, &NOperationFactories::MakeRetireReplicaIndex},
     {NKikimrSchemeOp::ESchemeOpInitiateBuildIndexImplTable, &NOperationFactories::MakeInitiateBuildIndexImplTable},
     {NKikimrSchemeOp::ESchemeOpFinalizeBuildIndexImplTable,
         nullptr, ESchemeOperationSupport::Internal, "multipart operations are handled before, also they require transaction details"},

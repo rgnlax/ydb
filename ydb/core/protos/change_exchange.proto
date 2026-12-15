@@ -41,6 +41,7 @@ message TSchemaChange {
     repeated uint64 ChangefeedIds = 10;
     optional uint32 PreviousPrimaryKeySize = 11;
     optional bool Truncate = 12;
+    optional string ReplacedIndex = 13;
 }
 
 message TCdcHeartbeat {

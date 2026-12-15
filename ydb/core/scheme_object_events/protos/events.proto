@@ -396,6 +396,7 @@ message TColumnConstraintsChanged {
 message TIndexCreated {
     optional NKikimrSchemeOp.TIndexCreationConfig Definition = 1;
     optional uint64 BarrierTxId = 2;
+    optional string ReplacedIndex = 3;
 }
 
 message TIndexDropped {

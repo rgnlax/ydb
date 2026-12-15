@@ -690,6 +690,7 @@ message TMoveIndex {
     optional uint64 TableSchemaVersion = 2;
 
     optional TRemapIndexPathId ReMapIndex = 3;
+    optional string ReplacedIndex = 4;
 }
 
 
