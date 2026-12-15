@@ -1,5 +1,6 @@
 #pragma once
 
+#include "column_snapshot.h"
 #include "replication.h"
 #include "schema_sync.h"
 
@@ -62,9 +63,11 @@ public:
         std::optional<TSchemaSyncState::TEventProbe> TopicProbe;
         ui64 Fingerprint = 0;
         TActorId Applier;
+        std::optional<TColumnReplica> ColumnTable;
+        TPathId AlteredColumnTable;
     };
 
-    bool Load(NIceDb::TNiceDb& db);
+    bool Load(NIceDb::TNiceDb& db, const THashMap<ui64, TReplication::TPtr>& replications);
     void Clear();
     void Shutdown(const TActorContext& ctx);
 

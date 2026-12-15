@@ -26,6 +26,15 @@ using namespace NYdb::NScheme;
 using namespace NYdb::NTable;
 using namespace NYdb::NTopic;
 
+TString MakeColumnSnapshotQuery(const TString& path) {
+    if (!path.StartsWith('/') || path.Contains('`') || path.Contains('\\') || path.Contains('\0')
+        || path.Contains("/../") || path.Contains("/./") || path.EndsWith("/..") || path.EndsWith("/."))
+    {
+        return {};
+    }
+    return TStringBuilder() << "SELECT * FROM `" << path << "`;";
+}
+
 void TEvYdbProxy::TReadTopicResult::Out(IOutputStream& out) const {
     out << "{"
         << " PartitionId: " << PartitionId
@@ -505,6 +514,45 @@ class TYdbProxy: public TBaseProxyActor<TYdbProxy> {
         CallSession<TEvYdbProxy::TEvRenameTablesResponse>(ev, &TSession::RenameTables);
     }
 
+    void Handle(TEvYdbProxy::TEvReadColumnSnapshotRequest::TPtr& ev) {
+        using TResponse = TEvYdbProxy::TEvReadColumnSnapshotResponse;
+        const auto request = MakeRequest(ev->Sender, ev->Cookie);
+        auto [path, stream] = ev->Get()->GetArgs();
+        if (stream) {
+            stream->ReadNext().Subscribe([request, stream](const TAsyncScanQueryPart& future) {
+                if (future.HasException()) {
+                    return Complete<TResponse>(request, {NYdb::EStatus::CLIENT_INTERNAL_ERROR, {}, {}});
+                }
+                const auto& part = future.GetValueSync();
+                if (part.EOS()) {
+                    return Complete<TResponse>(request, {NYdb::EStatus::SUCCESS, {}, {}});
+                }
+                if (!part.IsSuccess()) {
+                    return Complete<TResponse>(request, {part.GetStatus(), {}, {}});
+                }
+                auto rows = part.HasResultSet() ? std::make_optional(part.GetResultSet()) : std::nullopt;
+                Complete<TResponse>(request, {part.GetStatus(), std::move(rows), stream});
+            });
+            return;
+        }
+
+        const auto query = MakeColumnSnapshotQuery(path);
+        if (!query) {
+            return Complete<TResponse>(request, {NYdb::EStatus::BAD_REQUEST, {}, {}});
+        }
+        EnsureClient<TTableClient>()->StreamExecuteScanQuery(query, TStreamExecScanQuerySettings().ClientTimeout(TDuration::Minutes(5)))
+            .Subscribe([request](const TAsyncScanQueryPartIterator& future) {
+                if (future.HasException()) {
+                    return Complete<TResponse>(request, {NYdb::EStatus::CLIENT_INTERNAL_ERROR, {}, {}});
+                }
+                const auto& iterator = future.GetValueSync();
+                if (!iterator.IsSuccess()) {
+                    return Complete<TResponse>(request, {iterator.GetStatus(), {}, {}});
+                }
+                Complete<TResponse>(request, {iterator.GetStatus(), {}, iterator});
+            });
+    }
+
     void Handle(TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
         CallSession<TEvYdbProxy::TEvDescribeTableResponse>(ev, &TSession::DescribeTable);
     }
@@ -606,6 +654,7 @@ public:
             hFunc(TEvYdbProxy::TEvCopyTablesRequest, Handle);
             hFunc(TEvYdbProxy::TEvRenameTablesRequest, Handle);
             hFunc(TEvYdbProxy::TEvDescribeTableRequest, Handle);
+            hFunc(TEvYdbProxy::TEvReadColumnSnapshotRequest, Handle);
             // Topic
             hFunc(TEvYdbProxy::TEvCreateTopicRequest, Handle);
             hFunc(TEvYdbProxy::TEvAlterTopicRequest, Handle);

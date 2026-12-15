@@ -290,11 +290,14 @@ struct TControllerSchema: NIceDb::Schema {
         struct ProducerId: Column<3, NScheme::NTypeIds::Uint64> {};
         struct SrcPathId: Column<4, NScheme::NTypeIds::Uint64> {};
         struct DstPathId: Column<5, NScheme::NTypeIds::Uint64> {};
-
         struct ObservedDirectoryId: Column<6, NScheme::NTypeIds::Uint64> {};
+        struct ColumnCreateTxId: Column<7, NScheme::NTypeIds::Uint64> {};
+        struct ColumnSrcPath: Column<8, NScheme::NTypeIds::String> {};
+        struct ColumnDstPath: Column<9, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<ReplicationId, TargetId, ProducerId, SrcPathId>;
-        using TColumns = TableColumns<ReplicationId, TargetId, ProducerId, SrcPathId, DstPathId, ObservedDirectoryId>;
+        using TColumns = TableColumns<ReplicationId, TargetId, ProducerId, SrcPathId, DstPathId,
+            ObservedDirectoryId, ColumnCreateTxId, ColumnSrcPath, ColumnDstPath>;
     };
 
     using TTables = SchemaTables<

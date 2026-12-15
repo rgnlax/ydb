@@ -1703,6 +1703,21 @@ public:
 
         SetBackupReadHint();
         const NKqpProto::TKqpPhyQuery& phyQuery = QueryState->PreparedQuery->GetPhysicalQuery();
+        const auto& request = QueryState->RequestEv->Record.GetRequest();
+        if (request.HasExpectedTable()) {
+            const auto& expected = request.GetExpectedTable();
+            if (phyQuery.GetTableInfos().empty() || !phyQuery.GetViewInfos().empty()
+                || std::ranges::any_of(phyQuery.GetTableInfos(), [&](const auto& table) {
+                    return table.GetTableId().GetOwnerId() != expected.GetTableId().GetOwnerId()
+                        || table.GetTableId().GetTableId() != expected.GetTableId().GetTableId()
+                        || (!expected.GetTableName().empty() && table.GetTableName() != expected.GetTableName())
+                        || (expected.GetSchemaVersion() && table.GetSchemaVersion() != expected.GetSchemaVersion());
+                }))
+            {
+                ReplyQueryError(Ydb::StatusIds::PRECONDITION_FAILED, "Compiled query references an unexpected table");
+                return false;
+            }
+        }
 
         const bool collectAffectedRows = QueryState->GetCollectAffectedRows();
         if (collectAffectedRows) {
