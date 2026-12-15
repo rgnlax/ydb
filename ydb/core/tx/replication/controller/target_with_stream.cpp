@@ -330,7 +330,7 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         }
         return;
     case EStreamState::Ready:
-        if (GetKind() == TReplication::ETargetKind::Table && !GetStreamSchemaChanges().has_value() && !StreamCreator) {
+        if (GetKind() == TReplication::ETargetKind::Table && !GetStreamCreatedAt() && !StreamCreator) {
             // Streams created before capability persistence need one read-only
             // description. Index workers wait until its result is durable.
             StreamCreator = ctx.Register(CreateStreamCreator(replication, GetId(), ctx, true));
@@ -358,6 +358,9 @@ void TTargetWithStream::Shutdown(const TActorContext& ctx) {
 
 void TTargetWithStream::SetStreamState(EStreamState value) {
     TTargetBase::SetStreamState(value);
+    if (value == EStreamState::Ready) {
+        StreamCreator = {};
+    }
     if (value != EStreamState::Removing) {
         // A drop that ended, even in a failure kept for a retry: the next Removing starts a new remover.
         Reset(StreamRemover);

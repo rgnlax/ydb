@@ -13,6 +13,7 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
     NKikimrSchemeObjectEvents::TEvent Event;
     std::optional<TSchemeObjectEventDispatcher::TDecision> Decision;
     std::optional<std::pair<ui64, ui64>> ResumeBarrier;
+    std::optional<ui64> RefreshStream;
 
     void MatchIndexBarrier(NIceDb::TNiceDb& db) {
         const auto txId = Event.HasIndexCreated() ? Event.GetIndexCreated().GetBarrierTxId()
@@ -21,7 +22,7 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
             return;
         }
 
-        for (const auto* table : Replication->GetTargets()) {
+        for (auto* table : Replication->GetTargets()) {
             if (table->GetKind() != TReplication::ETargetKind::Table || table->GetDstPath() != Decision->DstPath) {
                 continue;
             }
@@ -31,14 +32,35 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 return;
             }
 
-            const auto createdAt = table->GetStreamCreatedAt();
             const TRowVersion expected(Event.GetVersion(), txId);
-            if (createdAt.Step && expected.Step && (expected.Step < createdAt.Step || (txId && expected <= createdAt))) {
-                Decision->Action = EAction::Skip;
-                return;
-            }
-            if (!txId) {
-                return;
+            const auto key = std::make_pair(Replication->GetId(), table->GetId());
+            const auto found = txId ? Self->SchemaBarriers.find(key) : Self->SchemaBarriers.end();
+            const auto actual = found != Self->SchemaBarriers.end()
+                ? TRowVersion::FromProto(found->second.Schema.GetVersion()) : TRowVersion::Min();
+            if (found == Self->SchemaBarriers.end() || actual < expected) {
+                const auto createdAt = table->GetStreamCreatedAt();
+                if (!createdAt || !createdAt->Step || !createdAt->TxId) {
+                    Decision->Action = EAction::Wait;
+                    if (expected.Step && txId && table->GetStreamSchemaChanges().value()) {
+                        Decision->Error = TStringBuilder() << "Waiting for index CDC barrier or changefeed creation timestamp for "
+                            << table->GetSrcPath();
+                        if (createdAt) {
+                            table->SetStreamMetadata(true, std::nullopt);
+                            RefreshStream = table->GetId();
+                        }
+                    } else if (createdAt) {
+                        Decision->Action = EAction::Fail;
+                        Decision->Error = TStringBuilder() << "Missing source changefeed creation timestamp for " << table->GetSrcPath();
+                    }
+                    return;
+                }
+                if (expected.Step && (expected.Step < createdAt->Step || (txId && expected <= *createdAt))) {
+                    Decision->Action = EAction::Skip;
+                    return;
+                }
+                if (!txId) {
+                    return;
+                }
             }
             Decision->Action = EAction::Wait;
             if (!table->GetStreamSchemaChanges().value()) {
@@ -47,14 +69,11 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 return;
             }
 
-            const auto key = std::make_pair(Replication->GetId(), table->GetId());
-            auto found = Self->SchemaBarriers.find(key);
             if (found == Self->SchemaBarriers.end()) {
                 return;
             }
 
             auto& barrier = found->second;
-            const auto actual = TRowVersion::FromProto(barrier.Schema.GetVersion());
             if (actual > expected || (actual == expected && barrier.IsDestinationSchemaReady())) {
                 Decision->Action = EAction::Skip;
             } else if (actual == expected) {
@@ -115,6 +134,9 @@ public:
             if (Event.HasIndexCreated() || Event.HasIndexDropped()) {
                 NIceDb::TNiceDb db(txc.DB);
                 MatchIndexBarrier(db);
+                if (Decision->Action != EAction::Fail && (Decision->Error || target->GetIssue())) {
+                    target->SetIssue(Decision->Error);
+                }
             }
         } else {
             Decision = TSchemeObjectEventDispatcher::TDecision{.Action = EAction::Fail, .Error = TStringBuilder()
@@ -173,6 +195,10 @@ public:
         case EAction::Wait:
             if (ResumeBarrier) {
                 Self->StartCollectedSchemaBarrier(*ResumeBarrier, ctx);
+            } else if (RefreshStream) {
+                if (auto* table = Replication->FindTarget(*RefreshStream)) {
+                    table->Progress(ctx);
+                }
             }
             return;
         case EAction::Apply:
