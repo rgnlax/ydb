@@ -1,6 +1,7 @@
 #pragma once
 
 #include "column_snapshot.h"
+#include "private_events.h"
 #include "target_with_stream.h"
 
 namespace NKikimrReplication {
@@ -24,8 +25,8 @@ public:
     void Shutdown(const TActorContext& ctx) override;
     void SetDstState(EDstState value) override;
 
-    void SetColumnReplica(TColumnReplica table);
-    void ProgressColumnReplicas(const TActorContext& ctx);
+    void SetColumnReplica(TColumnReplica table, TString sessionId = {});
+    bool UpdateColumnSession(const TEvPrivate::TEvColumnSession& update, const TActorId& sender);
     void InvalidateColumnReplica(const TPathId& source);
     bool IsColumnWorker(const TPathId& source, const TActorId& actor) const;
     void SetColumnIssue(const TPathId& source, const TActorId& actor, const TString& issue);
@@ -35,10 +36,14 @@ protected:
     TString BuildStreamPath() const override;
 
 private:
+    bool ProgressColumnReplicas(const TActorContext& ctx);
+
     struct TEntry {
         TColumnReplica Table;
         TActorId Actor;
         TActorId Proxy;
+        TString SessionId;
+        TActorId Closer;
         TString Issue;
     };
     THashMap<TPathId, TEntry> ColumnReplicas;

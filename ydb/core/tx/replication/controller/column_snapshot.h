@@ -12,6 +12,9 @@ struct TColumnReplica {
     ui64 DstPathId = 0;
 };
 
-IActor* CreateColumnSnapshotWorker(const TReplication::TPtr& replication, ui64 targetId, const TColumnReplica& table);
+IActor* CreateColumnSnapshotWorker(const TActorId& controller, const TReplication::TPtr& replication,
+    ui64 targetId, const TColumnReplica& table);
+IActor* CreateColumnSessionCloser(const TActorId& controller, ui64 replicationId, ui64 targetId,
+    const TPathId& source, const TString& sessionId);
 
 }
