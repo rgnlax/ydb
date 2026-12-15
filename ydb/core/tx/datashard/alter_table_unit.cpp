@@ -308,6 +308,13 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
         }
     }
     auto newInfo = DataShard.AlterUserTable(ctx, txc, alterTableTx);
+    const bool keyExtended = newInfo->KeyColumnIds.size() > oldInfo->KeyColumnIds.size();
+    if (keyExtended) {
+        auto replica = DataShard.ReplicatedTables.find(tableId);
+        if (replica != DataShard.ReplicatedTables.end()) {
+            replica->second.KeyColumnTypes = newInfo->KeyColumnTypes;
+        }
+    }
     TDataShardLocksDb locksDb(DataShard, txc);
     DataShard.ReplaceUserTable(tableId, newInfo, locksDb);
 

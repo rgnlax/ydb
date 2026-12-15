@@ -513,6 +513,7 @@ void TUserTable::AlterSchema() {
         columnFamily->SetRoom(family.GetRoomId());
     }
 
+    schema.MutableKeyColumnIds()->Assign(KeyColumnIds.begin(), KeyColumnIds.end());
     schema.ClearColumns();
     for (const auto& col : Columns) {
         const TUserColumn& column = col.second;
