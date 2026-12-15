@@ -424,7 +424,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT(enqueue.empty());
     }
 
-    Y_UNIT_TEST(CoordinationNodePublicationPrecedesResourcesAfterReboot) {
+    void CheckPublicationAfterReboot(bool resourcePool) {
         using TEvents = NSchemeObjectEvents::TEvSchemeObjectEvents;
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
@@ -432,11 +432,18 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         TBlockEventEnqueue enqueue(runtime);
         TBlockEvents<TEvents::TEvDelivered> delivered(runtime);
         CreateEventsTopic(runtime, env, txId);
-        TestCreateKesus(runtime, ++txId, "/MyRoot", R"(Name: "Coord")");
+        if (resourcePool) {
+            TestMkDir(runtime, ++txId, "/MyRoot/.metadata", "workload_manager/pools");
+            env.TestWaitNotification(runtime, txId);
+            TestCreateResourcePool(runtime, ++txId, "/MyRoot/.metadata/workload_manager/pools", R"(Name: "Reporting")",
+                {NKikimrScheme::StatusAccepted});
+        } else {
+            TestCreateKesus(runtime, ++txId, "/MyRoot", R"(Name: "Coord")");
+        }
         env.TestWaitNotification(runtime, txId);
         const auto events = ReadEventsOutbox(runtime);
         UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
-        UNIT_ASSERT(events.front().HasCoordinationNodeCreated());
+        UNIT_ASSERT(resourcePool ? events.front().HasResourcePoolCreated() : events.front().HasCoordinationNodeCreated());
         const auto pathId = events.front().GetEntity().GetPath().GetPathId();
         auto check = [&]() {
             auto request = MakeHolder<TEvents::TEvCheckNodePublished>();
@@ -461,6 +468,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         const auto reply = check();
         UNIT_ASSERT(reply);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetLocalId(), pathId.GetLocalId());
+    }
+
+    Y_UNIT_TEST(CoordinationNodePublicationPrecedesResourcesAfterReboot) {
+        CheckPublicationAfterReboot(false);
+    }
+
+    Y_UNIT_TEST(ResourcePoolPublicationPrecedesClassifiersAfterReboot) {
+        CheckPublicationAfterReboot(true);
     }
 
     Y_UNIT_TEST(DeliveredRecordsLeaveOutbox) {

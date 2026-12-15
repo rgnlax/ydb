@@ -28,12 +28,13 @@ constexpr TDuration RetryInterval = TDuration::Seconds(1);
 class TEventSender: public TActorBootstrapped<TEventSender> {
 public:
     TEventSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records,
-        TPathId waitForNode)
+        TPathId waitForNode, TEventTopicIdentity expectedTopic)
         : Owner(owner)
         , ProducerId(producerId)
         , SourceId(ToString(producerId))
         , TopicPath(topicPath)
         , WaitForNode(waitForNode)
+        , ExpectedTopic(expectedTopic)
     {
         for (auto& record : records) {
             Pending.emplace(record.SeqNo, std::move(record.Body));
@@ -81,20 +82,23 @@ private:
         }
     }
 
+    void CheckDependency() {
+        auto check = MakeHolder<TEvSchemeObjectEvents::TEvCheckNodePublished>();
+        WaitForNode.ToProto(check->Record);
+        Send(MakePipePerNodeCacheID(EPipePerNodeCache::Leader),
+            new TEvPipeCache::TEvForward(check.Release(), WaitForNode.OwnerId, false));
+        RetryScheduled = true;
+        Schedule(RetryInterval, new TEvents::TEvWakeup());
+    }
+
     void Resolve() {
         RetryScheduled = false;
         if (Pending.empty() || Writer || Resolving) {
             return;
         }
 
-        if (WaitForNode) {
-            auto check = MakeHolder<TEvSchemeObjectEvents::TEvCheckNodePublished>();
-            WaitForNode.ToProto(check->Record);
-            Send(MakePipePerNodeCacheID(EPipePerNodeCache::Leader),
-                new TEvPipeCache::TEvForward(check.Release(), WaitForNode.OwnerId, false));
-            RetryScheduled = true;
-            Schedule(RetryInterval, new TEvents::TEvWakeup());
-            return;
+        if (WaitForNode && !ExpectedTopic.Topic) {
+            return CheckDependency();
         }
 
         auto request = MakeHolder<TNavigate>();
@@ -120,6 +124,20 @@ private:
         const auto& entry = result->ResultSet.front();
         if (entry.Status != TNavigate::EStatus::Ok || entry.Kind != TNavigate::KindTopic || !entry.PQGroupInfo) {
             return Retry(TStringBuilder() << "events topic is not available, status: " << static_cast<int>(entry.Status));
+        }
+
+        if (ExpectedTopic.Topic) {
+            if (!entry.DomainInfo || !entry.DomainInfo->DomainKey || !entry.TableId.PathId) {
+                return Retry("events topic identity is not available");
+            }
+            if (ExpectedTopic != TEventTopicIdentity{entry.DomainInfo->DomainKey, entry.TableId.PathId}) {
+                Send(Owner, new TEvSchemeObjectEvents::TEvTopicReplaced());
+                return PassAway();
+            }
+        }
+
+        if (WaitForNode) {
+            return CheckDependency();
         }
 
         for (const auto& partition : entry.PQGroupInfo->Description.GetPartitions()) {
@@ -256,6 +274,7 @@ private:
     const TString SourceId;
     const TString TopicPath;
     TPathId WaitForNode;
+    const TEventTopicIdentity ExpectedTopic;
 
     TMap<ui64, TString> Pending;
     TVector<ui64> InFlight;
@@ -272,9 +291,9 @@ private:
 }
 
 IActor* CreateEventSender(const TActorId& owner, ui64 producerId, const TString& topicPath, TVector<TOutboxRecord> records,
-    TPathId waitForNode)
+    TPathId waitForNode, TEventTopicIdentity expectedTopic)
 {
-    return new TEventSender(owner, producerId, topicPath, std::move(records), waitForNode);
+    return new TEventSender(owner, producerId, topicPath, std::move(records), waitForNode, expectedTopic);
 }
 
 }
