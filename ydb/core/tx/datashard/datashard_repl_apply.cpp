@@ -279,7 +279,7 @@ public:
         }
 
         const bool collectChanges = userTable.HasAsyncIndexes()
-            || (userTable.IsReplicated() && userTable.ReplicationConfig.HasRowConsistency() && userTable.HasCdcStreams());
+            || (userTable.IsReplicated() && userTable.HasCdcStreams());
         if (collectChanges && Self->CheckChangesQueueOverflow()) {
             Self->IncCounter(COUNTER_CHANGE_QUEUE_OVERFLOW_REJECTS);
             Result = MakeHolder<TEvDataShard::TEvApplyReplicationChangesResult>(
@@ -477,7 +477,10 @@ public:
 
         if (writeTxId) {
             if (collector) {
-                if (!collector->OnUpdate(tableId, userTable.LocalTid, rop, key, update, *MvccVersion, nullptr)) {
+                const bool collected = userTable.HasCdcStreams()
+                    ? collector->OnUpdateTx(tableId, userTable.LocalTid, rop, key, update, writeTxId, nullptr)
+                    : collector->OnUpdate(tableId, userTable.LocalTid, rop, key, update, *MvccVersion, nullptr);
+                if (!collected) {
                     throw TNotReadyTabletException();
                 }
             }

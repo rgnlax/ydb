@@ -21,13 +21,24 @@ struct TTxState;
 namespace NKikimrTxDataShard {
 
 class TCreateCdcStreamNotice;
+class TChangefeedBarrier;
 
 } // namespace NKikimrTxDataShard
+
+namespace NKikimrSchemeObjectEvents {
+class TChangefeedSubscribers;
+}
 
 namespace NKikimr::NSchemeShard::NCdcStreamAtTable {
 
 TPathId GetReplicationOwner(const NKikimrSchemeOp::TModifyScheme& tx);
 void SetReplicationOwner(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& owner);
+
+void FillChangefeedBarrier(const TPathId& table, TOperationContext& context, TConstArrayRef<TPathId> changed,
+    NKikimrTxDataShard::TChangefeedBarrier& barrier);
+
+void FillChangefeedSubscribers(const TPathId& table, TOperationContext& context,
+    NKikimrSchemeObjectEvents::TChangefeedSubscribers& subscribers);
 
 void FillNotice(const TPathId& pathId, TOperationContext& context, NKikimrTxDataShard::TCreateCdcStreamNotice& notice);
 

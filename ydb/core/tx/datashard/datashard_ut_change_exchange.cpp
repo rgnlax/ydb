@@ -2923,6 +2923,43 @@ Y_UNIT_TEST_SUITE(Cdc) {
         return {};
     }
 
+    Y_UNIT_TEST(GlobalReplicationKeepsUncommittedCdcChangesAfterReboot) {
+        // given
+        TTestPqEnv env(SimpleTable(), Updates(NKikimrSchemeOp::ECdcStreamFormatJson), false);
+        auto server = env.GetServer();
+        auto& runtime = *server->GetRuntime();
+        const auto sender = env.GetEdgeActor();
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetWorkingDir("/Root");
+        tx.SetInternal(true);
+        tx.MutableAlterTable()->SetName("Table");
+        auto& config = *tx.MutableAlterTable()->MutableReplicationConfig();
+        config.SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+        config.SetConsistencyLevel(NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL);
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        auto altered = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(altered->Get()->Record.GetStatus(),
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress, altered->Get()->Record.ShortDebugString());
+        WaitTxNotification(server, sender, altered->Get()->Record.GetTxId());
+        const auto shard = GetTableShards(server, sender, "/Root/Table").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/Table");
+        const TVector<TChange> batch{{.Offset = 1, .WriteTxId = 123, .Key = 1, .Value = 41}};
+        ApplyChanges(server, shard, tableId, "source", batch);
+
+        // when
+        RebootTablet(runtime, shard, sender);
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        ApplyChanges(server, shard, tableId, "source", batch);
+        UNIT_ASSERT(ReadCdcVisibilityValues(runtime, sender).empty());
+        CommitWrites(server, {"/Root/Table"}, 123);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(WaitForCdcVisibilityValues(runtime, sender, 1).front(), 41u);
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/Table"), "key = 1, value = 41\n");
+    }
+
     Y_UNIT_TEST(CdcVisibilityWaitDoesNotBlockAnotherStream) {
         TTestPqEnv env(SimpleTable(), Updates(NKikimrSchemeOp::ECdcStreamFormatJson), false);
         auto server = env.GetServer();

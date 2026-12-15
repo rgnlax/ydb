@@ -60,7 +60,8 @@ void TCdcStreamUnitBase::AddCdcStream(
     ));
 }
 
-void TCdcStreamUnitBase::Complete(TOperation::TPtr, const TActorContext& ctx) {
+void TCdcStreamUnitBase::Complete(TOperation::TPtr op, const TActorContext& ctx) {
+    DataShard.EnqueueChangeRecords(std::move(op->ChangeRecords()));
     if (const auto& changeSender = DataShard.GetChangeSender()) {
         for (auto& removeSender : RemoveSenders) {
             if (auto* event = removeSender.Release()) {

@@ -1,3 +1,4 @@
+#include "cdc_schema_change.h"
 #include "datashard_impl.h"
 #include "datashard_locks_db.h"
 #include "datashard_pipeline.h"
@@ -84,13 +85,16 @@ public:
             scanManager.Complete(streamPathId);
         }
 
+        PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo, &params.GetChangefeedBarrier());
+
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
         op->Result()->SetStepOrderId(op->GetStepOrder().ToPair());
 
         return EExecutionStatus::DelayCompleteNoMoreRestarts;
     }
 
-    void Complete(TOperation::TPtr, const TActorContext&) override {
+    void Complete(TOperation::TPtr op, const TActorContext&) override {
+        DataShard.EnqueueChangeRecords(std::move(op->ChangeRecords()));
         DataShard.EmitHeartbeats();
     }
 };

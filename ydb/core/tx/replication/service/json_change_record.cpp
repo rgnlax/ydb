@@ -521,6 +521,23 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
     schema.MutableVersion()->SetStep(timestamp.GetArray()[0].GetUInteger());
     schema.MutableVersion()->SetTxId(timestamp.GetArray()[1].GetUInteger());
 
+    if (table.Has("changefeedIds")) {
+        const auto& ids = table["changefeedIds"];
+        if (!ids.IsArray() || ids.GetArray().empty()) {
+            error = "schema record has an invalid changefeed barrier";
+            return false;
+        }
+        ui64 previous = 0;
+        for (const auto& id : ids.GetArray()) {
+            if (!id.IsUInteger() || id.GetUInteger() <= previous) {
+                error = "schema record has an invalid changefeed id";
+                return false;
+            }
+            previous = id.GetUInteger();
+            schema.AddChangefeedIds(previous);
+        }
+    }
+
     const bool hasFamilies = table.Has("columnFamilies");
     THashSet<TString> families;
     if (hasFamilies) {
