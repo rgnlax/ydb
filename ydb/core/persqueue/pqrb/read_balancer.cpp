@@ -1245,6 +1245,9 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
     // Rebuild this message to discard stale values and any source's own restoration metadata.
     auto* afterReplication = config.MutableAfterReplicationConfig();
     afterReplication->Clear();
+    if (sourceConfig.HasId()) {
+        afterReplication->MutableSourceTopicId()->CopyFrom(sourceConfig.GetId());
+    }
     const auto& sourceStrategy = sourceConfig.GetPartitionStrategy();
     if (sourceStrategy.HasMinPartitionCount()) {
         afterReplication->SetMinPartitionCount(sourceStrategy.GetMinPartitionCount());

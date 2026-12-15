@@ -121,6 +121,7 @@ Y_UNIT_TEST_TWIN(ReplicationConfigSavesSourceTopicId, HasSourceId) {
         originalId.SetTxStep(777);
         if (hasReplicatedId) {
             config->MutableReplicatedTopicId()->CopyFrom(originalId);
+            config->MutableAfterReplicationConfig()->MutableSourceTopicId()->CopyFrom(originalId);
         }
         ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
         WaitProposes(tc, captured);
@@ -128,6 +129,11 @@ Y_UNIT_TEST_TWIN(ReplicationConfigSavesSourceTopicId, HasSourceId) {
         const auto& prepared = captured.Records.front().GetTransaction().GetModifyScheme()
             .GetAlterPersQueueGroup().GetPQTabletConfig();
         UNIT_ASSERT_VALUES_EQUAL(prepared.GetId().SerializeAsString(), localId.SerializeAsString());
+        const auto& snapshot = prepared.GetAfterReplicationConfig();
+        UNIT_ASSERT_VALUES_EQUAL(snapshot.HasSourceTopicId(), HasSourceId);
+        if (HasSourceId) {
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.GetSourceTopicId().SerializeAsString(), sourceId.SerializeAsString());
+        }
         UNIT_ASSERT_VALUES_EQUAL(prepared.HasReplicatedTopicId(), hasReplicatedId || HasSourceId);
         if (hasReplicatedId || HasSourceId) {
             const auto& expected = hasReplicatedId ? originalId : sourceId;

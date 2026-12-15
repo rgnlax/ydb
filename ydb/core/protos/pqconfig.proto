@@ -400,6 +400,7 @@ message TPQTabletConfig {
         optional uint32 MinPartitionCount = 1;
         optional uint32 MaxPartitionCount = 2;
         optional TMirrorPartitionConfig MirrorFrom = 3;
+        optional TTopicId SourceTopicId = 4;
     }
     // Original source settings from the snapshot identified by ReplicatedConfigVersion.
     // A present message without MirrorFrom means the source is not a mirror.
