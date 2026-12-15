@@ -13,6 +13,7 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
     NKikimrSchemeObjectEvents::TEvent Event;
     std::optional<TSchemeObjectEventDispatcher::TDecision> Decision;
     std::optional<std::pair<ui64, ui64>> ResumeBarrier;
+    std::optional<ui64> RefreshStream;
 
     void MatchIndexBarrier(NIceDb::TNiceDb& db) {
         const auto txId = Event.HasIndexCreated() ? Event.GetIndexCreated().GetBarrierTxId()
@@ -21,7 +22,7 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
             return;
         }
 
-        for (const auto* table : Replication->GetTargets()) {
+        for (auto* table : Replication->GetTargets()) {
             if (table->GetKind() != TReplication::ETargetKind::Table || table->GetDstPath() != Decision->DstPath) {
                 continue;
             }
@@ -38,13 +39,19 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 ? TRowVersion::FromProto(found->second.Schema.GetVersion()) : TRowVersion::Min();
             if (found == Self->SchemaBarriers.end() || actual < expected) {
                 const auto createdAt = table->GetStreamCreatedAt();
-                if (!createdAt) {
+                if (!createdAt || !createdAt->Step || !createdAt->TxId) {
                     Decision->Action = EAction::Wait;
-                    return;
-                }
-                if (!createdAt->Step || !createdAt->TxId) {
-                    Decision->Action = EAction::Fail;
-                    Decision->Error = TStringBuilder() << "Missing source changefeed creation timestamp for " << table->GetSrcPath();
+                    if (expected.Step && txId && table->GetStreamSchemaChanges().value()) {
+                        Decision->Error = TStringBuilder() << "Waiting for index CDC barrier or changefeed creation timestamp for "
+                            << table->GetSrcPath();
+                        if (createdAt) {
+                            table->SetStreamMetadata(true, std::nullopt);
+                            RefreshStream = table->GetId();
+                        }
+                    } else if (createdAt) {
+                        Decision->Action = EAction::Fail;
+                        Decision->Error = TStringBuilder() << "Missing source changefeed creation timestamp for " << table->GetSrcPath();
+                    }
                     return;
                 }
                 if (expected.Step && (expected.Step < createdAt->Step || (txId && expected <= *createdAt))) {
@@ -127,6 +134,9 @@ public:
             if (Event.HasIndexCreated() || Event.HasIndexDropped()) {
                 NIceDb::TNiceDb db(txc.DB);
                 MatchIndexBarrier(db);
+                if (Decision->Action != EAction::Fail && (Decision->Error || target->GetIssue())) {
+                    target->SetIssue(Decision->Error);
+                }
             }
         } else {
             Decision = TSchemeObjectEventDispatcher::TDecision{.Action = EAction::Fail, .Error = TStringBuilder()
@@ -185,6 +195,10 @@ public:
         case EAction::Wait:
             if (ResumeBarrier) {
                 Self->StartCollectedSchemaBarrier(*ResumeBarrier, ctx);
+            } else if (RefreshStream) {
+                if (auto* table = Replication->FindTarget(*RefreshStream)) {
+                    table->Progress(ctx);
+                }
             }
             return;
         case EAction::Apply:

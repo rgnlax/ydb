@@ -248,6 +248,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             {"actorState", "StateCheckConsumerExists"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
+            hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
             hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
@@ -282,6 +283,10 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         const auto& created = result.GetTopicDescription().GetCreationTimestamp();
         StreamCreatedAt = TRowVersion(created.PlanStep, created.TxId);
         if (DescribeOnly) {
+            if (!created.PlanStep || !created.TxId) {
+                Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(SrcStreamPath, {}), 0, ++RequestCookie);
+                return;
+            }
             return DescribeStreamTable();
         }
         const auto& consumers = result.GetTopicDescription().GetConsumers();
@@ -305,6 +310,24 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             issues.AddIssue(TStringBuilder() << "consumer '" << SrcConsumerName << "' does not exist");
             Reply(NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, std::move(issues)));
         }
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribePathResponse::TPtr& ev) {
+        if (ev->Cookie != RequestCookie) {
+            return;
+        }
+        const auto& result = ev->Get()->Result;
+        if (result.IsSuccess()) {
+            using EType = NYdb::NScheme::ESchemeEntryType;
+            const auto& entry = result.GetEntry();
+            if ((entry.Type == EType::Topic || entry.Type == EType::PqGroup)
+                && (!StreamCreatedAt.TxId || StreamCreatedAt.TxId == entry.CreatedAt.TxId)
+                && (!StreamCreatedAt.Step || StreamCreatedAt.Step == entry.CreatedAt.PlanStep))
+            {
+                StreamCreatedAt = TRowVersion(entry.CreatedAt.PlanStep, entry.CreatedAt.TxId);
+            }
+        }
+        DescribeStreamTable();
     }
 
     void Reply(NYdb::TStatus&& status) {
