@@ -100,13 +100,6 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
         }
 
         TSubDomainInfo::TPtr subdomain = Self->SubDomains.at(Self->RootPathId());
-        if (record.GetDatabaseReplicationOwner() && !subdomain->DatabaseReplicationOwner) {
-            subdomain->DatabaseReplicationOwner = record.GetDatabaseReplicationOwner();
-            subdomain->ConfirmedDatabaseOwner = Self->PathsById.at(Self->RootPathId())->Owner;
-            db.Table<Schema::SubDomains>().Key(Self->RootPathId().LocalPathId).Update(
-                NIceDb::TUpdate<Schema::SubDomains::DatabaseReplicationOwner>(subdomain->DatabaseReplicationOwner),
-                NIceDb::TUpdate<Schema::SubDomains::ConfirmedDatabaseOwner>(subdomain->ConfirmedDatabaseOwner));
-        }
         if (record.GetSubdomainVersion() > subdomain->GetVersion()) {
             TStoragePools storagePools(record.GetStoragePools().begin(), record.GetStoragePools().end());
             subdomain->SetStoragePools(storagePools, record.GetSubdomainVersion());
