@@ -3,6 +3,7 @@
 #include "schemeshard__operation_common_subdomain.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
+#include <ydb/core/scheme_object_events/database.h>
 
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/persqueue/public/config.h>
@@ -130,14 +131,9 @@ public:
         const TString acl = Transaction.GetModifyACL().GetDiffACL();
 
         NSchemeShard::TPath dstPath = parentPath.Child(name);
-        if (settings.HasDatabaseReplicationOwner() && dstPath.IsResolved() && !dstPath.IsDeleted()) {
-            const auto pathId = dstPath.Base()->PathId;
-            if (!context.SS->SubDomains.contains(pathId)
-                || context.SS->SubDomains.at(pathId)->DatabaseReplicationOwner != settings.GetDatabaseReplicationOwner())
-            {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed");
-                return result;
-            }
+        if (dstPath.IsResolved() && !dstPath.IsDeleted() && !context.SS->CheckDatabaseReplicationOwner(Transaction, dstPath)) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed");
+            return result;
         }
         {
             NSchemeShard::TPath::TChecker checks = dstPath.Check();
@@ -346,7 +342,10 @@ public:
         Y_ABORT_UNLESS(!context.SS->SubDomains.contains(newNode->PathId));
         auto& subDomainInfo = context.SS->SubDomains.Emplace(newNode->PathId);
         subDomainInfo = new TSubDomainInfo();
-        subDomainInfo->DatabaseReplicationOwner = settings.GetDatabaseReplicationOwner();
+        if (const auto* guard = NSchemeObjectEvents::GetDatabaseReplicationGuard(Transaction)) {
+            subDomainInfo->DatabaseReplicationOwner = guard->GetReplicationOwner();
+            subDomainInfo->ConfirmedDatabaseOwner = newNode->Owner;
+        }
         subDomainInfo->SetAlter(alter);
 
         PersistShards(db, txState, context.SS);

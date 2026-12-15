@@ -1,4 +1,6 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/scheme_object_events/database.h>
+#include <ydb/library/aclib/aclib.h>
 #include <ydb/core/testlib/actors/wait_events.h>  // for TWaitForFirstEvent
 #include <ydb/core/testlib/actors/block_events.h>  // for TBlockEvents
 
@@ -18,9 +20,24 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         ui64 txId = 100;
-        const TString first = R"(Name: "tenant" DatabaseReplicationOwner: "mirror:1")";
-        const TString second = R"(Name: "tenant" DatabaseReplicationOwner: "mirror:2")";
-        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", first);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        const TString tenant = R"(Name: "users/tenant")";
+        const auto propose = [&](TEvTx* request, const TString& owner, NKikimrScheme::EStatus status, const TString& sid = "admin@builtin") {
+            request->Record.SetUserToken(NACLib::TUserToken(sid, {}).SerializeAsString());
+            request->Record.SetOwner(sid);
+            NSchemeObjectEvents::SetDatabaseReplicationOwner(*request->Record.MutableTransaction(0), owner);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResult(runtime, txId, status);
+        };
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:1", NKikimrScheme::StatusPreconditionFailed, "other@builtin");
+        auto* legacy = CreateExtSubDomainRequest(++txId, "/MyRoot", R"(Name: "legacy")");
+        auto& legacyTx = *legacy->Record.MutableTransaction(0);
+        NSchemeObjectEvents::SetDatabaseReplicationOwner(legacyTx, "mirror:1");
+        legacyTx.MutableApplyIf(0)->ClearReplicateDatabase();
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, legacy);
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusPreconditionFailed);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/legacy"), {NLs::PathNotExist});
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:1", NKikimrScheme::StatusAccepted);
         env.TestWaitNotification(runtime, txId);
         TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "manual")");
         env.TestWaitNotification(runtime, txId);
@@ -29,13 +46,24 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
 
         // then
-        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", first, {NKikimrScheme::StatusAlreadyExists});
-        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", second,
-            {{NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed"}});
-        TestAlterExtSubDomain(runtime, ++txId, "/MyRoot", second,
-            {{NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed"}});
-        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "manual" DatabaseReplicationOwner: "mirror:1")",
-            {{NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed"}});
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:1", NKikimrScheme::StatusAlreadyExists);
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:2", NKikimrScheme::StatusPreconditionFailed);
+        propose(AlterExtSubDomainRequest(++txId, "/MyRoot/users", R"(Name: "tenant")"), "mirror:2", NKikimrScheme::StatusPreconditionFailed);
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", R"(Name: "manual")"), "mirror:1", NKikimrScheme::StatusPreconditionFailed);
+        auto* chown = new TEvTx(++txId, TTestTxConfig::SchemeShard);
+        auto& change = *chown->Record.AddTransaction();
+        change.SetOperationType(NKikimrSchemeOp::ESchemeOpModifyACL);
+        change.SetWorkingDir("/MyRoot/users");
+        change.MutableModifyACL()->SetName("tenant");
+        change.MutableModifyACL()->SetNewOwner("new@builtin");
+        propose(chown, "mirror:1", NKikimrScheme::StatusSuccess);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:1", NKikimrScheme::StatusAlreadyExists);
+        TestModifyACL(runtime, ++txId, "/MyRoot/users", "tenant", {}, "manual@builtin");
+        TestModifyACL(runtime, ++txId, "/MyRoot/users", "tenant", {}, "new@builtin");
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:1", NKikimrScheme::StatusPreconditionFailed);
+        propose(ForceDropExtSubDomainRequest(++txId, "/MyRoot/users", "tenant"), "mirror:1", NKikimrScheme::StatusPreconditionFailed);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/users/tenant"), {NLs::PathExist});
     }
 
     Y_UNIT_TEST(Create) {

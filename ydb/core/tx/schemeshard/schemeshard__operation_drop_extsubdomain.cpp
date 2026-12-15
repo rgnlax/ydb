@@ -312,11 +312,7 @@ public:
             }
         }
 
-        const auto& settings = Transaction.GetSubDomain();
-        if (settings.HasDatabaseReplicationOwner()
-            && (!context.SS->SubDomains.contains(path.Base()->PathId)
-                || context.SS->SubDomains.at(path.Base()->PathId)->DatabaseReplicationOwner != settings.GetDatabaseReplicationOwner()))
-        {
+        if (!context.SS->CheckDatabaseReplicationOwner(Transaction, path)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed");
             return result;
         }

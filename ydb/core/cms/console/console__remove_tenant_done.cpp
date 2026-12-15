@@ -26,7 +26,9 @@ public:
         Self->DbRemoveComputationalUnits(Tenant, txc, ctx);
         Self->DbRemoveTenantAndPools(Tenant, txc, ctx);
         Self->DbUpdateRemovedTenant(Tenant, Ydb::StatusIds::SUCCESS, txc, ctx);
-        Events = Self->PublishDatabaseEvent(txc, Tenant, Tenant->DomainId, TTenant::REMOVE);
+        if (Tenant->ConfirmedSubdomain) {
+            Events = Self->PublishDatabaseEvent(txc, Tenant, TTenant::REMOVE);
+        }
 
         return true;
     }

@@ -2458,6 +2458,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         Y_ENSURE(alterData);
         Y_ENSURE(GetVersion() < alterData->GetVersion());
         alterData->DatabaseReplicationOwner = DatabaseReplicationOwner;
+        alterData->ConfirmedDatabaseOwner = ConfirmedDatabaseOwner;
         AlterData = alterData;
     }
 
@@ -3161,6 +3162,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     }
 
     TString DatabaseReplicationOwner;
+    TString ConfirmedDatabaseOwner;
 
 private:
     bool InitiatedAsGlobal = false;

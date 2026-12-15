@@ -413,6 +413,10 @@ message TEvent {
         TDatabaseAltered DatabaseAltered = 151;
         TDatabaseCreated DatabaseCreated = 220;
         TDatabaseDropped DatabaseDropped = 221;
+        TDatabaseAltered DatabaseSettingsChanged = 222;
+        TGrantsAltered DatabaseGrantsAltered = 223;
+        TOwnerAltered DatabaseOwnerAltered = 224;
+        TUserAttributesAltered DatabaseUserAttributesAltered = 225;
         TGroupRenamed GroupRenamed = 149;
         TStreamingQueryCreated StreamingQueryCreated = 146;
         TStreamingQueryAltered StreamingQueryAltered = 147;

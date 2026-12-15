@@ -36,7 +36,7 @@ public:
         }
 
         // We are probably already removing this tenant.
-        if (Tenant->IsRemoving()) {
+        if (Tenant->IsRemoving() || Tenant->Worker != Worker) {
             YDB_LOG_ERROR_CTX(ctx, "TTxUpdateSubDomainKey found tenant in wrong state",
                 {"tenantPath", Path},
                 {"state", Tenant->State});
@@ -46,8 +46,8 @@ public:
 
         Self->DbUpdateTenantSubdomain(Tenant, SchemeShardId, PathId, txc, ctx);
         if (Tenant->State == TTenant::CREATING_SUBDOMAIN) {
-            Self->DbUpdateTenantState(Tenant, TTenant::CONFIGURING_SUBDOMAIN, txc, ctx);
-            Events = Self->PublishDatabaseEvent(txc, Tenant, TDomainId(SchemeShardId, PathId), TTenant::CREATE);
+            NextState = Tenant->ReplicationOwner ? TTenant::CREATING_POOLS : TTenant::CONFIGURING_SUBDOMAIN;
+            Self->DbUpdateTenantState(Tenant, NextState, txc, ctx);
         }
 
         for (auto &pr : Tenant->StoragePools) {
@@ -74,7 +74,6 @@ public:
             }
 
             Tenant->DomainId = TDomainId(SchemeShardId, PathId);
-            Self->EnqueueDatabaseEvents(std::move(Events), ctx);
 
             Y_ABORT_UNLESS(!Self->TenantIdToName.contains(Tenant->DomainId));
             Self->TenantIdToName[Tenant->DomainId] = Tenant->Path;
@@ -89,7 +88,7 @@ public:
             }
 
             if (Tenant->State == TTenant::CREATING_SUBDOMAIN)
-                Self->ChangeTenantState(Tenant, TTenant::CONFIGURING_SUBDOMAIN, ctx);
+                Self->ChangeTenantState(Tenant, NextState, ctx);
 
             Self->ProcessTenantActions(Tenant, ctx);
         }
@@ -98,7 +97,7 @@ public:
     }
 
 private:
-    TVector<NSchemeObjectEvents::TOutboxRecord> Events;
+    TTenant::EState NextState = TTenant::CONFIGURING_SUBDOMAIN;
     TTenant::TPtr Tenant;
     TString Path;
     ui64 SchemeShardId;

@@ -130,7 +130,7 @@ public:
         Y_ABORT_UNLESS(context.SS->SubDomains.contains(subDomain->PathId));
         auto subDomainInfo = context.SS->SubDomains.at(subDomain->PathId);
         Y_ABORT_UNLESS(subDomainInfo);
-        if (settings.HasDatabaseReplicationOwner() && settings.GetDatabaseReplicationOwner() != subDomainInfo->DatabaseReplicationOwner) {
+        if (!context.SS->CheckDatabaseReplicationOwner(Transaction, path)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed");
             return result;
         }

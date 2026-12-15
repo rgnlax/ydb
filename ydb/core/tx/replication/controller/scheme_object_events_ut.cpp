@@ -5,6 +5,8 @@
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/protos/subdomains.pb.h>
+#include <ydb/core/scheme_object_events/database.h>
+#include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/scheme_object_events/protos/events.pb.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tx_helpers.h>
@@ -356,7 +358,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
     Y_UNIT_TEST(DatabaseAlterKeepsPartialAndCombinedChanges) {
         // given
         auto event = MakeEvent(1, "/Root/src");
-        auto& change = *event.MutableDatabaseAltered();
+        auto& change = *event.MutableDatabaseSettingsChanged();
         const auto* handler = FindSchemeObjectEventHandler(event.GetChangeCase());
         UNIT_ASSERT(handler->RequiresDatabaseRoot());
         const auto build = [&] {
@@ -384,6 +386,67 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL(domain.GetSchemeLimits().GetMaxShards(), 222);
         UNIT_ASSERT_VALUES_EQUAL(domain.GetSchemeLimits().GetMaxShardsInPath(), 99);
         UNIT_ASSERT_VALUES_EQUAL(domain.GetSchemeLimits().GetMaxChildrenInDir(), 77);
+    }
+
+    Y_UNIT_TEST(ExistingDatabaseMappingRequiresBothGenerationsAndOwner) {
+        // given
+        NKikimrReplication::TReplicationDefaults config;
+        const TPathId destination(101, 34);
+        const TPathId source(100, 33);
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterExtSubDomain);
+        auto& guard = NSchemeObjectEvents::SetDatabaseReplicationOwner(tx, {});
+        guard.SetSourceDatabase("/Root/src");
+        guard.SetSourceEndpoint("source:2136");
+        source.ToProto(guard.MutableSourceId());
+        const auto matches = [&] {
+            return NSchemeObjectEvents::FindExistingDatabaseMapping(config, guard, "/Root/dst", destination);
+        };
+        UNIT_ASSERT(!matches());
+
+        // when
+        auto& mapping = *config.AddExistingDatabaseMappings();
+        mapping.SetSourceEndpoint("source:2136");
+        mapping.SetSourceDatabase("/Root/src");
+        mapping.SetDestinationDatabase("/Root/dst");
+        source.ToProto(mapping.MutableSourceId());
+        destination.ToProto(mapping.MutableDestinationId());
+        UNIT_ASSERT(!matches());
+        mapping.SetDestinationOwner("admin@builtin");
+
+        // then
+        UNIT_ASSERT(matches());
+        mapping.MutableSourceId()->SetLocalId(99);
+        UNIT_ASSERT(!matches());
+        source.ToProto(mapping.MutableSourceId());
+        mapping.MutableDestinationId()->SetLocalId(99);
+        UNIT_ASSERT(!matches());
+        destination.ToProto(mapping.MutableDestinationId());
+        mapping.SetSourceEndpoint("another:2136");
+        UNIT_ASSERT(!matches());
+        UNIT_ASSERT(tx.GetApplyIf(0).HasPathId());
+        UNIT_ASSERT_VALUES_EQUAL(tx.GetApplyIf(0).GetPathId(), 0);
+    }
+
+    Y_UNIT_TEST(DatabaseChangesUseDedicatedWireTypes) {
+        // given
+        const NSchemeObjectEvents::TPathKey key{TPathId(100, 33), "/Root/src", 10, NKikimrSchemeOp::EPathTypeExtSubDomain};
+        NKikimrSchemeObjectEvents::TDatabaseAltered change;
+        change.SetMaxPaths(1234567);
+
+        // when
+        const auto settings = NSchemeObjectEvents::MakeEvent(key, 1, change);
+        const auto owner = NSchemeObjectEvents::MakeEvent(key, 2, NKikimrSchemeObjectEvents::TOwnerAltered{});
+        const auto grants = NSchemeObjectEvents::MakeEvent(key, 3, NKikimrSchemeObjectEvents::TGrantsAltered{});
+        const auto attributes = NSchemeObjectEvents::MakeEvent(key, 4, NKikimrSchemeObjectEvents::TUserAttributesAltered{});
+
+        // then
+        UNIT_ASSERT(settings.HasDatabaseSettingsChanged());
+        UNIT_ASSERT(!settings.HasDatabaseAltered());
+        UNIT_ASSERT(owner.HasDatabaseOwnerAltered());
+        UNIT_ASSERT(grants.HasDatabaseGrantsAltered());
+        UNIT_ASSERT(attributes.HasDatabaseUserAttributesAltered());
+        UNIT_ASSERT(!FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::kDatabaseAltered));
     }
 
     Y_UNIT_TEST(TargetReadsEventsTopicWithImportantConsumer) {

@@ -13,6 +13,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/auth.h>
+#include <ydb/core/scheme_object_events/database.h>
 #include <ydb/core/tablet/tablet_exception.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
@@ -307,6 +308,46 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
         return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
             NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId),
             "Client schema modifications are disabled for non-administrators");
+    }
+
+    for (auto& transaction : *record.MutableTransaction()) {
+        bool guarded = false;
+        for (const auto& condition : transaction.GetApplyIf()) {
+            if (!condition.HasReplicateDatabase()) {
+                continue;
+            }
+            const auto& guard = condition.GetReplicateDatabase();
+            if (guarded || record.TransactionSize() != 1 || !condition.HasPathId() || condition.GetPathId()
+                || !guard.HasOperationType() || guard.GetOperationType() != transaction.GetOperationType()
+                || !context.UserToken || !context.UserToken->GetUserSID()
+                || !IsAdministrator(AppData(context.Ctx), context.UserToken.Get()))
+            {
+                return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                    NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Database replication requires an authorized administrator");
+            }
+            guarded = true;
+            switch (guard.GetOperationType()) {
+            case NKikimrSchemeOp::ESchemeOpCreateSubDomain:
+            case NKikimrSchemeOp::ESchemeOpCreateExtSubDomain:
+                transaction.SetFailOnExist(false);
+                [[fallthrough]];
+            case NKikimrSchemeOp::ESchemeOpForceDropSubDomain:
+            case NKikimrSchemeOp::ESchemeOpForceDropExtSubDomain:
+                if (!guard.GetReplicationOwner()) {
+                    return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                        NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Database lifecycle requires a replication owner");
+                }
+                break;
+            case NKikimrSchemeOp::ESchemeOpAlterSubDomain:
+            case NKikimrSchemeOp::ESchemeOpAlterExtSubDomain:
+            case NKikimrSchemeOp::ESchemeOpAlterUserAttributes:
+            case NKikimrSchemeOp::ESchemeOpModifyACL:
+                break;
+            default:
+                return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                    NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Unsupported database replication operation");
+            }
+        }
     }
 
     TOperation::TPtr operation = new TOperation(txId);

@@ -2056,6 +2056,14 @@ message TBlobDepotDescription {
     optional fixed64 TabletId = 5; // for unsharded mode
 }
 
+message TReplicateDatabase {
+    optional EOperationType OperationType = 1;
+    optional string ReplicationOwner = 2;
+    optional NKikimrProto.TPathID SourceId = 3;
+    optional string SourceEndpoint = 4;
+    optional string SourceDatabase = 5;
+}
+
 message TApplyIf {
     optional uint64 PathId = 1;
     optional uint64 PathVersion = 2;
@@ -2063,6 +2071,7 @@ message TApplyIf {
     optional bool CheckEntityVersion = 4 [default = false];
     repeated EPathType PathTypes = 5;
     optional uint64 PathOwnerId = 6; // Defaults to the executing SchemeShard for PathId.
+    optional TReplicateDatabase ReplicateDatabase = 7;
 }
 
 message TUpgradeSubDomain {
@@ -2355,6 +2364,7 @@ message TDescribePath {
     optional bool BackupInfo = 6 [default = false];           //  deprecated
 
     optional TDescribeOptions Options = 7;
+    optional string ExpectedDatabaseReplicationOwner = 8;
 }
 
 // Must be sync with Ydb::EntryType

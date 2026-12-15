@@ -157,8 +157,8 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
             const auto root = TPath::Init(Self->RootPathId(), Self);
             if (change.ByteSizeLong() && Self->AreSchemeObjectEventsEnabledFor(root)) {
                 auto event = Self->SchemeObjectEventsOutbox.Publish<Schema>(db,
-                    NSchemeObjectEvents::TPathKey{Self->RootPathId(), root.PathString(),
-                        ui64(root.Base()->CreateTxId), root.Base()->PathType},
+                    NSchemeObjectEvents::TPathKey{Self->ParentDomainId, root.PathString(),
+                        ui64(root.Base()->CreateTxId), NKikimrSchemeOp::EPathTypeExtSubDomain},
                     record.GetSubdomainVersion(), std::move(change));
                 SideEffects.Send(Self->SchemeObjectEventSender,
                     new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(event)}));

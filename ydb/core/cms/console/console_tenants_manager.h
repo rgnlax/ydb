@@ -485,6 +485,7 @@ public:
         static bool IsRunningState(EState state);
 
         bool IsConfiguring() const;
+        bool IsReplicationCreateFailed() const;
         bool IsCreating() const;
         bool IsRemoving() const;
         bool IsRunning() const;
@@ -766,7 +767,7 @@ public:
     class TTxRemoveDeliveredSchemeObjectEvents;
 
     TVector<NSchemeObjectEvents::TOutboxRecord> PublishDatabaseEvent(
-        TTransactionContext& txc, TTenant::TPtr tenant, const TDomainId& domainId, TTenant::EAction action);
+        TTransactionContext& txc, TTenant::TPtr tenant, TTenant::EAction action);
     void EnqueueDatabaseEvents(TVector<NSchemeObjectEvents::TOutboxRecord> records, const TActorContext& ctx);
     void Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered::TPtr& ev, const TActorContext& ctx);
 
@@ -774,6 +775,8 @@ public:
     ITransaction *CreateTxCreateTenant(TEvConsole::TEvCreateTenantRequest::TPtr &ev);
     ITransaction *CreateTxRemoveComputationalUnits(TTenant::TPtr tenant, TActorId worker);
     ITransaction *CreateTxRemoveTenant(TEvConsole::TEvRemoveTenantRequest::TPtr &ev);
+    ITransaction *CreateTxCreateTenant(TEvConsole::TEvReplicateDatabaseRequest::TPtr &ev);
+    ITransaction *CreateTxRemoveTenant(TEvConsole::TEvReplicateDatabaseRequest::TPtr &ev);
     ITransaction *CreateTxRemoveTenantDone(TTenant::TPtr tenant);
     ITransaction *CreateTxRemoveTenantFailed(TTenant::TPtr tenant,
                                              Ydb::StatusIds::StatusCode code);
@@ -978,6 +981,9 @@ public:
 
     void Handle(TEvConsole::TEvAlterTenantRequest::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvConsole::TEvCreateTenantRequest::TPtr &ev, const TActorContext &ctx);
+    void Handle(TEvConsole::TEvReplicateDatabaseRequest::TPtr &ev, const TActorContext &ctx);
+    void VerifyReplicatedTenant(TTenant::TPtr tenant, const TActorId& recipient, ui64 cookie,
+        THolder<TEvConsole::TEvReplicateDatabaseResponse> response, const TActorContext& ctx);
     void Handle(TEvConsole::TEvDescribeTenantOptionsRequest::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvConsole::TEvGetOperationRequest::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvConsole::TEvGetTenantStatusRequest::TPtr &ev, const TActorContext &ctx);
@@ -1009,6 +1015,7 @@ public:
         switch (ev->GetTypeRewrite()) {
             HFuncTraced(TEvConsole::TEvAlterTenantRequest, Handle);
             HFuncTraced(TEvConsole::TEvCreateTenantRequest, Handle);
+            HFuncTraced(TEvConsole::TEvReplicateDatabaseRequest, Handle);
             HFuncTraced(TEvConsole::TEvDescribeTenantOptionsRequest, Handle);
             HFuncTraced(TEvConsole::TEvGetOperationRequest, Handle);
             HFuncTraced(TEvConsole::TEvGetTenantStatusRequest, Handle);

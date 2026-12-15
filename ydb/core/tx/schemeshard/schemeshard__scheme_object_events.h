@@ -24,8 +24,11 @@ ui64 PublishSchemeObjectEvent(TOperationContext& context, NIceDb::TNiceDb& db, c
         return 0;
     }
 
+    const bool tenantRoot = path.Base()->IsRoot() && !context.SS->IsDomainSchemeShard;
+    const auto pathId = tenantRoot ? context.SS->ParentDomainId : path.Base()->PathId;
+    const auto pathType = tenantRoot ? NKikimrSchemeOp::EPathTypeExtSubDomain : path.Base()->PathType;
     auto record = context.SS->SchemeObjectEventsOutbox.Publish<Schema>(db,
-        NSchemeObjectEvents::TPathKey{objectId.value_or(path.Base()->PathId), path.PathString(), ui64(path.Base()->CreateTxId), path.Base()->PathType},
+        NSchemeObjectEvents::TPathKey{objectId.value_or(pathId), path.PathString(), ui64(path.Base()->CreateTxId), pathType},
         version, std::move(change));
     const auto seqNo = record.SeqNo;
     context.OnComplete.Send(context.SS->SchemeObjectEventSender,

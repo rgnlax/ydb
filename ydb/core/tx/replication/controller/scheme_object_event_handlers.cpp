@@ -30,7 +30,8 @@ public:
     {
         NACLib::TDiffACL diff;
         diff.ClearAccess();
-        for (const auto& ace : event.GetGrantsAltered().GetAcl().GetACE()) {
+        const auto& change = event.HasDatabaseGrantsAltered() ? event.GetDatabaseGrantsAltered() : event.GetGrantsAltered();
+        for (const auto& ace : change.GetAcl().GetACE()) {
             diff.AddAccess(ace);
         }
 
@@ -50,7 +51,8 @@ public:
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpModifyACL, dstPath);
         auto& modify = *tx.MutableModifyACL();
         modify.SetName(TString(ExtractBase(dstPath)));
-        modify.SetNewOwner(event.GetOwnerAltered().GetOwner());
+        const auto& change = event.HasDatabaseOwnerAltered() ? event.GetDatabaseOwnerAltered() : event.GetOwnerAltered();
+        modify.SetNewOwner(change.GetOwner());
         return tx;
     }
 };
@@ -71,7 +73,9 @@ public:
         alter.SetPathName(TString(ExtractBase(dstPath)));
 
         THashSet<TString> keys;
-        for (const auto& attr : event.GetUserAttributesAltered().GetAttributes()) {
+        const auto& change = event.HasDatabaseUserAttributesAltered()
+            ? event.GetDatabaseUserAttributesAltered() : event.GetUserAttributesAltered();
+        for (const auto& attr : change.GetAttributes()) {
             if (IsSystemAttribute(attr.GetKey())) {
                 continue;
             }
@@ -1057,7 +1061,7 @@ public:
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterExtSubDomain, dstPath);
         auto& domain = *tx.MutableSubDomain();
         domain.SetName(TString(ExtractBase(dstPath)));
-        const auto& change = event.GetDatabaseAltered();
+        const auto& change = event.GetDatabaseSettingsChanged();
         if (change.HasTablesMetricsLevel()) {
             domain.SetTablesMetricsLevel(change.GetTablesMetricsLevel());
         }
@@ -1415,10 +1419,13 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseGrantsAltered:
         return &grantsAltered;
     case NKikimrSchemeObjectEvents::TEvent::kOwnerAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseOwnerAltered:
         return &ownerAltered;
     case NKikimrSchemeObjectEvents::TEvent::kUserAttributesAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseUserAttributesAltered:
         return &userAttributesAltered;
     case NKikimrSchemeObjectEvents::TEvent::kDirectoryCreated:
         return &directoryCreated;
@@ -1516,7 +1523,7 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &groupRenamed;
     case NKikimrSchemeObjectEvents::TEvent::kIndexAltered:
         return &indexAltered;
-    case NKikimrSchemeObjectEvents::TEvent::kDatabaseAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseSettingsChanged:
         return &databaseAltered;
     case NKikimrSchemeObjectEvents::TEvent::kDatabaseCreated:
     case NKikimrSchemeObjectEvents::TEvent::kDatabaseDropped:

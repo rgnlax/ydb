@@ -65,6 +65,11 @@ public:
             }
         }
 
+        if (!context.SS->CheckDatabaseReplicationOwner(Transaction, path)) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed");
+            return result;
+        }
+
         TString errStr;
 
         if (path.Base()->IsLikeDirectory()) {

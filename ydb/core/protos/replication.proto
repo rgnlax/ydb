@@ -29,6 +29,15 @@ message TReplicationDefaults {
         optional bool AllowSharedResources = 12;
     }
 
+    message TExistingDatabaseMapping {
+        optional string SourceEndpoint = 1;
+        optional string SourceDatabase = 2;
+        optional string DestinationDatabase = 3;
+        optional NKikimrProto.TPathID SourceId = 4;
+        optional NKikimrProto.TPathID DestinationId = 5;
+        optional string DestinationOwner = 6;
+    }
+
     message TSchemeOperationLimits {
         optional uint32 InflightCreateStreamLimit = 1 [default = 1];
         optional uint32 InflightDropStreamLimit = 2 [default = 1];
@@ -65,6 +74,7 @@ message TReplicationDefaults {
     // Completed checksum comparisons retained per target. Zero disables pruning.
     optional uint32 ChecksumHistoryLimit = 13 [default = 10];
     repeated TDatabaseMapping DatabaseMappings = 14;
+    repeated TExistingDatabaseMapping ExistingDatabaseMappings = 15;
 }
 
 message TStaticCredentials {

@@ -20,6 +20,22 @@ message TCreateTenantResponse {
     optional Ydb.Cms.CreateDatabaseResponse Response = 1;
 }
 
+// Replicated operations use a distinct wire event. An old Console must not
+// interpret a guarded removal as an ordinary path-only removal.
+message TReplicateDatabaseRequest {
+    oneof Operation {
+        Ydb.Cms.CreateDatabaseRequest Create = 1;
+        Ydb.Cms.RemoveDatabaseRequest Remove = 2;
+    }
+    optional string ReplicationOwner = 3;
+    optional string ExpectedSharedReplicationOwner = 4;
+    optional bytes UserToken = 5 [(Ydb.sensitive) = true];
+}
+
+message TReplicateDatabaseResponse {
+    optional Ydb.Operations.GetOperationResponse Response = 1;
+}
+
 message TGetTenantStatusRequest {
     optional Ydb.Cms.GetDatabaseStatusRequest Request = 1;
     optional bytes UserToken = 2 [(Ydb.sensitive) = true];

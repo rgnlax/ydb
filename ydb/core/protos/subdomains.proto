@@ -59,7 +59,6 @@ message TSubDomainSettings {
     optional bool ExternalWasmCompileController = 20 [default = false];
 
     optional NKikimrSchemeOp.TTableDetailedMetricsSettings.EMetricsLevel TablesMetricsLevel = 19;
-    optional string DatabaseReplicationOwner = 21;
 }
 
 message TProcessingParams {

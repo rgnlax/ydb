@@ -1840,6 +1840,13 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
         DescribeChildren(path);
     }
 
+    if (Params.HasExpectedDatabaseReplicationOwner()) {
+        const auto* domain = Self->SubDomains.FindPtr(path.Base()->PathId);
+        Result->Record.SetDatabaseReplicationOwnerConfirmed(domain && !path.Base()->IsRoot()
+            && (*domain)->DatabaseReplicationOwner
+            && (*domain)->DatabaseReplicationOwner == Params.GetExpectedDatabaseReplicationOwner()
+            && (*domain)->ConfirmedDatabaseOwner && (*domain)->ConfirmedDatabaseOwner == path.Base()->Owner);
+    }
     Result->Record.SetStatus(NKikimrScheme::StatusSuccess);
     return std::move(Result);
 }

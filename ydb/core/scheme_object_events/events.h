@@ -6,6 +6,7 @@
 #include <util/generic/string.h>
 
 #include <optional>
+#include <type_traits>
 
 namespace NKikimr::NSchemeObjectEvents {
 
@@ -512,7 +513,7 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TDatabaseAltered> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Settings;
     static NKikimrSchemeObjectEvents::TDatabaseAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
-        return *event.MutableDatabaseAltered();
+        return *event.MutableDatabaseSettingsChanged();
     }
 };
 
@@ -604,6 +605,18 @@ NKikimrSchemeObjectEvents::TEvent MakeEvent(const typename TEventTraits<TChange>
     NKikimrSchemeObjectEvents::TEvent event;
     FillEntity(*event.MutableEntity(), key);
     event.SetVersion(version);
+    if (key.PathType == NKikimrSchemeOp::EPathTypeExtSubDomain || key.PathType == NKikimrSchemeOp::EPathTypeSubDomain) {
+        if constexpr (std::is_same_v<TChange, NKikimrSchemeObjectEvents::TGrantsAltered>) {
+            *event.MutableDatabaseGrantsAltered() = std::move(change);
+            return event;
+        } else if constexpr (std::is_same_v<TChange, NKikimrSchemeObjectEvents::TOwnerAltered>) {
+            *event.MutableDatabaseOwnerAltered() = std::move(change);
+            return event;
+        } else if constexpr (std::is_same_v<TChange, NKikimrSchemeObjectEvents::TUserAttributesAltered>) {
+            *event.MutableDatabaseUserAttributesAltered() = std::move(change);
+            return event;
+        }
+    }
     TEventTraits<TChange>::MutableChange(event) = std::move(change);
     return event;
 }
