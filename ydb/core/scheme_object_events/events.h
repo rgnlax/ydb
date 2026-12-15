@@ -24,6 +24,7 @@ struct TPathKey {
     TPathId PathId;
     TString Path;
     ui64 CreateTxId = 0;
+    std::optional<NKikimrSchemeOp::EPathType> PathType = std::nullopt;
 };
 
 template <class TChange>

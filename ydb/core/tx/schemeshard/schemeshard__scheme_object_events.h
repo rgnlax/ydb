@@ -25,7 +25,7 @@ ui64 PublishSchemeObjectEvent(TOperationContext& context, NIceDb::TNiceDb& db, c
     }
 
     auto record = context.SS->SchemeObjectEventsOutbox.Publish<Schema>(db,
-        NSchemeObjectEvents::TPathKey{objectId.value_or(path.Base()->PathId), path.PathString(), ui64(path.Base()->CreateTxId)},
+        NSchemeObjectEvents::TPathKey{objectId.value_or(path.Base()->PathId), path.PathString(), ui64(path.Base()->CreateTxId), path.Base()->PathType},
         version, std::move(change));
     const auto seqNo = record.SeqNo;
     context.OnComplete.Send(context.SS->SchemeObjectEventSender,
