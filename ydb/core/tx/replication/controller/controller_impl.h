@@ -252,6 +252,8 @@ private:
     size_t CountHeartbeatParticipants() const;
     void AllocateTxIds(const TActorContext& ctx);
     void SaveGlobalWriteTxs(NIceDb::TNiceDb& db);
+    bool DiscardOrphanedWrites(NIceDb::TNiceDb& db, const TReplication& replication);
+    THolder<TEvTxUserProxy::TEvProposeTransaction> RetryGlobalCommit(const TRowVersion& version) const;
     THolder<TEvTxUserProxy::TEvProposeTransaction> PrepareGlobalCommit(
         NIceDb::TNiceDb& db, const TReplication& replication, const TAssignedWriteTx& tx);
     TVector<TString> GetCommitTablePaths(const TRowVersion& version) const;
@@ -504,7 +506,7 @@ private:
     bool IndexBuildTxInFlight = false;
     TMap<ui64, TRowVersion> CommittedVersions; // Completed global frontier per replication.
     TGlobalWriteTxs GlobalWriteTxs{GlobalWriteTxsConfig, AllocatedTxIds}; // tx ids assigned to version
-    TMap<TRowVersion, THashSet<ui32>> PendingTxId;
+    TPendingWriteVersions PendingTxId;
     bool AssignTxIdInFlight = false;
 
     THashSet<TWorkerId> WorkersWithHeartbeat;
@@ -513,6 +515,7 @@ private:
     bool PendingRecheck = false;
     bool ProcessHeartbeatsInFlight = false;
     ui64 CommittingTxId = 0;
+    NKikimrTxUserProxy::TCommitWritesTx CatalogCommit;
     TEvPrivate::TEvSchemaRoundResult::TPtr DeferredSchemaRound;
     THashMap<ui64, TBackoff> WriteTxIdToCommitBackoff;
     static constexpr TDuration CommitRetryInitialDelay = TDuration::MilliSeconds(100);

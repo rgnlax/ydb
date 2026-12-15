@@ -33,8 +33,25 @@ TRowVersion FindAlreadyCommittedVersion(
 
 }
 
+bool TController::DiscardOrphanedWrites(NIceDb::TNiceDb& db, const TReplication& replication) {
+    if (CommittingTxId || Replications.size() != 1 || !IsSchemaSync(replication.GetConfig())
+        || !replication.GetConfig().GetConsistencySettings().HasGlobal() || replication.HasTableTargets())
+    {
+        return false;
+    }
+
+    // The last destination has been dropped. There are no writes to commit and
+    // no data workers to report a quorum. Do not advance the committed frontier.
+    PendingTxId.clear();
+    GlobalWriteTxs.DiscardAssignments();
+    SaveGlobalWriteTxs(db);
+    TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = 0;
+    TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = 0;
+    return true;
+}
+
 class TController::TTxAssignTxId: public TTxBase {
-    THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
+    THashMap<TWriteTxRequester, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
     size_t AllocatedTxIdsAfterExecute = 0;
     ui64 CommitIntervalMs = 0;
@@ -44,8 +61,8 @@ class TController::TTxAssignTxId: public TTxBase {
         for (const auto writeTxId : pendingWriteTxIds) {
             Y_ABORT_UNLESS(it != Self->PendingTxId.end());
 
-            for (const auto nodeId : it->second) {
-                auto& ev = Result[nodeId];
+            for (const auto& requester : it->second) {
+                auto& ev = Result[requester];
                 if (!ev) {
                     ev.Reset(new TEvService::TEvTxIdResult(Self->TabletID(), Self->Executor()->Generation()));
                 }
@@ -102,6 +119,9 @@ public:
         const auto alreadyCommittedVersion = FindAlreadyCommittedVersion(Self->CommittedVersions, replication);
 
         NIceDb::TNiceDb db(txc.DB);
+        if (replication && Self->DiscardOrphanedWrites(db, *replication)) {
+            return true;
+        }
         const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(
             Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId, alreadyCommittedVersion);
         Self->SaveGlobalWriteTxs(db);
@@ -135,8 +155,9 @@ public:
         Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetAssignedTxIds().size();
 
         if (Self->ReplicationsWithSourceOffsetMismatch.empty()) {
-            for (auto& [nodeId, ev] : Result) {
-                ctx.Send(MakeReplicationServiceId(nodeId), std::move(ev));
+            for (auto& [requester, ev] : Result) {
+                const auto [nodeId, cookie] = requester;
+                ctx.Send(MakeReplicationServiceId(nodeId), std::move(ev), 0, cookie);
             }
         }
 

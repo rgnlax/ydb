@@ -173,7 +173,8 @@ class TReplication::TImpl: public TLagProvider {
 
     // The version alone may skip the walk only when nothing waits for a round's decision.
     bool IsWalkDue(TInstant now) const {
-        if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaRoundRequested || !HeldTargets.empty()
+        if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaSync.PendingCommitWalk
+            || SchemaRoundRequested || !HeldTargets.empty()
             || VersionCoversScope != true)
         {
             return true;
@@ -641,6 +642,12 @@ const TReplication::ITarget* TReplication::FindBaseTableTarget(const ITarget& in
 
 TVector<TReplication::ITarget*> TReplication::GetTargets() const {
     return Impl->GetTargets();
+}
+
+bool TReplication::HasTableTargets() const {
+    return AnyOf(Impl->Targets, [](const auto& item) {
+        return item.second->GetKind() == ETargetKind::Table || item.second->GetKind() == ETargetKind::IndexTable;
+    });
 }
 
 TVector<TString> TReplication::GetTargetTablePaths() const {

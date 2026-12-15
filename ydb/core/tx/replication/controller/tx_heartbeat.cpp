@@ -49,11 +49,26 @@ THolder<TEvTxUserProxy::TEvProposeTransaction> TController::PrepareGlobalCommit(
         NIceDb::TNiceDb& db, const TReplication& replication, const TAssignedWriteTx& tx)
 {
     CommittingTxId = tx.WriteTxId;
+    auto proposal = MakeCommitProposal(tx.WriteTxId, GetCommitTablePaths(tx.Version));
     if (IsSchemaSync(replication.GetConfig())) {
-        // Deleted together with the assignment once CommitWrites succeeds.
-        db.Table<Schema::TxIds>().Key(tx.Version.Step, tx.Version.TxId).Update<Schema::TxIds::CommitProposed>(true);
+        // A CDC report can retire index targets while the proposal is outstanding.
+        // Freeze the exact participants until the assignment itself is deleted.
+        CatalogCommit.CopyFrom(proposal->Record.GetTransaction().GetCommitWrites());
+        db.Table<Schema::TxIds>().Key(tx.Version.Step, tx.Version.TxId).Update(
+            NIceDb::TUpdate<Schema::TxIds::CommitProposed>(true),
+            NIceDb::TUpdate<Schema::TxIds::CommitProposal>(CatalogCommit.SerializeAsString()));
     }
-    return MakeCommitProposal(tx.WriteTxId, GetCommitTablePaths(tx.Version));
+    return proposal;
+}
+
+THolder<TEvTxUserProxy::TEvProposeTransaction> TController::RetryGlobalCommit(const TRowVersion& version) const {
+    if (!CatalogCommit.HasWriteTxId()) {
+        return MakeCommitProposal(CommittingTxId, GetCommitTablePaths(version));
+    }
+    Y_ABORT_UNLESS(CatalogCommit.GetWriteTxId() == CommittingTxId);
+    auto proposal = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+    proposal->Record.MutableTransaction()->MutableCommitWrites()->CopyFrom(CatalogCommit);
+    return proposal;
 }
 
 bool TController::IsHeartbeatParticipant(const TWorkerId& id) const {
@@ -202,7 +217,7 @@ public:
             return true; // no quorum
         }
 
-        if (Self->CommittingTxId || Self->DeferredSchemaRound) {
+        if (Self->CommittingTxId || replication->GetSchemaSync().PendingCommitWalk) {
             return true; // finish the current commit and apply the pending catalog walk first
         }
 
@@ -325,7 +340,7 @@ public:
             Self->TabletCounters->Cumulative()[COUNTER_ERROR_COMMITTING_CHANGES] += 1;
 
             if (!Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
-                CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(writeTxEnd));
+                CommitProposal = Self->RetryGlobalCommit(writeTxEnd);
             } else {
                 Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
                 Self->CommittingTxId = 0;
@@ -349,6 +364,7 @@ public:
             NIceDb::TUpdate<Schema::Replications::CommittedTxId>(frontier.TxId)
         );
         Self->GlobalWriteTxs.ConfirmWriteTxCommit(Self->CommittingTxId);
+        Self->CatalogCommit.Clear();
         Self->SaveGlobalWriteTxs(db);
         const auto nextWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
         Self->CommittingTxId = 0;
@@ -358,7 +374,7 @@ public:
 
         Self->AdvanceVerifyingSchemaBarriers(db);
 
-        if (Self->DeferredSchemaRound || !nextWriteTx || Self->WorkersByHeartbeat.empty()
+        if (replication->GetSchemaSync().PendingCommitWalk || !nextWriteTx || Self->WorkersByHeartbeat.empty()
             || Self->CountHeartbeatParticipants() != Self->WorkersWithHeartbeat.size())
         {
             return true;
@@ -407,9 +423,9 @@ public:
         if (!Self->CommittingTxId && Self->DeferredSchemaRound) {
             auto round = std::move(Self->DeferredSchemaRound);
             Self->RunTxSchemaSyncRoundResult(round, ctx);
-            Self->RunTxHeartbeat(ctx);
         }
 
+        Self->ProgressChecksumsAndAlters(ctx);
         Self->RunTxIndexBuild(ctx);
         if (!Self->PendingTxId.empty()) {
             Self->RunTxAssignTxId(ctx);

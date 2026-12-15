@@ -199,7 +199,7 @@ void TController::SwitchToWork(const TActorContext& ctx) {
         // The catalog must stay on the old set of tables until this proposal is acknowledged.
         const auto tx = GlobalWriteTxs.FindWriteTx(CommittingTxId);
         Y_ABORT_UNLESS(tx);
-        ctx.Send(MakeTxProxyID(), MakeCommitProposal(CommittingTxId, GetCommitTablePaths(tx->Version)), 0, CommittingTxId);
+        ctx.Send(MakeTxProxyID(), RetryGlobalCommit(tx->Version), 0, CommittingTxId);
     } else if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
         RunTxHeartbeat(ctx);
     }
@@ -218,6 +218,7 @@ void TController::Reset() {
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
     CommittingTxId = 0;
+    CatalogCommit.Clear();
     DeferredSchemaRound.Reset();
     Workers.clear();
     SplitMergeTransitions.Clear();
@@ -492,6 +493,7 @@ void TController::CreateSession(ui32 nodeId, const TActorContext& ctx) {
     auto ev = MakeHolder<TEvService::TEvHandshake>(TabletID(), Executor()->Generation());
     ev->Record.SetSupportsIndexMetadata(true);
     ev->Record.SetSupportsSourceOffsets(true);
+    ev->Record.SetSupportsTxIdCookie(true);
     ui32 flags = 0;
     if (SelfId().NodeId() != nodeId) {
         flags = IEventHandle::FlagSubscribeOnSession;
@@ -1193,7 +1195,7 @@ void TController::Handle(TEvService::TEvGetTxId::TPtr& ev, const TActorContext& 
     for (const auto& version : ev->Get()->Record.GetVersions()) {
         const ui64 intervalNo = version.GetStep() / intervalMs;
         const auto adjustedVersion = TRowVersion(intervalMs * (intervalNo + 1), 0);
-        PendingTxId[adjustedVersion].insert(nodeId);
+        PendingTxId[adjustedVersion].emplace(nodeId, ev->Cookie);
     }
 
     TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = PendingTxId.size();

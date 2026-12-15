@@ -188,6 +188,12 @@ void TGlobalWriteTxs::ConfirmWriteTxCommit(ui64 writeTxId) {
     EraseWriteTx(it);
 }
 
+void TGlobalWriteTxs::DiscardAssignments() {
+    while (!AssignedTxIds.empty()) {
+        EraseWriteTx(AssignedTxIds.begin());
+    }
+}
+
 const TAssignedTxIds& TGlobalWriteTxs::GetAssignedTxIds() const {
     return AssignedTxIds;
 }

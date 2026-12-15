@@ -155,9 +155,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct FromVersionStep: Column<4, NScheme::NTypeIds::Uint64> {};
         struct FromVersionTxId: Column<5, NScheme::NTypeIds::Uint64> {};
         struct CommitProposed: Column<6, NScheme::NTypeIds::Bool> {};
+        struct CommitProposal: Column<7, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<VersionStep, VersionTxId>;
-        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId, FromVersionStep, FromVersionTxId, CommitProposed>;
+        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId, FromVersionStep, FromVersionTxId,
+            CommitProposed, CommitProposal>;
     };
 
     struct Workers: Table<6> {
@@ -248,9 +250,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct InitialRoundDone: Column<5, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         struct RoundIssue: Column<6, NScheme::NTypeIds::Utf8> {};
         struct NextObjectId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
+        struct PendingCommitWalk: Column<8, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<ReplicationId>;
-        using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId>;
+        using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue,
+            NextObjectId, PendingCommitWalk>;
     };
 
     struct ChecksumResults: Table<14> {
