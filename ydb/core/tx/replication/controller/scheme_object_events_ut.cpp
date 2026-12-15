@@ -1096,7 +1096,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL(combined.GetWorkingDir(), "/Root");
         const auto& domain = combined.GetSubDomain();
         UNIT_ASSERT_VALUES_EQUAL(domain.GetName(), "dst");
-        UNIT_ASSERT_VALUES_EQUAL(domain.GetTablesMetricsLevel(), change.GetTablesMetricsLevel());
+        UNIT_ASSERT(domain.GetTablesMetricsLevel() == change.GetTablesMetricsLevel());
         UNIT_ASSERT_VALUES_EQUAL(domain.GetSchemeLimits().GetMaxPaths(), 1234567);
         UNIT_ASSERT_VALUES_EQUAL(domain.GetSchemeLimits().GetMaxShards(), 222);
         UNIT_ASSERT_VALUES_EQUAL(domain.GetSchemeLimits().GetMaxShardsInPath(), 99);
