@@ -9,9 +9,10 @@ inline bool IsUserTablePath(const TPath& path) {
     return parent->IsDirectory() || parent->IsDomainRoot();
 }
 
-inline bool SupportsColumnConstraints(const TPathElement& stream) {
+inline bool SupportsColumnConstraints(const TPathElement& stream, bool pendingValidation = false) {
     const auto& attrs = stream.AsyncReplication;
-    return attrs.IsMap() && attrs["supports_column_constraint_barriers"].GetBoolean();
+    return attrs.IsMap() && (attrs["supports_column_constraint_barriers"].GetBoolean()
+        || (pendingValidation && attrs["supports_column_constraints"].GetBoolean()));
 }
 
 NKikimrSchemeObjectEvents::TColumnConstraintsChanged ColumnConstraintsChange(

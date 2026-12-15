@@ -32,9 +32,14 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             bool schemaChanges,
             bool initialScan,
             bool enableOmitBackupAttribute,
-            bool supportsKeyRangeAutopartitioning)
+            bool supportsKeyRangeAutopartitioning,
+            bool supportsColumnConstraints)
     {
         using namespace NYdb::NTable;
+
+        if (schemaChanges && supportsColumnConstraints) {
+            attrs["supports_column_constraint_barriers"] = true;
+        }
 
         if (supportsKeyRangeAutopartitioning) {
             attrs["supports_key_range_autopartitioning"] = true;
@@ -454,7 +459,8 @@ public:
             TDuration consumerAvailabilityPeriod,
             bool consumerImportant,
             bool enableOmitBackupAttribute,
-            bool supportsKeyRangeAutopartitioning)
+            bool supportsKeyRangeAutopartitioning,
+            bool supportsColumnConstraints)
         : Parent(parent)
         , YdbProxy(proxy)
         , ReplicationId(rid)
@@ -469,7 +475,7 @@ public:
             // A schema barrier snapshots its partition membership, so topic
             // repartitioning is unsupported for schema-aware streams.
             {"supports_topic_autopartitioning", supportsTopicAutopartitioning && !schemaChanges},
-        }, schemaChanges, initialScan, enableOmitBackupAttribute, supportsKeyRangeAutopartitioning))
+        }, schemaChanges, initialScan, enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, supportsColumnConstraints))
         , StreamRetentionPeriod(streamRetentionPeriod)
         , ConsumerAvailabilityPeriod(consumerAvailabilityPeriod)
         , ConsumerImportant(consumerImportant)
@@ -542,6 +548,8 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
     const bool supportsKeyRangeAutopartitioning = consistency.HasGlobal() && !target->IsIndexBuild()
         && AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning();
     const bool schemaChanges = AppData()->FeatureFlags.GetEnableAsyncReplicationSchemaChanges();
+    const bool supportsColumnConstraints = target->GetKind() == TReplication::ETargetKind::Table
+        && replication->CanReplicateColumnConstraints();
     const bool initialScan = config.GetInitialScan() || target->IsIndexBuild();
     const bool consumerImportant = !config.HasTransferSpecific() && config.GetAvailabilityPeriod().HasUnlimited();
     // Preserve the cluster-wide finite window for legacy configurations without a policy.
@@ -556,7 +564,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         supportsTopicAutopartitioning, needCreate, schemaChanges, initialScan, describeOnly,
         TDuration::Seconds(AppData()->ReplicationConfig.GetStreamRetentionPeriodSeconds()),
         consumerAvailabilityPeriod, consumerImportant, AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
-        supportsKeyRangeAutopartitioning);
+        supportsKeyRangeAutopartitioning, supportsColumnConstraints);
 }
 
 IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
@@ -565,12 +573,12 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
         const std::optional<TDuration>& resolvedTimestamps,
         bool supportsTopicAutopartitioning, bool needCreate, bool schemaChanges, bool initialScan, bool describeOnly,
         TDuration streamRetentionPeriod, TDuration consumerAvailabilityPeriod, bool consumerImportant, bool enableOmitBackupAttribute,
-        bool supportsKeyRangeAutopartitioning)
+        bool supportsKeyRangeAutopartitioning, bool supportsColumnConstraints)
 {
     return new TStreamCreator(parent, proxy, rid, tid, config,
         streamName, streamPath, consumerName, retentionPeriod, resolvedTimestamps, supportsTopicAutopartitioning,
         schemaChanges, needCreate, initialScan, describeOnly, streamRetentionPeriod, consumerAvailabilityPeriod, consumerImportant,
-        enableOmitBackupAttribute, supportsKeyRangeAutopartitioning);
+        enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, supportsColumnConstraints);
 }
 
 }

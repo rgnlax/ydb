@@ -22,6 +22,7 @@
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/ptr.h>
@@ -1005,6 +1006,21 @@ bool IsSwitchover(const NKikimrReplication::TReplicationConfig& config) {
 
 bool IsSchemaSync(const NKikimrReplication::TReplicationConfig& config) {
     return config.GetSchemaSync().GetEnabled();
+}
+
+bool TReplication::CanReplicateColumnConstraints() const {
+    const auto& flags = AppData()->FeatureFlags;
+    return flags.GetEnableAsyncReplicationColumnConstraints()
+        && flags.GetEnableAsyncReplicationSchemaChanges()
+        && flags.GetEnableSchemeObjectEvents()
+        && flags.GetEnableAddColumsWithDefaults()
+        && flags.GetEnableSetColumnConstraint()
+        && (IsSchemaSync(GetConfig()) || flags.GetEnableAsyncReplicationTableOwnership())
+        && AnyOf(GetTargets(), [](const auto* target) {
+            return target->GetKind() == ETargetKind::SchemeObjectEvents
+                && target->GetDstState() != EDstState::Error
+                && target->GetStreamState() != EStreamState::Error;
+        });
 }
 
 TReplication::EState InitialReplicationState(const NKikimrReplication::TReplicationConfig& config) {

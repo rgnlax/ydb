@@ -727,7 +727,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {
         const auto& config = table.GetReplicationConfig();
-        if (StrictOwnership && Kind == TReplication::ETargetKind::Table) {
+        if (StrictOwnership && Kind == TReplication::ETargetKind::Table && !NeedsSwitchover(table)) {
             // Schema sync creates and never adopts: only a table carrying this replication's mark is ours.
             return HasOwnMark(table);
         }
@@ -1573,7 +1573,9 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
         IsSwitchover(replication->GetConfig()),
         target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString(),
-        IsSchemaSync(replication->GetConfig()), probeOnly);
+        IsSchemaSync(replication->GetConfig())
+            || (target->GetKind() == TReplication::ETargetKind::Table && replication->CanReplicateColumnConstraints()),
+        probeOnly);
 }
 
 IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,

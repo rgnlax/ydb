@@ -7,6 +7,9 @@
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/lib/value/value.h>
 
+#include <util/generic/algorithm.h>
+#include <util/string/printf.h>
+
 using namespace NKikimr;
 using namespace NSchemeShard;
 using namespace NSchemeShardUT_Private;
@@ -118,6 +121,110 @@ void RunPublishingOperations(TTestActorRuntime& runtime, TTestEnv& env, ui64& tx
     DropRootDir(runtime, env, txId, "DirB");
 }
 
+void CreateReplicatedTableForValidation(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId) {
+    runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+    CreateEventsTopic(runtime, env, txId);
+    TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+        Name: "Table"
+        Columns { Name: "key" Type: "Uint32" }
+        Columns { Name: "value" Type: "Utf8" }
+        Columns { Name: "other" Type: "Utf8" }
+        KeyColumnNames: ["key"]
+    )");
+    env.TestWaitNotification(runtime, txId);
+    TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+        TableName: "Table"
+        StreamDescription {
+            Name: "Stream"
+            Mode: ECdcStreamModeUpdate
+            Format: ECdcStreamFormatJson
+            SchemaChanges: true
+            UserAttributes { Key: "__async_replication" Value: "{\"supports_column_constraint_barriers\":true}" }
+        }
+    )");
+    env.TestWaitNotification(runtime, txId);
+}
+
+void CheckPendingValidationAfterRestart(bool beforeValidation, bool oldStream) {
+    // given
+    TTestBasicRuntime runtime;
+    TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+    TBlockEventEnqueue blockedEnqueue(runtime);
+    ui64 txId = 100;
+    CreateReplicatedTableForValidation(runtime, env, txId);
+    TBlockEvents<TEvTx> pendingAlter(runtime, [&](const auto& ev) {
+        for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+            for (const auto& column : tx.GetAlterTable().GetColumns()) {
+                if (column.HasSetNotNullInProgress() && column.GetSetNotNullInProgress() == beforeValidation) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    });
+    const auto operationId = ++txId;
+    const auto accepted = TestSetColumnConstraint(runtime, operationId, TTestTxConfig::SchemeShard,
+        "/MyRoot", "/MyRoot/Table", {"value"});
+    UNIT_ASSERT_VALUES_EQUAL_C(accepted.GetStatus(), Ydb::StatusIds::SUCCESS, accepted.ShortDebugString());
+    runtime.WaitFor("internal SET NOT NULL alter", [&] { return !pendingAlter.empty(); }, TDuration::Seconds(30));
+    pendingAlter.Stop();
+
+    // when
+    runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationColumnConstraints(false);
+    if (oldStream) {
+        const auto stream = DescribePrivatePath(runtime, "/MyRoot/Table/Stream");
+        LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, Sprintf(R"((
+            (let key '('('PathId (Uint64 '%lu)) '('AttrName (Utf8 '__async_replication))))
+            (let value '('('AttrValue (Utf8 '"{\"supports_column_constraints\":true}"))))
+            (return (AsList (UpdateRow 'UserAttributes key value)))
+        ))", stream.GetPathDescription().GetSelf().GetPathId()));
+    }
+    TBlockEvents<TEvDataShard::TEvValidateRowConditionRequest> validation(runtime);
+    RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+    if (beforeValidation) {
+        runtime.WaitFor("resumed validation", [&] { return !validation.empty(); }, TDuration::Seconds(30));
+        const auto table = DescribePath(runtime, "/MyRoot/Table").GetPathDescription().GetTable();
+        UNIT_ASSERT(AnyOf(table.GetColumns(), [](const auto& column) {
+            return column.GetName() == "value" && column.GetSetNotNullInProgress();
+        }));
+    }
+    validation.Stop().Unblock();
+    env.TestWaitNotification(runtime, operationId, TTestTxConfig::SchemeShard);
+
+    // then
+    const auto table = DescribePath(runtime, "/MyRoot/Table").GetPathDescription().GetTable();
+    UNIT_ASSERT(AnyOf(table.GetColumns(), [](const auto& column) {
+        return column.GetName() == "value" && column.GetNotNull() && !column.GetSetNotNullInProgress();
+    }));
+    size_t changes = 0;
+    for (const auto& event : ReadEventsOutbox(runtime)) {
+        if (event.HasColumnConstraintsChanged()) {
+            ++changes;
+            const auto& change = event.GetColumnConstraintsChanged();
+            UNIT_ASSERT(change.GetBarrierTxId());
+            if (!beforeValidation) {
+                UNIT_ASSERT_VALUES_EQUAL(change.GetBarrierTxId(), pendingAlter.front()->Get()->Record.GetTxId());
+            }
+            UNIT_ASSERT(change.GetValidateNotNull());
+            UNIT_ASSERT_VALUES_EQUAL(change.ColumnsSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(change.GetColumns(0).GetName(), "value");
+            UNIT_ASSERT(change.GetColumns(0).GetNotNull());
+        }
+    }
+    UNIT_ASSERT_VALUES_EQUAL(changes, 1);
+    if (oldStream) {
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Stream"), {
+            NLs::UserAttrsHas({{"__async_replication", R"({"supports_column_constraints":true})"}}),
+        });
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+    }
+    const auto refused = TestSetColumnConstraint(runtime, ++txId, TTestTxConfig::SchemeShard,
+        "/MyRoot", "/MyRoot/Table", {"other"});
+    UNIT_ASSERT_VALUES_EQUAL_C(refused.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED, refused.ShortDebugString());
+    UNIT_ASSERT_VALUES_EQUAL(refused.IssuesSize(), 1);
+    UNIT_ASSERT_STRING_CONTAINS(refused.GetIssues(0).message(), "Cannot alter column defaults or NOT NULL");
+}
+
 }
 
 Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
@@ -154,6 +261,37 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT(events.back().HasColumnTableAltered());
         UNIT_ASSERT_VALUES_EQUAL(events.back().GetSeqNo(), events.front().GetSeqNo() + 1);
         UNIT_ASSERT_VALUES_EQUAL(events.back().GetColumnTableAltered().UpsertStatisticsSize(), 1);
+    }
+
+    Y_UNIT_TEST_FLAGS(ResumePendingNotNullAfterRestart, BeforeValidation, OldStream) {
+        CheckPendingValidationAfterRestart(BeforeValidation, OldStream);
+    }
+
+    Y_UNIT_TEST(RejectNotNullBeforeValidationWithMixedStreams) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        TBlockEventEnqueue blockedEnqueue(runtime);
+        ui64 txId = 100;
+        CreateReplicatedTableForValidation(runtime, env, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "LegacyStream"
+                Mode: ECdcStreamModeKeysOnly
+                Format: ECdcStreamFormatProto
+                UserAttributes { Key: "__async_replication" Value: "{}" }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        const auto result = TestSetColumnConstraint(runtime, ++txId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"value"});
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), Ydb::StatusIds::PRECONDITION_FAILED, result.ShortDebugString());
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", false}});
     }
 
     Y_UNIT_TEST(SecretEventPreservesLocalValue) {

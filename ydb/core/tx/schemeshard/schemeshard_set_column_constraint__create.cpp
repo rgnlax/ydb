@@ -117,16 +117,22 @@ public:
             }
         }
 
+        bool needsBarrier = false;
+        bool allSupportBarrier = true;
         for (const auto& [_, childId] : tablePath.Base()->GetChildren()) {
             const auto& child = Self->PathsById.at(childId);
-            if (child->IsCdcStream() && !child->Dropped() && child->AsyncReplication.IsDefined()
-                && Self->CdcStreams.at(childId)->SchemaChanges
-                && (!AppData()->FeatureFlags.GetEnableAsyncReplicationColumnConstraints()
-                    || !SupportsColumnConstraints(*child) || !Self->AreSchemeObjectEventsEnabledFor(tablePath)))
-            {
-                return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
-                    "Cannot alter column defaults or NOT NULL on replicated table");
+            if (!child->IsCdcStream() || child->Dropped() || !child->AsyncReplication.IsDefined()) {
+                continue;
             }
+            const bool schemaChanges = Self->CdcStreams.at(childId)->SchemaChanges;
+            needsBarrier |= schemaChanges;
+            allSupportBarrier &= schemaChanges && SupportsColumnConstraints(*child);
+        }
+        if (needsBarrier && (!allSupportBarrier || !AppData()->FeatureFlags.GetEnableAsyncReplicationColumnConstraints()
+            || !Self->AreSchemeObjectEventsEnabledFor(tablePath)))
+        {
+            return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
+                "Cannot alter column defaults or NOT NULL on replicated table");
         }
 
         if (settings.NotNullColumnsSize() == 0) {

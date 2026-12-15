@@ -336,7 +336,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
     }
 
     void Basic(const std::optional<TDuration>& resolvedTimestamps = {}, bool enableOmitBackupAttribute = false,
-            bool supportsKeyRangeAutopartitioning = false, bool schemaChanges = false, bool initialScan = true)
+            bool supportsKeyRangeAutopartitioning = false, bool schemaChanges = false, bool initialScan = true,
+            bool supportsColumnConstraints = false)
     {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
@@ -368,7 +369,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
             "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), resolvedTimestamps,
             false, true, schemaChanges, initialScan, false, TDuration::Seconds(1), TDuration::Days(1), false,
-            enableOmitBackupAttribute, supportsKeyRangeAutopartitioning
+            enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, supportsColumnConstraints
         ));
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
@@ -405,6 +406,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
             NJson::TJsonValue replication;
             UNIT_ASSERT(NJson::ReadJsonTree(attributes.Get(0).GetValue(), &replication));
+            UNIT_ASSERT(!replication.Has("supports_column_constraints"));
+            UNIT_ASSERT_VALUES_EQUAL(replication.Has("supports_column_constraint_barriers"), schemaChanges && supportsColumnConstraints);
             UNIT_ASSERT_VALUES_EQUAL(replication.Has("supports_key_range_autopartitioning"), supportsKeyRangeAutopartitioning);
             if (supportsKeyRangeAutopartitioning) {
                 UNIT_ASSERT(replication["supports_key_range_autopartitioning"].GetBoolean());
@@ -421,6 +424,10 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
     Y_UNIT_TEST(Basic) {
         Basic();
+    }
+
+    Y_UNIT_TEST_TWIN(ColumnConstraintsRequireSchemaChanges, SchemaChanges) {
+        Basic({}, false, false, SchemaChanges, true, true);
     }
 
     Y_UNIT_TEST(OmitBackupAttributeEnabled) {
