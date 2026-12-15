@@ -2,6 +2,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
+#include "schemeshard__replication_events.h"
 
 #include <ydb/core/base/auth.h>
 #include <ydb/core/mind/hive/hive.h>
@@ -338,6 +339,7 @@ public:
         context.SS->Replications.Set(pathId, alterData);
         context.SS->PersistReplicationAlterRemove(db, pathId);
         context.SS->PersistReplication(db, pathId, *alterData);
+        PublishReplicationCreated(context, db, TPath::Init(pathId, context.SS), *alterData);
 
         Y_ABORT_UNLESS(context.SS->PathsById.contains(path->ParentPathId));
         auto parentPath = context.SS->PathsById.at(path->ParentPathId);

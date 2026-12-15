@@ -309,12 +309,64 @@ message TGroupRenamed {
     optional string NewName = 2;
 }
 
+message TIndexAltered {
+    optional NKikimrSchemeOp.TPartitioningPolicy PartitioningPolicy = 1;
+    repeated NKikimrHive.TFollowerGroup FollowerGroups = 2;
+    optional uint64 FollowerCount = 3;
+}
+
+message TDatabaseAltered {
+    optional NKikimrSchemeOp.TTableDetailedMetricsSettings.EMetricsLevel TablesMetricsLevel = 1;
+}
+
+message TTransferCreated {
+    optional string Endpoint = 1;
+    optional string Database = 2;
+    optional string Source = 3;
+    optional string Destination = 4;
+    optional string TransformLambda = 5;
+    optional uint64 BatchSizeBytes = 6;
+    optional uint64 FlushIntervalMilliSeconds = 7;
+    optional uint64 OutputId = 8;
+}
+
+message TTransferAltered {
+    optional bool Paused = 1;
+    optional bool UnsupportedConfig = 2;
+}
+
+message TTransferDropped {
+}
+
+message TAsyncReplicationCreated {
+    optional string Endpoint = 1;
+    optional string Database = 2;
+    optional string Source = 3;
+    optional string Destination = 4;
+}
+
+message TAsyncReplicationAltered {
+    optional bool Paused = 1;
+    optional bool UnsupportedConfig = 2;
+}
+
+message TAsyncReplicationDropped {
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TTransferCreated TransferCreated = 152;
+        TTransferAltered TransferAltered = 153;
+        TTransferDropped TransferDropped = 154;
+        TAsyncReplicationCreated AsyncReplicationCreated = 155;
+        TAsyncReplicationAltered AsyncReplicationAltered = 156;
+        TAsyncReplicationDropped AsyncReplicationDropped = 157;
+        TIndexAltered IndexAltered = 150;
+        TDatabaseAltered DatabaseAltered = 151;
         TGroupRenamed GroupRenamed = 149;
         TStreamingQueryCreated StreamingQueryCreated = 146;
         TStreamingQueryAltered StreamingQueryAltered = 147;
