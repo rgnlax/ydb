@@ -1,7 +1,11 @@
+#include <ydb/core/protos/kqp_physical.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme_object_events/sender.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/query_actor/query_actor.h>
+#include <ydb/services/workload_manager/metadata_subscription/manager.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/scheme_events.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
 
@@ -214,6 +218,13 @@ TIntrusivePtr<IYdbSetup> CreateSetup() {
     });
 }
 
+TPoolDrainResult DrainPool(IYdbSetup& setup, ui64 token) {
+    auto acquired = NThreading::NewPromise<TPoolDrainResult>();
+    setup.GetRuntime()->Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", token,
+        [acquired](TPoolDrainResult result) { acquired.SetValue(std::move(result)); }));
+    return acquired.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
+}
+
 TRequest CreateRequest() {
     TRequest request;
     request.SetDatabase("/Root");
@@ -372,10 +383,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifierReplication) {
         setup->ExecuteSchemeQuery("CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);");
         TSampleQueries::CheckSuccess(setup->ExecuteQuery("CREATE TOPIC `.metadata/scheme_object_events`;"));
         TPublisherTestQuery::Run(*setup, TPublisherTestQuery::EAction::SeedMixedQueue);
-        auto acquired = NThreading::NewPromise<TString>();
-        setup->GetRuntime()->Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", 42,
-            [acquired](const TString& error) { acquired.SetValue(error); }));
-        UNIT_ASSERT_STRING_CONTAINS(acquired.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT), "Unverified classifier detachment");
+        UNIT_ASSERT_STRING_CONTAINS(DrainPool(*setup, 42).Error, "Unverified classifier detachment");
         TPublisherTestQuery::Run(*setup, TPublisherTestQuery::EAction::CheckMixedQueue);
     }
 
@@ -383,15 +391,16 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifierReplication) {
         auto setup = CreateSetup();
         UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, CreateRequest()), "");
         setup->ExecuteSchemeQuery("CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);");
-        auto acquired = NThreading::NewPromise<TString>();
-        setup->GetRuntime()->Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", 42,
-            [acquired](const TString& error) { acquired.SetValue(error); }));
-        UNIT_ASSERT_VALUES_EQUAL(acquired.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT), "");
+        UNIT_ASSERT_VALUES_EQUAL(DrainPool(*setup, 42).Error, "");
+        auto incoming = CreateRequest();
+        auto& created = *incoming.MutableEvent()->MutableResourcePoolClassifierCreated();
+        created.SetName("external_reports");
+        created.MutableSettings()->SetResourcePool("reporting");
+        created.MutableSettings()->SetRank(96);
+        UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, incoming), "unexpected retry");
         TPublisherTestQuery::Run(*setup, TPublisherTestQuery::EAction::ExpireDropAttempt);
-        auto retried = NThreading::NewPromise<TString>();
-        setup->GetRuntime()->Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", 43,
-            [retried](const TString& error) { retried.SetValue(error); }));
-        UNIT_ASSERT_VALUES_EQUAL(retried.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT), "");
+        UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, incoming), UnconfirmedPoolDrop);
+        UNIT_ASSERT_VALUES_EQUAL(DrainPool(*setup, 43).Error, "");
         auto retryFinished = NThreading::NewPromise<void>();
         setup->GetRuntime()->Register(CreateReleasePoolDrop("/Root", "reporting", 43, [retryFinished] { retryFinished.SetValue(); }));
         retryFinished.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
@@ -399,12 +408,83 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifierReplication) {
         for (const auto& statement : {create, TString(R"(ALTER RESOURCE POOL CLASSIFIER replicated SET (RESOURCE_POOL = "reporting");)")}) {
             const auto result = setup->ExecuteQuery(statement, TQueryRunnerSettings().PoolId(NResourcePool::DEFAULT_POOL_ID));
             UNIT_ASSERT_VALUES_UNEQUAL(result.GetStatus(), NYdb::EStatus::SUCCESS);
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToOneLineString(), "resource pool drop is in progress");
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToOneLineString(), TString(UnconfirmedPoolDrop));
         }
         auto released = NThreading::NewPromise<void>();
         setup->GetRuntime()->Register(CreateReleasePoolDrop("/Root", "reporting", 42, [released] { released.SetValue(); }));
         released.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
         setup->ExecuteSchemeQuery(create);
+        UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, incoming), "");
+    }
+
+    Y_UNIT_TEST(DelayedDropDoesNotDeleteRecreatedPool) {
+        auto setup = CreateSetup();
+        UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, CreateRequest()), "");
+        const TString create = "CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);";
+        setup->ExecuteSchemeQuery(create);
+        const auto first = DrainPool(*setup, 42);
+        UNIT_ASSERT_VALUES_EQUAL(first.Error, "");
+        UNIT_ASSERT(first.PathId);
+
+        auto delayed = std::make_unique<TEvTxUserProxy::TEvProposeTransaction>();
+        delayed->Record.SetDatabaseName("/Root");
+        auto& request = *delayed->Record.MutableTransaction()->MutableModifyScheme();
+        request.SetWorkingDir("/Root/.metadata/workload_manager/pools");
+        request.SetOperationType(NKikimrSchemeOp::ESchemeOpDropResourcePool);
+        request.MutableDrop()->SetName("reporting");
+        UNIT_ASSERT(first.BindDrop(request));
+        UNIT_ASSERT_VALUES_EQUAL(request.GetDrop().GetId(), first.PathId.LocalPathId);
+        UNIT_ASSERT_VALUES_EQUAL(request.GetApplyIf(0).GetPathOwnerId(), first.PathId.OwnerId);
+        UNIT_ASSERT_VALUES_EQUAL(request.GetApplyIf(0).GetPathId(), first.PathId.LocalPathId);
+
+        TPublisherTestQuery::Run(*setup, TPublisherTestQuery::EAction::ExpireDropAttempt);
+        setup->ExecuteSchemeQuery("DROP RESOURCE POOL reporting;");
+        setup->ExecuteSchemeQuery(create);
+        setup->ExecuteSchemeQuery(R"(CREATE RESOURCE POOL CLASSIFIER reports WITH (RESOURCE_POOL = "reporting", RANK = 90);)");
+        auto* runtime = setup->GetRuntime();
+        const auto edge = runtime->AllocateEdgeActor();
+        runtime->Send(new IEventHandle(MakeTxProxyID(), edge, delayed.release()));
+        const auto reply = runtime->GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransactionStatus>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_UNEQUAL(reply->Get()->Record.GetStatus(), TEvTxUserProxy::TResultStatus::ExecInProgress);
+        UNIT_ASSERT_VALUES_UNEQUAL(reply->Get()->Record.GetStatus(), TEvTxUserProxy::TResultStatus::ExecComplete);
+        const auto current = setup->Navigate(".metadata/workload_manager/pools/reporting");
+        const auto& pool = current->ResultSet.at(0).ResourcePoolInfo;
+        UNIT_ASSERT(pool);
+        UNIT_ASSERT(TPathId::FromProto(pool->Description.GetPathId()) != first.PathId);
+    }
+
+    Y_UNIT_TEST(MissingPoolDoesNotProduceAnUnguardedDrop) {
+        auto setup = CreateSetup();
+        const auto missing = DrainPool(*setup, 42);
+        UNIT_ASSERT(missing.Missing);
+        UNIT_ASSERT_STRING_CONTAINS(missing.Error, "does not exist");
+        NKikimrSchemeOp::TModifyScheme request;
+        request.MutableDrop()->SetName("reporting");
+        UNIT_ASSERT(!missing.BindDrop(request));
+        setup->ExecuteSchemeQuery("DROP RESOURCE POOL reporting;", NYdb::EStatus::SCHEME_ERROR, "does not exist");
+
+        auto* runtime = setup->GetRuntime();
+        TResourcePoolManager::TExternalModificationContext context;
+        context.SetDatabase("/Root");
+        context.SetDatabaseId("/Root");
+        context.SetActorSystem(runtime->GetAnyNodeActorSystem());
+        NKqpProto::TKqpSchemeOperation operation;
+        auto& drop = *operation.MutableDropResourcePool();
+        drop.SetOperationType(NKikimrSchemeOp::ESchemeOpDropResourcePool);
+        drop.SetWorkingDir("/Root/.metadata/workload_manager/pools");
+        drop.MutableDrop()->SetName("reporting");
+        drop.SetSuccessOnNotExist(true);
+        TResourcePoolManager manager;
+        const auto result = manager.ExecutePrepared(operation, runtime->GetNodeId(), nullptr, context);
+        UNIT_ASSERT_C(result.GetValue(FUTURE_WAIT_TIMEOUT).IsSuccess(), result.GetValue().GetErrorMessage());
+    }
+
+    Y_UNIT_TEST(PoolDropWithoutSchemeObjectEvents) {
+        auto setup = TYdbSetupSettings().Create();
+        setup->ExecuteSchemeQuery("CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);");
+        setup->ExecuteSchemeQuery("DROP RESOURCE POOL reporting;");
+        setup->ExecuteSchemeQuery("DROP RESOURCE POOL reporting;", NYdb::EStatus::SCHEME_ERROR, "does not exist");
     }
 
     Y_UNIT_TEST(ChecksTopicIdentityBeforeWaitingForOldPool) {

@@ -61,8 +61,11 @@ public:
     using TStage::TStage;
 
     TConclusionStatus HandleResult(const Ydb::Table::ExecuteQueryResult& result) const override {
-        if (result.result_sets_size() != 1 || result.result_sets(0).rows_size()) {
+        if (result.result_sets_size() != 2 || result.result_sets(1).rows_size()) {
             return TConclusionStatus::Fail("Cannot attach classifier while resource pool drop is in progress");
+        }
+        if (result.result_sets(0).rows_size()) {
+            return TConclusionStatus::Fail(TString(UnconfirmedPoolDrop));
         }
         return TConclusionStatus::Success();
     }
@@ -509,7 +512,7 @@ class TPoolDrainBarrier: public TActorBootstrapped<TPoolDrainBarrier> {
 
 public:
     TPoolDrainBarrier(const TString& database, const TString& databaseId, const TString& poolId, ui64 token,
-        std::function<void(const TString&)> callback)
+        std::function<void(TPoolDrainResult)> callback)
         : Database(CanonizePath(database))
         , DatabaseId(databaseId)
         , PoolId(poolId)
@@ -542,7 +545,8 @@ private:
         if (result && result->ResultSet.size() == 1) {
             const auto& pool = result->ResultSet.front();
             if (pool.Status == TNavigate::EStatus::PathErrorUnknown) {
-                Callback({});
+                Callback({.Error = TStringBuilder() << "Path `" << Database << "/.metadata/workload_manager/pools/"
+                    << PoolId << "` does not exist", .Missing = true});
                 return PassAway();
             }
             if (pool.Status == TNavigate::EStatus::Ok && pool.DomainInfo
@@ -555,7 +559,7 @@ private:
                 }
             }
         }
-        Callback("Cannot verify resource pool identity before drop");
+        Callback({.Error = "Cannot verify resource pool identity before drop"});
         PassAway();
     }
 
@@ -569,7 +573,7 @@ private:
             Schedule(TDuration::MilliSeconds(250), new TEvents::TEvWakeup());
             return;
         }
-        Callback(ev->Get()->Error);
+        Callback({.PathId = PoolPath, .Error = ev->Get()->Error});
         PassAway();
     }
 
@@ -577,7 +581,7 @@ private:
         if (!ev->Get()->Tag) {
             return Check();
         }
-        Callback(TStringBuilder() << "Timed out waiting for classifier publication before dropping pool " << PoolId);
+        Callback({.Error = TStringBuilder() << "Timed out waiting for classifier publication before dropping pool " << PoolId});
         PassAway();
     }
 
@@ -585,7 +589,7 @@ private:
     const TString DatabaseId;
     const TString PoolId;
     const ui64 Token;
-    const std::function<void(const TString&)> Callback;
+    const std::function<void(TPoolDrainResult)> Callback;
     TPathId Domain;
     TPathId PoolPath;
     ui64 Prefix = Max<ui64>();
@@ -804,8 +808,10 @@ std::vector<TStage::TPtr> TResourcePoolClassifierManager::GetPreconditions(
             *params["$key_prefix"].mutable_value() = TYDBValue::Utf8(PoolDropPrefix(*pool, object.GetPoolPathId()));
             check.mutable_query()->set_yql_text(TStringBuilder()
                 << "DECLARE $database_id AS Utf8; DECLARE $pool AS Utf8; DECLARE $key_prefix AS Utf8;"
-                << " SELECT token FROM `" << GetClassifierPoolDropsPath()
-                << "` WHERE database = $database_id AND (pool = $pool OR StartsWith(pool, $key_prefix)) LIMIT 1;");
+                << " $attempts = SELECT token, deadline FROM `" << GetClassifierPoolDropsPath()
+                << "` WHERE database = $database_id AND (pool = $pool OR StartsWith(pool, $key_prefix));"
+                << " SELECT token FROM $attempts LIMIT 1;"
+                << " SELECT token FROM $attempts WHERE deadline > CurrentUtcTimestamp() LIMIT 1;");
             stages.push_back(std::make_shared<TCheckPoolDrop>(std::move(check)));
         }
         if (object.IsReplay() && context.GetActivityType() != TActivity::Create) {
@@ -860,8 +866,19 @@ std::vector<TStage::TPtr> TResourcePoolClassifierManager::GetPreconditions(
     return stages;
 }
 
+bool TPoolDrainResult::BindDrop(NKikimrSchemeOp::TModifyScheme& request) const {
+    if (Missing || Error || !PathId || (request.GetDrop().HasId() && request.GetDrop().GetId() != PathId.LocalPathId)) {
+        return false;
+    }
+    request.MutableDrop()->SetId(PathId.LocalPathId);
+    auto& condition = *request.AddApplyIf();
+    condition.SetPathOwnerId(PathId.OwnerId);
+    condition.SetPathId(PathId.LocalPathId);
+    return true;
+}
+
 IActor* CreatePoolDrainBarrier(const TString& database, const TString& databaseId, const TString& poolId, ui64 token,
-    std::function<void(const TString&)> callback)
+    std::function<void(TPoolDrainResult)> callback)
 {
     return new TPoolDrainBarrier(database, databaseId, poolId, token, std::move(callback));
 }
