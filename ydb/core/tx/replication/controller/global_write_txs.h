@@ -8,6 +8,7 @@
 
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
+#include <util/generic/set.h>
 #include <util/generic/vector.h>
 
 #include <optional>
@@ -75,6 +76,9 @@ public:
         TAllocatedTxIds::TPtr allocatedTxIds,
         TAssignedTxIds assignedTxIds);
 
+    bool CanReserveExactVersions(ui64 limit, const TPendingWriteVersions& pending,
+        const TSet<TRowVersion>& requested = {}) const;
+    bool StartExactIndexJoin(const TRowVersion& joinVersion, ui64 limit, const TPendingWriteVersions& pending);
     std::optional<TAssignedWriteTx> AssignExactWriteTx(const TRowVersion& end, ui64 committingWriteTxId);
     TWriteTxAssignment AssignTableWriteTxs(
         const TPendingWriteVersions& pendingVersions,
