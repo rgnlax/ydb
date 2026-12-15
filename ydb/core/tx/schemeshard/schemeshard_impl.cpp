@@ -1715,6 +1715,31 @@ TString TSchemeShard::PathToString(TPathElement::TPtr item) {
     return path.PathString();
 }
 
+bool TSchemeShard::IsDatabaseReplica(const TPath& path) const {
+    if (!AppData()->FeatureFlags.GetEnableSchemeObjectEvents() || !path.Base()->IsDomainRoot()
+        || (IsDomainSchemeShard && path.Base()->IsRoot()))
+    {
+        return false;
+    }
+    if (SubDomains.at(path.Base()->PathId)->DatabaseReplicationOwner) {
+        return true;
+    }
+    return AnyOf(AppData()->ReplicationConfig.GetExistingDatabaseMappings(), [&](const auto& mapping) {
+        return mapping.GetDestinationDatabase() == path.PathString() && mapping.GetDestinationOwner()
+            && TPathId::FromProto(mapping.GetDestinationId()) == path.GetDomainKey();
+    });
+}
+
+void TSchemeShard::PersistDatabaseOwnerState(NIceDb::TNiceDb& db, const TPathId& pathId, const NKikimrScheme::TDatabaseOwnerState& state) {
+    auto& domain = *SubDomains.at(pathId);
+    domain.DatabaseOwnerState = state;
+    if (auto alter = domain.GetAlter()) {
+        alter->DatabaseOwnerState = state;
+    }
+    db.Table<Schema::SubDomains>().Key(pathId.LocalPathId).Update(
+        NIceDb::TUpdate<Schema::SubDomains::DatabaseOwnerState>(state.SerializeAsString()));
+}
+
 bool TSchemeShard::CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TModifyScheme& scheme, const TPath& path) const {
     const auto* guard = NSchemeObjectEvents::GetDatabaseReplicationGuard(scheme);
     if (!guard) {
@@ -1740,6 +1765,11 @@ bool TSchemeShard::CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TReplica
         return false;
     }
     const auto& domain = *SubDomains.at(path.Base()->PathId);
+    if (domain.DatabaseOwnerState.GetRevoked() || domain.DatabaseOwnerState.GetPendingTxId()
+        || (path.Base()->IsRoot() && PendingDatabaseOwnerTxId))
+    {
+        return false;
+    }
     if (domain.DatabaseReplicationOwner) {
         return domain.DatabaseReplicationOwner == guard.GetReplicationOwner()
             && domain.ConfirmedDatabaseOwner && domain.ConfirmedDatabaseOwner == path.Base()->Owner;
@@ -6321,6 +6351,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvProcessingRequest, Handle);
 
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
+        HFunc(TEvPrivate::TEvDatabaseOwnerTimeout, Handle);
         HFuncTraced(TEvSchemeShard::TEvDatabaseFreeze, Handle);
         HFuncTraced(TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
 
@@ -7381,7 +7412,7 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev, co
     }
 
     if (SubDomainsLinks.Sync(ev, ctx)) {
-        Execute(CreateTxSyncTenant(pathId), ctx);
+        Execute(CreateTxSyncTenant(pathId, ev), ctx);
     }
 }
 
@@ -7393,7 +7424,23 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvUpdateTenantSchemeShard::TPtr& ev, 
     );
     Y_VERIFY_S(!IsDomainSchemeShard, "unexpected message: schemeshard: " << TabletID() << " msg: " << record.DebugString());
 
+    if (record.HasPreparedDatabaseOwner()) {
+        const auto& ack = record.GetPreparedDatabaseOwner();
+        if (PendingDatabaseOwnerRequest && record.GetTabletId() == ParentDomainId.OwnerId
+            && ack.GetGeneration() == Generation() && ack.GetRevision() == DatabaseOwnerRevision
+            && ack.GetPendingTxId() == PendingDatabaseOwnerTxId && record.HasDatabaseOwnerStatus())
+        {
+            Execute(CreateTxOperationPropose(PendingDatabaseOwnerRequest, record.GetDatabaseOwnerStatus()), ctx);
+        }
+        return;
+    }
     Execute(CreateTxUpdateTenant(ev), ctx);
+}
+
+void TSchemeShard::Handle(TEvPrivate::TEvDatabaseOwnerTimeout::TPtr& ev, const TActorContext& ctx) {
+    if (PendingDatabaseOwnerRequest && ev->Get()->Revision == DatabaseOwnerRevision) {
+        Execute(CreateTxOperationPropose(PendingDatabaseOwnerRequest, NKikimrScheme::StatusNotAvailable), ctx);
+    }
 }
 
 void TSchemeShard::Handle(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck::TPtr& ev, const TActorContext& ctx) {

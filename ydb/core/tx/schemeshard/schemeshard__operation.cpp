@@ -361,6 +361,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
             return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
                 NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Database is frozen for schema changes");
         }
+        if (context.DatabaseOwnerPrepared) {
+            continue;
+        }
         auto quotaResult = operation->ConsumeQuota(transaction, context);
         if (quotaResult.Status != NKikimrScheme::StatusSuccess) {
             response.Reset(new TEvSchemeShard::TEvModifySchemeTransactionResult(quotaResult.Status, ui64(txId), ui64(selfId)));
@@ -534,9 +537,14 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
 
     TSideEffects OnComplete;
 
-    TTxOperationPropose(TSchemeShard* self, TEvSchemeShard::TEvModifySchemeTransaction::TPtr request)
+    const std::optional<NKikimrScheme::EStatus> DatabaseOwnerStatus;
+    bool PrepareDatabaseOwnerChange = false;
+
+    TTxOperationPropose(TSchemeShard* self, TEvSchemeShard::TEvModifySchemeTransaction::TPtr request,
+            std::optional<NKikimrScheme::EStatus> databaseOwnerStatus)
         : TBase(self)
         , Request(request)
+        , DatabaseOwnerStatus(databaseOwnerStatus)
     {}
 
     TTxType GetTxType() const override { return TXTYPE_PROPOSE; }
@@ -726,10 +734,25 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
         TStorageChanges dbChanges;
         TProposeContext context{Self, txc, ctx, OnComplete, memChanges, dbChanges, std::move(userToken)};
         context.PeerName = PeerName;
+        if (DatabaseOwnerStatus) {
+            if (*DatabaseOwnerStatus != NKikimrScheme::StatusSuccess || Self->IsReadOnlyMode) {
+                Response = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                    Self->IsReadOnlyMode ? NKikimrScheme::StatusReadOnly : *DatabaseOwnerStatus,
+                    ui64(txId), ui64(selfId), "Database owner unchanged, could not reserve the database at the root SchemeShard");
+                return true;
+            }
+            context.DatabaseOwnerPrepared = true;
+        }
 
         //NOTE: Successful IgniteOperation will leave created operation in Self->Operations and accumulated changes in the context.
         // Unsuccessful IgniteOperation will leave no operation and context will also be clean.
         Response = Self->IgniteOperation(*Request->Get(), context);
+        if (context.PrepareDatabaseOwnerChange && record.TransactionSize() == 1 && record.GetTxId()) {
+            Self->PendingDatabaseOwnerTxId = record.GetTxId();
+            ++Self->DatabaseOwnerRevision;
+            PrepareDatabaseOwnerChange = true;
+            return true;
+        }
 
         //NOTE: Successfully created operation also must be checked for the size of this local tx.
         //
@@ -782,6 +805,18 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
 
     void Complete(const TActorContext& ctx) override {
         Y_ABORT_UNLESS(Response);
+
+        if (PrepareDatabaseOwnerChange) {
+            Self->PendingDatabaseOwnerRequest = Request;
+            ctx.Schedule(TDuration::Seconds(30), new TEvPrivate::TEvDatabaseOwnerTimeout(Self->DatabaseOwnerRevision));
+            Self->ParentDomainLink.SendSync(ctx);
+            return;
+        }
+        if (DatabaseOwnerStatus) {
+            Self->PendingDatabaseOwnerTxId = 0;
+            ++Self->DatabaseOwnerRevision;
+            Self->ParentDomainLink.SendSync(ctx);
+        }
 
         const auto& record = Request->Get()->Record;
         const auto txId = TTxId(record.GetTxId());
@@ -1099,8 +1134,10 @@ NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPropose(TEvSch
     return new TTxOperationProposeCancelTx(this, ev);
 }
 
-NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev) {
-    return new TTxOperationPropose(this, ev);
+NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev,
+        std::optional<NKikimrScheme::EStatus> ownerStatus)
+{
+    return new TTxOperationPropose(this, ev, ownerStatus);
 }
 
 NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPlanStep(TEvTxProcessing::TEvPlanStep::TPtr& ev) {

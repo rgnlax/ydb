@@ -11,6 +11,7 @@
 
 #include <util/generic/yexception.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
@@ -2459,6 +2460,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         Y_ENSURE(GetVersion() < alterData->GetVersion());
         alterData->DatabaseReplicationOwner = DatabaseReplicationOwner;
         alterData->ConfirmedDatabaseOwner = ConfirmedDatabaseOwner;
+        alterData->DatabaseOwnerState = DatabaseOwnerState;
         AlterData = alterData;
     }
 
@@ -3163,6 +3165,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
 
     TString DatabaseReplicationOwner;
     TString ConfirmedDatabaseOwner;
+    NKikimrScheme::TDatabaseOwnerState DatabaseOwnerState;
 
 private:
     bool InitiatedAsGlobal = false;
