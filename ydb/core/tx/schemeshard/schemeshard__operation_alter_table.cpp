@@ -1073,6 +1073,11 @@ public:
         // CDC schema records contain the resulting column name/type/key
         // snapshot, but cannot reproduce defaults or NOT NULL transitions.
         if (hasSchemaReplicationStream) {
+            if (alterData->KeyColumnIds.size() > table->KeyColumnIds.size()) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Cannot change the primary key of a replicated table");
+                return result;
+            }
             for (const auto& column : alter.GetColumns()) {
                 const bool altersExistingColumn = table->GetColumnIdByNameSlow(column.GetName())
                     != TTableInfo::InvalidColumnId;

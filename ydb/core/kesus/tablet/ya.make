@@ -45,6 +45,7 @@ PEERDIR(
     ydb/core/erasure
     ydb/core/metering
     ydb/core/protos
+    ydb/core/scheme_object_events
     ydb/core/tablet_flat
     ydb/library/time_series_vec
     ydb/library/services

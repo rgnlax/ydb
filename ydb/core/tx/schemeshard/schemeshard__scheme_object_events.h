@@ -7,6 +7,7 @@
 #include "user_attributes.h"
 
 #include <ydb/core/scheme_object_events/outbox.h>
+#include <ydb/core/scheme_object_events/sender.h>
 
 namespace NKikimr::NSchemeShard {
 

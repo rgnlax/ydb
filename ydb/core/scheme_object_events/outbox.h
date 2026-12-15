@@ -108,6 +108,10 @@ public:
         return Initialized;
     }
 
+    ui64 GetNextSeqNo() const {
+        return NextSeqNo;
+    }
+
     ui64 GetProducerId() const {
         return ProducerId;
     }

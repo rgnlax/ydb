@@ -15,6 +15,7 @@ namespace NKesus {
 
 struct TKesusTablet::TTxInit : public TTxBase {
     TActorId PreviousTabletActorID;
+    TVector<NSchemeObjectEvents::TOutboxRecord> Records;
 
     explicit TTxInit(TSelf* self)
         : TTxBase(self)
@@ -53,6 +54,12 @@ struct TKesusTablet::TTxInit : public TTxBase {
             }
         }
 
+        ui64 nextSeqNo = 0;
+        if (!NSchemeObjectEvents::TOutboxDb<Schema>(db).Load(nextSeqNo, Records)) {
+            return false;
+        }
+        Self->EventOutbox.Init(Self->TabletID(), nextSeqNo);
+
         // Read SysParams
         {
             auto sysParamsRowset = db.Table<Schema::SysParams>().Range().Select();
@@ -62,6 +69,15 @@ struct TKesusTablet::TTxInit : public TTxBase {
                 ui64 id = sysParamsRowset.GetValue<Schema::SysParams::Id>();
                 TString value = sysParamsRowset.GetValue<Schema::SysParams::Value>();
                 switch (id) {
+                    case Schema::SysParam_EventTopic:
+                        Self->EventTopic = value;
+                        break;
+                    case Schema::SysParam_SchemeShardId:
+                        Self->SchemeShardId = FromString<ui64>(value);
+                        break;
+                    case Schema::SysParam_NodePathId:
+                        Self->NodePathId = FromString<ui64>(value);
+                        break;
                     case Schema::SysParam_KesusPath:
                         Self->KesusPath = value;
                         break;
@@ -278,6 +294,7 @@ struct TKesusTablet::TTxInit : public TTxBase {
         }
 
         Self->ScheduleSelfCheck(ctx);
+        Self->StartEventSender(std::move(Records));
         Self->SignalTabletActive(ctx);
         Self->Become(&TThis::StateWork);
     }

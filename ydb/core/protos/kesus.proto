@@ -28,6 +28,9 @@ message TEvSetConfig {
     Ydb.Coordination.Config Config = 2;
     uint64 Version = 3;
     string Path = 4;
+    string SchemeObjectEventsTopic = 5;
+    uint64 SchemeShardId = 6;
+    uint64 NodePathId = 7;
 }
 
 message TEvSetConfigResult {

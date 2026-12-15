@@ -132,6 +132,12 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TAsyncReplicationAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kAsyncReplicationDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TAsyncReplicationDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::CHANGE_NOT_SET:
         return std::nullopt;
     }

@@ -147,7 +147,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT(handler);
         auto request = MakeHolder<TEvTx>(++txId, TTestTxConfig::SchemeShard);
         auto& tx = *request->Record.AddTransaction();
-        tx = handler->BuildOperation(events.back(), "/MyRoot/secret27", {});
+        tx = std::get<NKikimrSchemeOp::TModifyScheme>(handler->BuildOperation(events.back(), "/MyRoot/secret27", {}));
         tx.SetInternal(true);
         AsyncSend(runtime, TTestTxConfig::SchemeShard, request.Release());
         TestModificationResults(runtime, txId, {{NKikimrScheme::StatusAccepted}});
@@ -186,7 +186,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
             UNIT_ASSERT(handler);
             auto request = MakeHolder<TEvTx>(++txId, TTestTxConfig::SchemeShard);
             auto& tx = *request->Record.AddTransaction();
-            tx = handler->BuildOperation(event, "/MyRoot", {});
+            tx = std::get<NKikimrSchemeOp::TModifyScheme>(handler->BuildOperation(event, "/MyRoot", {}));
             tx.SetInternal(true);
             AsyncSend(runtime, TTestTxConfig::SchemeShard, request.Release());
             TestModificationResults(runtime, txId, {{NKikimrScheme::StatusAccepted}});

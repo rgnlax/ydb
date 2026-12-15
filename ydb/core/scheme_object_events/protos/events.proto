@@ -1,4 +1,5 @@
 import "ydb/core/protos/compaction.proto";
+import "ydb/core/protos/kesus.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/protos/follower_group.proto";
 import "ydb/core/protos/pqconfig.proto";
@@ -353,12 +354,32 @@ message TAsyncReplicationAltered {
 message TAsyncReplicationDropped {
 }
 
+message TRateLimiterResourceCreated {
+    optional uint64 ResourceId = 1;
+    optional string Name = 2;
+    optional NKikimrKesus.THierarchicalDRRResourceConfig Settings = 3;
+}
+
+message TRateLimiterResourceAltered {
+    optional uint64 ResourceId = 1;
+    optional string Name = 2;
+    optional NKikimrKesus.THierarchicalDRRResourceConfig Settings = 3;
+}
+
+message TRateLimiterResourceDropped {
+    optional uint64 ResourceId = 1;
+    optional string Name = 2;
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TRateLimiterResourceCreated RateLimiterResourceCreated = 158;
+        TRateLimiterResourceAltered RateLimiterResourceAltered = 159;
+        TRateLimiterResourceDropped RateLimiterResourceDropped = 160;
         TTransferCreated TransferCreated = 152;
         TTransferAltered TransferAltered = 153;
         TTransferDropped TransferDropped = 154;
