@@ -148,7 +148,21 @@ void RunPublishingOperations(TTestActorRuntime& runtime, TTestEnv& env, ui64& tx
     DropRootDir(runtime, env, txId, "DirB");
 }
 
-void CreateReplicatedTableForValidation(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId) {
+void CreateValidationStream(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId, bool sequenceIdentity) {
+    TestCreateCdcStream(runtime, ++txId, "/MyRoot", Sprintf(R"(
+        TableName: "Table"
+        StreamDescription {
+            Name: "Stream"
+            Mode: ECdcStreamModeUpdate
+            Format: ECdcStreamFormatJson
+            SchemaChanges: true
+            UserAttributes { Key: "__async_replication" Value: '{"supports_column_constraint_barriers":true%s}' }
+        }
+    )", sequenceIdentity ? R"(,"supports_sequence_path_id":true)" : ""));
+    env.TestWaitNotification(runtime, txId);
+}
+
+void CreateReplicatedTableForValidation(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId, bool sequenceIdentity = false) {
     runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
     CreateEventsTopic(runtime, env, txId);
     TestCreateTable(runtime, ++txId, "/MyRoot", R"(
@@ -159,17 +173,7 @@ void CreateReplicatedTableForValidation(TTestActorRuntime& runtime, TTestEnv& en
         KeyColumnNames: ["key"]
     )");
     env.TestWaitNotification(runtime, txId);
-    TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
-        TableName: "Table"
-        StreamDescription {
-            Name: "Stream"
-            Mode: ECdcStreamModeUpdate
-            Format: ECdcStreamFormatJson
-            SchemaChanges: true
-            UserAttributes { Key: "__async_replication" Value: "{\"supports_column_constraint_barriers\":true}" }
-        }
-    )");
-    env.TestWaitNotification(runtime, txId);
+    CreateValidationStream(runtime, env, txId, sequenceIdentity);
 }
 
 void CheckPendingValidationAfterRestart(bool beforeValidation, bool oldStream) {
@@ -298,6 +302,148 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
 
     Y_UNIT_TEST_FLAGS(ResumePendingNotNullAfterRestart, BeforeValidation, OldStream) {
         CheckPendingValidationAfterRestart(BeforeValidation, OldStream);
+    }
+
+    Y_UNIT_TEST(LegacyConstraintStreamRejectsUnboundSequence) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        CreateReplicatedTableForValidation(runtime, env, txId);
+        TestCreateSequence(runtime, ++txId, "/MyRoot", R"(Name: "seq")");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "counter" Type: "Int64" DefaultFromSequence: "/MyRoot/seq" }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "sequence identity support"}});
+
+        // then
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns {
+                Name: "value"
+                DefaultFromLiteral { type { type_id: UTF8 } value { text_value: "changed" } }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST(RejectOtherTableSequenceAndProtectLegacyReference) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+        ui64 txId = 100;
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+                Name: "OtherTable"
+                Columns { Name: "key" Type: "Uint64" }
+                Columns { Name: "serial" Type: "Int64" DefaultFromSequence: "seq" }
+                KeyColumnNames: ["key"]
+            }
+            SequenceDescription { Name: "seq" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Int64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "legacy" Type: "Int64" DefaultFromSequence: "/MyRoot/OtherTable/seq" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        CreateValidationStream(runtime, env, txId, true);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        // when
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "counter" Type: "Int64" DefaultFromSequence: "/MyRoot/OtherTable/seq" }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "standalone sequence"}});
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "value" DefaultFromSequence: "/MyRoot/OtherTable/seq" }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "standalone sequence"}});
+
+        // then
+        TestDropSequence(runtime, ++txId, "/MyRoot/OtherTable", "seq", {NKikimrScheme::StatusPreconditionFailed});
+        TestMoveSequence(runtime, ++txId, "/MyRoot/OtherTable/seq", "/MyRoot/replaced",
+            {NKikimrScheme::StatusPreconditionFailed});
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "OtherTable"
+            DropColumns { Name: "serial" }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "default for a replicated column"}});
+        TestLs(runtime, "/MyRoot/OtherTable/seq", TDescribeOptionsBuilder().SetShowPrivateTable(true), NLs::PathExist);
+    }
+
+    Y_UNIT_TEST(SequenceDefaultKeepsGenerationFromProposalThroughRestart) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        TBlockEventEnqueue enqueue(runtime);
+        ui64 txId = 100;
+        CreateReplicatedTableForValidation(runtime, env, txId, true);
+        TestCreateSequence(runtime, ++txId, "/MyRoot", R"(Name: "seq")");
+        env.TestWaitNotification(runtime, txId);
+        const auto sequence = DescribeSelf(runtime, "/MyRoot/seq");
+        const ui64 alterId = ++txId;
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(runtime, [alterId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == alterId;
+        });
+
+        // when
+        TestAlterTable(runtime, alterId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "counter" Type: "Int64" DefaultFromSequence: "/MyRoot/seq" }
+        )");
+        runtime.WaitFor("accepted sequence default", [&] { return !proposals.empty(); });
+        TestDropSequence(runtime, ++txId, "/MyRoot", "seq", {NKikimrScheme::StatusPreconditionFailed});
+        TestMoveSequence(runtime, ++txId, "/MyRoot/seq", "/MyRoot/replaced", {NKikimrScheme::StatusPreconditionFailed});
+        proposals.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, alterId);
+
+        // then
+        TestDropSequence(runtime, ++txId, "/MyRoot", "seq", {NKikimrScheme::StatusPreconditionFailed});
+        const auto events = ReadEventsOutbox(runtime);
+        const auto* event = FindIfPtr(events, [alterId](const auto& item) {
+            return item.GetColumnConstraintsChanged().GetBarrierTxId() == alterId;
+        });
+        UNIT_ASSERT(event);
+        const auto& change = event->GetColumnConstraintsChanged();
+        UNIT_ASSERT_VALUES_EQUAL(change.ColumnsSize(), 1);
+        const auto& column = change.GetColumns(0);
+        UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromSequence(), "/MyRoot/seq");
+        UNIT_ASSERT_VALUES_EQUAL(column.GetSequencePathId().GetOwnerId(), sequence.GetSchemeshardId());
+        UNIT_ASSERT_VALUES_EQUAL(column.GetSequencePathId().GetLocalId(), sequence.GetPathId());
+
+        const ui64 dropColumnId = ++txId;
+        TestAlterTable(runtime, dropColumnId, "/MyRoot", R"(
+            Name: "Table"
+            DropColumns { Name: "counter" }
+        )");
+        env.TestWaitNotification(runtime, dropColumnId);
+        TestDropSequence(runtime, ++txId, "/MyRoot", "seq");
+        env.TestWaitNotification(runtime, txId);
+        const auto after = ReadEventsOutbox(runtime);
+        const auto* release = FindIfPtr(after, [dropColumnId](const auto& item) {
+            return item.GetColumnConstraintsChanged().GetBarrierTxId() == dropColumnId;
+        });
+        UNIT_ASSERT(release);
+        const auto& dropped = release->GetColumnConstraintsChanged();
+        UNIT_ASSERT_VALUES_EQUAL(dropped.ColumnsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(dropped.GetColumns(0).GetName(), "counter");
+        UNIT_ASSERT(dropped.GetColumns(0).GetDropSequenceColumn());
+        UNIT_ASSERT(AnyOf(after, [&](const auto& item) {
+            return item.HasSequenceDropped() && item.GetSeqNo() > release->GetSeqNo();
+        }));
     }
 
     Y_UNIT_TEST_FLAG(AlterDefaultKeepsAcceptedTopic, DropDefault) {

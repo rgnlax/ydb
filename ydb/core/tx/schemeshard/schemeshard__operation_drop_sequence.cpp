@@ -1,6 +1,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard__scheme_object_events.h"
+#include "schemeshard__table_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/tx/sequenceshard/public/events.h>
@@ -300,6 +301,11 @@ public:
         Y_ABORT_UNLESS(context.SS->Sequences.contains(path->PathId));
         TSequenceInfo::TPtr sequenceInfo = context.SS->Sequences.at(path->PathId);
         Y_ABORT_UNLESS(!sequenceInfo->AlterData);
+
+        if (IsReplicatedSequenceDefault(context, path)) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Sequence is a default for a replicated column");
+            return result;
+        }
 
         if (parent->IsTable() && !parent.IsUnderDeleting()) {
             // TODO: we probably want some kind of usage refcount

@@ -638,7 +638,7 @@ public:
 
         txState->ClearShardsInProgress();
 
-        const bool changedConstraints = ColumnConstraintsChange(context, txState->TargetPathId, false).ColumnsSize();
+        const bool changedConstraints = ColumnConstraintsChange(context, *txState, false).ColumnsSize();
         for (ui32 i = 0; i < txState->Shards.size(); ++i) {
             auto idx = txState->Shards[i].Idx;
             auto datashardId = context.SS->ShardInfos[idx].TabletID;
@@ -997,6 +997,21 @@ public:
                     }
                 }
 
+                if (!sequencePath.Parent()->IsLikeDirectory()
+                    && (Transaction.HasExpectedReplicationOwnerPathId() || HasReplicationStream(context, path)))
+                {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Replicated defaults require a standalone sequence with its own CREATE event");
+                    return result;
+                }
+                if (Transaction.HasExpectedReplicationOwnerPathId() && !AnyOf(Transaction.GetApplyIf(), [&](const auto& guard) {
+                    return guard.GetPathOwnerId() == sequencePath.Base()->PathId.OwnerId
+                        && guard.GetPathId() == sequencePath.Base()->PathId.LocalPathId;
+                })) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed, "Replica default sequence generation changed");
+                    return result;
+                }
+
                 // CreateAlterData compares the column's raw DefaultFromSequence against this set
                 // and stores it verbatim, so insert the same (possibly relative) form.
                 localSequences.insert(defaultFromSequence);
@@ -1090,6 +1105,7 @@ public:
         bool hasLegacyReplicationStream = false;
         bool hasSchemaReplicationStream = false;
         bool supportsColumnConstraints = true;
+        bool supportsSequenceIdentity = true;
         bool supportsPrimaryKeyExtension = true;
         bool hasTableIndex = false;
         bool hasSchemaCdcStream = false;
@@ -1116,6 +1132,7 @@ public:
                     hasSchemaReplicationStream = true;
                     supportsColumnConstraints &= SupportsColumnConstraints(*childPath, pendingValidation);
                     const auto& attrs = childPath->AsyncReplication;
+                    supportsSequenceIdentity &= attrs.IsMap() && attrs["supports_sequence_path_id"].GetBoolean();
                     if (alter.KeyColumnNamesSize()) {
                         supportsPrimaryKeyExtension &= attrs.IsMap() && attrs["supports_primary_key_extension"].GetBoolean()
                             && stream->State == NKikimrSchemeOp::ECdcStreamStateReady
@@ -1200,7 +1217,17 @@ public:
                     return result;
                 }
             }
-            bool needsConstraintBarrier = false;
+            const bool dropsSequenceColumn = AnyOf(alterData->Columns, [&](const auto& item) {
+                return DropsSequenceColumn(item.second, alterData->AlterVersion);
+            });
+            if (dropsSequenceColumn && (!supportsColumnConstraints || !supportsSequenceIdentity || !IsUserTablePath(path)
+                || alterData->KeyColumnIds.size() > table->KeyColumnIds.size()))
+            {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Dropping a sequence-backed column requires sequence identity support. DROP DEFAULT first");
+                return result;
+            }
+            bool needsConstraintBarrier = dropsSequenceColumn;
             for (const auto& column : alter.GetColumns()) {
                 const bool altersExistingColumn = table->GetColumnIdByNameSlow(column.GetName())
                     != TTableInfo::InvalidColumnId;
@@ -1213,10 +1240,16 @@ public:
                     || column.HasEmptyDefault() || column.GetSetNotNullInProgress()
                     || (column.HasNotNull() && (column.GetNotNull() || altersExistingColumn));
                 needsConstraintBarrier |= changedConstraints;
+                if (column.HasDefaultFromSequence() && (!supportsSequenceIdentity || column.GetIsBuildInProgress()
+                    || !column.GetDefaultFromSequence().StartsWith('/') || (!altersExistingColumn && column.GetNotNull())))
+                {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Sequence defaults require an absolute path, a nullable new column and sequence identity support on all replicas");
+                    return result;
+                }
                 if (column.HasDefaultFromExpression()
                     || (changedConstraints && (hasLegacyReplicationStream || !supportsColumnConstraints || !IsUserTablePath(path)
-                        || alterData->KeyColumnIds.size() > table->KeyColumnIds.size()
-                        || (column.GetIsBuildInProgress() && column.HasDefaultFromSequence()))))
+                        || alterData->KeyColumnIds.size() > table->KeyColumnIds.size())))
                 {
                     result->SetError(NKikimrScheme::StatusPreconditionFailed,
                         "Cannot alter column defaults or NOT NULL on replicated table");
@@ -1226,7 +1259,7 @@ public:
             if (needsConstraintBarrier) {
                 if (pendingValidation) {
                     eventTopic = (*validation)->SchemeObjectEventTopic;
-                } else if (Transaction.GetInternal() && AllOf(alter.GetColumns(), [](const auto& column) {
+                } else if (Transaction.GetInternal() && alter.ColumnsSize() && AllOf(alter.GetColumns(), [](const auto& column) {
                     return column.GetIsBuildInProgress();
                 })) {
                     const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(OperationId.GetTxId());
@@ -1261,6 +1294,7 @@ public:
         *alterData->TableDescriptionFull->MutableActivateCdcStreams() = alter.GetActivateCdcStreams();
         table->PrepareAlter(alterData);
         PrepareChanges(OperationId, path.Base(), table, bindingChanges, eventTopic, context);
+        context.SS->UpdateSequenceDefaults(path.Base()->PathId, *table);
 
         SetState(NextState());
         return result;
@@ -1312,12 +1346,12 @@ ISubOperation::TPtr CreateFinalizeBuildIndexImplTable(TOperationId id, TTxState:
 // __ydb_row_id column), append a DropSequence sub-operation so the backing sequence is
 // removed together with the column. Sequences that live outside the table (an explicit
 // user-created sequence referenced as a column default) are left untouched.
-static void AppendOwnedSequenceDrops(TVector<ISubOperation::TPtr>& result, TOperationId id,
+static ISubOperation::TPtr AppendOwnedSequenceDrops(TVector<ISubOperation::TPtr>& result, TOperationId id,
         const TTxTransaction& tx, const TPath& tablePath, TOperationContext& context)
 {
     const auto& alter = tx.GetAlterTable();
     if (alter.DropColumnsSize() == 0) {
-        return;
+        return nullptr;
     }
 
     Y_ABORT_UNLESS(context.SS->Tables.contains(tablePath.Base()->PathId));
@@ -1357,11 +1391,17 @@ static void AppendOwnedSequenceDrops(TVector<ISubOperation::TPtr>& result, TOper
             continue;
         }
 
+        if (IsReplicatedSequenceDefault(context, seqPath, tablePath.Base()->PathId)) {
+            return CreateReject(id, NKikimrScheme::StatusPreconditionFailed,
+                "Sequence is a default for a replicated column");
+        }
+
         auto dropSequence = TransactionTemplate(tablePath.PathString(),
             NKikimrSchemeOp::EOperationType::ESchemeOpDropSequence);
         dropSequence.MutableDrop()->SetName(seqLeaf);
         result.push_back(CreateDropSequence(NextPartId(id, result), dropSequence));
     }
+    return nullptr;
 }
 
 // Collect changes by implementation-table path so independent alterations can share
@@ -1736,7 +1776,8 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
     }
 
     const bool indexChange = !alter.HasReplicationConfig() && (alter.TableIndexesSize() || path.IsInsideTableIndexPath());
-    const bool columnChange = !alter.HasReplicationConfig() && (alter.ColumnsSize() || alter.KeyColumnNamesSize());
+    const bool columnChange = !alter.HasReplicationConfig()
+        && (alter.ColumnsSize() || alter.DropColumnsSize() || alter.KeyColumnNamesSize());
     if (tx.HasExpectedReplicationOwnerPathId() && (indexChange || columnChange)) {
         const auto base = path.IsInsideTableIndexPath() ? path.Parent().Parent() : path;
         const auto checks = base.Check();
@@ -1780,7 +1821,9 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
     if (path.IsCommonSensePath()) {
         TVector<ISubOperation::TPtr> result;
         result.push_back(CreateAlterTable(NextPartId(id, result), tx));
-        AppendOwnedSequenceDrops(result, id, tx, path, context);
+        if (auto reject = AppendOwnedSequenceDrops(result, id, tx, path, context)) {
+            return {reject};
+        }
         if (auto reject = AppendIndexImplTableAlters(result, id, tx, path, context)) {
             return {reject};
         }
