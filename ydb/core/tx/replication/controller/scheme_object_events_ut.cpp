@@ -566,6 +566,64 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
     }
 
+    Y_UNIT_TEST(ColumnTableWithInlineIndexFollowsAlterAndDrop) {
+        // given
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);
+        flags.FeatureFlags.SetEnableLocalMinMaxIndex(true);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        const TString dst = "/Root/dst/records";
+        env.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/src/records` (
+                ts Timestamp NOT NULL, payload Utf8, PRIMARY KEY(ts),
+                INDEX idx_minmax LOCAL USING min_max ON (payload)
+            ) PARTITION BY HASH(ts) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )");
+        WaitUntil([&] { return env.DescribeColumnTable(dst).GetSchema().IndexesSize() == 1; }, "inline index");
+
+        // when
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/records` ADD COLUMN note Uint64;");
+
+        // then
+        WaitUntil([&] { return env.DescribeColumnTable(dst).GetSchema().ColumnsSize() == 3; }, "indexed table altered");
+        env.ExecuteSchemeQuery("DROP TABLE `/Root/src/records`;");
+        WaitUntil([&] { return !env.Exists(dst); }, "indexed table dropped");
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST(ColumnTableStatisticsFollowSourceWithoutSchemaChanges) {
+        // given
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableColumnStatistics(true);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        const TString dst = "/Root/dst/orders";
+        env.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/src/orders` (
+                id Uint64 NOT NULL, customer_id Uint64, order_date Date, PRIMARY KEY(id)
+            ) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )");
+        WaitUntil([&] { return env.Exists(dst); }, "column table created");
+
+        // when
+        env.ExecuteSchemeQuery(R"(
+            ALTER TABLE `/Root/src/orders` ADD STATISTICS cust_date ON (customer_id, order_date) WITH (COUNT_MIN_SKETCH);
+        )");
+
+        // then
+        WaitUntil([&] {
+            const auto table = env.DescribeColumnTable(dst);
+            return table.MultiColumnStatisticsSize() == 1 && table.GetMultiColumnStatistics(0).GetName() == "cust_date";
+        }, "statistics added");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/orders` DROP STATISTICS cust_date;");
+        WaitUntil([&] {
+            const auto table = env.DescribeColumnTable(dst);
+            return table.HasSchema() && !table.MultiColumnStatisticsSize();
+        }, "statistics dropped");
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
     Y_UNIT_TEST(StandaloneColumnTableRejectsLocalReplacement) {
         // given
         TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
