@@ -209,7 +209,7 @@ bool CheckIndexNotNullConstraints(const NKikimrSchemeOp::TTableDescription& alte
 TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table, const NKikimrSchemeOp::TTableDescription& alter,
                                       const bool shadowDataAllowed, const THashSet<TString>& localSequences,
                                       TString& errStr, NKikimrScheme::EStatus& status, TOperationContext& context,
-                                      bool isInternal = false) {
+                                      bool& requiresExistingBindings, bool isInternal) {
     const TAppData* appData = AppData(context.Ctx);
 
     if (!path.IsCommonSensePath()) {
@@ -376,10 +376,69 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
 
     const bool isServerless = context.SS->IsServerlessDomain(TPath::Init(context.SS->RootPathId(), context.SS));
 
+    const auto isLogChannelBound = [&](ui32 channel, TStringBuf kind) {
+        if (kind.empty() || !path.IsCommonSensePath() || table->GetPartitionStore().empty()) {
+            return false;
+        }
+        const auto& pools = path.DomainInfo()->EffectiveStoragePools();
+        for (const auto& shardIdx : table->GetPartitionStore() | std::views::keys) {
+            const auto* shard = context.SS->ShardInfos.FindPtr(shardIdx);
+            if (!shard || shard->PathId != path.Base()->PathId || shard->TabletType != ETabletType::DataShard
+                || shard->TabletID == InvalidTabletId || shard->BindedChannels.size() <= channel)
+            {
+                return false;
+            }
+            const auto& binding = shard->BindedChannels[channel];
+            if (binding.GetStoragePoolKind() != kind || binding.GetStoragePoolName().empty()
+                || !AnyOf(pools, [&](const auto& pool) {
+                    return pool.GetName() == binding.GetStoragePoolName() && pool.GetKind() == kind;
+                }))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Check an explicit request even on replay. An inherited mandatory log must
+    // not constrain unrelated storage changes on a subsequent ALTER.
+    const auto& changes = alter.GetPartitionConfig();
+    const auto requiresLogMedia = [](const NKikimrSchemeOp::TFamilyDescription& family) {
+        const auto& storage = family.GetStorageConfig();
+        return !storage.GetSysLog().GetAllowOtherKinds() || !storage.GetLog().GetAllowOtherKinds();
+    };
+    requiresExistingBindings = AnyOf(changes.GetColumnFamilies(), requiresLogMedia)
+        || AnyOf(changes.GetTiers(), [&](const auto& tier) { return requiresLogMedia(tier.GetFamily()); });
+    std::array<TStringBuf, 2> verifiedLogKinds{};
+    if (requiresExistingBindings) {
+        if (changes.TiersSize() || changes.ColumnFamiliesSize() != 1
+            || changes.GetColumnFamilies(0).HasStorage()
+            || !CheckAllowedFields(changes.GetColumnFamilies(0).GetStorageConfig(), {"SysLog", "Log"})
+            || AnyOf(alter.GetColumns(), [](const auto& column) { return column.HasFamily() || column.HasFamilyName(); }))
+        {
+            status = NKikimrScheme::StatusInvalidParameter;
+            errStr = "Cannot require commit log media together with other storage or family changes";
+            return nullptr;
+        }
+        const auto& storage = changes.GetColumnFamilies(0).GetStorageConfig();
+        for (ui32 channel = 0; channel < verifiedLogKinds.size(); ++channel) {
+            const auto& log = channel == 0 ? storage.GetSysLog() : storage.GetLog();
+            if (!log.GetAllowOtherKinds()) {
+                if (!isLogChannelBound(channel, log.GetPreferredPoolKind())) {
+                    status = NKikimrScheme::StatusInvalidParameter;
+                    errStr = TStringBuilder() << "Incompatible alter of storage config: cannot confirm media for commit log channel "
+                        << channel << " on every shard";
+                    return nullptr;
+                }
+                verifiedLogKinds[channel] = log.GetPreferredPoolKind();
+            }
+        }
+    }
+
     NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
     const bool tieringPolicySpecified = copyAlter.GetPartitionConfig().HasTieringPolicy();
     if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, table->PartitionConfig(), copyAlter.GetPartitionConfig(), copyAlter.GetColumns(), appData, isServerless, errStr)
-        || !TPartitionConfigMerger::VerifyAlterParams(table->PartitionConfig(), compilationPartitionConfig, appData, shadowDataAllowed, errStr)) {
+        || !TPartitionConfigMerger::VerifyAlterParams(table->PartitionConfig(), compilationPartitionConfig, appData, shadowDataAllowed, errStr, verifiedLogKinds)) {
         status = NKikimrScheme::StatusInvalidParameter;
         return nullptr;
     }
@@ -1022,11 +1081,17 @@ public:
         }
 
         NKikimrScheme::EStatus status;
+        bool requiresExistingBindings = false;
         TTableInfo::TAlterDataPtr alterData = ParseParams(
             path, table, alter, IsShadowDataAllowed(), localSequences, errStr, status, context,
-            Transaction.GetInternal());
+            requiresExistingBindings, Transaction.GetInternal());
         if (!alterData) {
             result->SetError(status, errStr);
+            return result;
+        }
+        if (requiresExistingBindings && !table->GetSplitOpsInFlight().empty()) {
+            result->SetError(NKikimrScheme::StatusMultipleModifications,
+                "Cannot verify commit log media while table partitions are changing");
             return result;
         }
 
@@ -1096,7 +1161,9 @@ public:
 
         TBindingsRoomsChanges bindingChanges;
 
-        if (context.SS->IsStorageConfigLogic(table)) {
+        // Re-resolving unrelated data pools could move a family to another
+        // already bound channel even if the list of pool names stays the same.
+        if (!requiresExistingBindings && context.SS->IsStorageConfigLogic(table)) {
             if (!context.SS->GetBindingsRoomsChanges(path.GetPathIdForDomain(), table->GetPartitions(), alterData->PartitionConfigFull(), bindingChanges, errStr)) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
                 return result;

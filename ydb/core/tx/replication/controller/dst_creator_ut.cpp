@@ -2104,6 +2104,81 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         });
     }
 
+    Y_UNIT_TEST_TWIN(RequireCurrentCommitLogMedia, Log1) {
+        TEnv env;
+        auto table = MakeTableDescription({
+            .Name = "Src",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}},
+            .ReplicationConfig = Nothing(),
+            .UniformPartitions = 2,
+        });
+        auto* family = table->MutablePartitionConfig()->AddColumnFamilies();
+        family->SetId(0);
+        auto* storage = family->MutableStorageConfig();
+        for (auto* channel : {storage->MutableSysLog(), storage->MutableLog(), storage->MutableData()}) {
+            channel->SetPreferredPoolKind("test");
+        }
+        env.CreateTable("/Root", *table);
+        table->SetName("Existing");
+        TTestTableDescription::TReplicationConfig::Default().SerializeTo(*table->MutableReplicationConfig());
+        env.CreateTable("/Root", *table);
+
+        const auto describe = [&](const TString& path) {
+            const auto response = env.Send<TEvYdbProxy::TEvDescribeTableResponse>(env.GetYdbProxy(),
+                new TEvYdbProxy::TEvDescribeTableRequest(path, {}));
+            const auto& result = response->Get()->Result;
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result.GetTableDescription().GetStorageSettings();
+        };
+        const auto alter = [&](const std::string& kind, NYdb::EStatus status) {
+            NYdb::NTable::TAlterTableSettings settings;
+            if (Log1) {
+                settings.BeginAlterStorageSettings().SetTabletCommitLog1(kind).EndAlterStorageSettings();
+            } else {
+                settings.BeginAlterStorageSettings().SetTabletCommitLog0(kind).EndAlterStorageSettings();
+            }
+            const auto response = env.Send<TEvYdbProxy::TEvAlterTableResponse>(env.GetYdbProxy(),
+                new TEvYdbProxy::TEvAlterTableRequest("/Root/Src", settings));
+            const auto& result = response->Get()->Result;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), status, result.GetIssues().ToString());
+        };
+        const auto before = describe("/Root/Src");
+        UNIT_ASSERT(!before.GetTabletCommitLog0() && !before.GetTabletCommitLog1());
+        NYdb::NTable::TTableClient client(env.GetDriver());
+        auto session = client.CreateSession().GetValueSync().GetSession();
+        const auto write = session.ExecuteDataQuery(
+            "UPSERT INTO `/Root/Src` (key) VALUES (1u), (3000000000u);",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        alter("test", NYdb::EStatus::SUCCESS);
+        alter("test", NYdb::EStatus::SUCCESS);
+        alter("other", NYdb::EStatus::BAD_REQUEST);
+        const auto after = describe("/Root/Src");
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletCommitLog0().value_or(""), Log1 ? "" : "test");
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTabletCommitLog1().value_or(""), Log1 ? "test" : "");
+        const auto read = session.ExecuteDataQuery(
+            "SELECT key FROM `/Root/Src` WHERE key IN (1u, 3000000000u);",
+            NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(read.GetResultSet(0).RowsCount(), 2);
+
+        const auto attach = [&](const TString& dst) {
+            env.GetRuntime().Register(CreateDstCreator(env.GetSender(), env.GetSchemeshardId("/Root/Src"),
+                env.GetYdbProxy(), "/Root", env.GetPathId("/Root"), 1, 1, TReplication::ETargetKind::Table,
+                "/Root/Src", dst));
+            return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        };
+        const auto existing = attach("/Root/Existing");
+        UNIT_ASSERT_VALUES_EQUAL(existing->Get()->Status, NKikimrScheme::StatusSchemeError);
+        UNIT_ASSERT_STRING_CONTAINS(existing->Get()->Error, Log1 ? "tablet_commit_log1" : "tablet_commit_log0");
+        const auto fresh = attach("/Root/Fresh");
+        UNIT_ASSERT_C(fresh->Get()->IsSuccess(), fresh->Get()->Error);
+        const auto replica = describe("/Root/Fresh");
+        UNIT_ASSERT(replica.GetTabletCommitLog0() == after.GetTabletCommitLog0());
+        UNIT_ASSERT(replica.GetTabletCommitLog1() == after.GetTabletCommitLog1());
+    }
+
     Y_UNIT_TEST(ColumnFamilyAssignmentMismatch) {
         ExistingDstFamily("Column family mismatch", [](auto& destination) {
             destination.MutableColumns(1)->ClearFamilyName();

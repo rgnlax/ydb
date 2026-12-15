@@ -63,6 +63,7 @@
 #include <util/generic/ptr.h>
 #include <util/generic/queue.h>
 #include <util/generic/set.h>
+#include <util/generic/strbuf.h>
 #include <util/generic/vector.h>
 
 #include <array>
@@ -331,8 +332,8 @@ struct TPartitionConfigMerger {
         const NKikimrSchemeOp::TPartitionConfig& dstConfig,
         const TAppData* appData,
         const bool shadowDataAllowed,
-        TString& errDescr
-        );
+        TString& errDescr,
+        const std::array<TStringBuf, 2>& verifiedLogKinds = {});
 
     static bool VerifyCompactionPolicy(
         const NKikimrCompaction::TCompactionPolicy& policy,
