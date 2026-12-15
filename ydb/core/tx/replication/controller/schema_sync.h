@@ -59,6 +59,7 @@ struct TSchemaSyncState {
     TInstant LastRoundTime;
     TInstant LastWalkTime;
     bool InitialRoundDone = false;
+    bool PendingCommitWalk = false;
     TString RoundIssue;
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;

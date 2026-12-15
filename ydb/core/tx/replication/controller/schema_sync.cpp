@@ -130,6 +130,7 @@ void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncStat
         NIceDb::TUpdate<Schema::SchemaSync::LastRoundTime>(state.LastRoundTime.MicroSeconds()),
         NIceDb::TUpdate<Schema::SchemaSync::LastWalkTime>(state.LastWalkTime.MicroSeconds()),
         NIceDb::TUpdate<Schema::SchemaSync::InitialRoundDone>(state.InitialRoundDone),
+        NIceDb::TUpdate<Schema::SchemaSync::PendingCommitWalk>(state.PendingCommitWalk),
         NIceDb::TUpdate<Schema::SchemaSync::RoundIssue>(state.RoundIssue),
         NIceDb::TUpdate<Schema::SchemaSync::NextObjectId>(state.NextObjectId));
     if (state.Version) {

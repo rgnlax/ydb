@@ -173,7 +173,8 @@ class TReplication::TImpl: public TLagProvider {
 
     // The version alone may skip the walk only when nothing waits for a round's decision.
     bool IsWalkDue(TInstant now) const {
-        if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaRoundRequested || !HeldTargets.empty()
+        if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaSync.PendingCommitWalk
+            || SchemaRoundRequested || !HeldTargets.empty()
             || VersionCoversScope != true)
         {
             return true;
@@ -199,7 +200,11 @@ class TReplication::TImpl: public TLagProvider {
         if (SchemaPoller || !YdbProxy || DesiredState == EState::Done) {
             return;
         }
-        if (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused)) {
+        // A deferred PAUSE can still need a walk lost during a controller reboot
+        // to unblock a write committed before an outstanding schema barrier.
+        if (SchemaSync.InitialRoundDone && (State == EState::Paused
+            || (DesiredState == EState::Paused && !SchemaSync.PendingCommitWalk)))
+        {
             return;
         }
 
@@ -641,6 +646,22 @@ const TReplication::ITarget* TReplication::FindBaseTableTarget(const ITarget& in
 
 TVector<TReplication::ITarget*> TReplication::GetTargets() const {
     return Impl->GetTargets();
+}
+
+bool TReplication::HasTableTargets() const {
+    return AnyOf(Impl->Targets, [](const auto& item) {
+        return item.second->GetKind() == ETargetKind::Table || item.second->GetKind() == ETargetKind::IndexTable;
+    });
+}
+
+bool TReplication::HasGlobalCatalog() const {
+    return IsSchemaSync(Impl->Config) && Impl->Config.GetConsistencySettings().HasGlobal();
+}
+
+bool TReplication::WaitsForCatalogWalk() const {
+    // DONE retires source lookups. Drain writes for the existing targets and
+    // leave the walk pending until DONE erases the catalog or STANDBY resumes it.
+    return Impl->SchemaSync.PendingCommitWalk && Impl->DesiredState != EState::Done;
 }
 
 TVector<TString> TReplication::GetTargetTablePaths() const {

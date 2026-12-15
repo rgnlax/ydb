@@ -13,7 +13,7 @@ TRowVersion Version(ui64 step) {
 TPendingWriteVersions Pending(std::initializer_list<TRowVersion> versions) {
     TPendingWriteVersions pending;
     for (const auto& version : versions) {
-        pending.emplace(version, THashSet<ui32>());
+        pending.try_emplace(version);
     }
     return pending;
 }

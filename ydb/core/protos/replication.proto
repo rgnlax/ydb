@@ -408,11 +408,13 @@ message TEvHandshake {
     // Older controllers compare complete serialized schema reports.
     optional bool SupportsIndexMetadata = 2 [default = false];
     optional bool SupportsSourceOffsets = 3 [default = false];
+    optional bool SupportsTxIdCookie = 4 [default = false];
 }
 
 message TEvStatus {
     repeated TWorkerIdentity Workers = 1;
     optional bool SupportsSourceOffsets = 2 [default = false];
+    optional bool SupportsTxIdCookie = 3 [default = false];
 }
 
 message TEvSourceOffsetReport {

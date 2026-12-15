@@ -177,7 +177,7 @@ public:
         return Generation;
     }
 
-    void Handle(IActorOps* ops, TEvService::TEvHandshake::TPtr& ev) {
+    void Handle(IActorOps* ops, TEvService::TEvHandshake::TPtr& ev, bool reconnect) {
         const ui64 generation = ev->Get()->Record.GetController().GetGeneration();
         Y_ABORT_UNLESS(Generation <= generation);
 
@@ -185,10 +185,17 @@ public:
         Generation = generation;
         SupportsIndexMetadata = ev->Get()->Record.GetSupportsIndexMetadata();
         SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
+        SupportsTxIdCookie = ev->Get()->Record.GetSupportsTxIdCookie();
+        if (reconnect) {
+            // The controller can retire assignments while this service is disconnected.
+            // Keep the waiters and reissue their requests below with a fresh cookie.
+            ResetTxIdCache();
+        }
 
         auto status = MakeHolder<TEvService::TEvStatus>();
         auto& record = status->Record;
         record.SetSupportsSourceOffsets(true);
+        record.SetSupportsTxIdCookie(true);
 
         for (const auto& [id, _] : Workers) {
             id.Serialize(*record.AddWorkers());
@@ -217,7 +224,7 @@ public:
         }
 
         if (versionsWithoutTxId) {
-            ops->Send(ActorId, new TEvService::TEvGetTxId(versionsWithoutTxId));
+            ops->Send(ActorId, new TEvService::TEvGetTxId(versionsWithoutTxId), 0, TxIdCookie);
         }
     }
 
@@ -299,6 +306,17 @@ public:
         return actorId;
     }
 
+    void ClearUnusedWriteTxIds() {
+        if (Workers.size() != IndexBuildWorkers.size() + SchemeObjectEventsWorkers.size()) {
+            return;
+        }
+
+        // Catalog drops can retire all assignments while the events worker
+        // keeps this session alive. Fence delayed replies to former workers.
+        ResetTxIdCache();
+        PendingTxId.clear();
+    }
+
     void StopWorker(IActorOps* ops, const TWorkerId& id) {
         auto it = Workers.find(id);
         Y_ABORT_UNLESS(it != Workers.end());
@@ -318,6 +336,7 @@ public:
         DataEnded.erase(id);
         RemoveWorkerHeartbeat(id);
         Workers.erase(it);
+        ClearUnusedWriteTxIds();
     }
 
     template <typename... Args>
@@ -334,6 +353,7 @@ public:
         DataEnded.erase(it->second);
         RemoveWorkerHeartbeat(it->second);
         Workers.erase(it->second);
+        ClearUnusedWriteTxIds();
 
         PendingStatsValues.erase(it->second);
         if (PendingStatsValues.empty()) {
@@ -449,7 +469,7 @@ public:
         }
 
         if (versionsWithoutTxId) {
-            ops->Send(ActorId, new TEvService::TEvGetTxId(versionsWithoutTxId));
+            ops->Send(ActorId, new TEvService::TEvGetTxId(versionsWithoutTxId), 0, TxIdCookie);
         }
 
         if (result) {
@@ -473,6 +493,10 @@ public:
                 }
             }
             ops->Send(GetWorkerActorId(id), ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
+            return;
+        }
+
+        if (ev->Cookie != TxIdCookie) {
             return;
         }
 
@@ -574,6 +598,11 @@ public:
     }
 
 private:
+    void ResetTxIdCache() {
+        TxIds.clear();
+        TxIdCookie = SupportsTxIdCookie ? TxIdCookie + 1 : 0;
+    }
+
     void RemoveWorkerHeartbeat(const TWorkerId& id) {
         const auto version = Workers.at(id).Heartbeat;
         WorkersWithHeartbeat.erase(id);
@@ -605,6 +634,8 @@ private:
     ui64 Generation;
     bool SupportsIndexMetadata = false;
     bool SupportsSourceOffsets = false;
+    bool SupportsTxIdCookie = false;
+    ui64 TxIdCookie = 0;
     const ui64 ControllerTabletId;
     THashMap<TWorkerId, TWorkerInfo> Workers;
     THashMap<TActorId, TWorkerId> ActorIdToWorkerId;
@@ -758,11 +789,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         const auto& record = ev->Get()->Record;
         const auto& controller = record.GetController();
 
-        auto it = Sessions.find(controller.GetTabletId());
-        if (it == Sessions.end()) {
-            it = Sessions.emplace(controller.GetTabletId(), TSessionInfo{ev->Sender, controller.GetTabletId()}).first;
-        }
-
+        auto [it, created] = Sessions.try_emplace(controller.GetTabletId(), ev->Sender, controller.GetTabletId());
         auto& session = it->second;
 
         if (session.GetGeneration() > controller.GetGeneration()) {
@@ -772,7 +799,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             return;
         }
 
-        session.Handle(this, ev);
+        session.Handle(this, ev, !created);
     }
 
     template <typename... Args>
