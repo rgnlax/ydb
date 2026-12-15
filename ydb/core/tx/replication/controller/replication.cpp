@@ -222,6 +222,10 @@ class TReplication::TImpl: public TLagProvider {
             }
         }
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
+        if (auto& probe = SchemaSync.EventProbe) {
+            probe->RoundId = SchemaRoundId + 1;
+            request.Probe.emplace(probe->SrcPath, probe->Kind);
+        }
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
