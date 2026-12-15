@@ -8,6 +8,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/replication/controller/scheme_object_event_handlers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/tx/schemeshard/ut_helpers/olap_helpers.h>
 #include <ydb/core/tx/tx.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/lib/value/value.h>
@@ -1423,6 +1424,178 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
         CheckPathEntity(events.front(), self, "/MyRoot/DirA");
         CheckOwnerAltered(events.front(), self);
+    }
+
+    Y_UNIT_TEST(CommitLogMediaDeltaKeepsPhysicalChannels) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true).NStoragePools(3));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+        for (const auto* name : {"orders", "replica"}) {
+            TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "%s"
+                Columns { Name: "id" Type: "Uint64" }
+                KeyColumnNames: ["id"]
+                UniformPartitionsCount: 2
+                PartitionConfig { ColumnFamilies { Id: 0 StorageConfig {
+                    SysLog { PreferredPoolKind: "pool-kind-1" }
+                    Log { PreferredPoolKind: "pool-kind-2" }
+                    Data { PreferredPoolKind: "pool-kind-3" }
+                } } }
+            )", name));
+            env.TestWaitNotification(runtime, txId);
+        }
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        CreateEventsTopic(runtime, env, txId);
+        const auto bindings = [&] {
+            return LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"((
+                (let range '('('ShardId (Null) (Void)) '('ChannelId (Null) (Void))))
+                (let fields '('ShardId 'ChannelId 'PoolName 'Binding))
+                (let shards '('('ShardIdx (Null) (Void))))
+                (return (AsList
+                    (SetResult 'Bindings (SelectRange 'ChannelsBinding range fields '()))
+                    (SetResult 'Rooms (SelectRange 'TableShardPartitionConfigs shards '('ShardIdx 'PartitionConfig) '()))
+                ))
+            ))").SerializeAsString();
+        };
+        const auto before = bindings();
+        // Moving data from channel 2 to the already bound channel 1 would only change rooms.
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "orders"
+            PartitionConfig { ColumnFamilies { Id: 0 StorageConfig {
+                SysLog { PreferredPoolKind: "pool-kind-1" AllowOtherKinds: false }
+                Data { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false }
+            } } }
+        )", {NKikimrScheme::StatusInvalidParameter});
+        for (const auto* channel : {
+            R"(SysLog { PreferredPoolKind: "pool-kind-1" AllowOtherKinds: false })",
+            R"(Log { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: false })"})
+        {
+            TestAlterTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
+                Name: "orders"
+                PartitionConfig { ColumnFamilies { Id: 0 StorageConfig { %s } } }
+            )", channel));
+            env.TestWaitNotification(runtime, txId);
+        }
+        // Repeating mandatory SysLog is still explicit. Data cannot reuse channel 0,
+        // so this request would physically add a new channel.
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "orders"
+            PartitionConfig { ColumnFamilies { Id: 0 StorageConfig {
+                SysLog { PreferredPoolKind: "pool-kind-1" AllowOtherKinds: false }
+                Data { PreferredPoolKind: "pool-kind-1" AllowOtherKinds: false }
+            } } }
+        )", {NKikimrScheme::StatusInvalidParameter});
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "orders"
+            PartitionConfig { ColumnFamilies { Id: 0 StorageConfig {
+                Log { PreferredPoolKind: "pool-kind-2" AllowOtherKinds: true }
+            } } }
+        )", {NKikimrScheme::StatusInvalidParameter});
+
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2);
+        for (size_t i = 0; i < events.size(); ++i) {
+            const auto& event = events[i];
+            UNIT_ASSERT(event.HasTableAltered());
+            const auto& settings = event.GetTableAltered().GetSettings();
+            UNIT_ASSERT_VALUES_EQUAL(settings.ColumnFamiliesSize(), 1);
+            const auto& delta = settings.GetColumnFamilies(0).GetStorageConfig();
+            UNIT_ASSERT_VALUES_EQUAL(delta.HasSysLog(), i == 0);
+            UNIT_ASSERT_VALUES_EQUAL(delta.HasLog(), i == 1);
+            UNIT_ASSERT(!delta.HasData());
+            const auto& log = i ? delta.GetLog() : delta.GetSysLog();
+            UNIT_ASSERT(!log.GetAllowOtherKinds());
+            UNIT_ASSERT_VALUES_EQUAL(log.GetPreferredPoolKind(), i ? "pool-kind-2" : "pool-kind-1");
+
+            const auto* handler = NReplication::NController::FindSchemeObjectEventHandler(event.GetChangeCase());
+            UNIT_ASSERT(handler);
+            for (ui32 delivery = 0; delivery < 2; ++delivery) {
+                auto request = MakeHolder<TEvTx>(++txId, TTestTxConfig::SchemeShard);
+                auto& tx = *request->Record.AddTransaction();
+                tx = std::get<NKikimrSchemeOp::TModifyScheme>(handler->BuildOperation(event, "/MyRoot/replica", {}));
+                tx.SetInternal(true);
+                AsyncSend(runtime, TTestTxConfig::SchemeShard, request.Release());
+                TestModificationResult(runtime, txId);
+                env.TestWaitNotification(runtime, txId);
+            }
+            const auto replica = DescribePath(runtime, "/MyRoot/replica", true);
+            const auto& config = replica.GetPathDescription().GetTable().GetPartitionConfig();
+            UNIT_ASSERT_VALUES_EQUAL(config.ColumnFamiliesSize(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(config.GetColumnFamilies(0).GetId(), 0);
+            const auto& storage = config.GetColumnFamilies(0).GetStorageConfig();
+            UNIT_ASSERT(!storage.GetSysLog().GetAllowOtherKinds());
+            UNIT_ASSERT_VALUES_EQUAL(storage.GetLog().GetAllowOtherKinds(), i == 0);
+            UNIT_ASSERT(storage.GetData().GetAllowOtherKinds());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(bindings(), before);
+        // Inheriting the same mandatory logs must not block an ordinary data ALTER.
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "orders"
+            PartitionConfig { ColumnFamilies { Id: 0 StorageConfig {
+                Data { PreferredPoolKind: "pool-kind-1" AllowOtherKinds: false }
+            } } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT(bindings() != before);
+    }
+
+    Y_UNIT_TEST_FLAGS(CommitLogMediaRequiresEveryShardBinding, MissingKind, Replay) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true).NStoragePools(1));
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "orders"
+            Columns { Name: "id" Type: "Uint64" }
+            KeyColumnNames: ["id"]
+            UniformPartitionsCount: 2
+            PartitionConfig { ColumnFamilies { Id: 0 StorageConfig {
+                SysLog {}
+                Log {}
+                Data { PreferredPoolKind: "pool-kind-1" }
+            } } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const TString requireBoth = R"(
+            Name: "orders"
+            PartitionConfig { ColumnFamilies { Id: 0 StorageConfig {
+                SysLog { PreferredPoolKind: "pool-kind-1" AllowOtherKinds: false }
+                Log { PreferredPoolKind: "pool-kind-1" AllowOtherKinds: false }
+            } } }
+        )";
+        if (Replay) {
+            TestAlterTable(runtime, ++txId, "/MyRoot", requireBoth);
+            env.TestWaitNotification(runtime, txId);
+        }
+        const auto table = DescribePath(runtime, "/MyRoot/orders", true);
+        const auto& partitions = table.GetPathDescription().GetTablePartitions();
+        UNIT_ASSERT_VALUES_EQUAL(partitions.size(), 2);
+        if (MissingKind) {
+            const auto shard = ResolveLocalShardIdxByTabletId(runtime, partitions.Get(1).GetDatashardId());
+            UNIT_ASSERT(shard);
+            // Restore a legacy channel that has only a pool name, with no recorded kind.
+            LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, Sprintf(R"((
+                (let key '('('ShardId (Uint64 '%lu)) '('ChannelId (Uint32 '1))))
+                (let value '('('Binding (String '""))))
+                (return (AsList (UpdateRow 'ChannelsBinding key value)))
+            ))", shard));
+        }
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TBlockEventEnqueue blockedEnqueue(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        TestAlterTable(runtime, ++txId, "/MyRoot", requireBoth,
+            {MissingKind ? NKikimrScheme::StatusInvalidParameter : NKikimrScheme::StatusAccepted});
+        if (!MissingKind) {
+            env.TestWaitNotification(runtime, txId);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadEventsOutbox(runtime).size(), MissingKind || Replay ? 0 : 1);
+        const auto after = DescribePath(runtime, "/MyRoot/orders", true);
+        const auto& config = after.GetPathDescription().GetTable().GetPartitionConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.ColumnFamiliesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetColumnFamilies(0).GetId(), 0);
+        const auto& storage = config.GetColumnFamilies(0).GetStorageConfig();
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetSysLog().GetAllowOtherKinds(), MissingKind && !Replay);
+        UNIT_ASSERT_VALUES_EQUAL(storage.GetLog().GetAllowOtherKinds(), MissingKind && !Replay);
     }
 
     Y_UNIT_TEST(ExternalBlobAlterKeepsStoragePoolsLocal) {

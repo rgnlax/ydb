@@ -82,23 +82,24 @@ bool CheckColumnFamilySettings(
         return false;
     }
 
-    const auto& expectedData = expected.GetStorageConfig().GetData();
-    const auto& expectedMedia = expectedData.GetPreferredPoolKind();
-    if (!expectedMedia || expectedData.GetAllowOtherKinds()) {
-        return true;
-    }
-
-    const auto& actualData = actual.GetStorageConfig().GetData();
-    const auto& actualMedia = actualData.GetPreferredPoolKind();
-    if (expectedMedia == actualMedia && !actualData.GetAllowOtherKinds()) {
-        return true;
-    }
-
-    error = TStringBuilder() << "Column family media mismatch"
-        << ": name: " << name
-        << ", expected: " << expectedMedia
-        << ", got: " << actualMedia;
-    return false;
+    const auto checkMedia = [&](TStringBuf field, const auto& required, const auto& current) {
+        const auto& kind = required.GetPreferredPoolKind();
+        if (required.GetAllowOtherKinds() || kind.empty()
+            || (!current.GetAllowOtherKinds() && current.GetPreferredPoolKind() == kind))
+        {
+            return true;
+        }
+        error = TStringBuilder() << "Column family media mismatch"
+            << ": name: " << name << ", field: " << field
+            << ", expected: " << kind << ", got: " << current.GetPreferredPoolKind()
+            << ", allows other kinds: " << current.GetAllowOtherKinds();
+        return false;
+    };
+    const auto& required = expected.GetStorageConfig();
+    const auto& current = actual.GetStorageConfig();
+    return checkMedia("data", required.GetData(), current.GetData())
+        && checkMedia("tablet_commit_log0", required.GetSysLog(), current.GetSysLog())
+        && checkMedia("tablet_commit_log1", required.GetLog(), current.GetLog());
 }
 
 bool AreLiteralDefaultsEqual(
