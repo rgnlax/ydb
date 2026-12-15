@@ -68,6 +68,18 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TBackupCollectionCreated>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kBackupCollectionDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TBackupCollectionDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalDataSourceCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TExternalDataSourceCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalDataSourceAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TExternalDataSourceAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalDataSourceDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TExternalDataSourceDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalTableCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TExternalTableCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalTableAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TExternalTableAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalTableDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TExternalTableDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::CHANGE_NOT_SET:
         return std::nullopt;
     }

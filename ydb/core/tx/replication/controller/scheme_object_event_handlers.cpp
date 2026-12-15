@@ -466,6 +466,106 @@ public:
     }
 };
 
+class TExternalDataSourceCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateExternalDataSource, dstPath);
+        const auto& change = event.GetExternalDataSourceCreated();
+        auto& description = *tx.MutableCreateExternalDataSource();
+        description.SetName(TString(ExtractBase(dstPath)));
+        description.SetLocation(change.GetLocation());
+        description.SetSourceType("ObjectStorage");
+        description.MutableAuth()->MutableNone();
+        return tx;
+    }
+};
+
+class TExternalDataSourceAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterExternalDataSource, dstPath);
+        const auto& change = event.GetExternalDataSourceAltered();
+        auto& description = *tx.MutableCreateExternalDataSource();
+        description.SetName(TString(ExtractBase(dstPath)));
+        description.SetLocation(change.GetLocation());
+        description.SetSourceType("ObjectStorage");
+        description.MutableAuth()->MutableNone();
+        return tx;
+    }
+};
+
+class TExternalDataSourceDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropExternalDataSource, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TExternalTableCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateExternalTable, dstPath);
+        const auto& change = event.GetExternalTableCreated();
+        auto& description = *tx.MutableCreateExternalTable();
+        description.SetName(TString(ExtractBase(dstPath)));
+        description.SetLocation(change.GetLocation());
+        description.SetSourceType("General");
+        description.SetDataSourcePath(tx.GetWorkingDir() + "/" + TString(ExtractBase(change.GetDataSource())));
+        for (const auto& item : change.GetColumns()) {
+            auto& column = *description.AddColumns();
+            column.SetId(item.GetId());
+            column.SetName(item.GetName());
+            column.SetType(item.GetType());
+            column.SetNotNull(item.GetNotNull());
+        }
+        return tx;
+    }
+};
+
+class TExternalTableAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterExternalTable, dstPath);
+        const auto& change = event.GetExternalTableAltered();
+        auto& description = *tx.MutableCreateExternalTable();
+        description.SetName(TString(ExtractBase(dstPath)));
+        description.SetLocation(change.GetLocation());
+        description.SetSourceType("General");
+        description.SetDataSourcePath(tx.GetWorkingDir() + "/" + TString(ExtractBase(change.GetDataSource())));
+        for (const auto& item : change.GetColumns()) {
+            auto& column = *description.AddColumns();
+            column.SetId(item.GetId());
+            column.SetName(item.GetName());
+            column.SetType(item.GetType());
+            column.SetNotNull(item.GetNotNull());
+        }
+        return tx;
+    }
+};
+
+class TExternalTableDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropExternalTable, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
 } // anonymous namespace
 
 const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::ChangeCase change) {
@@ -498,6 +598,13 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TSysViewDroppedHandler sysViewDropped;
     static const TBackupCollectionCreatedHandler backupCollectionCreated;
     static const TBackupCollectionDroppedHandler backupCollectionDropped;
+
+    static const TExternalDataSourceCreatedHandler externalDataSourceCreated;
+    static const TExternalDataSourceAlteredHandler externalDataSourceAltered;
+    static const TExternalDataSourceDroppedHandler externalDataSourceDropped;
+    static const TExternalTableCreatedHandler externalTableCreated;
+    static const TExternalTableAlteredHandler externalTableAltered;
+    static const TExternalTableDroppedHandler externalTableDropped;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -552,6 +659,18 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &backupCollectionCreated;
     case NKikimrSchemeObjectEvents::TEvent::kBackupCollectionDropped:
         return &backupCollectionDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalDataSourceCreated:
+        return &externalDataSourceCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalDataSourceAltered:
+        return &externalDataSourceAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalDataSourceDropped:
+        return &externalDataSourceDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalTableCreated:
+        return &externalTableCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalTableAltered:
+        return &externalTableAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kExternalTableDropped:
+        return &externalTableDropped;
     default:
         return nullptr;
     }
