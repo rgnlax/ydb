@@ -178,7 +178,7 @@ public:
     {}
 
     void Bootstrap() {
-        ApplyClassifierEvent(Request, [promise = Promise](const TString& error, bool retry) {
+        ApplyClassifierEvent(Request, [promise = Promise](const TString& error, bool retry) mutable {
             promise.SetValue(retry ? TString("unexpected retry") : error);
         });
         PassAway();
@@ -224,7 +224,7 @@ TIntrusivePtr<IYdbSetup> CreateSetup() {
 TPoolDrainResult DrainPool(IYdbSetup& setup, ui64 token) {
     auto acquired = NThreading::NewPromise<TPoolDrainResult>();
     setup.GetRuntime()->Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", token,
-        [acquired](TPoolDrainResult result) { acquired.SetValue(std::move(result)); }));
+        [acquired](TPoolDrainResult result) mutable { acquired.SetValue(std::move(result)); }));
     return acquired.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
 }
 
@@ -405,7 +405,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifierReplication) {
         UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, incoming), UnconfirmedPoolDrop);
         UNIT_ASSERT_VALUES_EQUAL(DrainPool(*setup, 43).Error, "");
         auto retryFinished = NThreading::NewPromise<void>();
-        setup->GetRuntime()->Register(CreateReleasePoolDrop("/Root", "reporting", 43, [retryFinished] { retryFinished.SetValue(); }));
+        setup->GetRuntime()->Register(CreateReleasePoolDrop("/Root", "reporting", 43, [retryFinished]() mutable { retryFinished.SetValue(); }));
         retryFinished.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
         const TString create = R"(CREATE RESOURCE POOL CLASSIFIER reports WITH (RESOURCE_POOL = "reporting", RANK = 90);)";
         for (const auto& statement : {create, TString(R"(ALTER RESOURCE POOL CLASSIFIER replicated SET (RESOURCE_POOL = "reporting");)")}) {
@@ -414,7 +414,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifierReplication) {
             UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToOneLineString(), TString(UnconfirmedPoolDrop));
         }
         auto released = NThreading::NewPromise<void>();
-        setup->GetRuntime()->Register(CreateReleasePoolDrop("/Root", "reporting", 42, [released] { released.SetValue(); }));
+        setup->GetRuntime()->Register(CreateReleasePoolDrop("/Root", "reporting", 42, [released]() mutable { released.SetValue(); }));
         released.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
         setup->ExecuteSchemeQuery(create);
         UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, incoming), "");
@@ -493,7 +493,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifierReplication) {
         deleted = false;
         auto acquired = NThreading::NewPromise<TPoolDrainResult>();
         const auto retryBarrier = runtime.Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", expectedToken,
-            [acquired](TPoolDrainResult result) { acquired.SetValue(std::move(result)); }));
+            [acquired](TPoolDrainResult result) mutable { acquired.SetValue(std::move(result)); }));
         runtime.EnableScheduleForActor(retryBarrier);
         const auto ready = runtime.WaitFuture(acquired.GetFuture(), FUTURE_WAIT_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL(ready.Error, "");
