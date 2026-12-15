@@ -411,7 +411,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifierReplication) {
         for (const auto& statement : {create, TString(R"(ALTER RESOURCE POOL CLASSIFIER replicated SET (RESOURCE_POOL = "reporting");)")}) {
             const auto result = setup->ExecuteQuery(statement, TQueryRunnerSettings().PoolId(NResourcePool::DEFAULT_POOL_ID));
             UNIT_ASSERT_VALUES_UNEQUAL(result.GetStatus(), NYdb::EStatus::SUCCESS);
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToOneLineString(), TString(UnconfirmedPoolDrop));
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToOneLineString(), TString{UnconfirmedPoolDrop});
         }
         auto released = NThreading::NewPromise<void>();
         setup->GetRuntime()->Register(CreateReleasePoolDrop("/Root", "reporting", 42, [released]() mutable { released.SetValue(); }));
