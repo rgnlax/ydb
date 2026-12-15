@@ -301,6 +301,12 @@ ui64 TChangeRecord::GetTxId() const {
 
 bool TChangeRecord::IsValidJson(TString& error) const {
     if (JsonParsed) {
+        if (Schema && GetKind() == EKind::CdcDataChange && JsonBody.Has("key") && JsonBody["key"].IsArray()
+            && JsonBody["key"].GetArray().size() != Schema->KeyColumns.size())
+        {
+            error = "primary key width does not match the current replica schema";
+            return false;
+        }
         return true;
     }
     error = JsonError;
@@ -687,6 +693,15 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
     if (schema.PrimaryKeyColumnNamesSize() == 0) {
         error = "schema record has no primary key";
         return false;
+    }
+
+    if (table.Has("previousPrimaryKeySize")) {
+        const auto& previous = table["previousPrimaryKeySize"];
+        if (!previous.IsUInteger() || !previous.GetUInteger() || previous.GetUInteger() >= schema.PrimaryKeyColumnNamesSize()) {
+            error = "schema record has an invalid previous primary key size";
+            return false;
+        }
+        schema.SetPreviousPrimaryKeySize(previous.GetUInteger());
     }
 
     if (table.Has("indexes")) {

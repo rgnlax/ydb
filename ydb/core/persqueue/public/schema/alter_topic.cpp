@@ -9,7 +9,9 @@
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/string/cast.h>
 
 namespace NKikimr::NPQ::NSchema {
 
@@ -341,6 +343,7 @@ TResult ApplyChangesInt(
 
     std::vector<std::pair<bool, Ydb::Topic::Consumer>> consumers;
     THashSet<TString> replicationConsumers;
+    THashMap<TString, ui64> replicaSchemaReadyFor;
 
     i32 dropped = 0;
     for (const auto& c : pqTabletConfig->GetConsumers()) {
@@ -363,6 +366,9 @@ TResult ApplyChangesInt(
 
         if (c.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION) {
             replicationConsumers.insert(oldName);
+        }
+        if (c.HasReplicaSchemaReadyFor()) {
+            replicaSchemaReadyFor.emplace(oldName, c.GetReplicaSchemaReadyFor());
         }
         consumers.push_back({false, Ydb::Topic::Consumer{}}); // do not check service type for presented consumers
         auto& consumer = consumers.back().second;
@@ -394,6 +400,18 @@ TResult ApplyChangesInt(
         for (auto& consumer : consumers) {
             if (consumer.second.name() == name || consumer.second.name() == oldName) {
                 found = true;
+                const auto ready = alter.alter_attributes().find("_ydb_replica_schema_ready_for");
+                if (ready != alter.alter_attributes().end()) {
+                    auto current = replicaSchemaReadyFor.find(NPersQueue::ConvertNewConsumerName(consumer.second.name(), pqConfig));
+                    ui64 txId = 0;
+                    if (!isCdcStream || current == replicaSchemaReadyFor.end()
+                        || !TryFromString(ready->second, txId) || !txId
+                        || (current->second && current->second != txId))
+                    {
+                        return {Ydb::StatusIds::PRECONDITION_FAILED, "Unexpected replication stream generation"};
+                    }
+                    current->second = txId;
+                }
                 if (auto error_ = ProcessAlterConsumer(consumer.second, alter); !error_) {
                     return error_;
                 }
@@ -430,6 +448,9 @@ TResult ApplyChangesInt(
     for (auto& consumer : *pqTabletConfig->MutableConsumers()) {
         if (replicationConsumers.contains(consumer.GetName())) {
             consumer.SetType(NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+        }
+        if (const auto it = replicaSchemaReadyFor.find(consumer.GetName()); it != replicaSchemaReadyFor.end()) {
+            consumer.SetReplicaSchemaReadyFor(it->second);
         }
     }
     if (auto result = ApplyReplicationConsumerAttribute(request.alter_attributes(), *pqTabletConfig); !result) {

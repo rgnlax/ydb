@@ -136,6 +136,21 @@ TString CheckCdcActivation(const TTxTransaction& tx, const TPath& tablePath, TOp
     return {};
 }
 
+bool IsReplicaSchemaReady(const TPath& streamPath, TOperationContext& context) {
+    const auto topicPath = streamPath.Child("streamImpl");
+    const auto checks = topicPath.Check();
+    checks.NotEmpty().IsResolved().NotDeleted().IsPQGroup().NotUnderOperation();
+    if (!checks) {
+        return false;
+    }
+
+    const auto& topic = context.SS->Topics.at(topicPath.Base()->PathId);
+    const auto txId = ui64(topicPath.Base()->CreateTxId);
+    return !topic->AlterData && txId && AnyOf(topic->GetTabletConfig().GetConsumers(), [txId](const auto& consumer) {
+        return consumer.GetName() == "replicationConsumer" && consumer.GetReplicaSchemaReadyFor() == txId;
+    });
+}
+
 bool CheckDefaultColumnFamilies(const NKikimrSchemeOp::TPartitionConfig& partitionConfig) {
     // checks that partitionConfig contains only default column families
     for (const auto& family : partitionConfig.GetColumnFamilies()) {
@@ -647,6 +662,7 @@ public:
         }
         const auto tablePath = TPath::Init(pathId, context.SS);
         PublishColumnConstraintsChange(context, db, *txState, step, OperationId.GetTxId(), false);
+        PublishPrimaryKeyExtended(context, db, tablePath, *table, step, OperationId.GetTxId(), txState->SchemeObjectEventTopic);
         if (!table->IsBackup && !table->IsRestore && !table->IsTemporary && !table->IsAsyncReplica()
             && IsUserTablePath(tablePath) && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
         {
@@ -1015,6 +1031,8 @@ public:
         bool hasLegacyReplicationStream = false;
         bool hasSchemaReplicationStream = false;
         bool supportsColumnConstraints = true;
+        bool supportsPrimaryKeyExtension = true;
+        bool hasTableIndex = false;
         bool hasSchemaCdcStream = false;
         bool hasKeyRangeCdcStream = false;
         if (path.Base()->GetAliveChildren()) {
@@ -1022,6 +1040,7 @@ public:
                 Y_ABORT_UNLESS(context.SS->PathsById.contains(childPathId));
                 auto childPath = context.SS->PathsById.at(childPathId);
 
+                hasTableIndex |= childPath->IsTableIndex() && !childPath->Dropped();
                 if (!childPath->IsCdcStream() || childPath->Dropped()) {
                     continue;
                 }
@@ -1037,6 +1056,13 @@ public:
                 if (stream->SchemaChanges) {
                     hasSchemaReplicationStream = true;
                     supportsColumnConstraints &= SupportsColumnConstraints(*childPath, pendingValidation);
+                    const auto& attrs = childPath->AsyncReplication;
+                    if (alter.KeyColumnNamesSize()) {
+                        supportsPrimaryKeyExtension &= attrs.IsMap() && attrs["supports_primary_key_extension"].GetBoolean()
+                            && stream->State == NKikimrSchemeOp::ECdcStreamStateReady
+                            && !stream->VirtualTimestamps && !stream->ResolvedTimestamps
+                            && IsReplicaSchemaReady(TPath::Init(childPathId, context.SS), context);
+                    }
                 } else {
                     // A legacy stream will not receive the column DDL record.
                     hasLegacyReplicationStream = true;
@@ -1099,9 +1125,15 @@ public:
         NSchemeObjectEvents::TEventTopicIdentity eventTopic;
         if (hasSchemaReplicationStream) {
             if (alterData->KeyColumnIds.size() > table->KeyColumnIds.size()) {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Cannot change the primary key of a replicated table");
-                return result;
+                eventTopic = context.SS->GetSchemeObjectEventTopic(path);
+                if (!supportsPrimaryKeyExtension || hasLegacyReplicationStream || hasTableIndex
+                    || table->IsBackup || table->IsRestore || table->IsTemporary || table->IsAsyncReplica()
+                    || !IsUserTablePath(path) || !eventTopic)
+                {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Cannot change the primary key of a replicated table");
+                    return result;
+                }
             }
             bool needsConstraintBarrier = false;
             for (const auto& column : alter.GetColumns()) {
@@ -1637,7 +1669,7 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
     }
 
     const bool indexChange = !alter.HasReplicationConfig() && (alter.TableIndexesSize() || path.IsInsideTableIndexPath());
-    const bool columnChange = !alter.HasReplicationConfig() && alter.ColumnsSize();
+    const bool columnChange = !alter.HasReplicationConfig() && (alter.ColumnsSize() || alter.KeyColumnNamesSize());
     if (tx.HasExpectedReplicationOwnerPathId() && (indexChange || columnChange)) {
         const auto base = path.IsInsideTableIndexPath() ? path.Parent().Parent() : path;
         const auto checks = base.Check();

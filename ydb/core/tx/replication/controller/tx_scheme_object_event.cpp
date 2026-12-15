@@ -72,9 +72,11 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
 
         const bool truncate = Event.HasTableTruncated();
         const bool constraints = Event.HasColumnConstraintsChanged();
+        const bool keyExtended = Event.HasPrimaryKeyExtended();
         const bool feed = Event.HasChangefeedCreated() || Event.HasChangefeedAltered() || Event.HasChangefeedDropped();
         const auto txId = truncate ? Event.GetTableTruncated().GetBarrierTxId()
             : constraints ? Event.GetColumnConstraintsChanged().GetBarrierTxId()
+            : keyExtended ? Event.GetPrimaryKeyExtended().GetBarrierTxId()
             : Event.HasChangefeedCreated() ? Event.GetChangefeedCreated().GetBarrierTxId()
             : Event.HasChangefeedAltered() ? Event.GetChangefeedAltered().GetBarrierTxId()
             : Event.HasChangefeedDropped() ? Event.GetChangefeedDropped().GetBarrierTxId()
@@ -160,17 +162,19 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 Decision->Action = EAction::Fail;
                 Decision->Error = constraints ? "Column constraints require schema records in the table changefeed"
                     : truncate ? "TRUNCATE requires schema records in the table changefeed"
+                    : keyExtended ? "Primary key changes require schema records in the table changefeed"
                     : "Index changes require schema records in the table changefeed";
                 return;
             }
 
             if (found == Self->SchemaBarriers.end() || actual < expected) {
-                if (constraints || truncate) {
+                if (constraints || truncate || keyExtended) {
                     for (const auto wid : table->GetWorkers()) {
                         const auto* worker = Self->Workers.FindPtr(TWorkerId(key.first, key.second, wid));
                         if (worker && worker->HasHeartbeat() && worker->GetHeartbeat() > expected) {
                             Decision->Action = EAction::Fail;
                             Decision->Error = truncate ? "Table changefeed passed TRUNCATE without a CDC barrier"
+                                : keyExtended ? "Table changefeed passed the primary key extension without a CDC barrier"
                                 : "Table changefeed passed the column constraints event without a CDC barrier";
                             break;
                         }
@@ -204,7 +208,8 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 Decision->Action = EAction::Skip;
                 return;
             }
-            if (truncate != barrier.Schema.HasTruncatedTableId()
+            if (keyExtended != barrier.Schema.HasPreviousPrimaryKeySize()
+                || truncate != barrier.Schema.HasTruncatedTableId()
                 || (truncate && (TPathId::FromProto(barrier.Schema.GetTruncatedTableId())
                         != TPathId::FromProto(Event.GetEntity().GetPath().GetPathId())
                     || barrier.Schema.GetSourceSchemaVersion() != Event.GetTableTruncated().GetSourceSchemaVersion()
@@ -214,7 +219,7 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 Decision->Error = "Table CDC barrier does not match the schema event";
                 return;
             }
-            if ((!feed && !constraints && !truncate && (!barrier.Schema.HasIndexes() || barrier.Schema.GetColumnConstraintsChanged()
+            if ((!feed && !constraints && !truncate && !keyExtended && (!barrier.Schema.HasIndexes() || barrier.Schema.GetColumnConstraintsChanged()
                     || barrier.Schema.ChangefeedIdsSize()))
                 || barrier.Phase == ESchemaBarrierPhase::Error
                 || (barrier.IsDestinationSchemaReady() && !barrier.ObjectEvent))
@@ -252,6 +257,9 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
         } else if (constraints) {
             Decision->Action = EAction::Fail;
             Decision->Error = "Column constraints require a matching table target";
+        } else if (keyExtended) {
+            Decision->Action = EAction::Fail;
+            Decision->Error = "Primary key extension requires a matching table target";
         } else if (feed && Replication->GetConfig().GetConsistencySettings().HasGlobal()) {
             Decision->Action = EAction::Fail;
             Decision->Error = "GLOBAL changefeed event has no matching table target";
@@ -287,7 +295,7 @@ public:
         if (Event.ParseFromString(record.GetEvent())) {
             Decision = Self->SchemeObjectEventDispatcher.Decide(*Replication, id.TargetId(), Event);
             if (Event.HasIndexCreated() || Event.HasIndexDropped() || Event.HasColumnConstraintsChanged() || Event.HasTableTruncated()
-                || Event.HasChangefeedCreated() || Event.HasChangefeedAltered() || Event.HasChangefeedDropped())
+                || Event.HasPrimaryKeyExtended() || Event.HasChangefeedCreated() || Event.HasChangefeedAltered() || Event.HasChangefeedDropped())
             {
                 NIceDb::TNiceDb db(txc.DB);
                 MatchSchemaBarrier(db);

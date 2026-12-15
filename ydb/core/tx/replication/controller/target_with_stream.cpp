@@ -7,7 +7,9 @@
 #include "util.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -61,7 +63,68 @@ class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
 
         Send(Parent, new TEvPrivate::TEvCompleteWorkerSet(ReplicationId, TargetId));
 
+        const auto& created = result.GetTopicDescription().GetCreationTimestamp();
+        if (StreamCreatedAt.TxId && (!created.TxId || StreamCreatedAt.TxId == created.TxId)
+            && (!created.PlanStep || StreamCreatedAt.Step == created.PlanStep))
+        {
+            return DescribeReplica();
+        }
         PassAway();
+    }
+
+    void DescribeReplica() {
+        Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
+            new NSchemeShard::TEvSchemeShard::TEvDescribeScheme(DstPathId), DstPathId.OwnerId));
+        Become(&TThis::StateConfirmReplica);
+    }
+
+    void Handle(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        const auto& record = ev->Get()->GetRecord();
+        switch (record.GetStatus()) {
+        case NKikimrScheme::StatusSuccess:
+            break;
+        case NKikimrScheme::StatusPathDoesNotExist:
+        case NKikimrScheme::StatusSchemeError:
+        case NKikimrScheme::StatusAccessDenied:
+        case NKikimrScheme::StatusInvalidParameter:
+        case NKikimrScheme::StatusPreconditionFailed:
+            return PassAway();
+        default:
+            return Retry();
+        }
+
+        const auto& config = record.GetPathDescription().GetTable().GetReplicationConfig();
+        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+        if (!ReplicationPathId || !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) != ReplicationPathId
+            || config.GetMode() != TConfig::REPLICATION_MODE_READ_ONLY || config.GetConsistencyLevel() != TConfig::CONSISTENCY_LEVEL_ROW)
+        {
+            return PassAway();
+        }
+
+        NYdb::NTopic::TAlterTopicSettings settings;
+        settings.BeginAlterConsumer(SrcStreamConsumerName).BeginAlterAttributes()
+            .Add("_ydb_replica_schema_ready_for", ToString(StreamCreatedAt.TxId));
+        Send(YdbProxy, new TEvYdbProxy::TEvAlterTopicRequest(SrcStreamPath, settings));
+    }
+
+    void Handle(TEvYdbProxy::TEvAlterTopicResponse::TPtr& ev) {
+        const auto& result = ev->Get()->Result;
+        if (!result.IsSuccess() && IsRetryableError(result)) {
+            return Retry();
+        }
+        PassAway();
+    }
+
+    STATEFN(StateConfirmReplica) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StateConfirmReplica"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, Handle);
+            hFunc(TEvYdbProxy::TEvAlterTopicResponse, Handle);
+            sFunc(TEvPipeCache::TEvDeliveryProblem, Retry);
+            sFunc(TEvents::TEvWakeup, DescribeReplica);
+            sFunc(TEvents::TEvPoison, PassAway);
+        }
     }
 
     void Retry() {
@@ -84,6 +147,8 @@ public:
             const TString& srcStreamPath,
             const TString& srcStreamConsumerName,
             const TPathId& dstPathId,
+            const TPathId& replicationPathId,
+            TRowVersion streamCreatedAt,
             const TReplication::ITarget::IConfig::TPtr& config,
             const NKikimrReplication::TBatchingSettings& batchingSettings,
             const TString& database,
@@ -98,6 +163,8 @@ public:
         , SrcStreamPath(srcStreamPath)
         , SrcStreamConsumerName(srcStreamConsumerName)
         , DstPathId(dstPathId)
+        , ReplicationPathId(replicationPathId)
+        , StreamCreatedAt(streamCreatedAt)
         , LogPrefix(CreateActorLogPrefix("TableWorkerRegistar", ReplicationId, TargetId))
         , Config(config)
         , BatchingSettings(batchingSettings)
@@ -133,6 +200,8 @@ private:
     const TString SrcStreamPath;
     const TString SrcStreamConsumerName;
     const TPathId DstPathId;
+    const TPathId ReplicationPathId;
+    const TRowVersion StreamCreatedAt;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
     const TReplication::ITarget::IConfig::TPtr Config;
     const NKikimrReplication::TBatchingSettings BatchingSettings;
@@ -431,10 +500,16 @@ TTargetWithStreamCounters* TTargetWithStream::GetCountersImpl() {
 IActor* TTargetWithStream::CreateWorkerRegistar(const TActorContext& ctx) const {
     auto replication = GetReplication();
     const auto& config = replication->GetConfig();
+    const bool confirmReplica = GetKind() == TReplication::ETargetKind::Table && GetStreamSchemaChanges().value_or(false)
+        && !config.GetConsistencySettings().HasGlobal() && AnyOf(replication->GetTargets(), [](const auto* sibling) {
+            return sibling->GetKind() == TReplication::ETargetKind::SchemeObjectEvents
+                && sibling->GetDstState() != TReplication::EDstState::Error;
+        });
 
     return new TWorkerRegistar(ctx.SelfID, replication->GetYdbProxy(),
         config.GetSrcConnectionParams(), config.GetConsistencySettings(),
-        replication->GetId(), GetId(), GetStreamPath(), GetStreamConsumerName(), GetDstPathId(), GetConfig(),
+        replication->GetId(), GetId(), GetStreamPath(), GetStreamConsumerName(), GetDstPathId(),
+        replication->GetPathId(), confirmReplica ? GetStreamCreatedAt().value_or(TRowVersion::Min()) : TRowVersion::Min(), GetConfig(),
         config.GetTransferSpecific().GetBatching(), replication->GetDatabase(), config.GetMetricsConfig(),
         replication->GetLocation());
 }

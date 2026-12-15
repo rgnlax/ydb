@@ -1403,13 +1403,22 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         }
 
         ui32 colId = colName2Id[keyName];
+        if (source && keyOrder < source->KeyColumnIds.size()) {
+            if (source->KeyColumnIds[keyOrder] != colId) {
+                errStr = Sprintf("Can't remove/reorder key columns");
+                return nullptr;
+            }
+            keyColIds.push_back(colId);
+            ++keyOrder;
+            continue;
+        }
+        if (source && colId < source->NextColumnId) {
+            errStr = Sprintf("Cannot add existing column '%s' to key", keyName.data());
+            return nullptr;
+        }
         TTableInfo::TColumn& column = alterData->Columns[colId];
         if (column.KeyOrder != (ui32)-1) {
             errStr = Sprintf("Column '%s' specified more than once in key column list", keyName.data());
-            return nullptr;
-        }
-        if (source && colId < source->NextColumnId && !keys.contains(colId)) {
-            errStr = Sprintf("Cannot add existing column '%s' to key", keyName.data());
             return nullptr;
         }
         if (column.Family != 0) {
@@ -1442,19 +1451,9 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         return nullptr;
     }
 
-    if (source) {
-        // key columns reorder or deletion is not supported
-        const TVector<ui32>& oldColIds = source->KeyColumnIds;
-        if (keyColIds.size() < oldColIds.size()) {
-            errStr = Sprintf("Can't remove key column");
-            return nullptr;
-        }
-        for (ui32 i = 0; i < oldColIds.size(); ++i) {
-            if (oldColIds[i] != keyColIds[i]) {
-                errStr = Sprintf("Can't remove/reorder key columns");
-                return nullptr;
-            }
-        }
+    if (source && keyColIds.size() < source->KeyColumnIds.size()) {
+        errStr = Sprintf("Can't remove key column");
+        return nullptr;
     }
 
     return alterData;

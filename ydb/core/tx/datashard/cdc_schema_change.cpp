@@ -22,6 +22,9 @@ void PersistCdcSchemaChange(TDataShard& dataShard, NTabletFlatExecutor::TTransac
     if (changeKind.Truncate) {
         change.SetTruncate(true);
     }
+    if (changeKind.PreviousPrimaryKeySize) {
+        change.SetPreviousPrimaryKeySize(changeKind.PreviousPrimaryKeySize);
+    }
     if (barrier) {
         if (!barrier->StreamIdsSize() || !barrier->ChangefeedIdsSize()) {
             return;

@@ -282,6 +282,24 @@ void PublishIndexRenamed(TOperationContext& context, NIceDb::TNiceDb& db, const 
     PublishSchemeObjectEvent(context, db, table, ui64(step), std::move(change), to.Base()->PathId);
 }
 
+void PublishPrimaryKeyExtended(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path,
+        const TTableInfo& table, TStepId step, TTxId txId, const NSchemeObjectEvents::TEventTopicIdentity& topic)
+{
+    const auto& keys = table.AlterData->KeyColumnIds;
+    if (keys.size() <= table.KeyColumnIds.size() || (!topic && !HasReplicationStream(context, path))) {
+        return;
+    }
+
+    NKikimrSchemeObjectEvents::TPrimaryKeyExtended change;
+    change.SetBarrierTxId(ui64(txId));
+    change.SetPreviousPrimaryKeySize(table.KeyColumnIds.size());
+    for (const auto id : keys) {
+        const auto* old = table.Columns.FindPtr(id);
+        change.AddKeyColumnNames(old ? old->Name : table.AlterData->Columns.at(id).Name);
+    }
+    EnqueueSchemeObjectEvent(context, db, path, ui64(step), std::move(change), topic);
+}
+
 void PublishTableCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table,
         const NSchemeObjectEvents::TEventTopicIdentity& acceptedTopic)
 {

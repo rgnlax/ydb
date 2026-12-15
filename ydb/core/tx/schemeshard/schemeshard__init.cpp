@@ -2369,6 +2369,14 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 colInfo.IsBuildInProgress = isBuildInProgress;
                 colInfo.SetNotNullInProgress = setNotNullInProgress;
                 tableInfo->AlterData->Columns[colId] = colInfo;
+                if (colInfo.IsKey() && keyOrder >= tableInfo->KeyColumnIds.size()) {
+                    auto& keys = tableInfo->AlterData->KeyColumnIds;
+                    if (keys.empty()) {
+                        keys = tableInfo->KeyColumnIds;
+                    }
+                    keys.resize(Max<ui32>(keys.size(), keyOrder + 1));
+                    keys[keyOrder] = colId;
+                }
             }
         }
 
