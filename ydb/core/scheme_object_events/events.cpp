@@ -114,6 +114,8 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TStreamingQueryAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kStreamingQueryDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TStreamingQueryDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kGroupRenamed:
+        return TEventTraits<NKikimrSchemeObjectEvents::TGroupRenamed>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::CHANGE_NOT_SET:
         return std::nullopt;
     }

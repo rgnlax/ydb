@@ -214,6 +214,7 @@ message TTableAltered {
     optional TTableSettings Settings = 1;
     repeated TColumn Added = 2;
     repeated string Dropped = 3;
+    map<string, uint32> ChangedFamilies = 4;
 }
 
 message TTableDropped {
@@ -303,12 +304,18 @@ message TStreamingQueryAltered {
 message TStreamingQueryDropped {
 }
 
+message TGroupRenamed {
+    optional string Group = 1;
+    optional string NewName = 2;
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TGroupRenamed GroupRenamed = 149;
         TStreamingQueryCreated StreamingQueryCreated = 146;
         TStreamingQueryAltered StreamingQueryAltered = 147;
         TStreamingQueryDropped StreamingQueryDropped = 148;

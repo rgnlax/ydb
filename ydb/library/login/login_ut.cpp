@@ -474,7 +474,14 @@ Y_UNIT_TEST_SUITE(Login) {
             UNIT_ASSERT(Count(groups, "group5") == 1);
         }
         {
+            const auto createdAt = provider.Sids.at("group3").CreatedAt;
+            UNIT_ASSERT(provider.RemoveGroupMembership({.Group = "group1", .Member = "group33"}).Warning);
+            UNIT_ASSERT(provider.RenameGroup({.Group = "group3", .NewName = "group1"}).Error);
+            UNIT_ASSERT(provider.Sids.at("group3").Members.contains("group5"));
+
             auto response1 = provider.RenameGroup({.Group = "group3", .NewName = "group33"});
+            UNIT_ASSERT(provider.Sids.at("group33").Members.contains("group5"));
+            UNIT_ASSERT(provider.Sids.at("group33").CreatedAt == createdAt);
             UNIT_ASSERT(!response1.Error);
 
             auto sids = provider.Sids;

@@ -220,6 +220,38 @@ Y_UNIT_TEST_SUITE(TSchemeShardLoginTest) {
         }
     }
 
+    Y_UNIT_TEST(RenameGroupPreservesMembershipAcrossReboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "parent");
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "team");
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "member");
+        AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "team", "parent");
+        AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "member", "team");
+
+        auto request = std::make_unique<TEvSchemeShard::TEvModifySchemeTransaction>(++txId, TTestTxConfig::SchemeShard);
+        auto transaction = request->Record.AddTransaction();
+        transaction->SetWorkingDir("/MyRoot");
+        transaction->SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+        auto rename = transaction->MutableAlterLogin()->MutableRenameGroup();
+        rename->SetGroup("team");
+        rename->SetNewName("renamed");
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request.release());
+        TestModificationResults(runtime, txId, TVector<TExpectedResult>{{NKikimrScheme::StatusSuccess}});
+
+        const auto checkGroups = [&] {
+            TestDescribeResult(DescribePath(runtime, "/MyRoot"), {
+                NLs::HasNoGroup("team"),
+                NLs::HasGroup("parent", {"renamed"}),
+                NLs::HasGroup("renamed", {"member"}),
+            });
+        };
+        checkGroups();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        checkGroups();
+    }
+
     Y_UNIT_TEST_FLAG(RemoveUser_Groups, StrictAclCheck) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableStrictAclCheck(StrictAclCheck));

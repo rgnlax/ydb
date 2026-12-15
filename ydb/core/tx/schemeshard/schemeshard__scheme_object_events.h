@@ -15,13 +15,15 @@ NKikimrSchemeObjectEvents::TOwnerAltered MakeOwnerAltered(const TString& owner);
 NKikimrSchemeObjectEvents::TUserAttributesAltered MakeUserAttributesAltered(const TUserAttributes& previous, const TUserAttributes& current);
 
 template <class TChange>
-void PublishSchemeObjectEvent(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, ui64 version, TChange change) {
+void PublishSchemeObjectEvent(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, ui64 version, TChange change,
+        std::optional<TPathId> objectId = std::nullopt)
+{
     if (!context.SS->AreSchemeObjectEventsEnabledFor(path)) {
         return;
     }
 
     auto record = context.SS->SchemeObjectEventsOutbox.Publish<Schema>(db,
-        NSchemeObjectEvents::TPathKey{path.Base()->PathId, path.PathString()}, version, std::move(change));
+        NSchemeObjectEvents::TPathKey{objectId.value_or(path.Base()->PathId), path.PathString()}, version, std::move(change));
     context.OnComplete.Send(context.SS->SchemeObjectEventSender,
         new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(record)}));
 }
