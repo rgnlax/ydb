@@ -28,12 +28,23 @@ using TMetricsConfig = NKikimrProto::NMetricsConfig::TMetricsConfig;
 namespace {
 
 class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
+    void RecheckCatalog() {
+        YDB_LOG_WARN("Source changefeed absent or replaced, rechecking table generation",
+            {"streamPath", SrcStreamPath},
+            {"expected", StreamCreatedAt});
+        Send(Parent, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId, true, TargetId));
+        Retry();
+    }
+
     void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
 
         const auto& result = ev->Get()->Result;
         if (!result.IsSuccess()) {
+            if (CatalogTable && EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
+                return RecheckCatalog();
+            }
             if (IsRetryableError(result)) {
                 YDB_LOG_WARN("Error of resolving topic",
                     {"streamPath", SrcStreamPath},
@@ -49,6 +60,42 @@ class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
             return; // TODO: hard error
         }
 
+        // After MOVE a new table and a different changefeed may already use both
+        // old names. Check the persisted generation before registering any worker.
+        const auto& created = result.GetTopicDescription().GetCreationTimestamp();
+        if (CatalogTable) {
+            if (!StreamCreatedAt.TxId || (created.TxId && created.TxId != StreamCreatedAt.TxId)
+                || (created.PlanStep && StreamCreatedAt.Step && created.PlanStep != StreamCreatedAt.Step))
+            {
+                return RecheckCatalog();
+            }
+            if (!created.TxId) {
+                PendingTopic = std::move(ev);
+                Send(YdbProxy, new TEvYdbProxy::TEvDescribePathRequest(SrcStreamPath, {}));
+                return;
+            }
+        }
+        RegisterWorkers(result);
+    }
+
+    void Handle(TEvYdbProxy::TEvDescribePathResponse::TPtr& ev) {
+        const auto topic = std::move(PendingTopic);
+        const auto& result = ev->Get()->Result;
+        if (!result.IsSuccess()) {
+            return IsRetryableError(result) ? Retry() : RecheckCatalog();
+        }
+        using EType = NYdb::NScheme::ESchemeEntryType;
+        const auto& entry = result.GetEntry();
+        if (!EqualToOneOf(entry.Type, EType::Topic, EType::PqGroup)
+            || entry.CreatedAt.TxId != StreamCreatedAt.TxId
+            || (entry.CreatedAt.PlanStep && StreamCreatedAt.Step && entry.CreatedAt.PlanStep != StreamCreatedAt.Step))
+        {
+            return RecheckCatalog();
+        }
+        RegisterWorkers(topic->Get()->Result);
+    }
+
+    void RegisterWorkers(const NYdb::NTopic::TDescribeTopicResult& result) {
         for (const auto& partition : result.GetTopicDescription().GetPartitions()) {
             if (!partition.GetParentPartitionIds().empty()) {
                 continue;
@@ -64,7 +111,7 @@ class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
         Send(Parent, new TEvPrivate::TEvCompleteWorkerSet(ReplicationId, TargetId));
 
         const auto& created = result.GetTopicDescription().GetCreationTimestamp();
-        if (StreamCreatedAt.TxId && (!created.TxId || StreamCreatedAt.TxId == created.TxId)
+        if (ReplicationPathId && StreamCreatedAt.TxId && (!created.TxId || StreamCreatedAt.TxId == created.TxId)
             && (!created.PlanStep || StreamCreatedAt.Step == created.PlanStep))
         {
             return DescribeReplica();
@@ -149,6 +196,7 @@ public:
             const TPathId& dstPathId,
             const TPathId& replicationPathId,
             TRowVersion streamCreatedAt,
+            bool catalogTable,
             const TReplication::ITarget::IConfig::TPtr& config,
             const NKikimrReplication::TBatchingSettings& batchingSettings,
             const TString& database,
@@ -165,6 +213,7 @@ public:
         , DstPathId(dstPathId)
         , ReplicationPathId(replicationPathId)
         , StreamCreatedAt(streamCreatedAt)
+        , CatalogTable(catalogTable)
         , LogPrefix(CreateActorLogPrefix("TableWorkerRegistar", ReplicationId, TargetId))
         , Config(config)
         , BatchingSettings(batchingSettings)
@@ -185,6 +234,7 @@ public:
             {"actorState", "StateWork"});
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvYdbProxy::TEvDescribeTopicResponse, Handle);
+            hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
             sFunc(TEvents::TEvWakeup, Bootstrap);
             sFunc(TEvents::TEvPoison, PassAway);
         }
@@ -202,6 +252,8 @@ private:
     const TPathId DstPathId;
     const TPathId ReplicationPathId;
     const TRowVersion StreamCreatedAt;
+    const bool CatalogTable;
+    TEvYdbProxy::TEvDescribeTopicResponse::TPtr PendingTopic;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
     const TReplication::ITarget::IConfig::TPtr Config;
     const NKikimrReplication::TBatchingSettings BatchingSettings;
@@ -405,10 +457,15 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         }
         return;
     case EStreamState::Ready:
-        if (GetKind() == TReplication::ETargetKind::Table && !GetStreamCreatedAt() && !StreamCreator) {
+        if (GetKind() == TReplication::ETargetKind::Table && !GetStreamCreatedAt()) {
             // Streams created before capability persistence need one read-only
-            // description. Index workers wait until its result is durable.
-            StreamCreator = ctx.Register(CreateStreamCreator(replication, GetId(), ctx, true));
+            // description. Don't register a catalog reader before it is durable.
+            if (!StreamCreator) {
+                StreamCreator = ctx.Register(CreateStreamCreator(replication, GetId(), ctx, true));
+            }
+            if (GetDstState() == EDstState::Ready && IsSchemaSync(replication->GetConfig())) {
+                return;
+            }
         }
 
         break;
@@ -509,7 +566,8 @@ IActor* TTargetWithStream::CreateWorkerRegistar(const TActorContext& ctx) const 
     return new TWorkerRegistar(ctx.SelfID, replication->GetYdbProxy(),
         config.GetSrcConnectionParams(), config.GetConsistencySettings(),
         replication->GetId(), GetId(), GetStreamPath(), GetStreamConsumerName(), GetDstPathId(),
-        replication->GetPathId(), confirmReplica ? GetStreamCreatedAt().value_or(TRowVersion::Min()) : TRowVersion::Min(), GetConfig(),
+        confirmReplica ? replication->GetPathId() : TPathId(), GetStreamCreatedAt().value_or(TRowVersion::Min()),
+        GetKind() == TReplication::ETargetKind::Table && IsSchemaSync(config), GetConfig(),
         config.GetTransferSpecific().GetBatching(), replication->GetDatabase(), config.GetMetricsConfig(),
         replication->GetLocation());
 }

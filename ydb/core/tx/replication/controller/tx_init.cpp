@@ -288,7 +288,8 @@ class TController::TTxInit: public TTxBase {
                 const TRowVersion createdAt(rowset.GetValueOrDefault<Schema::SrcStreams::CreateStep>(0),
                     rowset.GetValueOrDefault<Schema::SrcStreams::CreateTxId>(0));
                 const bool needsDiscovery = state == TReplication::EStreamState::Ready
-                    && target->GetKind() == TReplication::ETargetKind::Table && withEvents.contains(rid)
+                    && target->GetKind() == TReplication::ETargetKind::Table
+                    && (withEvents.contains(rid) || IsSchemaSync(replication->GetConfig()))
                     && (!createdAt.Step || !createdAt.TxId);
                 target->SetStreamMetadata(rowset.GetValue<Schema::SrcStreams::SchemaChanges>(),
                     needsDiscovery ? std::nullopt : std::make_optional(createdAt));
@@ -582,8 +583,11 @@ public:
                 Self->PrepareGlobalCommit(db, *replication, *tx);
             }
             Self->DiscardOrphanedWrites(db, *replication);
-            if (replication->DrainsGlobalWrites() && Self->DeferredAlters.contains(replication->GetId())) {
-                Self->FreezeDoneDrainStep(db, *replication);
+            if (Self->DeferredAlters.contains(replication->GetId())) {
+                Self->CancelCollectingTruncates(db, *replication);
+                if (replication->DrainsGlobalWrites()) {
+                    Self->FreezeDoneDrainStep(db, *replication);
+                }
             }
         }
         return true;

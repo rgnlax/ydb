@@ -410,6 +410,7 @@ private:
     void StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     void StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     void EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, ui64>& key);
+    void CancelCollectingTruncates(NIceDb::TNiceDb& db, const TReplication& replication);
     bool HasActiveSchemaBarrier(ui64 replicationId) const;
     void FreezeDoneDrainStep(NIceDb::TNiceDb& db, TReplication& replication);
     bool HasPendingGlobalWrites(const TReplication& replication) const;
