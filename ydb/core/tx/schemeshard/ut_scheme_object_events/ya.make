@@ -9,6 +9,7 @@ PEERDIR(
     ydb/core/scheme_object_events
     ydb/core/testlib/default
     ydb/core/tx
+    ydb/core/tx/replication/controller
     ydb/core/tx/schemeshard
     ydb/core/tx/schemeshard/ut_helpers
     ydb/library/aclib

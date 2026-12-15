@@ -1,6 +1,7 @@
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/subdomain.h>
@@ -201,6 +202,10 @@ public:
         // so we bump version to be sure that actual description pass over caches correctly
         ++kesus->Version;
         context.SS->PersistKesusVersion(db, pathId, kesus);
+        NKikimrSchemeObjectEvents::TCoordinationNodeCreated change;
+        change.MutableConfig()->CopyFrom(kesus->Config);
+        change.MutableConfig()->clear_path();
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), kesus->Version, std::move(change));
 
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
         ++parentDir->DirAlterVersion;

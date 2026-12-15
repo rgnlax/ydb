@@ -107,7 +107,14 @@ public:
     }
 };
 
-class TUserCreatedHandler: public ISchemeObjectEventHandler {
+class TDatabaseEventHandler: public ISchemeObjectEventHandler {
+public:
+    bool RequiresDatabaseRoot() const final {
+        return true;
+    }
+};
+
+class TUserCreatedHandler: public TDatabaseEventHandler {
 public:
     NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
@@ -123,7 +130,7 @@ public:
     }
 };
 
-class TUserAlteredHandler: public ISchemeObjectEventHandler {
+class TUserAlteredHandler: public TDatabaseEventHandler {
 public:
     NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
@@ -139,7 +146,7 @@ public:
     }
 };
 
-class TUserDroppedHandler: public ISchemeObjectEventHandler {
+class TUserDroppedHandler: public TDatabaseEventHandler {
 public:
     NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
@@ -155,7 +162,7 @@ public:
     }
 };
 
-class TGroupCreatedHandler: public ISchemeObjectEventHandler {
+class TGroupCreatedHandler: public TDatabaseEventHandler {
 public:
     NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
@@ -170,7 +177,7 @@ public:
     }
 };
 
-class TGroupAlteredHandler: public ISchemeObjectEventHandler {
+class TGroupAlteredHandler: public TDatabaseEventHandler {
 public:
     NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
@@ -192,7 +199,7 @@ public:
     }
 };
 
-class TGroupDroppedHandler: public ISchemeObjectEventHandler {
+class TGroupDroppedHandler: public TDatabaseEventHandler {
 public:
     NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
@@ -204,6 +211,257 @@ public:
         auto& login = *tx.MutableAlterLogin()->MutableRemoveGroup();
         login.SetGroup(change.GetGroup());
         login.SetMissingOk(true);
+        return tx;
+    }
+};
+
+class TViewCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateView, dstPath);
+        const auto& change = event.GetViewCreated();
+        auto& view = *tx.MutableCreateView();
+        view.SetName(TString(ExtractBase(dstPath)));
+        view.SetQueryText(change.GetQueryText());
+        auto& settings = *view.MutableCapturedContext();
+        if (change.HasPathPrefix()) {
+            settings.SetPathPrefix(change.GetPathPrefix());
+        }
+        if (change.HasSyntaxVersion()) {
+            settings.SetSyntaxVersion(change.GetSyntaxVersion());
+        }
+        if (change.HasAnsiLexer()) {
+            settings.SetAnsiLexer(change.GetAnsiLexer());
+        }
+        if (change.HasPgParser()) {
+            settings.SetPgParser(change.GetPgParser());
+        }
+        settings.MutablePragmas()->CopyFrom(change.GetPragmas());
+        return tx;
+    }
+};
+
+class TViewDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropView, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TSequenceCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateSequence, dstPath);
+        const auto& change = event.GetSequenceCreated();
+        auto& sequence = *tx.MutableSequence();
+        sequence.SetName(TString(ExtractBase(dstPath)));
+        sequence.SetMinValue(change.GetMinValue());
+        sequence.SetMaxValue(change.GetMaxValue());
+        sequence.SetStartValue(change.GetStartValue());
+        sequence.SetCache(change.GetCache());
+        sequence.SetIncrement(change.GetIncrement());
+        sequence.SetCycle(change.GetCycle());
+        sequence.SetDataType(change.GetDataType());
+        if (change.HasNextValue()) {
+            sequence.MutableSetVal()->SetNextValue(change.GetNextValue());
+            sequence.MutableSetVal()->SetNextUsed(change.GetNextUsed());
+        }
+        return tx;
+    }
+};
+
+class TSequenceAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterSequence, dstPath);
+        const auto& change = event.GetSequenceAltered();
+        auto& sequence = *tx.MutableSequence();
+        sequence.SetName(TString(ExtractBase(dstPath)));
+        sequence.SetMinValue(change.GetMinValue());
+        sequence.SetMaxValue(change.GetMaxValue());
+        sequence.SetStartValue(change.GetStartValue());
+        sequence.SetCache(change.GetCache());
+        sequence.SetIncrement(change.GetIncrement());
+        sequence.SetCycle(change.GetCycle());
+        sequence.SetDataType(change.GetDataType());
+        if (change.HasNextValue()) {
+            sequence.SetRestart(true);
+            sequence.MutableSetVal()->SetNextValue(change.GetNextValue());
+            sequence.MutableSetVal()->SetNextUsed(change.GetNextUsed());
+        }
+        return tx;
+    }
+};
+
+class TSequenceDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropSequence, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TCoordinationNodeCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateKesus, dstPath);
+        auto& node = *tx.MutableKesus();
+        node.SetName(TString(ExtractBase(dstPath)));
+        node.MutableConfig()->CopyFrom(event.GetCoordinationNodeCreated().GetConfig());
+        node.MutableConfig()->clear_path();
+        return tx;
+    }
+};
+
+class TCoordinationNodeAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterKesus, dstPath);
+        auto& node = *tx.MutableKesus();
+        node.SetName(TString(ExtractBase(dstPath)));
+        node.MutableConfig()->CopyFrom(event.GetCoordinationNodeAltered().GetConfig());
+        node.MutableConfig()->clear_path();
+        return tx;
+    }
+};
+
+class TCoordinationNodeDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropKesus, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TResourcePoolCreatedHandler: public TDatabaseEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateResourcePool);
+        tx.SetWorkingDir(dstPath + "/.metadata/workload_manager/pools");
+        const auto& change = event.GetResourcePoolCreated();
+        auto& pool = *tx.MutableCreateResourcePool();
+        pool.SetName(change.GetName());
+        *pool.MutableProperties()->MutableProperties() = change.GetProperties();
+        return tx;
+    }
+};
+
+class TResourcePoolAlteredHandler: public TDatabaseEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterResourcePool);
+        tx.SetWorkingDir(dstPath + "/.metadata/workload_manager/pools");
+        const auto& change = event.GetResourcePoolAltered();
+        auto& pool = *tx.MutableCreateResourcePool();
+        pool.SetName(change.GetName());
+        *pool.MutableProperties()->MutableProperties() = change.GetProperties();
+        return tx;
+    }
+};
+
+class TResourcePoolDroppedHandler: public TDatabaseEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropResourcePool);
+        tx.SetWorkingDir(dstPath + "/.metadata/workload_manager/pools");
+        tx.MutableDrop()->SetName(event.GetResourcePoolDropped().GetName());
+        return tx;
+    }
+};
+
+class TSysViewCreatedHandler: public TDatabaseEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateSysView);
+        tx.SetWorkingDir(dstPath + "/.sys");
+        const auto& change = event.GetSysViewCreated();
+        tx.MutableCreateSysView()->SetName(change.GetName());
+        tx.MutableCreateSysView()->SetType(change.GetType());
+        return tx;
+    }
+};
+
+class TSysViewDroppedHandler: public TDatabaseEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropSysView);
+        tx.SetWorkingDir(dstPath + "/.sys");
+        tx.MutableDrop()->SetName(event.GetSysViewDropped().GetName());
+        return tx;
+    }
+};
+
+class TBackupCollectionCreatedHandler: public TDatabaseEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateBackupCollection);
+        tx.SetWorkingDir(dstPath);
+        const auto& change = event.GetBackupCollectionCreated();
+        auto& collection = *tx.MutableCreateBackupCollection();
+        collection.SetName(change.GetName());
+        collection.SetPrefix(dstPath);
+        collection.MutableCluster();
+        if (change.GetDatabase()) {
+            collection.MutableDatabase();
+        } else {
+            auto& tables = *collection.MutableExplicitEntryList();
+            for (const auto& path : change.GetTables()) {
+                auto& table = *tables.AddEntries();
+                table.SetType(NKikimrSchemeOp::TBackupCollectionDescription::TBackupEntry::ETypeTable);
+                table.SetPath(dstPath + "/" + path);
+            }
+        }
+        return tx;
+    }
+};
+
+class TBackupCollectionDroppedHandler: public TDatabaseEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropBackupCollection);
+        tx.SetWorkingDir(dstPath);
+        tx.MutableDropBackupCollection()->SetName(event.GetBackupCollectionDropped().GetName());
         return tx;
     }
 };
@@ -223,6 +481,23 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TGroupCreatedHandler groupCreated;
     static const TGroupAlteredHandler groupAltered;
     static const TGroupDroppedHandler groupDropped;
+
+    static const TViewCreatedHandler viewCreated;
+    static const TViewDroppedHandler viewDropped;
+    static const TSequenceCreatedHandler sequenceCreated;
+    static const TSequenceAlteredHandler sequenceAltered;
+    static const TSequenceDroppedHandler sequenceDropped;
+    static const TCoordinationNodeCreatedHandler coordinationNodeCreated;
+    static const TCoordinationNodeAlteredHandler coordinationNodeAltered;
+    static const TCoordinationNodeDroppedHandler coordinationNodeDropped;
+
+    static const TResourcePoolCreatedHandler resourcePoolCreated;
+    static const TResourcePoolAlteredHandler resourcePoolAltered;
+    static const TResourcePoolDroppedHandler resourcePoolDropped;
+    static const TSysViewCreatedHandler sysViewCreated;
+    static const TSysViewDroppedHandler sysViewDropped;
+    static const TBackupCollectionCreatedHandler backupCollectionCreated;
+    static const TBackupCollectionDroppedHandler backupCollectionDropped;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -247,6 +522,36 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &groupAltered;
     case NKikimrSchemeObjectEvents::TEvent::kGroupDropped:
         return &groupDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kViewCreated:
+        return &viewCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kViewDropped:
+        return &viewDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kSequenceCreated:
+        return &sequenceCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kSequenceAltered:
+        return &sequenceAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kSequenceDropped:
+        return &sequenceDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kCoordinationNodeCreated:
+        return &coordinationNodeCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kCoordinationNodeAltered:
+        return &coordinationNodeAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kCoordinationNodeDropped:
+        return &coordinationNodeDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kResourcePoolCreated:
+        return &resourcePoolCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kResourcePoolAltered:
+        return &resourcePoolAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kResourcePoolDropped:
+        return &resourcePoolDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kSysViewCreated:
+        return &sysViewCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kSysViewDropped:
+        return &sysViewDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kBackupCollectionCreated:
+        return &backupCollectionCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kBackupCollectionDropped:
+        return &backupCollectionDropped;
     default:
         return nullptr;
     }
