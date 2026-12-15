@@ -1,6 +1,9 @@
 #include "schemeshard__table_events.h"
 
+#include <google/protobuf/util/message_differencer.h>
+
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
 
 namespace NKikimr::NSchemeShard {
 
@@ -20,6 +23,35 @@ bool SameItems(const TItems& lhs, const TItems& rhs) {
     });
 }
 
+void KeepStorageChanges(const NKikimrSchemeOp::TStorageConfig& before, NKikimrSchemeOp::TFamilyDescription& family) {
+    using google::protobuf::util::MessageDifferencer;
+    auto& storage = *family.MutableStorageConfig();
+    if (before.HasSysLog() && MessageDifferencer::Equals(before.GetSysLog(), storage.GetSysLog())) {
+        storage.ClearSysLog();
+    }
+    if (before.HasLog() && MessageDifferencer::Equals(before.GetLog(), storage.GetLog())) {
+        storage.ClearLog();
+    }
+    if (before.HasData() && MessageDifferencer::Equals(before.GetData(), storage.GetData())) {
+        storage.ClearData();
+    }
+    if (before.HasExternal() && MessageDifferencer::Equals(before.GetExternal(), storage.GetExternal())) {
+        storage.ClearExternal();
+    }
+    if (before.HasDataThreshold() && before.GetDataThreshold() == storage.GetDataThreshold()) {
+        storage.ClearDataThreshold();
+    }
+    if (before.HasExternalThreshold() && before.GetExternalThreshold() == storage.GetExternalThreshold()) {
+        storage.ClearExternalThreshold();
+    }
+    if (before.HasExternalChannelsCount() && before.GetExternalChannelsCount() == storage.GetExternalChannelsCount()) {
+        storage.ClearExternalChannelsCount();
+    }
+    if (!storage.ByteSizeLong()) {
+        family.ClearStorageConfig();
+    }
+}
+
 NKikimrSchemeObjectEvents::TTableSettings ChangedSettings(const NKikimrSchemeOp::TTableDescription& previous,
         const NKikimrSchemeOp::TTableDescription& current)
 {
@@ -35,12 +67,21 @@ NKikimrSchemeObjectEvents::TTableSettings ChangedSettings(const NKikimrSchemeOp:
     if (before.GetEnableFilterByKey() != after.GetEnableFilterByKey()) {
         result.SetEnableFilterByKey(after.GetEnableFilterByKey());
     }
-    if (!SameItems(before.GetColumnFamilies(), after.GetColumnFamilies())) {
-        for (const auto& family : after.GetColumnFamilies()) {
-            auto& target = *result.AddColumnFamilies();
-            target.CopyFrom(family);
-            target.ClearRoom();
-            target.ClearIsNamedTier();
+    THashMap<ui32, const NKikimrSchemeOp::TFamilyDescription*> oldFamilies;
+    for (const auto& family : before.GetColumnFamilies()) {
+        oldFamilies.emplace(family.GetId(), &family);
+    }
+    for (const auto& family : after.GetColumnFamilies()) {
+        const auto* old = oldFamilies.Value(family.GetId(), nullptr);
+        if (old && google::protobuf::util::MessageDifferencer::Equals(*old, family)) {
+            continue;
+        }
+        auto& target = *result.AddColumnFamilies();
+        target.CopyFrom(family);
+        target.ClearRoom();
+        target.ClearIsNamedTier();
+        if (old && old->HasStorageConfig() && family.HasStorageConfig()) {
+            KeepStorageChanges(old->GetStorageConfig(), target);
         }
     }
     if (!SameItems(before.GetFollowerGroups(), after.GetFollowerGroups())
