@@ -2455,6 +2455,93 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         UNIT_ASSERT_VALUES_EQUAL(response.GetOrigin(), PartitionTabletId);
     }
 
+    Y_UNIT_TEST(ShouldRetryAfterIncompleteInitialAllocation)
+    {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
+        WaitForTabletBoot(env);
+
+        using TAllocationResult =
+            TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult;
+        auto& runtime = env.Runtime;
+        ui32 replies = 0;
+        ui32 starts = 0;
+        TInstant lastReply;
+        runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev)
+        {
+            const auto type = ev->GetTypeRewrite();
+            if (type ==
+                TEvPartitionDirectPrivate::TEvFastPathServiceReady::EventType)
+            {
+                ++starts;
+            }
+            if (type == TAllocationResult::EventType &&
+                dynamic_cast<TPartitionActor*>(
+                    runtime->GetActor(ev->GetRecipientRewrite())))
+            {
+                auto& record = ev->Get<TAllocationResult>()->Record;
+                UNIT_ASSERT(record.HasStatus());
+                UNIT_ASSERT_VALUES_EQUAL(NKikimrProto::OK, record.GetStatus());
+                UNIT_ASSERT_VALUES_EQUAL(
+                    DefaultVolumeDirectBlockGroupCount,
+                    record.ResponsesSize());
+                const auto now = runtime->GetClock();
+                if (lastReply) {
+                    UNIT_ASSERT(now - lastReply >= TDuration::Seconds(1));
+                }
+                lastReply = now;
+                auto* group =
+                    record.MutableResponses(record.ResponsesSize() - 1);
+                switch (++replies) {
+                    case 1:
+                        group->ClearNodes();
+                        break;
+                    case 2:
+                        record.MutableResponses()->RemoveLast();
+                        break;
+                    case 3:
+                        group->MutableNodes(0)->ClearPersistentBufferDDiskId();
+                        break;
+                    case 4:
+                        group->SetDirectBlockGroupId(0);
+                        break;
+                    case 5:
+                        record.ClearStatus();
+                        break;
+                }
+            }
+            return true;
+        };
+
+        const auto config = CreateVolumeConfig(DefaultVolumeBlockCount);
+        const auto response = SendUpdateVolumeConfig(env, config, 1);
+        UNIT_ASSERT(response.GetStatus() == NKikimrBlockStore::OK);
+        const auto deadline = runtime->GetClock() + TDuration::Seconds(30);
+        runtime->Sim(
+            [&] { return replies < 3 && runtime->GetClock() < deadline; });
+        UNIT_ASSERT_VALUES_EQUAL(3u, replies);
+        UNIT_ASSERT_VALUES_EQUAL(0u, starts);
+
+        lastReply = TInstant::Zero();
+        RestartTabletNode(
+            env,
+            scopedService,
+            CreateNbsConfig(EWriteMode::DirectWrite));
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL(6u, replies);
+        UNIT_ASSERT_VALUES_EQUAL(1u, starts);
+        runtime->FilterFunction = {};
+
+        const auto edge = runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId,
+            __FILE__,
+            __LINE__);
+        StopFastPathService(env, PartitionTabletId, edge);
+    }
+
     // A second UpdateVolumeConfig before the first allocation reply is applied
     // sends a second InitialAllocation. Hold only the replies already
     // forwarded to the partition, so the proxy goes idle and the second send

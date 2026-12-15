@@ -16,6 +16,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct_tablet/model/touched_vchunks.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/public.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/backoff_delay_provider.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/coroutine/executor_pool.h>
 
@@ -84,6 +85,10 @@ private:
 
     NActors::TActorId LoadActorAdapter;
     bool DDiskBlockGroupAllocated = false;
+    bool InitialAllocationRetryScheduled = false;
+    TBackoffDelayProvider InitialAllocationRetryDelay{
+        TDuration::Seconds(1),
+        TDuration::Seconds(30)};
     TFastPathServicePtr FastPathService;
     TPartitionSessionPtr Session;
     // A queued Ready event must not republish metadata after backend shutdown.
@@ -208,6 +213,8 @@ private:
     void ReportDiskId(const NActors::TActorContext& ctx);
 
     void AllocateDDiskBlockGroup(const NActors::TActorContext& ctx);
+
+    void RetryInitialAllocation(const NActors::TActorContext& ctx);
 
     [[nodiscard]] std::unique_ptr<
         NKikimr::TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>
