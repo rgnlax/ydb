@@ -3,6 +3,7 @@
 #include "worker.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/protos/base.pb.h>
 #include <ydb/core/protos/counters_replication.pb.h>
 #include <ydb/core/tx/replication/common/transfer_writer_stats.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
