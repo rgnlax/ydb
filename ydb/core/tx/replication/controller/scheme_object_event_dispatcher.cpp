@@ -219,8 +219,19 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         if (operation.status() == Ydb::StatusIds::UNAVAILABLE || operation.status() == Ydb::StatusIds::OVERLOADED) {
             return Retry();
         }
-        Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
-            << "Database operation failed at Console with status " << operation.status());
+        TStringBuilder reason;
+        reason << "Database operation failed at Console with status " << operation.status();
+        if (operation.status() == Ydb::StatusIds::UNAUTHORIZED) {
+            // Console administration and the ACL on the resolved scheme path
+            // are separate checks. Preserve the denied principal and path.
+            for (const auto& issue : operation.issues()) {
+                if (!issue.message().empty()) {
+                    reason << ", " << issue.message();
+                }
+            }
+            return Fail(NKikimrScheme::StatusAccessDenied, reason);
+        }
+        Fail(NKikimrScheme::StatusPreconditionFailed, reason);
     }
 
     TString ObjectPath() const {

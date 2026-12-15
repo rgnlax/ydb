@@ -3019,8 +3019,14 @@ TTenantsManager::TTenant::TPtr TTenantsManager::FillOperationStatus(const TStrin
             operation.set_ready(false);
         } else if (RemovedTenants.contains(path)
                    && RemovedTenants.at(path).TxId == txId) {
+            const auto& removed = RemovedTenants.at(path);
             operation.set_ready(true);
-            operation.set_status(RemovedTenants.at(path).Code);
+            operation.set_status(removed.Code);
+            if (removed.Code == Ydb::StatusIds::UNAUTHORIZED && removed.Issue) {
+                auto* issue = operation.add_issues();
+                issue->set_severity(NYql::TSeverityIds::S_ERROR);
+                issue->set_message(removed.Issue);
+            }
         } else {
             operation.set_ready(true);
             operation.set_status(Ydb::StatusIds::NOT_FOUND);
