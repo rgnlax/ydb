@@ -158,10 +158,12 @@ public:
         }
     }
 
-    TEnv(const TFeatureFlags& featureFlags, bool init = true, ERuntimeMode runtimeMode = ERuntimeMode::RealThreads)
+    TEnv(const TFeatureFlags& featureFlags, bool init = true, ERuntimeMode runtimeMode = ERuntimeMode::RealThreads,
+            Tests::TServerSettings::TAdditionalTablets additionalTablets = {})
         : Settings(Tests::TServerSettings(PortManager.GetPort(), {}, MakePqConfig())
             .SetDomainName(DomainName)
             .SetFeatureFlags(featureFlags.FeatureFlags)
+            .SetAdditionalTablets(std::move(additionalTablets))
             .SetUseRealThreads(runtimeMode == ERuntimeMode::RealThreads)
         )
         , Server(Settings)

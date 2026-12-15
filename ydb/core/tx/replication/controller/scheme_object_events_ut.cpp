@@ -22,6 +22,7 @@
 #include <ydb/core/tx/replication/ut_helpers/write_topic.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/schemeshard/ut_helpers/test_env.h>
 #include <ydb/core/tx/sequenceshard/public/events.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/aclib/aclib.h>
@@ -172,19 +173,43 @@ struct TSchemeObjectEventsOptions {
     bool ExactGlobalPair = false;
     bool DelayDestination = false;
     TMaybe<ui32> SourcePartitions = Nothing();
+    Tests::TServerSettings::TAdditionalTablets AdditionalTablets = {};
 };
+
+TSchemeObjectEventsOptions WithFakeFileStore() {
+    TSchemeObjectEventsOptions options;
+    options.AdditionalTablets.emplace(TTabletTypes::FileStore,
+        NSchemeShardUT_Private::TTestEnv::GetTabletCreationFunc(TTabletTypes::FileStore));
+    return options;
+}
+
+NKikimrFileStore::TConfig MakeFileStoreConfig() {
+    NKikimrFileStore::TConfig config;
+    config.SetFileSystemId("fs");
+    config.SetFolderId("folder");
+    config.SetCloudId("cloud");
+    config.SetBlockSize(4096);
+    config.SetBlocksCount(4096);
+    config.SetStorageMediaKind(1);
+    for (ui32 i = 0; i < 4; ++i) {
+        auto* profile = config.AddExplicitChannelProfiles();
+        profile->SetPoolKind("test");
+        profile->SetDataKind(i);
+    }
+    return config;
+}
 
 class TSchemeObjectEventsEnv {
 public:
     explicit TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency = false,
             TSchemeObjectEventsOptions options = {})
-        : TSchemeObjectEventsEnv(flags, globalConsistency, NTestHelpers::ERuntimeMode::RealThreads, "table", options)
+        : TSchemeObjectEventsEnv(flags, globalConsistency, NTestHelpers::ERuntimeMode::RealThreads, "table", std::move(options))
     {}
 
     TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency,
             NTestHelpers::ERuntimeMode mode, const TString& tableName = "table",
             TSchemeObjectEventsOptions options = {})
-        : Env(flags, true, mode)
+        : Env(flags, true, mode, std::move(options.AdditionalTablets))
         , TableClient(Env.GetDriver())
         , TopicClient(Env.GetDriver())
     {
@@ -761,6 +786,42 @@ public:
 
     ui64 SolomonPartitionCount(const TString& path) {
         return Env.GetDescription(path).GetPathDescription().GetSolomonDescription().GetPartitionCount();
+    }
+
+    void ModifyFileStore(const TString& directory, NKikimrSchemeOp::EOperationType operation,
+            const NKikimrFileStore::TConfig& config = {}, NKikimrScheme::EStatus expected = NKikimrScheme::StatusAccepted)
+    {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        const auto schemeShard = Env.GetSchemeshardId(directory);
+        const auto txId = ++NextTxId;
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetWorkingDir(directory);
+        tx.SetOperationType(operation);
+        if (operation == NKikimrSchemeOp::ESchemeOpDropFileStore) {
+            tx.MutableDrop()->SetName("fs");
+        } else {
+            auto* store = operation == NKikimrSchemeOp::ESchemeOpCreateFileStore
+                ? tx.MutableCreateFileStore() : tx.MutableAlterFileStore();
+            store->SetName("fs");
+            store->MutableConfig()->CopyFrom(config);
+        }
+        const auto result = Env.Send<TEvSchemeShard::TEvModifySchemeTransactionResult>(schemeShard, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), expected, result->Get()->Record.GetReason());
+        if (expected == NKikimrScheme::StatusAccepted) {
+            Env.Send<TEvSchemeShard::TEvNotifyTxCompletionResult>(schemeShard, new TEvSchemeShard::TEvNotifyTxCompletion(txId));
+        }
+    }
+
+    NKikimrSchemeOp::TFileStoreDescription FileStore(const TString& directory) {
+        const auto result = Env.GetDescription(directory + "/fs");
+        const auto& path = result.GetPathDescription();
+        if (result.GetSchemeStatus() != NKikimrScheme::StatusSuccess || !path.GetSelf().GetCreateFinished()
+            || path.GetSelf().GetPathState() != NKikimrSchemeOp::EPathStateNoChanges)
+        {
+            return {};
+        }
+        return path.GetFileStoreDescription();
     }
 
     std::optional<ui32> ExternalThreshold(const TString& path) {
@@ -3383,6 +3444,161 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         // then
         env.WaitForEventsIssue("TestShardSet requires a destination-local storage server");
         UNIT_ASSERT(!env.Exists("/Root/dst/shards"));
+    }
+
+    Y_UNIT_TEST_TWIN(FileStoreSchemaReplicationWithFakeTablet, GlobalConsistency) {
+        using namespace NKikimrSchemeOp;
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags(), GlobalConsistency,
+            NTestHelpers::ERuntimeMode::Simulated, "table", WithFakeFileStore());
+        auto& runtime = env.GetRuntime();
+        env.WaitForCatalog();
+        const TString src = "/Root/src";
+        const TString dst = "/Root/dst";
+        const auto initial = MakeFileStoreConfig();
+        env.ModifyFileStore(src, ESchemeOpCreateFileStore, initial);
+        WaitUntil([&] { return env.FileStore(dst).GetVersion() == 1; }, "replicated FileStore creation");
+        const auto source = env.FileStore(src);
+        const auto replica = env.FileStore(dst);
+        UNIT_ASSERT(source.GetIndexTabletId() && replica.GetIndexTabletId());
+        UNIT_ASSERT_UNEQUAL(source.GetIndexTabletId(), replica.GetIndexTabletId());
+        UNIT_ASSERT_UNEQUAL(source.GetPathId(), replica.GetPathId());
+        UNIT_ASSERT_VALUES_EQUAL(source.GetConfig().ShortDebugString(), replica.GetConfig().ShortDebugString());
+
+        // when
+        auto update = initial;
+        update.ClearBlockSize();
+        update.SetBlocksCount(8192);
+        update.SetVersion(2);
+        env.ModifyFileStore(src, ESchemeOpAlterFileStore, update, NKikimrScheme::StatusPreconditionFailed);
+        update.SetVersion(1);
+        update.MutableExplicitChannelProfiles()->RemoveLast();
+        env.ModifyFileStore(src, ESchemeOpAlterFileStore, update, NKikimrScheme::StatusInvalidParameter);
+        update.ClearExplicitChannelProfiles();
+        NKikimrSchemeObjectEvents::TEvent duplicate;
+        {
+            ui64 alterTxId = 0;
+            bool lost = false;
+            bool recovered = false;
+            auto observer = runtime.AddObserver<TEvService::TEvSchemeObjectEventReport>([&](const auto& ev) {
+                NKikimrSchemeObjectEvents::TEvent event;
+                if (event.ParseFromString(ev->Get()->Record.GetEvent()) && event.HasFileStoreAltered()
+                    && event.GetEntity().GetPath().GetPath() == "/Root/src/fs")
+                {
+                    duplicate = std::move(event);
+                }
+            });
+            auto proposals = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (!alterTxId && record.HasSchemeObjectEvent() && record.TransactionSize()
+                    && record.GetTransaction(0).HasAlterFileStore())
+                {
+                    alterTxId = record.GetTxId();
+                }
+            });
+            auto receipts = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (alterTxId && record.GetOriginalTxId() == alterTxId) {
+                    UNIT_ASSERT_UNEQUAL(record.GetTxId(), alterTxId);
+                    UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrScheme::StatusAccepted);
+                    recovered = true;
+                }
+            });
+            auto replies = runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletionResult>([&](auto& ev) {
+                if (!recovered && alterTxId && ev->Get()->Record.GetTxId() == alterTxId) {
+                    lost = true;
+                    ev.Reset();
+                }
+            });
+            env.ModifyFileStore(src, ESchemeOpAlterFileStore, update);
+            runtime.WaitFor("lost FileStore resize notification", [&] { return lost; }, TDuration::Seconds(60));
+            UNIT_ASSERT_VALUES_EQUAL(env.FileStore(dst).GetVersion(), 2);
+            UNIT_ASSERT(!recovered);
+            env.RestartSchemeShardAndController();
+            runtime.WaitFor("FileStore resize receipt after restart", [&] { return recovered; }, TDuration::Seconds(60));
+        }
+        UNIT_ASSERT(duplicate.HasFileStoreAltered());
+        UNIT_ASSERT(!duplicate.GetFileStoreAltered().GetConfig().HasVersion());
+        UNIT_ASSERT_VALUES_EQUAL(duplicate.GetFileStoreAltered().GetConfig().ExplicitChannelProfilesSize(), 4);
+        env.WriteEvent(duplicate);
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `after_fs@as`;");
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "after_fs@as"); }, "event after FileStore replay");
+
+        // then
+        const auto restored = env.FileStore(dst);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetIndexTabletId(), replica.GetIndexTabletId());
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetPathId(), replica.GetPathId());
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetVersion(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetConfig().GetBlocksCount(), 8192);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetConfig().ShortDebugString(), env.FileStore(src).GetConfig().ShortDebugString());
+
+        // when
+        update = restored.GetConfig();
+        update.ClearBlockSize();
+        update.AddExplicitChannelProfiles()->SetPoolKind("test");
+        env.ModifyFileStore(src, ESchemeOpAlterFileStore, update);
+        WaitUntil([&] { return env.FileStore(dst).GetVersion() == 3; }, "replicated FileStore channel growth");
+        UNIT_ASSERT_VALUES_EQUAL(env.FileStore(dst).GetConfig().ExplicitChannelProfilesSize(), 5);
+        env.ModifyFileStore(src, ESchemeOpDropFileStore);
+
+        // then
+        WaitUntil([&] { return !env.Exists("/Root/dst/fs") && env.EventsHealthy(); }, "replicated FileStore removal");
+    }
+
+    Y_UNIT_TEST_TWIN(ProtectReplacedFileStoreWithFakeTablet, Drop) {
+        using namespace NKikimrSchemeOp;
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags(), false, WithFakeFileStore());
+        env.WaitForCatalog();
+        const TString src = "/Root/src";
+        const TString dst = "/Root/dst";
+        auto config = MakeFileStoreConfig();
+        env.ModifyFileStore(src, ESchemeOpCreateFileStore, config);
+        WaitUntil([&] { return env.FileStore(dst).GetVersion() == 1; }, "replicated FileStore");
+        const auto oldId = env.FileStore(dst).GetPathId();
+        env.ModifyFileStore(dst, ESchemeOpDropFileStore);
+        config.SetFileSystemId("local");
+        env.ModifyFileStore(dst, ESchemeOpCreateFileStore, config);
+        const auto local = env.FileStore(dst);
+        UNIT_ASSERT_UNEQUAL(local.GetPathId(), oldId);
+
+        // when
+        if (Drop) {
+            env.ModifyFileStore(src, ESchemeOpDropFileStore);
+        } else {
+            auto update = env.FileStore(src).GetConfig();
+            update.ClearBlockSize();
+            update.SetBlocksCount(8192);
+            env.ModifyFileStore(src, ESchemeOpAlterFileStore, update);
+        }
+
+        // then
+        env.WaitForEventsIssue("unowned destination path");
+        UNIT_ASSERT_VALUES_EQUAL(env.FileStore(dst).ShortDebugString(), local.ShortDebugString());
+    }
+
+    Y_UNIT_TEST_TWIN(RejectIncompatibleFileStoreSnapshotWithFakeTablet, ZeroBlockSize) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, WithFakeFileStore());
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        auto create = MakeEvent(1, "/Root/src/fs");
+        auto config = MakeFileStoreConfig();
+        create.MutableFileStoreCreated()->MutableConfig()->CopyFrom(config);
+        env.WriteEvent(create);
+        WaitUntil([&] { return env.FileStore("/Root/dst").GetVersion() == 1; }, "FileStore created");
+        const auto initial = env.FileStore("/Root/dst");
+
+        // when
+        auto alter = MakeEvent(2, "/Root/src/fs");
+        config.SetBlockSize(ZeroBlockSize ? 0 : 8192);
+        config.SetBlocksCount(8192);
+        alter.MutableFileStoreAltered()->MutableConfig()->CopyFrom(config);
+        env.WriteEvent(alter);
+
+        // then
+        env.WaitForEventsIssue(ZeroBlockSize ? "zero block size" : "block size does not match");
+        UNIT_ASSERT_VALUES_EQUAL(env.FileStore("/Root/dst").ShortDebugString(), initial.ShortDebugString());
     }
 
     Y_UNIT_TEST(SolomonVolumeSurvivesDuplicateAlterAndDropsByIdentity) {
