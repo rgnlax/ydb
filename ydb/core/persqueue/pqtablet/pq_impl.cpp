@@ -628,6 +628,9 @@ void TPersQueue::CreateOriginalPartition(const NKikimrPQ::TPQTabletConfig& confi
     Partitions.emplace(std::piecewise_construct,
                        std::forward_as_tuple(partitionId),
                        std::forward_as_tuple(actorId));
+    if (BalancerTopicPathId && !HasTopicPathId(config.GetTopicPathId())) {
+        ctx.Send(actorId, new TEvPQ::TEvSubDomainStatus(SubDomainOutOfSpace, BalancerTopicPathId));
+    }
     ++OriginalPartitionsCount;
 }
 
@@ -5611,9 +5614,12 @@ void TPersQueue::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
 
     const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
     SubDomainOutOfSpace = event.SubDomainOutOfSpace();
+    if (!BalancerTopicPathId && HasTopicPathId(event.Record.GetTopicPathId())) {
+        BalancerTopicPathId = TPathId::FromProto(event.Record.GetTopicPathId());
+    }
 
     for (auto& p : Partitions) {
-        ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(event.SubDomainOutOfSpace()));
+        ctx.Send(p.second.Actor, new TEvPQ::TEvSubDomainStatus(SubDomainOutOfSpace, BalancerTopicPathId));
         if (readBalancerChanged) {
             ctx.Send(p.second.Actor, new TEvPQ::TEvReadBalancerChanged());
         }

@@ -4,6 +4,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
 #include <util/generic/algorithm.h>
@@ -46,18 +47,41 @@ bool ReplicationEnabled(const NKikimrPQ::TPQTabletConfig& config) {
 }
 
 bool HasTopicPathId(const NKikimrProto::TPathID& pathId) {
-    return pathId.GetOwnerId() && pathId.GetLocalId();
+    return pathId.GetOwnerId() && pathId.GetLocalId() && TPathId::FromProto(pathId);
 }
 
-bool NeedsReplicationConfigUpdate(const NKikimrPQ::TPQTabletConfig& destination, const NKikimrPQ::TPQTabletConfig& source) {
-    if (!destination.HasReplicatedConfigVersion()) {
+bool MatchesReplicationSource(const NKikimrProto::TPathID& bound, const NKikimrProto::TPathID& source) {
+    return !HasTopicPathId(bound)
+        || (bound.GetOwnerId() == source.GetOwnerId() && bound.GetLocalId() == source.GetLocalId());
+}
+
+TReplicatedConfigVersion::TReplicatedConfigVersion(const NKikimrPQ::TPQTabletConfig& destination)
+    : SourcePathId(destination.GetAfterReplicationConfig().GetSourcePathId())
+{
+    if (destination.HasReplicatedConfigVersion()) {
+        Version = destination.GetReplicatedConfigVersion();
+    }
+}
+
+bool TReplicatedConfigVersion::HasSource() const {
+    return HasTopicPathId(SourcePathId);
+}
+
+bool TReplicatedConfigVersion::MatchesSource(const NKikimrProto::TPathID& source) const {
+    return MatchesReplicationSource(SourcePathId, source);
+}
+
+bool TReplicatedConfigVersion::NeedsUpdate(const NKikimrPQ::TPQTabletConfig& source) const {
+    if (!MatchesSource(source.GetTopicPathId())) {
+        return false;
+    }
+    if (!Version) {
         return true;
     }
-    if (source.GetVersion() != destination.GetReplicatedConfigVersion()) {
-        return source.GetVersion() > destination.GetReplicatedConfigVersion();
+    if (source.GetVersion() != *Version) {
+        return source.GetVersion() > *Version;
     }
-    return !HasTopicPathId(destination.GetAfterReplicationConfig().GetSourcePathId())
-        && HasTopicPathId(source.GetTopicPathId());
+    return !HasSource() && HasTopicPathId(source.GetTopicPathId());
 }
 
 bool SplitMergeEnabled(const NKikimrPQ::TPQTabletConfig& config) {

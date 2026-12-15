@@ -17,6 +17,7 @@
 #include <ydb/core/protos/msgbus.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/pqevents_global.pb.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tablet/tablet_counters.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 
@@ -1132,9 +1133,12 @@ struct TEvPQ {
         TEvSubDomainStatus() {
         }
 
-        explicit TEvSubDomainStatus(bool subDomainOutOfSpace)
+        explicit TEvSubDomainStatus(bool subDomainOutOfSpace, const TPathId& topicPathId = {})
         {
             Record.SetSubDomainOutOfSpace(subDomainOutOfSpace);
+            if (topicPathId) {
+                topicPathId.ToProto(Record.MutableTopicPathId());
+            }
         }
 
         bool SubDomainOutOfSpace() const { return Record.GetSubDomainOutOfSpace(); }
