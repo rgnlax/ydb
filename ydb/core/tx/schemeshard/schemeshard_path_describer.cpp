@@ -8,6 +8,7 @@
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/scheme_object_events/events.h>
 
 #include <util/stream/format.h>
 
@@ -1738,6 +1739,11 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
         Result->Record.MutablePathDescription()->MutableDomainDescription()->SetDatabaseSchemaVersion(Self->DatabaseSchemaVersion);
     }
     DescribeUserAttributes(base);
+    if (path.IsMovingReplicationSource()) {
+        auto* attr = Result->Record.MutablePathDescription()->AddUserAttributes();
+        attr->SetKey(NSchemeObjectEvents::TableMoveAttribute);
+        attr->SetValue(ToString(ui64(base->LastTxId)));
+    }
     DescribePathVersion(path);
 
     if (base->IsCreateFinished()) {

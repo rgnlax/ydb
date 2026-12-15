@@ -1335,6 +1335,8 @@ message TAlterCdcStream {
 message TDropCdcStream {
     optional string TableName = 1;
     repeated string StreamName = 2;
+    // Keep the conditional name out of StreamName until SchemeShard has checked the generation.
+    optional Ydb.Table.DropChangefeedIf DropIf = 3;
 }
 
 message TRotateCdcStream {

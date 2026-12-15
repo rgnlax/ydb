@@ -32,6 +32,7 @@ struct TSchemaRoundRequest {
         TString SrcPath;
         TString Identity;
         TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
+        bool CheckTableMove = false;
     };
 
     TVector<std::pair<TString, TString>> Roots; // src, dst

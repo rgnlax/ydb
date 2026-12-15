@@ -261,6 +261,9 @@ bool IsAsyncReplicationOperation(const NKikimrSchemeOp::TModifyScheme& tx, TSche
     case NKikimrSchemeOp::ESchemeOpDropCdcStream: {
         const auto& op = tx.GetDropCdcStream();
         const auto table = workingDir.Child(op.GetTableName());
+        if (op.HasDropIf()) {
+            return !op.StreamNameSize() && IsAsyncReplicationFeed(table.Child(op.GetDropIf().name()));
+        }
         return op.StreamNameSize() && AllOf(op.GetStreamName(), [&table](const auto& name) {
             return IsAsyncReplicationFeed(table.Child(name));
         });

@@ -1706,6 +1706,18 @@ bool TPath::IsUnderMoving() const {
     return Base()->PathState == NKikimrSchemeOp::EPathState::EPathStateMoving;
 }
 
+bool TPath::IsMovingReplicationSource() const {
+    if (IsUnderMoving() && Base()->IsTable()) {
+        for (const auto& [_, childId] : Base()->GetChildren()) {
+            const auto& child = SS->PathsById.at(childId);
+            if (child->IsCdcStream() && child->DropTxId == Base()->LastTxId) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool TPath::IsUnderOutgoingIncrementalRestore() const {
     Y_ABORT_UNLESS(IsResolved());
 
