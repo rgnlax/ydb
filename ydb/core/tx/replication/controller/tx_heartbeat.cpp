@@ -14,13 +14,7 @@ bool AllTablesHaveCompleteWorkerSets(const TReplication& replication,
         const THashSet<std::pair<ui64, ui64>>& completeWorkerSets)
 {
     for (const auto* target : replication.GetTargets()) {
-        if (target->GetDstState() == TReplication::EDstState::Removing) {
-            continue;
-        }
-        if (target->IsIndexBuild()) {
-            continue;
-        }
-        if (target->GetKind() == TReplication::ETargetKind::SchemeObjectEvents) {
+        if (!target->ParticipatesInGlobalWrites() || target->IsIndexBuild()) {
             continue;
         }
         if (!completeWorkerSets.contains(std::make_pair(replication.GetId(), target->GetId()))) {
@@ -73,8 +67,7 @@ THolder<TEvTxUserProxy::TEvProposeTransaction> TController::RetryGlobalCommit(co
 
 bool TController::IsHeartbeatParticipant(const TWorkerId& id) const {
     const auto* target = FindTarget(id);
-    return target && target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild()
-        && target->GetKind() != TReplication::ETargetKind::SchemeObjectEvents;
+    return target && target->ParticipatesInGlobalWrites() && !target->IsIndexBuild();
 }
 
 size_t TController::CountHeartbeatParticipants() const {

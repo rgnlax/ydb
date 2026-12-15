@@ -559,10 +559,11 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         const auto& source = config.GetAfterReplicationConfig().GetSourcePathId();
         const auto& expected = Event.GetEntity().GetPath().GetPathId();
         const bool knownGeneration = source.GetOwnerId() && source.GetLocalId();
-        TopicGenerationMismatch = Catalog->StaticTopicPath && knownGeneration
+        const bool requireGeneration = Catalog->StaticTopicPath || Catalog->IndependentTopicMirror;
+        TopicGenerationMismatch = requireGeneration && knownGeneration
             && (source.GetOwnerId() != expected.GetOwnerId() || source.GetLocalId() != expected.GetLocalId());
         const auto applied = config.GetReplicatedConfigVersion();
-        if ((!Catalog->StaticTopicPath || knownGeneration) && !TopicGenerationMismatch && applied >= Event.GetVersion()) {
+        if ((!requireGeneration || knownGeneration) && !TopicGenerationMismatch && applied >= Event.GetVersion()) {
             return Reply(NKikimrScheme::StatusSuccess);
         }
         YDB_LOG_DEBUG("Waiting for replicated topic configuration",
@@ -669,8 +670,13 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
-        if (Event.HasTopicAltered() && Catalog && AppData()->FeatureFlags.GetEnableTopicSchemaReplication()) {
-            return CheckTopicVersion(dst, exists);
+        if (Event.HasTopicAltered() && Catalog) {
+            if (AppData()->FeatureFlags.GetEnableTopicSchemaReplication()) {
+                return CheckTopicVersion(dst, exists);
+            }
+            if (Catalog->IndependentTopicMirror) {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, "GLOBAL topic mirrors require EnableTopicSchemaReplication");
+            }
         }
         auto operation = Handler.BuildOperation(Event, DstPath, dst);
         if (auto* classifier = std::get_if<NKikimrSchemeObjectEvents::TApplyClassifier>(&operation)) {
@@ -1409,6 +1415,7 @@ TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObject
                 decision.Catalog->ColumnsFollowStream = target->GetStreamSchemaChanges().value_or(false);
                 if (kind == EKind::Topic) {
                     decision.Catalog->MirrorConsumer = target->GetStreamConsumerName();
+                    decision.Catalog->IndependentTopicMirror = replication.HasGlobalCatalog();
                 }
             }
             return decision;

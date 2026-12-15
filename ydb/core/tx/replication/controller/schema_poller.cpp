@@ -373,7 +373,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // Left out of this round; the round is not a full walk, so the next poll walks again.
             return Vanished(*req);
         }
-        if (auto error = CheckTopic(Request.RowConsistency, description)) {
+        if (auto error = CheckTopicPartitions(description)) {
             YDB_LOG_INFO("Topic not replicated",
                 {"path", req->SrcPath},
                 {"reason", error});

@@ -47,7 +47,6 @@ struct TSchemaRoundRequest {
     ui32 MaxInflight = 32;
     // Topics are listed only when set (TReplicationConfig.SchemaSync.FollowTopics).
     bool FollowTopics = false;
-    bool RowConsistency = true;
     TString TopicMirrorError; // why topics cannot be mirrored over the source connection; empty if they can
 };
 

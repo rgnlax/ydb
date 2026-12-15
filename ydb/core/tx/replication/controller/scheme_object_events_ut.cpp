@@ -23,6 +23,7 @@
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/sequenceshard/public/events.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
@@ -163,22 +164,30 @@ struct TTruncateProbe {
     std::atomic<ui64> CompletedTx = 0;
 };
 
+struct TSchemeObjectEventsOptions {
+    bool BootstrapFeed = false;
+    bool IndependentTopicMirrors = false;
+    bool ExactGlobalPair = false;
+    bool DelayDestination = false;
+    TMaybe<ui32> SourcePartitions = Nothing();
+};
+
 class TSchemeObjectEventsEnv {
 public:
     explicit TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency = false,
-            bool bootstrapFeed = false, bool exactGlobalPair = false)
-        : TSchemeObjectEventsEnv(flags, globalConsistency, NTestHelpers::ERuntimeMode::RealThreads, "table", bootstrapFeed, Nothing(), false, exactGlobalPair)
+            TSchemeObjectEventsOptions options = {})
+        : TSchemeObjectEventsEnv(flags, globalConsistency, NTestHelpers::ERuntimeMode::RealThreads, "table", options)
     {}
 
     TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency,
-            NTestHelpers::ERuntimeMode mode, const TString& tableName = "table", bool bootstrapFeed = false,
-            TMaybe<ui32> sourcePartitions = Nothing(), bool delayDestination = false, bool exactGlobalPair = false)
+            NTestHelpers::ERuntimeMode mode, const TString& tableName = "table", TSchemeObjectEventsOptions options = {})
         : Env(flags, true, mode)
         , TableClient(Env.GetDriver())
         , TopicClient(Env.GetDriver())
     {
         auto& runtime = Env.GetRuntime();
         runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3600);
+        runtime.GetAppData().ReplicationConfig.SetEnableIndependentTopicMirrorsInGlobalCatalog(options.IndependentTopicMirrors);
         const auto service = runtime.Register(CreateReplicationService());
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
 
@@ -187,7 +196,7 @@ public:
             UNIT_ASSERT_VALUES_EQUAL(Env.CreateTopic("/Root/.metadata", *NTestHelpers::MakeTopicDescription(
                 NTestHelpers::TTestTopicDescription{.Name = "scheme_object_events"})), NMsgBusProxy::MSTATUS_OK);
             Env.MkDir("/Root", "src");
-            if (delayDestination) {
+            if (options.DelayDestination) {
                 Env.MkDir("/Root", "dst");
             }
             return true;
@@ -201,15 +210,15 @@ public:
                     {.Name = "value", .Type = "Utf8"},
                 },
                 .ReplicationConfig = Nothing(),
-                .UniformPartitions = sourcePartitions,
+                .UniformPartitions = options.SourcePartitions,
             })), NMsgBusProxy::MSTATUS_OK);
 
-        if (exactGlobalPair) {
+        if (options.ExactGlobalPair) {
             runtime.GetAppData().ReplicationConfig.SetEnableExactGlobalSchemaVersions(true);
             ExecuteSchemeQuery("CREATE TABLE `/Root/src/other` (key Uint32, PRIMARY KEY (key));");
         }
 
-        if (bootstrapFeed) {
+        if (options.BootstrapFeed) {
             ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` ADD CHANGEFEED feed WITH (MODE='KEYS_ONLY', FORMAT='JSON');");
             ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` DROP CHANGEFEED feed;");
             ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` ADD CHANGEFEED feed WITH (MODE='UPDATES', FORMAT='JSON');");
@@ -217,7 +226,7 @@ public:
 
         auto endpoint = Env.GetEndpoint();
         const char* targets = "`/Root/src` AS `/Root/dst`";
-        if (delayDestination) {
+        if (options.DelayDestination) {
             Env.RunCall([&] {
                 ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
                 return true;
@@ -764,12 +773,15 @@ public:
         return std::nullopt;
     }
 
+    void WriteTopic(const TString& path, std::string_view data) {
+        UNIT_ASSERT(Env.RunCall([&] {
+            return NTestHelpers::WriteTopic(Env, path, data, NYdb::NTopic::ECodec::RAW);
+        }));
+    }
+
     void WriteEvent(const NKikimrSchemeObjectEvents::TEvent& event) {
         const TString data = event.SerializeAsString();
-        UNIT_ASSERT(Env.RunCall([&] {
-            return NTestHelpers::WriteTopic(Env, EventsTopicPath, std::string_view(data.data(), data.size()),
-                NYdb::NTopic::ECodec::RAW);
-        }));
+        WriteTopic(EventsTopicPath, std::string_view(data.data(), data.size()));
     }
 
     bool EventsIssue(TStringBuf message) {
@@ -1088,7 +1100,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
     Y_UNIT_TEST(PrimaryKeyExtensionWaitsForInitialDestinationSchema) {
         auto flags = MakeFeatureFlags(true);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
-        TSchemeObjectEventsEnv env(flags, false, NTestHelpers::ERuntimeMode::Simulated, "table", false, Nothing(), true);
+        TSchemeObjectEventsEnv env(flags, false, NTestHelpers::ERuntimeMode::Simulated, "table", {.DelayDestination = true});
         env.WaitForDelayedDestination();
         UNIT_ASSERT(!env.ExtendSourceKey());
         env.ResumeDestination();
@@ -1120,7 +1132,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
     }
 
     Y_UNIT_TEST(ExtendPrimaryKeyOnNonEmptyRowReplica) {
-        TSchemeObjectEventsEnv env(MakeCatalogFlags(), false, NTestHelpers::ERuntimeMode::RealThreads, "table", false, 2);
+        TSchemeObjectEventsEnv env(MakeCatalogFlags(), false, {.SourcePartitions = 2});
         env.WaitForCatalog();
         env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u), (3000000000u, "keep"u);)");
         ui64 before = 0;
@@ -1202,7 +1214,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         auto flags = MakeFeatureFlags(true);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
         flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
-        TSchemeObjectEventsEnv env(flags, Global, true);
+        TSchemeObjectEventsEnv env(flags, Global, {.BootstrapFeed = true});
         const TString path = "/Root/dst/table/feed";
 
         // when
@@ -1227,7 +1239,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         auto flags = MakeCatalogFlags();
         flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
         flags.FeatureFlags.SetEnableChangefeedInitialScan(true);
-        TSchemeObjectEventsEnv env(flags, true, false, true);
+        TSchemeObjectEventsEnv env(flags, true, {.ExactGlobalPair = true});
         env.WaitForCatalog();
         UNIT_ASSERT(env.DescribeReplication().GetConsistencySettings().GetGlobal().GetExactSchemaVersions());
         env.ExecuteDataQuery(R"(
@@ -1737,6 +1749,86 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(!env.HasAce("/Root/dst/table", "stale@as"));
     }
 
+    Y_UNIT_TEST(ShouldSkipGlobalTopicMirrorWhenOptInIsAbsent) {
+        // given
+        TSchemeObjectEventsEnv env(MakeTopicCatalogFlags(true), true);
+        env.WaitForCatalog();
+
+        // when
+        env.ExecuteSchemeQuery("CREATE TOPIC `/Root/src/topic`;");
+
+        // then
+        WaitUntil([&] { return env.Exists("/Root/dst/topic"); }, "schema-only topic");
+        const auto config = env.TopicConfig("/Root/dst/topic");
+        UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
+        UNIT_ASSERT(!config.HasReplicatedConfigVersion());
+        const auto report = env.DescribeReplication();
+        UNIT_ASSERT_C(!report.GetState().HasError(), report.ShortDebugString());
+        UNIT_ASSERT(!AnyOf(report.GetTargets(), [](const auto& target) {
+            return target.GetSrcPath() == "/Root/src/topic";
+        }));
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldCommitGlobalWritesWhenTopicSettingsArePending, WrongGeneration) {
+        // given
+        TSchemeObjectEventsEnv env(MakeTopicCatalogFlags(true), true, {.IndependentTopicMirrors = true});
+        env.WaitForCatalog();
+        env.ExecuteSchemeQuery("CREATE TOPIC `/Root/src/topic`;");
+        WaitUntil([&] {
+            return env.TopicConfig("/Root/dst/topic").HasReplicatedConfigVersion();
+        }, "initial mirror configuration");
+        const auto src = env.DescribeSelf("/Root/src/topic");
+        const auto version = env.TopicVersion("/Root/src/topic") + 1;
+        std::atomic<bool> pending = true;
+        std::atomic<bool> retried = false;
+        auto stale = env.GetRuntime().AddObserver<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>([&](auto& ev) {
+            if (pending && ev->Get()->GetRecord().GetPath() == "/Root/dst/topic") {
+                auto* config = ev->Get()->MutableRecord()->MutablePathDescription()->MutablePersQueueGroup()->MutablePQTabletConfig();
+                config->SetReplicatedConfigVersion(WrongGeneration ? version : version - 1);
+                auto* source = config->MutableAfterReplicationConfig()->MutableSourcePathId();
+                source->SetOwnerId(src.GetSchemeshardId());
+                source->SetLocalId(src.GetPathId() + (WrongGeneration ? 1 : 0));
+            }
+        });
+        auto retry = env.GetRuntime().AddObserver<TEvPrivate::TEvSchemeObjectEventApplied>([&](auto& ev) {
+            if (ev->Get()->Status == NKikimrScheme::StatusNotAvailable) {
+                retried = true;
+            }
+        });
+        env.ExecuteSchemeQuery("ALTER TOPIC `/Root/src/topic` SET (retention_period = Interval('PT2H'));");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `after@as`;");
+        WaitUntil([&] { return retried.load(); }, "waiting for matching mirror configuration");
+        env.WriteTopic("/Root/src/topic", "independent");
+        std::atomic<bool> committed = false;
+        std::atomic<bool> unexpectedPath = false;
+        auto proposals = env.GetRuntime().AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
+            const auto& tx = ev->Get()->Record.GetTransaction();
+            if (tx.HasCommitWrites()) {
+                const auto& writes = tx.GetCommitWrites();
+                if (writes.TablesSize() != 1 || writes.GetTables(0).GetTablePath() != "/Root/dst/table") {
+                    unexpectedPath = true;
+                }
+                committed = true;
+            }
+        });
+
+        // when
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "during"u);)");
+
+        // then
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "GLOBAL row during topic alter");
+        WaitUntil([&] { return env.FeedOffset("/Root/dst/topic") == 1u; }, "independent PQ message");
+        UNIT_ASSERT(committed.load());
+        UNIT_ASSERT(!unexpectedPath.load());
+        UNIT_ASSERT(!env.HasAce("/Root/dst/table", "after@as"));
+        pending = false;
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "after@as"); }, "event after native alter");
+        const auto config = env.TopicConfig("/Root/dst/topic");
+        UNIT_ASSERT(config.GetReplicatedConfigVersion() >= version);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetPartitionConfig().GetLifetimeSeconds(), 7200);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetAfterReplicationConfig().GetSourcePathId().GetLocalId(), src.GetPathId());
+    }
+
     Y_UNIT_TEST(NativeTopicAlterWaitsForReplicatedConfigVersion) {
         // given
         TSchemeObjectEventsEnv env(MakeTopicCatalogFlags(true));
@@ -1767,9 +1859,9 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(!env.Exists("/Root/dst/topic"));
     }
 
-    Y_UNIT_TEST(NativeTopicAlterDoesNotWaitForOldVersionOnRecreatedMirror) {
+    Y_UNIT_TEST_TWIN(NativeTopicAlterDoesNotWaitForOldVersionOnRecreatedMirror, Global) {
         // given
-        TSchemeObjectEventsEnv env(MakeTopicCatalogFlags(true));
+        TSchemeObjectEventsEnv env(MakeTopicCatalogFlags(true), Global, {.IndependentTopicMirrors = Global});
         const auto oldVersion = env.WaitForPendingTopicAlter(100, 6);
         const auto oldPath = env.DescribeSelf("/Root/dst/topic").GetPathId();
         const auto oldConsumer = env.TopicConfig("/Root/dst/topic").GetReplicationSourceConsumer();
@@ -1790,6 +1882,10 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_UNEQUAL(env.DescribeSelf("/Root/dst/topic").GetPathId(), oldPath);
         UNIT_ASSERT_VALUES_UNEQUAL(after.GetReplicationSourceConsumer(), oldConsumer);
         UNIT_ASSERT(after.GetReplicatedConfigVersion() < oldVersion);
+        const auto src = env.DescribeSelf("/Root/src/topic");
+        UNIT_ASSERT_VALUES_EQUAL(after.GetAfterReplicationConfig().GetSourcePathId().GetLocalId(), src.GetPathId());
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (2u, "after"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "row after mirror replacement");
     }
 
     Y_UNIT_TEST_TWIN(StaticTopicMirrorReleasesRetiredAlter, RemoveParent) {
