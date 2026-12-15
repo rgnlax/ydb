@@ -672,6 +672,12 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
+        const auto dstType = dst.GetSelf().GetPathType();
+        if (exists && (dstType == NKikimrSchemeOp::EPathTypeReplication || dstType == NKikimrSchemeOp::EPathTypeTransfer)
+            && (Event.HasOwnerAltered() || Event.HasGrantsAltered() || Event.HasUserAttributesAltered()))
+        {
+            return Reply(NKikimrScheme::StatusSuccess);
+        }
         if (Event.HasTopicAltered() && Catalog) {
             if (AppData()->FeatureFlags.GetEnableTopicSchemaReplication()) {
                 return CheckTopicVersion(dst, exists);
@@ -1538,6 +1544,13 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         return {.Action = EAction::Skip};
     }
 
+    const auto sourceType = event.GetEntity().GetPath().GetPathType();
+    if ((sourceType == NKikimrSchemeOp::EPathTypeReplication || sourceType == NKikimrSchemeOp::EPathTypeTransfer)
+        && (event.HasOwnerAltered() || event.HasGrantsAltered() || event.HasUserAttributesAltered()))
+    {
+        return {.Action = EAction::Skip};
+    }
+
     if ((event.HasGrantsAltered() && !event.GetGrantsAltered().HasAcl())
         || (event.HasDatabaseGrantsAltered() && !event.GetDatabaseGrantsAltered().HasAcl()))
     {
@@ -1706,6 +1719,22 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         && event.GetChangefeedCreated().GetPartitioningMode() != NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
     {
         return {.Action = EAction::Fail, .Error = "Unsupported partitioning of a user changefeed"};
+    }
+
+    const bool transfer = event.HasTransferCreated() || event.HasTransferAltered() || event.HasTransferDropped();
+    if (transfer || event.HasAsyncReplicationCreated() || event.HasAsyncReplicationAltered() || event.HasAsyncReplicationDropped()) {
+        using TMapping = NKikimrReplication::TReplicationDefaults::TNestedJobMapping;
+        const auto kind = transfer ? TMapping::TRANSFER : TMapping::ASYNC_REPLICATION;
+        const auto& source = replication.GetConfig().GetSrcConnectionParams();
+        const auto& mappings = AppData()->ReplicationConfig.GetNestedJobMappings();
+        if (!AnyOf(mappings, [&](const auto& mapping) {
+            return mapping.GetKind() == kind && !source.GetEndpoint().empty()
+                && mapping.GetSourceEndpoint() == source.GetEndpoint()
+                && mapping.GetSourcePath() == event.GetEntity().GetPath().GetPath()
+                && mapping.GetDestinationPath() == *dstPath && mapping.GetSourcePath() != *dstPath;
+        })) {
+            return {.Action = EAction::Skip};
+        }
     }
 
     if (event.HasTransferAltered() || event.HasTransferDropped()
