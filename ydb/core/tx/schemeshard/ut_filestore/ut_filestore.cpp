@@ -353,6 +353,44 @@ Y_UNIT_TEST_SUITE(TFileStore) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/ZeroBlockSizeFS"), {NLs::PathNotExist});
     }
 
+    Y_UNIT_TEST(AlterWithoutChannelsPreservesProfilesAcrossReboot) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        NKikimrSchemeOp::TFileStoreDescription store;
+        auto& config = InitCreateFileStoreConfig("FS", store);
+        config.MutableExplicitChannelProfiles(3)->SetDataKind(3);
+        const auto lastProfile = config.GetExplicitChannelProfiles(3);
+        TestCreateFileStore(runtime, ++txId, "/MyRoot", store.DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        config.ClearBlockSize();
+        config.ClearExplicitChannelProfiles();
+        config.SetVersion(1);
+        config.SetBlocksCount(8192);
+        TestAlterFileStore(runtime, ++txId, "/MyRoot", store.DebugString());
+        env.TestWaitNotification(runtime, txId);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        config.SetVersion(2);
+        config.SetBlocksCount(16384);
+        TestAlterFileStore(runtime, ++txId, "/MyRoot", store.DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto result = DescribePath(runtime, "/MyRoot/FS");
+        const auto& actual = result.GetPathDescription().GetFileStoreDescription().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetVersion(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetBlocksCount(), 16384);
+        UNIT_ASSERT_VALUES_EQUAL(actual.ExplicitChannelProfilesSize(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(actual.GetExplicitChannelProfiles(3).ShortDebugString(), lastProfile.ShortDebugString());
+        config.SetVersion(3);
+        config.AddExplicitChannelProfiles()->SetPoolKind("pool-kind-1");
+        TestAlterFileStore(runtime, ++txId, "/MyRoot", store.DebugString(),
+            {{NKikimrScheme::StatusInvalidParameter, "Cannot reduce the number of channel profiles"}});
+    }
+
     Y_UNIT_TEST(AlterFileStoreRejectsSizeMultiplicationOverflow) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
