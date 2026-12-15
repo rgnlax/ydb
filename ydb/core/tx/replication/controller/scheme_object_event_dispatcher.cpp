@@ -1341,7 +1341,7 @@ TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObject
     const auto& path = event.GetEntity().GetPath();
     const bool metadata = IsPathMetadata(event);
     const bool table = event.HasTableCreated() || event.HasTableDropped() || event.HasTableAltered()
-        || event.HasColumnConstraintsChanged() || event.HasTableTruncated()
+        || event.HasColumnConstraintsChanged() || event.HasTableTruncated() || event.HasPrimaryKeyExtended()
         || event.HasStatisticsCreated() || event.HasStatisticsDropped() || event.HasChangefeedCreated()
         || event.HasChangefeedAltered() || event.HasChangefeedDropped()
         || (metadata && path.GetPathType() == NKikimrSchemeOp::EPathTypeTable);
@@ -1506,7 +1506,7 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     }
 
     const auto* handler = FindSchemeObjectEventHandler(event.GetChangeCase());
-    if (!handler && !event.HasColumnConstraintsChanged()) {
+    if (!handler && !event.HasColumnConstraintsChanged() && !event.HasPrimaryKeyExtended()) {
         return {.Action = EAction::Fail, .Error = TStringBuilder()
             << "Unsupported scheme object event " << static_cast<ui32>(event.GetChangeCase())
             << " from producer " << event.GetProducerId() << " with seqNo " << event.GetSeqNo()
@@ -1528,6 +1528,14 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         || (event.HasDatabaseGrantsAltered() && !event.GetDatabaseGrantsAltered().HasAcl()))
     {
         return {.Action = EAction::Fail, .Error = TStringBuilder() << "GrantsAltered has no ACL snapshot for " << *dstPath};
+    }
+    if (event.HasPrimaryKeyExtended()) {
+        const auto& change = event.GetPrimaryKeyExtended();
+        if (!event.GetProducerId() || !event.GetSeqNo() || !event.GetVersion() || !change.GetBarrierTxId()
+            || !change.GetPreviousPrimaryKeySize() || change.GetPreviousPrimaryKeySize() >= change.KeyColumnNamesSize())
+        {
+            return {.Action = EAction::Fail, .Error = "Primary key extension requires a table CDC barrier and an existing key prefix"};
+        }
     }
     if (event.HasColumnConstraintsChanged()) {
         auto& change = *event.MutableColumnConstraintsChanged();

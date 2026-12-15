@@ -764,6 +764,28 @@ public:
             return result;
         }
 
+        const auto& attrs = streamPath.Base()->AsyncReplication;
+        if (cdcTopic && attrs.IsMap() && attrs["supports_primary_key_extension"].GetBoolean()) {
+            for (auto& consumer : *newTabletConfig.MutableConsumers()) {
+                if (consumer.GetName() != "replicationConsumer") {
+                    continue;
+                }
+                if (topic->AlterVersion == 1) {
+                    consumer.SetReplicaSchemaReadyFor(0);
+                    Y_PROTOBUF_SUPPRESS_NODISCARD newTabletConfig.SerializeToString(&alterData->TabletConfig);
+                } else if (consumer.HasReplicaSchemaReadyFor()
+                    && ((consumer.GetReplicaSchemaReadyFor() && consumer.GetReplicaSchemaReadyFor() != ui64(path.Base()->CreateTxId))
+                        || !AnyOf(tabletConfig.GetConsumers(), [&](const auto& current) {
+                            return current.GetName() == consumer.GetName() && current.HasReplicaSchemaReadyFor();
+                        })))
+                {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed, "Unexpected replication stream generation");
+                    return result;
+                }
+                break;
+            }
+        }
+
         if (cdcTopic && alter.MergeSize() && tabletConfig.GetSplitByPartitionKey()
             && context.SS->CdcStreams.at(streamPath.Base()->PathId)->SchemaChanges)
         {

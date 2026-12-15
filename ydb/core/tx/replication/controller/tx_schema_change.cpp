@@ -25,6 +25,13 @@ namespace {
 using TFamily = NKikimrReplication::TSchemaChange::TFamily;
 
 bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
+    if (schema.HasPreviousPrimaryKeySize() && (!schema.GetPreviousPrimaryKeySize()
+        || schema.GetPreviousPrimaryKeySize() >= schema.PrimaryKeyColumnNamesSize()
+        || !schema.GetVersion().GetStep() || !schema.GetVersion().GetTxId()
+        || schema.HasChecksumCheckpoint() || schema.HasChecksumResult()))
+    {
+        return false;
+    }
     if (schema.HasChecksumResult() || schema.HasChecksumCheckpoint()) {
         const auto& metadata = schema.HasChecksumResult() ? schema.GetChecksumResult().GetMeta() : schema.GetChecksumCheckpoint().GetMeta();
         return schema.HasVersion()

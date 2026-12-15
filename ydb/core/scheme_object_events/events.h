@@ -565,6 +565,15 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TIndexCreated> {
 };
 
 template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TPrimaryKeyExtended> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TPrimaryKeyExtended& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutablePrimaryKeyExtended();
+    }
+};
+
+template <>
 struct TEventTraits<NKikimrSchemeObjectEvents::TIndexDropped> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Existence;

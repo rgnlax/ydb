@@ -11,6 +11,7 @@
 #include <ydb/core/scheme_object_events/database.h>
 #include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/scheme_object_events/protos/events.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/replication/service/service.h>
@@ -170,7 +171,8 @@ public:
     {}
 
     TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency,
-            NTestHelpers::ERuntimeMode mode, const TString& tableName = "table", bool bootstrapFeed = false)
+            NTestHelpers::ERuntimeMode mode, const TString& tableName = "table", bool bootstrapFeed = false,
+            TMaybe<ui32> sourcePartitions = Nothing(), bool delayDestination = false)
         : Env(flags, true, mode)
         , TableClient(Env.GetDriver())
         , TopicClient(Env.GetDriver())
@@ -185,6 +187,10 @@ public:
             UNIT_ASSERT_VALUES_EQUAL(Env.CreateTopic("/Root/.metadata", *NTestHelpers::MakeTopicDescription(
                 NTestHelpers::TTestTopicDescription{.Name = "scheme_object_events"})), NMsgBusProxy::MSTATUS_OK);
             Env.MkDir("/Root", "src");
+            if (delayDestination) {
+                Env.MkDir("/Root", "dst");
+            }
+            return true;
         });
         UNIT_ASSERT_VALUES_EQUAL(Env.CreateTable("/Root/src", *NTestHelpers::MakeTableDescription(
             NTestHelpers::TTestTableDescription{
@@ -195,6 +201,7 @@ public:
                     {.Name = "value", .Type = "Utf8"},
                 },
                 .ReplicationConfig = Nothing(),
+                .UniformPartitions = sourcePartitions,
             })), NMsgBusProxy::MSTATUS_OK);
 
         if (bootstrapFeed) {
@@ -205,6 +212,18 @@ public:
 
         auto endpoint = Env.GetEndpoint();
         const char* targets = "`/Root/src` AS `/Root/dst`";
+        if (delayDestination) {
+            Env.RunCall([&] {
+                ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+                return true;
+            });
+            DelayedDescribe = MakeHolder<TBlockEvents<TEvYdbProxy::TEvDescribeTableRequest>>(runtime,
+                [&runtime](const auto& ev) {
+                    return runtime.FindActor(ev->Sender)->GetActivityType()
+                        == NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_CREATOR;
+                });
+            targets = "`/Root/src/table` AS `/Root/dst/table`";
+        }
         if (flags.FeatureFlags.GetEnableTopicReplication()) {
             endpoint = "[::1]" + endpoint.substr(endpoint.rfind(':'));
             if (!flags.FeatureFlags.GetEnableAsyncReplicationSchemaSync()) {
@@ -329,6 +348,103 @@ public:
         const auto result = NRpcService::DoLocalRpc<TAlterTableRpc>(
             std::move(request), "/Root", {}, Env.GetRuntime().GetActorSystem(0)).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(result.operation().status(), Ydb::StatusIds::SUCCESS, result.operation().ShortDebugString());
+    }
+
+    std::optional<ui64> TableCheckpoint() {
+        const auto table = Env.GetDescription("/Root/src/table").GetPathDescription().GetTable();
+        if (table.CdcStreamsSize() != 1 || table.GetCdcStreams(0).GetState() != NKikimrSchemeOp::ECdcStreamStateReady) {
+            return std::nullopt;
+        }
+        const TString path = TStringBuilder() << "/Root/src/table/" << table.GetCdcStreams(0).GetName();
+        const auto topic = TopicClient.DescribeTopic(path, NYdb::NTopic::TDescribeTopicSettings().IncludeStats(true)).ExtractValueSync();
+        UNIT_ASSERT_C(topic.IsSuccess(), topic.GetIssues().ToString());
+        const auto& consumers = topic.GetTopicDescription().GetConsumers();
+        if (consumers.empty()) {
+            return std::nullopt;
+        }
+        const auto consumer = TopicClient.DescribeConsumer(path, consumers.front().GetConsumerName(),
+            NYdb::NTopic::TDescribeConsumerSettings().IncludeStats(true)).ExtractValueSync();
+        UNIT_ASSERT_C(consumer.IsSuccess(), consumer.GetIssues().ToString());
+        ui64 total = 0;
+        for (const auto& partition : topic.GetTopicDescription().GetPartitions()) {
+            const auto* part = FindIfPtr(consumer.GetConsumerDescription().GetPartitions(), [&](const auto& candidate) {
+                return candidate.GetPartitionId() == partition.GetPartitionId();
+            });
+            if (!part || !partition.GetPartitionStats() || !part->GetPartitionConsumerStats()
+                || part->GetPartitionConsumerStats()->GetCommittedOffset() != partition.GetPartitionStats()->GetEndOffset())
+            {
+                return std::nullopt;
+            }
+            total += part->GetPartitionConsumerStats()->GetCommittedOffset();
+        }
+        return total;
+    }
+
+    void WaitForDelayedDestination() {
+        WaitUntil([&] {
+            const auto table = Env.GetDescription("/Root/src/table").GetPathDescription().GetTable();
+            return !DelayedDescribe->empty() && table.CdcStreamsSize() == 1
+                && table.GetCdcStreams(0).GetState() == NKikimrSchemeOp::ECdcStreamStateReady;
+        }, "initial scan finished while destination DescribeTable is delayed");
+    }
+
+    void ResumeDestination() {
+        DelayedDescribe->Stop().Unblock();
+        WaitUntil([&] {
+            return Env.RunCall([&] { return CountRows("/Root/dst/table"); }) == 1u;
+        }, "initial scan row with original key");
+    }
+
+    void ReplaceReplicationConsumer() {
+        const auto table = Env.GetDescription("/Root/src/table").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.CdcStreamsSize(), 1);
+        const TString path = TStringBuilder() << "/Root/src/table/" << table.GetCdcStreams(0).GetName();
+        const auto topic = TopicClient.DescribeTopic(path).ExtractValueSync();
+        UNIT_ASSERT_C(topic.IsSuccess(), topic.GetIssues().ToString());
+        const auto& consumers = topic.GetTopicDescription().GetConsumers();
+        UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1u);
+        const auto& name = consumers.front().GetConsumerName();
+        NYdb::NTopic::TAlterTopicSettings confirm;
+        confirm.BeginAlterConsumer(name).BeginAlterAttributes().Add("_ydb_replica_schema_ready_for",
+            ToString(topic.GetTopicDescription().GetCreationTimestamp().TxId));
+        const auto replay = TopicClient.AlterTopic(path, confirm).ExtractValueSync();
+        UNIT_ASSERT_C(replay.IsSuccess(), replay.GetIssues().ToString());
+
+        NYdb::NTopic::TAlterTopicSettings replace;
+        replace.AppendDropConsumers(name);
+        replace.BeginAddConsumer(name);
+        const auto replaced = TopicClient.AlterTopic(path, replace).ExtractValueSync();
+        UNIT_ASSERT_C(replaced.IsSuccess(), replaced.GetIssues().ToString());
+        const auto stale = TopicClient.AlterTopic(path, confirm).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(stale.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED, stale.GetIssues().ToString());
+    }
+
+    bool ExtendSourceKey() {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        const auto schemeShard = Env.GetSchemeshardId("/Root/src");
+        const auto txId = ++NextAlterTxId;
+        auto alter = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
+        auto& tx = *alter->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetWorkingDir("/Root/src");
+        auto& table = *tx.MutableAlterTable();
+        table.SetName("table");
+        for (const auto* name : {"suffix", "region"}) {
+            auto* column = table.AddColumns();
+            column->SetName(name);
+            column->SetType("Uint32");
+        }
+        table.AddKeyColumnNames("key");
+        table.AddKeyColumnNames("region");
+        table.AddKeyColumnNames("suffix");
+        const auto result = Env.Send<TEvSchemeShard::TEvModifySchemeTransactionResult>(schemeShard, std::move(alter));
+        if (result->Get()->Record.GetStatus() == NKikimrScheme::StatusPreconditionFailed) {
+            return false;
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            result->Get()->Record.ShortDebugString());
+        Env.Send<TEvSchemeShard::TEvNotifyTxCompletionResult>(schemeShard, new TEvSchemeShard::TEvNotifyTxCompletion(txId));
+        return true;
     }
 
     bool HasIndex(const TString& name, NKikimrSchemeOp::EIndexType type) {
@@ -724,6 +840,8 @@ private:
     NYdb::NTable::TTableClient TableClient;
     NYdb::NTopic::TTopicClient TopicClient;
     ui64 NextTxId = 281474976716000;
+    THolder<TBlockEvents<TEvYdbProxy::TEvDescribeTableRequest>> DelayedDescribe;
+    ui64 NextAlterTxId = 987654321;
 };
 
 } // anonymous namespace
@@ -960,6 +1078,75 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         for (const auto& target : result.GetTargets()) {
             UNIT_ASSERT_VALUES_EQUAL(target.IssuesSize(), 0);
         }
+    }
+
+    Y_UNIT_TEST(PrimaryKeyExtensionWaitsForInitialDestinationSchema) {
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        TSchemeObjectEventsEnv env(flags, false, NTestHelpers::ERuntimeMode::Simulated, "table", false, Nothing(), true);
+        env.WaitForDelayedDestination();
+        UNIT_ASSERT(!env.ExtendSourceKey());
+        env.ResumeDestination();
+        WaitUntil([&] { return env.ExtendSourceKey(); }, "owned destination confirms the initial schema");
+        WaitUntil([&] { return env.DescribeReplicaTable().KeyColumnNamesSize() == 3; }, "expanded replica key");
+    }
+
+    Y_UNIT_TEST(PrimaryKeyExtensionRequiresOwnedDestination) {
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+        TSchemeObjectEventsEnv env(flags);
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "unowned replica");
+        UNIT_ASSERT(!env.DescribeReplicaTable().GetReplicationConfig().HasOwnerPathId());
+        UNIT_ASSERT(!env.ExtendSourceKey());
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (11u, "new"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "continued replication");
+    }
+
+    Y_UNIT_TEST(PrimaryKeyExtensionConfirmationDoesNotSurviveConsumerReplacement) {
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u && env.TableCheckpoint().value_or(0) > 0; },
+            "initial consumer");
+        env.ReplaceReplicationConsumer();
+        UNIT_ASSERT(!env.ExtendSourceKey());
+    }
+
+    Y_UNIT_TEST(ExtendPrimaryKeyOnNonEmptyRowReplica) {
+        TSchemeObjectEventsEnv env(MakeCatalogFlags(), false, NTestHelpers::ERuntimeMode::RealThreads, "table", false, 2);
+        env.WaitForCatalog();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u), (3000000000u, "keep"u);)");
+        ui64 before = 0;
+        WaitUntil([&] {
+            before = env.TableCheckpoint().value_or(0);
+            return before && env.CountRows("/Root/dst/table") == 2u;
+        }, "committed rows on both source shards");
+        WaitUntil([&] { return env.ExtendSourceKey(); }, "primary key extension enabled for this stream");
+        env.ExecuteDataQuery(R"(INSERT INTO `/Root/src/table` (key, region, suffix, value)
+            VALUES (10u, 3u, 7u, "one"u), (10u, 7u, 3u, "two"u);)");
+        WaitUntil([&] {
+            return env.CountRows("/Root/dst/table") == 4u && env.TableCheckpoint().value_or(0) > before;
+        }, "checkpoint beyond the primary key barrier and subsequent inserts");
+        const auto table = env.DescribeReplicaTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.KeyColumnNamesSize(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetKeyColumnNames(0), "key");
+        UNIT_ASSERT_VALUES_EQUAL(table.GetKeyColumnNames(1), "region");
+        UNIT_ASSERT_VALUES_EQUAL(table.GetKeyColumnNames(2), "suffix");
+        const auto rows = env.ExecuteDataQuery(R"(
+            SELECT key FROM `/Root/dst/table` WHERE
+                (key = 10u AND region IS NULL AND suffix IS NULL AND value = "old"u) OR
+                (key = 3000000000u AND region IS NULL AND suffix IS NULL AND value = "keep"u) OR
+                (key = 10u AND region = 3u AND suffix = 7u AND value = "one"u) OR
+                (key = 10u AND region = 7u AND suffix = 3u AND value = "two"u);
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetResultSet(0).RowsCount(), 4);
+        env.RebootController();
+        env.ExecuteDataQuery(R"(DELETE FROM `/Root/src/table` WHERE key = 10u AND region IS NULL AND suffix IS NULL;)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 3u; }, "delete only the old null-suffix key");
+        const auto retained = env.ExecuteDataQuery(R"(SELECT key FROM `/Root/dst/table` WHERE key = 10u AND region IS NOT NULL;)");
+        UNIT_ASSERT_VALUES_EQUAL(retained.GetResultSet(0).RowsCount(), 2);
     }
 
     Y_UNIT_TEST(GlobalCatalogReplicatesNonEmptyLateTableAndLaterTransactions) {

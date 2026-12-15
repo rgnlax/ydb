@@ -537,6 +537,9 @@ protected:
         if (record.GetBodySize()) {
             NKikimrChangeExchange::TChangeRecord proto;
             record.Serialize(proto);
+            if (proto.GetCdcSchemaChange().HasPreviousPrimaryKeySize()) {
+                table["previousPrimaryKeySize"] = proto.GetCdcSchemaChange().GetPreviousPrimaryKeySize();
+            }
             if (proto.GetCdcSchemaChange().GetColumnConstraintsChanged()) {
                 table["columnConstraintsChanged"] = true;
             }

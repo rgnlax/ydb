@@ -265,16 +265,57 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         return true;
     }
 
+    bool CheckPrimaryKeyExtension(const NKikimrSchemeOp::TTableDescription& current, TString& error) {
+        const auto previous = DesiredSchema.GetPreviousPrimaryKeySize();
+        if (GlobalConsistency || !RequireIndexEvent || !previous || previous >= DesiredSchema.PrimaryKeyColumnNamesSize()
+            || (current.KeyColumnNamesSize() != previous && current.KeyColumnNamesSize() != DesiredSchema.PrimaryKeyColumnNamesSize())
+            || current.TableIndexesSize() || DesiredSchema.GetIndexes().ItemsSize())
+        {
+            error = "Primary key extension requires the original or final key on an unindexed ROW replica with SchemeObjectEvents";
+            return false;
+        }
+        const auto& config = current.GetReplicationConfig();
+        if (!ReplicationPathId || !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) != ReplicationPathId
+            || config.GetMode() != NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY)
+        {
+            error = "Replica owner changed before the primary key extension";
+            return false;
+        }
+        if (!IndexEvent) {
+            WaitingForIndexEvent = true;
+            return true;
+        }
+        const auto& change = IndexEvent->GetPrimaryKeyExtended();
+        const auto& keys = DesiredSchema.GetPrimaryKeyColumnNames();
+        if (!change.GetBarrierTxId() || change.GetBarrierTxId() != DesiredSchema.GetVersion().GetTxId()
+            || IndexEvent->GetVersion() != DesiredSchema.GetVersion().GetStep()
+            || change.GetPreviousPrimaryKeySize() != previous
+            || !std::equal(keys.begin(), keys.end(), change.GetKeyColumnNames().begin(), change.GetKeyColumnNames().end()))
+        {
+            error = "Primary key extension does not match the table CDC barrier";
+            return false;
+        }
+        return true;
+    }
+
     bool CheckAndBuildAlter(const NKikimrSchemeOp::TTableDescription& current, TString& error) {
-        if (current.KeyColumnNamesSize() != DesiredSchema.PrimaryKeyColumnNamesSize()) {
+        const bool keyExtension = DesiredSchema.HasPreviousPrimaryKeySize();
+        if (keyExtension) {
+            if (!CheckPrimaryKeyExtension(current, error)) {
+                return false;
+            }
+            if (WaitingForIndexEvent) {
+                return true;
+            }
+        } else if (current.KeyColumnNamesSize() != DesiredSchema.PrimaryKeyColumnNamesSize()) {
             error = "primary-key column count differs from the source schema";
             return false;
         }
 
         THashSet<TString> desiredKeys;
-        for (ui32 i = 0; i < current.KeyColumnNamesSize(); ++i) {
+        for (ui32 i = 0; i < DesiredSchema.PrimaryKeyColumnNamesSize(); ++i) {
             const auto& key = DesiredSchema.GetPrimaryKeyColumnNames(i);
-            if (current.GetKeyColumnNames(i) != key || !desiredKeys.insert(key).second) {
+            if ((i < current.KeyColumnNamesSize() && current.GetKeyColumnNames(i) != key) || !desiredKeys.insert(key).second) {
                 error = "primary-key columns differ from the source schema";
                 return false;
             }
@@ -299,6 +340,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         Alter.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
         Alter.SetInternal(true);
         DstPathId.ToProto(Alter.MutableAlterTable()->MutablePathId());
+        if (keyExtension) {
+            ReplicationPathId.ToProto(Alter.MutableExpectedReplicationOwnerPathId());
+        }
 
         const bool hasFamilies = DesiredSchema.FamiliesSize() && !DesiredSchema.HasTruncatedTableId();
         THashMap<ui32, TStringBuf> familyNames;
@@ -334,6 +378,28 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             }
             if (hasFamilies && !CheckColumnFamily(column, *desired->second, familyNames, error)) {
                 return false;
+            }
+        }
+
+        if (keyExtension) {
+            const auto previous = DesiredSchema.GetPreviousPrimaryKeySize();
+            const bool applying = current.KeyColumnNamesSize() == previous;
+            for (ui32 index = previous; index < DesiredSchema.PrimaryKeyColumnNamesSize(); ++index) {
+                const auto& name = DesiredSchema.GetPrimaryKeyColumnNames(index);
+                const auto* column = FindIfPtr(current.GetColumns(), [&](const auto& candidate) {
+                    return candidate.GetName() == name;
+                });
+                if ((applying && column) || (!applying && !column)
+                    || (column && (column->GetNotNull() || column->GetIsBuildInProgress() || column->HasDefaultFromLiteral()
+                        || column->HasDefaultFromSequence() || column->HasDefaultFromExpression()))
+                    || (hasFamilies && desiredColumns.at(name)->GetFamily() != DefaultFamilyName))
+                {
+                    error = TStringBuilder() << "Expected a new nullable primary key column in the default family: " << name;
+                    return false;
+                }
+            }
+            if (applying) {
+                *Alter.MutableAlterTable()->MutableKeyColumnNames() = DesiredSchema.GetPrimaryKeyColumnNames();
             }
         }
 
@@ -960,7 +1026,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             if (!CheckColumnConstraints(table, record.GetPath(), error)) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, error);
             }
-        } else if (!ChangefeedEvent && DesiredSchema.HasIndexes() && !CheckAndBuildIndexes(table, record.GetPath(), error)) {
+        } else if (!ChangefeedEvent && !DesiredSchema.HasPreviousPrimaryKeySize() && DesiredSchema.HasIndexes()
+            && !CheckAndBuildIndexes(table, record.GetPath(), error))
+        {
             return Error(NKikimrScheme::StatusPreconditionFailed, error);
         }
 
