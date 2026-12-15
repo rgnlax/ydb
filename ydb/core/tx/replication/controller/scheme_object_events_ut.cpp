@@ -180,14 +180,16 @@ public:
     {}
 
     TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency,
-            NTestHelpers::ERuntimeMode mode, const TString& tableName = "table", TSchemeObjectEventsOptions options = {})
+            NTestHelpers::ERuntimeMode mode, const TString& tableName = "table",
+            TSchemeObjectEventsOptions options = {})
         : Env(flags, true, mode)
         , TableClient(Env.GetDriver())
         , TopicClient(Env.GetDriver())
     {
         auto& runtime = Env.GetRuntime();
-        runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3600);
-        runtime.GetAppData().ReplicationConfig.SetEnableIndependentTopicMirrorsInGlobalCatalog(options.IndependentTopicMirrors);
+        auto& defaults = runtime.GetAppData().ReplicationConfig;
+        defaults.SetSchemaSyncPollIntervalSeconds(3600);
+        defaults.SetEnableIndependentTopicMirrorsInGlobalCatalog(options.IndependentTopicMirrors);
         const auto service = runtime.Register(CreateReplicationService());
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
 
@@ -1777,14 +1779,17 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] {
             return env.TopicConfig("/Root/dst/topic").HasReplicatedConfigVersion();
         }, "initial mirror configuration");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `before@as`;");
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "before@as"); }, "events before topic alter");
         const auto src = env.DescribeSelf("/Root/src/topic");
         const auto version = env.TopicVersion("/Root/src/topic") + 1;
         std::atomic<bool> pending = true;
         std::atomic<bool> retried = false;
         auto stale = env.GetRuntime().AddObserver<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>([&](auto& ev) {
             if (pending && ev->Get()->GetRecord().GetPath() == "/Root/dst/topic") {
-                auto* config = ev->Get()->MutableRecord()->MutablePathDescription()->MutablePersQueueGroup()->MutablePQTabletConfig();
-                config->SetReplicatedConfigVersion(WrongGeneration ? version : version - 1);
+                auto* path = ev->Get()->MutableRecord()->MutablePathDescription();
+                auto* config = path->MutablePersQueueGroup()->MutablePQTabletConfig();
+                config->SetReplicatedConfigVersion(WrongGeneration ? Max<ui64>() : version - 1);
                 auto* source = config->MutableAfterReplicationConfig()->MutableSourcePathId();
                 source->SetOwnerId(src.GetSchemeshardId());
                 source->SetLocalId(src.GetPathId() + (WrongGeneration ? 1 : 0));
@@ -1799,7 +1804,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `after@as`;");
         WaitUntil([&] { return retried.load(); }, "waiting for matching mirror configuration");
         env.WriteTopic("/Root/src/topic", "independent");
-        std::atomic<bool> committed = false;
+        std::atomic<bool> proposed = false;
         std::atomic<bool> unexpectedPath = false;
         auto proposals = env.GetRuntime().AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
             const auto& tx = ev->Get()->Record.GetTransaction();
@@ -1808,7 +1813,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
                 if (writes.TablesSize() != 1 || writes.GetTables(0).GetTablePath() != "/Root/dst/table") {
                     unexpectedPath = true;
                 }
-                committed = true;
+                proposed = true;
             }
         });
 
@@ -1818,8 +1823,12 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         // then
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "GLOBAL row during topic alter");
         WaitUntil([&] { return env.FeedOffset("/Root/dst/topic") == 1u; }, "independent PQ message");
-        UNIT_ASSERT(committed.load());
+        UNIT_ASSERT(proposed.load());
         UNIT_ASSERT(!unexpectedPath.load());
+        const auto result = env.ExecuteDataQuery("SELECT value FROM `/Root/dst/table` WHERE key = 1u;");
+        NYdb::TResultSetParser row(result.GetResultSet(0));
+        UNIT_ASSERT(row.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(row.ColumnParser("value").GetOptionalUtf8().value(), "during");
         UNIT_ASSERT(!env.HasAce("/Root/dst/table", "after@as"));
         pending = false;
         WaitUntil([&] { return env.HasAce("/Root/dst/table", "after@as"); }, "event after native alter");

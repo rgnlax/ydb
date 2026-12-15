@@ -675,7 +675,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 return CheckTopicVersion(dst, exists);
             }
             if (Catalog->IndependentTopicMirror) {
-                return Fail(NKikimrScheme::StatusPreconditionFailed, "GLOBAL topic mirrors require EnableTopicSchemaReplication");
+                return Fail(NKikimrScheme::StatusPreconditionFailed,
+                    "GLOBAL topic mirrors require EnableTopicSchemaReplication");
             }
         }
         auto operation = Handler.BuildOperation(Event, DstPath, dst);

@@ -100,8 +100,9 @@ public:
         virtual void SetDstState(const EDstState value) = 0;
 
         bool ParticipatesInGlobalWrites() const {
-            return GetDstState() != EDstState::Removing
-                && GetKind() != ETargetKind::SchemeObjectEvents && GetKind() != ETargetKind::Topic;
+            const auto kind = GetKind();
+            return GetDstState() != EDstState::Removing && kind != ETargetKind::SchemeObjectEvents
+                && kind != ETargetKind::Topic;
         }
 
         virtual bool IsExpectedDstCreator(const TActorId& actorId) const = 0;

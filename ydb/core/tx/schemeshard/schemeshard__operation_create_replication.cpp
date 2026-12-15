@@ -587,7 +587,7 @@ public:
             if (flags.GetEnableTopicReplication() && (consistency.HasRow() || independentMirrors)) {
                 schemaSync.SetFollowTopics(true);
                 if (independentMirrors) {
-                    YDB_LOG_NOTICE_CTX(context.Ctx, "Topic mirrors deliver messages independently of GLOBAL table commits",
+                    YDB_LOG_NOTICE_CTX(context.Ctx, "PQ delivers messages independently of GLOBAL table commits",
                         {"path", workingDir + "/" + name});
                 }
             } else {
