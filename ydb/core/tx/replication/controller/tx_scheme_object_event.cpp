@@ -59,6 +59,7 @@ public:
         case EAction::Acknowledge:
         case EAction::Wait:
             break;
+        case EAction::RefreshCatalog:
         case EAction::Skip:
             Self->SchemeObjectEventDispatcher.PersistApplied(db, id.ReplicationId(), id.TargetId(),
                 Event.GetProducerId(), Event.GetSeqNo());
@@ -83,6 +84,10 @@ public:
         const auto& record = Ev->Get()->Record;
         const auto id = TWorkerId::Parse(record.GetWorker());
         switch (Decision->Action) {
+        case EAction::RefreshCatalog:
+            Replication->RequestSchemaRound();
+            Replication->Progress(ctx);
+            [[fallthrough]];
         case EAction::Acknowledge:
         case EAction::Skip:
             return Self->SendSchemeObjectEventResult(id, record.GetOffset(), ctx);

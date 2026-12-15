@@ -702,7 +702,9 @@ public:
         const auto& change = event.GetChangefeedCreated();
         auto& stream = *create.MutableStreamDescription();
         stream.SetName(change.GetName());
-        stream.SetState(NKikimrSchemeOp::ECdcStreamStateReady);
+        stream.SetState(change.GetInitialScan()
+            ? NKikimrSchemeOp::ECdcStreamStateScan
+            : NKikimrSchemeOp::ECdcStreamStateReady);
         stream.SetMode(change.GetMode());
         stream.SetFormat(change.GetFormat());
         stream.SetVirtualTimestamps(change.GetVirtualTimestamps());

@@ -74,6 +74,7 @@ public:
         const TChecker& NotBackupTable(EStatus status = EStatus::StatusSchemeError) const;
         const TChecker& NotReadOnlyColumnTable(EStatus status = EStatus::StatusSchemeError) const;
         const TChecker& NotAsyncReplicaTable(EStatus status = EStatus::StatusSchemeError) const;
+        const TChecker& NotAsyncReplicaTableUnlessOwnedBy(const TPathId& owner, bool rowOnly = true) const;
         const TChecker& IsBlockStoreVolume(EStatus status = EStatus::StatusNameConflict) const;
         const TChecker& IsFileStore(EStatus status = EStatus::StatusNameConflict) const;
         const TChecker& IsKesus(EStatus status = EStatus::StatusNameConflict) const;

@@ -445,6 +445,21 @@ const TPath::TChecker& TPath::TChecker::NotAsyncReplicaTable(EStatus status) con
         << " (" << BasicPathInfo(Path.Base()) << ")");
 }
 
+const TPath::TChecker& TPath::TChecker::NotAsyncReplicaTableUnlessOwnedBy(const TPathId& owner, bool rowOnly) const {
+    if (!Failed && owner != TPathId{} && owner.OwnerId && owner.LocalPathId && Path.IsAsyncReplicaTable() && Path.IsCommonSensePath()) {
+        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+        const auto& config = Path.SS->Tables.at(Path.Base()->PathId)->ReplicationConfig();
+        if (config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == owner
+            && config.GetMode() == TConfig::REPLICATION_MODE_READ_ONLY
+            && (!rowOnly || config.GetConsistencyLevel() == TConfig::CONSISTENCY_LEVEL_ROW)
+            && !Path.IsWaitingImportReplica() && !Path.IsImportingReplica())
+        {
+            return *this;
+        }
+    }
+    return NotAsyncReplicaTable();
+}
+
 const TPath::TChecker& TPath::TChecker::IsBlockStoreVolume(EStatus status) const {
     if (Failed) {
         return *this;

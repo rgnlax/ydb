@@ -23,6 +23,7 @@ public:
         Skip,
         Apply,
         Fail,
+        RefreshCatalog,
     };
 
     struct TDecision {
