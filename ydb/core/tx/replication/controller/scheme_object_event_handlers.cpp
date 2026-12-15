@@ -611,6 +611,24 @@ public:
     }
 };
 
+class TClassifierHandler: public TDatabaseEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const override
+    {
+        const auto& domain = dst.GetDomainDescription();
+        const auto& key = domain.GetDomainKey();
+        const auto& resources = domain.GetResourcesDomainKey();
+        const bool serverless = domain.HasResourcesDomainKey()
+            && (resources.GetSchemeShard() != key.GetSchemeShard() || resources.GetPathId() != key.GetPathId());
+        NKikimrSchemeObjectEvents::TApplyClassifier request;
+        request.SetDatabase(dstPath);
+        request.SetDatabaseId(CreateDatabaseId(dstPath, serverless, TPathId(key.GetSchemeShard(), key.GetPathId())));
+        request.MutableEvent()->CopyFrom(event);
+        return request;
+    }
+};
+
 class TSysViewCreatedHandler: public TDatabaseEventHandler {
 public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
@@ -1523,6 +1541,7 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TResourcePoolCreatedHandler resourcePoolCreated;
     static const TResourcePoolAlteredHandler resourcePoolAltered;
     static const TResourcePoolDroppedHandler resourcePoolDropped;
+    static const TClassifierHandler classifier;
     static const TSysViewCreatedHandler sysViewCreated;
     static const TSysViewDroppedHandler sysViewDropped;
     static const TBackupCollectionCreatedHandler backupCollectionCreated;
@@ -1652,6 +1671,10 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &resourcePoolAltered;
     case NKikimrSchemeObjectEvents::TEvent::kResourcePoolDropped:
         return &resourcePoolDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kResourcePoolClassifierCreated:
+    case NKikimrSchemeObjectEvents::TEvent::kResourcePoolClassifierAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kResourcePoolClassifierDropped:
+        return &classifier;
     case NKikimrSchemeObjectEvents::TEvent::kSysViewCreated:
         return &sysViewCreated;
     case NKikimrSchemeObjectEvents::TEvent::kSysViewDropped:

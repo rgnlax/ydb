@@ -6,6 +6,7 @@ import "ydb/core/protos/kesus.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/protos/follower_group.proto";
 import "ydb/core/protos/pqconfig.proto";
+import "ydb/core/protos/replication.proto";
 import "ydb/core/protos/table_metrics_settings.proto";
 import "ydb/core/protos/test_shard_control.proto";
 import "ydb/core/scheme/protos/pathid.proto";
@@ -484,6 +485,51 @@ message TTestShardSetCreated {
 message TTestShardSetDropped {
 }
 
+message TClassifierSettings {
+    optional int64 Rank = 1;
+    optional string ResourcePool = 2;
+    optional string MemberName = 3;
+    optional string AppName = 4;
+    optional string FullScan = 5;
+    optional string Path = 6;
+    optional bool Stream = 7;
+    optional bool Reject = 8;
+}
+
+message TResourcePoolClassifierCreated {
+    optional string Name = 1;
+    optional TClassifierSettings Settings = 2;
+}
+
+message TResourcePoolClassifierAltered {
+    optional string Name = 1;
+    optional TClassifierSettings Settings = 2;
+}
+
+message TResourcePoolClassifierDropped {
+    optional string Name = 1;
+}
+
+message TClassifierPublication {
+    optional TEvent Event = 20;
+    optional NKikimrProto.TPathID Topic = 21;
+    optional NKikimrProto.TPathID Pool = 22;
+}
+
+message TApplyClassifier {
+    optional NKikimrReplication.TWorkerIdentity Worker = 1;
+    optional NKikimrReplication.TControllerIdentity Controller = 2;
+    optional NKikimrProto.TPathID Replication = 3;
+    optional string Database = 4;
+    optional string DatabaseId = 5;
+    optional TEvent Event = 6;
+}
+
+message TApplyClassifierResult {
+    optional string Error = 1;
+    optional bool Retry = 2;
+}
+
 message TEvent {
     reserved 201;
 
@@ -550,6 +596,9 @@ message TEvent {
         TResourcePoolCreated ResourcePoolCreated = 119;
         TResourcePoolAltered ResourcePoolAltered = 120;
         TResourcePoolDropped ResourcePoolDropped = 121;
+        TResourcePoolClassifierCreated ResourcePoolClassifierCreated = 190;
+        TResourcePoolClassifierAltered ResourcePoolClassifierAltered = 191;
+        TResourcePoolClassifierDropped ResourcePoolClassifierDropped = 192;
         TSysViewCreated SysViewCreated = 122;
         TSysViewDropped SysViewDropped = 123;
         TBackupCollectionCreated BackupCollectionCreated = 124;

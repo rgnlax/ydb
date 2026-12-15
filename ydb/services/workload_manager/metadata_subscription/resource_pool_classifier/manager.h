@@ -7,6 +7,10 @@
 namespace NKikimr::NWorkloadManager {
 
 class TResourcePoolClassifierManager: public NMetadata::NModifications::TGenericOperationsManager<TResourcePoolClassifierConfig> {
+public:
+    std::vector<NMetadata::NModifications::TModificationStage::TPtr> GetPreconditions(
+        const std::vector<TResourcePoolClassifierConfig>& objects, const TInternalModificationContext& context) const override;
+
 protected:
     virtual NMetadata::NModifications::TOperationParsingResult DoBuildPatchFromSettings(
         const NYql::TObjectSettingsImpl& settings, TInternalModificationContext& context) const override;

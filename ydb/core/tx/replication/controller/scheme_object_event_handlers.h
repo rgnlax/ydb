@@ -10,7 +10,7 @@
 namespace NKikimr::NReplication::NController {
 
 using TObjectOperation = std::variant<NKikimrSchemeOp::TModifyScheme, NKikimrKesus::TEvAddQuoterResource,
-    NKikimrKesus::TEvUpdateQuoterResource, NKikimrKesus::TEvDeleteQuoterResource>;
+    NKikimrKesus::TEvUpdateQuoterResource, NKikimrKesus::TEvDeleteQuoterResource, NKikimrSchemeObjectEvents::TApplyClassifier>;
 
 class ISchemeObjectEventHandler {
 public:

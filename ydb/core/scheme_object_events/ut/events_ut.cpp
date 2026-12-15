@@ -214,6 +214,37 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL(change.GetDescriptor()->field_count(), 2);
     }
 
+    Y_UNIT_TEST(ClassifierPreservesExplicitFalseAndDistinguishesReset) {
+        const TPathKey key{TPathId(17, 1), "/Root/src"};
+        NKikimrSchemeObjectEvents::TResourcePoolClassifierCreated created;
+        created.SetName("production");
+        created.MutableSettings()->SetResourcePool("background");
+        created.MutableSettings()->SetRank(77);
+        created.MutableSettings()->SetStream(false);
+        auto event = MakeEvent(key, 1, created);
+        NKikimrSchemeObjectEvents::TEvent parsed;
+        UNIT_ASSERT(parsed.ParseFromString(event.SerializeAsString()));
+        UNIT_ASSERT(GetVersionAxis(parsed) == EVersionAxis::Existence);
+        const auto& settings = parsed.GetResourcePoolClassifierCreated().GetSettings();
+        UNIT_ASSERT_VALUES_EQUAL(settings.GetRank(), 77);
+        UNIT_ASSERT(settings.HasStream());
+        UNIT_ASSERT(!settings.GetStream());
+
+        NKikimrSchemeObjectEvents::TResourcePoolClassifierAltered altered;
+        altered.SetName("production");
+        altered.MutableSettings()->CopyFrom(settings);
+        altered.MutableSettings()->ClearStream();
+        event = MakeEvent(key, 2, altered);
+        UNIT_ASSERT(GetVersionAxis(event) == EVersionAxis::Settings);
+        UNIT_ASSERT(!event.GetResourcePoolClassifierAltered().GetSettings().HasStream());
+
+        NKikimrSchemeObjectEvents::TResourcePoolClassifierDropped dropped;
+        dropped.SetName("production");
+        event = MakeEvent(key, 3, dropped);
+        UNIT_ASSERT(GetVersionAxis(event) == EVersionAxis::Existence);
+        UNIT_ASSERT_VALUES_EQUAL(event.GetResourcePoolClassifierDropped().GetName(), "production");
+    }
+
     Y_UNIT_TEST(EventsTopicPathIsUnderMetadata) {
         UNIT_ASSERT_VALUES_EQUAL(MakeEventsTopicPath("/Root/src"), "/Root/src/.metadata/scheme_object_events");
     }

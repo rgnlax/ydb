@@ -1,4 +1,5 @@
 #include "service.h"
+#include "classifier.h"
 #include "scheme_object_events_writer.h"
 #include "table_writer.h"
 #include "topic_reader.h"
@@ -16,6 +17,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
+#include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/scheme_events.h>
 
 #include <library/cpp/openssl/crypto/sha.h>
 
@@ -220,7 +222,16 @@ public:
     }
 
     void SetIndexBuildWorker(const TWorkerId& id) { IndexBuildWorkers.insert(id); }
-    void SetSchemeObjectEventsWorker(const TWorkerId& id) { SchemeObjectEventsWorkers.insert(id); }
+    void SetSchemeObjectEventsWorker(const TWorkerId& id, const TString& database) {
+        SchemeObjectEventsWorkers.emplace(id, CanonizePath(database));
+    }
+
+    bool CanApplyClassifier(const TActorId& sender, const NKikimrSchemeObjectEvents::TApplyClassifier& request) const {
+        const auto id = TWorkerId::Parse(request.GetWorker());
+        const auto* database = SchemeObjectEventsWorkers.FindPtr(id);
+        return database && *database == CanonizePath(request.GetDatabase()) && HasWorker(id)
+            && ActorId.NodeId() == sender.NodeId() && Generation == request.GetController().GetGeneration();
+    }
 
     void Handle(const TActorContext& ctx, TEvService::TEvSourceOffsetReport::TPtr& ev) {
         if (!SupportsSourceOffsets) {
@@ -600,7 +611,7 @@ private:
     THashMap<TWorkerId, TMap<ui64, i64>> PendingStatsValues;
 
     THashSet<TWorkerId> IndexBuildWorkers;
-    THashSet<TWorkerId> SchemeObjectEventsWorkers;
+    THashMap<TWorkerId, TString> SchemeObjectEventsWorkers;
     THashMap<TWorkerId, TSet<TRowVersion>> PendingIndexTxIds;
     THashMap<TWorkerId, NKikimrReplication::TEvWorkerDataEnd> DataEnded;
     TMap<TRowVersion, TVersionTxId> TxIds;
@@ -919,7 +930,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             poolId = AppData()->BatchPoolId;
             writerFn = TransferWriterFn(cmd.GetDatabase(), writerSettings, transferWriterFactory);
         } else if (cmd.HasSchemeObjectEventsWriter()) {
-            session.SetSchemeObjectEventsWorker(id);
+            session.SetSchemeObjectEventsWorker(id, cmd.GetDatabase());
             writerFn = [] {
                 return CreateSchemeObjectEventsWriter();
             };
@@ -1114,6 +1125,26 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         session->Handle(this, ev);
     }
 
+    void Handle(TEvApplyClassifier::TPtr& ev) {
+        const auto& request = ev->Get()->Record;
+        const auto session = Sessions.find(request.GetController().GetTabletId());
+        if (session == Sessions.end() || !session->second.CanApplyClassifier(ev->Sender, request)) {
+            auto result = MakeHolder<TEvApplyClassifierResult>();
+            result->Record.SetRetry(true);
+            Send(ev->Sender, result.Release());
+            return;
+        }
+
+        NWorkloadManager::ApplyClassifierEvent(request, [recipient = ev->Sender, sender = SelfId()](const TString& error, bool retry) {
+            auto result = MakeHolder<TEvApplyClassifierResult>();
+            if (error) {
+                result->Record.SetError(error);
+            }
+            result->Record.SetRetry(retry);
+            TActivationContext::Send(new IEventHandle(recipient, sender, result.Release()));
+        });
+    }
+
     void Handle(TEvService::TEvSchemeObjectEventResult::TPtr& ev) {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
@@ -1302,6 +1333,7 @@ public:
             hFunc(TEvService::TEvSchemaChangeResult, Handle);
             hFunc(TEvService::TEvSchemeObjectEventReport, Handle);
             hFunc(TEvService::TEvSchemeObjectEventResult, Handle);
+            hFunc(TEvApplyClassifier, Handle);
             hFunc(TEvWorker::TEvDataEnd, Handle);
             hFunc(TEvWorker::TEvStatsWakeup, Handle)
             hFunc(TEvWorker::TEvGone, Handle);
