@@ -449,6 +449,19 @@ public:
     }
 };
 
+void ReplyDatabaseOperation(const TActorId& recipient, ui64 cookie,
+        Ydb::StatusIds::StatusCode code, const TString& issue, const TActorContext& ctx)
+{
+    auto response = MakeHolder<TEvConsole::TEvReplicateDatabaseResponse>();
+    auto& operation = *response->Record.MutableResponse()->mutable_operation();
+    operation.set_ready(true);
+    operation.set_status(code);
+    if (issue) {
+        operation.add_issues()->set_message(issue);
+    }
+    ctx.Send(recipient, response.Release(), 0, cookie);
+}
+
 class TSubDomainManip : public TActorBootstrapped<TSubDomainManip> {
 public:
     enum EAction {
@@ -956,8 +969,6 @@ public:
         auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(Tenant->Path);
         if (Tenant->ReplicationOwner) {
             request->Record.SetExpectedDatabaseReplicationOwner(Tenant->ReplicationOwner);
-        }
-        if (Tenant->ReplicationOwner) {
             ++DescribeCookie;
         }
         NTabletPipe::SendData(ctx, Pipe, request.Release(), DescribeCookie);
@@ -1022,6 +1033,16 @@ public:
         }
     }
 
+    void RetryGuardedOperation(const TActorContext& ctx) {
+        // A pending transfer may be reported by the tenant SchemeShard.
+        // Removal must start again at the parent and verify both owners.
+        if (Pipe) {
+            NTabletPipe::CloseClient(ctx, Pipe);
+            Pipe = {};
+        }
+        ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+    }
+
     void HandleSubdomain(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx)
     {
         YDB_LOG_DEBUG("TSubdomainManip got propose result",
@@ -1061,8 +1082,7 @@ public:
             if (Tenant->ReplicationOwner && (Action == CREATE || Action == REMOVE)
                 && rec.GetSchemeShardStatus() == NKikimrScheme::StatusMultipleModifications)
             {
-                ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
-                return;
+                return RetryGuardedOperation(ctx);
             }
             if (Action == REMOVE) {
                 // Check if removal finished or in-progress.
@@ -1097,6 +1117,20 @@ public:
             return;
         }
         PipeRequest = EPipeRequest::None;
+        if (Tenant->ReplicationOwner && rec.GetStatus() == NKikimrScheme::StatusMultipleModifications) {
+            if (Action == CREATE || Action == REMOVE) {
+                return RetryGuardedOperation(ctx);
+            }
+            if (Action == VERIFY_REPLAY) {
+                ReplyDatabaseOperation(OwnerId, ReplayCookie, Ydb::StatusIds::UNAVAILABLE, rec.GetReason(), ctx);
+                return Die(ctx);
+            }
+            if (Action == SYNC_ATTRIBUTES) {
+                const auto& request = AttributeRead->Request;
+                ReplyDatabaseOperation(request->Sender, request->Cookie, Ydb::StatusIds::UNAVAILABLE, rec.GetReason(), ctx);
+                return Die(ctx);
+            }
+        }
         const auto& key = rec.GetPathDescription().GetDomainDescription().GetDomainKey();
         const bool sameGeneration = Tenant->DomainId && Tenant->DomainId.OwnerId == key.GetSchemeShard()
             && Tenant->DomainId.LocalPathId == key.GetPathId();
@@ -3902,19 +3936,6 @@ void TTenantsManager::VerifyReplicatedTenant(TTenant::TPtr tenant, const TActorI
     ctx.RegisterWithSameMailbox(new TSubDomainManip(recipient, tenant, cookie, std::move(response)));
 }
 
-static void ReplyDatabaseOperation(const TEvConsole::TEvReplicateDatabaseRequest::TPtr& request,
-        Ydb::StatusIds::StatusCode code, const TString& issue, const TActorContext& ctx)
-{
-    auto response = MakeHolder<TEvConsole::TEvReplicateDatabaseResponse>();
-    auto& operation = *response->Record.MutableResponse()->mutable_operation();
-    operation.set_ready(true);
-    operation.set_status(code);
-    if (issue) {
-        operation.add_issues()->set_message(issue);
-    }
-    ctx.Send(request->Sender, response.Release(), 0, request->Cookie);
-}
-
 class TTenantsManager::TTxSyncDatabaseAttributes : public TTransactionBase<TTenantsManager> {
     TEvPrivate::TEvDatabaseAttributesRead::TPtr Event;
     Ydb::StatusIds::StatusCode Code = Ydb::StatusIds::SUCCESS;
@@ -3980,7 +4001,7 @@ public:
             read.Tenant->Attributes.Swap(&read.Attributes);
             ++read.Tenant->Generation;
         }
-        ReplyDatabaseOperation(read.Request, Code, Issue, ctx);
+        ReplyDatabaseOperation(read.Request->Sender, read.Request->Cookie, Code, Issue, ctx);
         Self->TxProcessor->TxCompleted(this, ctx);
     }
 };
@@ -3993,7 +4014,7 @@ void TTenantsManager::Handle(TEvConsole::TEvReplicateDatabaseRequest::TPtr &ev, 
 {
     const auto& record = ev->Get()->Record;
     auto reply = [&](Ydb::StatusIds::StatusCode code, const TString& issue) {
-        ReplyDatabaseOperation(ev, code, issue, ctx);
+        ReplyDatabaseOperation(ev->Sender, ev->Cookie, code, issue, ctx);
     };
 
     NACLibProto::TUserToken token;
