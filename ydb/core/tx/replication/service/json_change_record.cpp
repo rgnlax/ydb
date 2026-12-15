@@ -6,6 +6,7 @@
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
+#include <ydb/core/scheme/protos/pathid.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/library/table_digest/aggregate.h>
