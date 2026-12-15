@@ -12,6 +12,67 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
     TReplication::TPtr Replication;
     NKikimrSchemeObjectEvents::TEvent Event;
     std::optional<TSchemeObjectEventDispatcher::TDecision> Decision;
+    std::optional<std::pair<ui64, ui64>> ResumeBarrier;
+
+    void MatchIndexBarrier(NIceDb::TNiceDb& db) {
+        const auto txId = Event.HasIndexCreated() ? Event.GetIndexCreated().GetBarrierTxId()
+            : Event.GetIndexDropped().GetBarrierTxId();
+        if (!txId || Decision->Action != EAction::Apply) {
+            return;
+        }
+
+        for (const auto* table : Replication->GetTargets()) {
+            if (table->GetKind() != TReplication::ETargetKind::Table || table->GetDstPath() != Decision->DstPath) {
+                continue;
+            }
+
+            Decision->Action = EAction::Wait;
+            if (table->GetDstState() != TReplication::EDstState::Ready || !table->GetStreamSchemaChanges().has_value()) {
+                return;
+            }
+            if (!table->GetStreamSchemaChanges().value()) {
+                Decision->Action = EAction::Fail;
+                Decision->Error = "Index changes require schema records in the table changefeed";
+                return;
+            }
+
+            const auto key = std::make_pair(Replication->GetId(), table->GetId());
+            auto found = Self->SchemaBarriers.find(key);
+            if (found == Self->SchemaBarriers.end()) {
+                return;
+            }
+
+            auto& barrier = found->second;
+            const auto actual = TRowVersion::FromProto(barrier.Schema.GetVersion());
+            const TRowVersion expected(Event.GetVersion(), txId);
+            if (actual > expected || (actual == expected && barrier.IsDestinationSchemaReady())) {
+                Decision->Action = EAction::Skip;
+            } else if (actual == expected) {
+                if (!barrier.Schema.HasIndexes() || barrier.Phase == ESchemaBarrierPhase::Error) {
+                    Decision->Action = EAction::Fail;
+                    Decision->Error = "Table CDC barrier cannot apply the index change";
+                    return;
+                }
+                if (barrier.IndexEvent && (barrier.IndexEvent->GetProducerId() != Event.GetProducerId()
+                    || barrier.IndexEvent->GetSeqNo() != Event.GetSeqNo()))
+                {
+                    Decision->Action = EAction::Fail;
+                    Decision->Error = "Conflicting index events for the same table CDC barrier";
+                    return;
+                }
+                if (!barrier.IndexEvent) {
+                    barrier.IndexEvent = std::make_shared<NKikimrSchemeObjectEvents::TEvent>(Event);
+                    db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+                        NIceDb::TUpdate<Schema::Targets::IndexEvent>(Event.SerializeAsString()));
+                }
+                const auto& record = Ev->Get()->Record;
+                barrier.IndexReporter.emplace(TWorkerId::Parse(record.GetWorker()), record.GetOffset());
+                barrier.WaitingForIndexEvent = false;
+                ResumeBarrier = key;
+            }
+            return;
+        }
+    }
 
 public:
     explicit TTxSchemeObjectEventReport(TController* self, TEvService::TEvSchemeObjectEventReport::TPtr& ev)
@@ -41,6 +102,10 @@ public:
 
         if (Event.ParseFromString(record.GetEvent())) {
             Decision = Self->SchemeObjectEventDispatcher.Decide(*Replication, id.TargetId(), Event);
+            if (Event.HasIndexCreated() || Event.HasIndexDropped()) {
+                NIceDb::TNiceDb db(txc.DB);
+                MatchIndexBarrier(db);
+            }
         } else {
             Decision = TSchemeObjectEventDispatcher::TDecision{.Action = EAction::Fail, .Error = TStringBuilder()
                 << "Cannot parse scheme object event at offset " << record.GetOffset()};
@@ -96,6 +161,9 @@ public:
         case EAction::Skip:
             return Self->SendSchemeObjectEventResult(id, record.GetOffset(), ctx);
         case EAction::Wait:
+            if (ResumeBarrier) {
+                Self->StartCollectedSchemaBarrier(*ResumeBarrier, ctx);
+            }
             return;
         case EAction::Apply:
             return Self->SchemeObjectEventDispatcher.Start(*Replication, id.TargetId(), Event, *Decision,

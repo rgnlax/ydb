@@ -82,6 +82,72 @@ bool HasReplicationStream(TOperationContext& context, const TPath& path) {
     return false;
 }
 
+bool CanPublishIndex(TOperationContext& context, const TPath& table, const TPath& path) {
+    if (!table.Base()->IsTable() || !IsUserTablePath(table) || table.IsUnderDeleting()
+        || !context.SS->AreSchemeObjectEventsEnabledFor(table) || path.LeafName().StartsWith("__ydb_"))
+    {
+        return false;
+    }
+    const auto& info = context.SS->Tables.at(table.Base()->PathId);
+    return !info->IsBackup && !info->IsRestore && !info->IsTemporary && !info->IsAsyncReplica()
+        && context.SS->Indexes.at(path.Base()->PathId)->State == NKikimrSchemeOp::EIndexStateReady;
+}
+
+}
+
+void PublishIndexCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId) {
+    const auto table = path.Parent();
+    if (table.Base()->CreateTxId == txId || !CanPublishIndex(context, table, path)) {
+        return;
+    }
+    const auto& index = *context.SS->Indexes.at(path.Base()->PathId);
+    NKikimrSchemeObjectEvents::TIndexCreated change;
+    auto& definition = *change.MutableDefinition();
+    definition.SetName(path.LeafName());
+    definition.SetType(index.Type);
+    definition.MutableKeyColumnNames()->Assign(index.IndexKeys.begin(), index.IndexKeys.end());
+    definition.MutableDataColumnNames()->Assign(index.IndexDataColumns.begin(), index.IndexDataColumns.end());
+    const auto& description = index.SpecializedIndexDescription;
+    if (const auto* bloom = std::get_if<NKikimrSchemeOp::TBloomFilter>(&description)) {
+        *definition.MutableBloomFilterDescription() = *bloom;
+    } else if (const auto* tree = std::get_if<NKikimrSchemeOp::TVectorIndexKmeansTreeDescription>(&description)) {
+        *definition.MutableVectorIndexKmeansTreeDescription() = *tree;
+    } else if (const auto* hnsw = std::get_if<NKikimrSchemeOp::THnswIndexDescription>(&description)) {
+        *definition.MutableHnswIndexDescription()->MutableSettings() = hnsw->GetSettings();
+    } else if (const auto* fulltext = std::get_if<NKikimrSchemeOp::TFulltextIndexDescription>(&description)) {
+        *definition.MutableFulltextIndexDescription() = *fulltext;
+    }
+    if (!TTableIndexInfo::IsLocalIndex(index.Type) && HasReplicationStream(context, table)) {
+        change.SetBarrierTxId(ui64(txId));
+    }
+    PublishSchemeObjectEvent(context, db, table, ui64(step), std::move(change), path.Base()->PathId);
+}
+
+void PublishIndexDropped(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId) {
+    const auto table = path.Parent();
+    if (!CanPublishIndex(context, table, path)) {
+        return;
+    }
+    const auto& index = *context.SS->Indexes.at(path.Base()->PathId);
+    NKikimrSchemeObjectEvents::TIndexDropped change;
+    change.SetName(path.LeafName());
+    change.SetType(index.Type);
+    if (!TTableIndexInfo::IsLocalIndex(index.Type) && HasReplicationStream(context, table)) {
+        change.SetBarrierTxId(ui64(txId));
+    }
+    PublishSchemeObjectEvent(context, db, table, ui64(step), std::move(change), path.Base()->PathId);
+}
+
+void PublishIndexRenamed(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& from, const TPath& to, TStepId step) {
+    const auto table = from.Parent();
+    if (table.Base()->PathId != to.Parent().Base()->PathId || !CanPublishIndex(context, table, from)) {
+        return;
+    }
+    NKikimrSchemeObjectEvents::TIndexRenamed change;
+    change.SetName(from.LeafName());
+    change.SetNewName(to.LeafName());
+    change.SetType(context.SS->Indexes.at(from.Base()->PathId)->Type);
+    PublishSchemeObjectEvent(context, db, table, ui64(step), std::move(change), to.Base()->PathId);
 }
 
 void PublishTableCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table) {

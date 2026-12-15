@@ -143,7 +143,8 @@ public:
                 .IsTable();
 
             if (checks && (!Transaction.GetInternal() || Transaction.HasExpectedReplicationOwnerPathId() || !tablePath.IsImportingReplica())) {
-                checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction));
+                checks.NotAsyncReplicaTableUnlessOwnedBy(
+                    NCdcStreamAtTable::GetReplicationOwner(Transaction), !op.HasLockTxId());
             }
 
             if (checks && !parentPath.IsTableIndex()) {

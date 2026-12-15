@@ -398,8 +398,8 @@ TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId nextId, const TTxTrans
             .NotUnderOperation()
             .IsCommonSensePath();
 
-        if (!tx.GetInternal()) {
-            checks.NotAsyncReplicaTable();
+        if (!tx.GetInternal() || tx.HasExpectedReplicationOwnerPathId()) {
+            checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(tx), false);
         }
 
         if (!checks) {
@@ -496,6 +496,21 @@ TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId nextId, const TTxTrans
     bool isPrefixBloomIndex = false;
     ui32 droppedPrefixLen = 0;
     if (auto it = context.SS->Indexes.find(indexPath.Base()->PathId); it != context.SS->Indexes.end()) {
+        if (tx.GetInternal() && mainTablePath.IsAsyncReplicaTable()
+            && it->second->State != NKikimrSchemeOp::EIndexStateReady
+            && NTableIndex::HasReplicatedImplTables(it->second->Type)
+            && context.SS->HasTableSnapshot(mainTablePath.Base()->PathId, indexPath.Base()->CreateTxId))
+        {
+            auto cancel = TransactionTemplate(workingDir, NKikimrSchemeOp::ESchemeOpCancelIndexBuild);
+            cancel.SetInternal(true);
+            auto& build = *cancel.MutableCancelIndexBuild();
+            build.SetTablePath(mainTablePath.PathString());
+            build.SetIndexName(indexName);
+            build.SetSnapshotTxId(ui64(indexPath.Base()->CreateTxId));
+            build.SetBuildIndexId(build.GetSnapshotTxId());
+            build.SetForReplication(true);
+            return CancelBuildIndex(nextId, cancel, context);
+        }
         isPrefixBloomIndex = it->second->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter;
         droppedPrefixLen = it->second->IndexKeys.size();
     }

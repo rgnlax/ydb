@@ -85,6 +85,18 @@ public:
                 "Request exceeded a limit on the number of schema operations, try again later.");
         }
 
+        TPathId replicationOwner;
+        if (request.HasExpectedReplicationOwnerPathId()) {
+            if (!request.GetInternal() || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents()
+                || !AppData()->FeatureFlags.GetEnableAsyncIndexReplication()
+                || !request.HasExpectedTablePathId() || settings.is_rebuild() || settings.has_column_build_operation()
+                || settings.index().type_case() != Ydb::Table::TableIndex::kGlobalAsyncIndex)
+            {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Expected an internal asynchronous replica index build");
+            }
+            replicationOwner = TPathId::FromProto(request.GetExpectedReplicationOwnerPathId());
+        }
+
         const auto tablePath = TPath::Resolve(settings.source_path(), Self);
         {
             const auto checks = tablePath.Check();
@@ -97,7 +109,12 @@ public:
                 .IsCommonSensePath()
                 .IsTheSameDomain(domainPath);
 
-            if (checks && (!request.GetInternal() || !tablePath.IsImportingReplica())) {
+            if (checks && request.HasExpectedReplicationOwnerPathId()) {
+                if (!tablePath.IsAsyncReplicaTable() || tablePath.Base()->PathId != TPathId::FromProto(request.GetExpectedTablePathId())) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Replica table changed before the index build");
+                }
+                checks.NotAsyncReplicaTableUnlessOwnedBy(replicationOwner, false);
+            } else if (checks && (!request.GetInternal() || !tablePath.IsImportingReplica())) {
                 checks.NotAsyncReplicaTable();
             }
 
@@ -111,6 +128,7 @@ public:
         buildInfo->Uid = uid;
         buildInfo->DomainPathId = domainPath.Base()->PathId;
         buildInfo->TablePathId = tablePath.Base()->PathId;
+        buildInfo->ReplicationOwner = replicationOwner;
 
         auto makeReply = [&] (std::string_view explain) {
             return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Failed item check: " << explain);
