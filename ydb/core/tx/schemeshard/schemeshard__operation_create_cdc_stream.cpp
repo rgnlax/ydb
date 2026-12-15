@@ -92,11 +92,13 @@ public:
         context.SS->PersistCdcStream(db, pathId);
         context.SS->CdcStreams.Set(pathId, stream->AlterData);
         const auto& settings = *context.SS->CdcStreams.at(pathId);
-        if (!path->AsyncReplication.IsDefined() && settings.State == NKikimrSchemeOp::ECdcStreamStateReady
+        if (!path->AsyncReplication.IsDefined()
+            && (settings.State == NKikimrSchemeOp::ECdcStreamStateReady || settings.State == NKikimrSchemeOp::ECdcStreamStateScan)
             && settings.Mode != NKikimrSchemeOp::ECdcStreamModeRestoreIncrBackup)
         {
             NKikimrSchemeObjectEvents::TChangefeedCreated change;
             change.SetName(path->Name);
+            change.SetInitialScan(settings.State == NKikimrSchemeOp::ECdcStreamStateScan);
             change.SetMode(settings.Mode);
             change.SetFormat(settings.Format);
             change.SetVirtualTimestamps(settings.VirtualTimestamps);
@@ -178,7 +180,7 @@ public:
                 .NotUnderDeleting();
 
             if (checks && (!Transaction.GetInternal() || !tablePath.IsImportingReplica())) {
-                checks.NotAsyncReplicaTable();
+                checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction));
             }
 
             if (checks && !tablePath.IsInsideTableIndexPath()) {
@@ -642,7 +644,8 @@ public:
                 checks,
                 tablePath,
                 InitialScan ? OperationId.GetTxId() : InvalidTxId,
-                Transaction.GetInternal());
+                Transaction.GetInternal(),
+                NCdcStreamAtTable::GetReplicationOwner(Transaction));
 
             if (!checks) {
                 result->SetError(checks.GetStatus(), checks.GetError());
@@ -733,9 +736,11 @@ void DoCreateLock(
         TVector<ISubOperation::TPtr>& result,
         const TOperationId opId,
         const TPath& workingDirPath,
-        const TPath& tablePath)
+        const TPath& tablePath,
+        TPathId owner)
 {
     auto outTx = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpCreateLock);
+    NCdcStreamAtTable::SetReplicationOwner(outTx, owner);
     outTx.SetFailOnExist(false);
     outTx.SetInternal(true);
     outTx.MutableLockConfig()->SetName(tablePath.LeafName());
@@ -923,11 +928,13 @@ void DoCreateStreamImpl(
         const TPath& tablePath,
         const bool acceptExisted,
         const bool initialScan,
-        const bool internal)
+        const bool internal,
+        TPathId owner)
 {
     auto outTx = TransactionTemplate(tablePath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpCreateCdcStreamImpl);
     FillModifySchemaForCdc(outTx, op, opId, acceptExisted, initialScan);
     outTx.SetInternal(internal);
+    NCdcStreamAtTable::SetReplicationOwner(outTx, owner);
     result.push_back(CreateNewCdcStreamImpl(NextPartId(opId, result), outTx));
 }
 
@@ -939,14 +946,16 @@ void DoCreateStream(
         const TPath& tablePath,
         const bool acceptExisted,
         const bool initialScan,
-        const bool internal)
+        const bool internal,
+        TPathId owner)
 {
-    DoCreateStreamImpl(result, op, opId, tablePath, acceptExisted, initialScan, internal);
+    DoCreateStreamImpl(result, op, opId, tablePath, acceptExisted, initialScan, internal, owner);
 
     {
         auto outTx = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpCreateCdcStreamAtTable);
         FillModifySchemaForCdc(outTx, op, opId, acceptExisted, initialScan);
         outTx.SetInternal(internal);
+        NCdcStreamAtTable::SetReplicationOwner(outTx, owner);
         result.push_back(CreateNewCdcStreamAtTable(NextPartId(opId, result), outTx, initialScan));
     }
 }
@@ -983,7 +992,7 @@ ISubOperation::TPtr RejectOnCdcChecks(const TOperationContext& context, const TO
     return nullptr;
 }
 
-ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, const TOperationId& opId, const TPath& tablePath, bool internal) {
+ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, const TOperationId& opId, const TPath& tablePath, bool internal, TPathId owner) {
     const auto checks = tablePath.Check();
     checks
         .NotEmpty()
@@ -996,7 +1005,7 @@ ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, co
         .NotUnderOperation();
 
     if (checks && (!internal || !tablePath.IsImportingReplica())) {
-        checks.NotAsyncReplicaTable();
+        checks.NotAsyncReplicaTableUnlessOwnedBy(owner);
     }
 
     if (checks) {
@@ -1060,10 +1069,11 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& streamName,
     bool acceptExisted,
     bool internal,
-    bool isAsyncReplication)
+    bool isAsyncReplication,
+    TPathId owner)
 {
     const auto tablePath = workingDirPath.Child(tableName, TPath::TSplitChildTag{});
-    if (auto reject = RejectOnTablePathChecks(context, opId, tablePath, internal)) {
+    if (auto reject = RejectOnTablePathChecks(context, opId, tablePath, internal, owner)) {
         return reject;
     }
 
@@ -1131,8 +1141,9 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return attribute.GetKey() == ATTR_ASYNC_REPLICATION;
     });
 
+    const auto owner = isAsyncReplication ? TPathId{} : NCdcStreamAtTable::GetReplicationOwner(tx);
     const auto checksResult = DoNewStreamPathChecks(
-        context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal(), isAsyncReplication);
+        context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal(), isAsyncReplication, owner);
     if (std::holds_alternative<ISubOperation::TPtr>(checksResult)) {
         return {std::get<ISubOperation::TPtr>(checksResult)};
     }
@@ -1202,7 +1213,7 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     TVector<ISubOperation::TPtr> result;
 
     if (initialScan) {
-        DoCreateLock(result, opId, workingDirPath, tablePath);
+        DoCreateLock(result, opId, workingDirPath, tablePath, owner);
     }
 
     if (workingDirPath.IsTableIndex() && !streamName.EndsWith("_continuousBackupImpl")) {
@@ -1222,7 +1233,7 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, errStr)};
     }
 
-    DoCreateStream(result, op, opId, workingDirPath, tablePath, acceptExisted, initialScan, tx.GetInternal());
+    DoCreateStream(result, op, opId, workingDirPath, tablePath, acceptExisted, initialScan, tx.GetInternal(), owner);
     DoCreatePqPart(result, op, opId, streamPath, streamName, table, boundaries, acceptExisted);
 
     return result;

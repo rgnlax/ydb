@@ -241,6 +241,7 @@ message TChangefeedCreated {
     optional bool UserSIDs = 7;
     optional bool TraceIds = 8;
     optional NKikimrSchemeOp.ECdcStreamPartitioningMode PartitioningMode = 9;
+    optional bool InitialScan = 10;
 }
 
 message TChangefeedAltered {

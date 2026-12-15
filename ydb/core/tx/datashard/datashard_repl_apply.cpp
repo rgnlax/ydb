@@ -278,7 +278,9 @@ public:
             return true;
         }
 
-        if (userTable.HasAsyncIndexes() && Self->CheckChangesQueueOverflow()) {
+        const bool collectChanges = userTable.HasAsyncIndexes()
+            || (userTable.IsReplicated() && userTable.ReplicationConfig.HasRowConsistency() && userTable.HasCdcStreams());
+        if (collectChanges && Self->CheckChangesQueueOverflow()) {
             Self->IncCounter(COUNTER_CHANGE_QUEUE_OVERFLOW_REJECTS);
             Result = MakeHolder<TEvDataShard::TEvApplyReplicationChangesResult>(
                 NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_REJECTED,
@@ -294,8 +296,8 @@ public:
         TReplicationSourceOffsetsDb rdb(txc);
         auto& source = replicatedTable->EnsureSource(rdb, msg.GetSource());
 
-        if (userTable.HasAsyncIndexes()) {
-            // Index collection may fault while reading the old row. Restore the
+        if (collectChanges) {
+            // Change collection may fault while reading the old row. Restore the
             // in-memory source state together with the database transaction.
             const ui64 sourceId = source.Id;
             const TString sourceName = source.Name;
@@ -327,7 +329,7 @@ public:
         TDataShardUserDb userDb(*Self, txc.DB, 0, Self->GetMvccVersion(), counters, ctx.Now());
         TDataShardChangeGroupProvider groupProvider(*Self, txc.DB);
         THolder<IDataShardChangeCollector> collector;
-        if (userTable.HasAsyncIndexes()) {
+        if (collectChanges) {
             const auto indexKeySizePolicy = userTable.IsReplicated()
                 ? EAsyncIndexKeySizePolicy::SkipOversizedIntermediateKeys
                 : EAsyncIndexKeySizePolicy::Reject;

@@ -196,6 +196,12 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         tx = std::move(std::get<NKikimrSchemeOp::TModifyScheme>(operation));
         tx.SetInternal(true);
         OperationType = tx.GetOperationType();
+        if (OperationType == NKikimrSchemeOp::ESchemeOpCreateCdcStream
+            || OperationType == NKikimrSchemeOp::ESchemeOpAlterCdcStream
+            || OperationType == NKikimrSchemeOp::ESchemeOpDropCdcStream)
+        {
+            ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
+        }
         switch (OperationType) {
         case NKikimrSchemeOp::ESchemeOpAlterExtSubDomain:
             tx.AddApplyIf()->SetPathId(dst.GetDomainDescription().GetDomainKey().GetPathId());
