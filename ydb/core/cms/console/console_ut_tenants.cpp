@@ -1019,6 +1019,71 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
         WaitForOperationCompletion(runtime, drop, Ydb::StatusIds::SUCCESS);
     }
 
+    Y_UNIT_TEST(ReplicatedDatabaseRetriesPendingOwnerTransfer) {
+        // given
+        using TTenant = TTenantsManager::TTenant;
+        using TReady = TTenantsManager::TEvPrivate::TEvSubdomainReady;
+        using TDescribe = NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        TBlockEvents<TReady> ready(runtime, HasEventType<TReady>);
+        const auto create = ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").id();
+        runtime.WaitFor("database configuration", [&] { return !ready.empty(); });
+        const auto id = ready.front()->Get()->Tenant->DomainId;
+        ready.Stop().Unblock();
+        WaitForOperationCompletion(runtime, create, Ydb::StatusIds::SUCCESS);
+
+        enum class EBusy { None, Parent, Tenant };
+        EBusy busy = EBusy::Parent;
+        auto transfer = runtime.AddObserver<TDescribe>([&](auto& ev) {
+            const auto& rec = ev->Get()->GetRecord();
+            if (!rec.HasDatabaseReplicationOwnerConfirmed() ||
+                busy != (rec.GetPathOwnerId() == SCHEME_SHARD1_ID ? EBusy::Parent : EBusy::Tenant))
+            {
+                return;
+            }
+            busy = EBusy::None;
+            const auto worker = ev->GetRecipientRewrite();
+            runtime.EnableScheduleForActor(worker, true);
+            auto response = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            response->Record.SetStatus(NKikimrScheme::StatusMultipleModifications);
+            response->Record.SetReason("Database ownership transfer is pending");
+            runtime.Send(new IEventHandle(worker, ev->Sender, response.Release(), 0, ev->Cookie), 0, true);
+            ev.Reset();
+        });
+
+        // when
+        UNIT_ASSERT_VALUES_EQUAL(ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").status(),
+            Ydb::StatusIds::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").id(), create);
+
+        busy = EBusy::Parent;
+        auto sync = MakeHolder<TEvConsole::TEvReplicateDatabaseRequest>();
+        sync->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
+        sync->Record.SetReplicationOwner("owner:1");
+        sync->Record.MutableSyncAttributes()->SetDatabase(TENANT1_1_NAME);
+        id.ToProto(sync->Record.MutableSyncAttributes()->MutableDestinationId());
+        runtime.SendToConsole(sync.Release());
+        TAutoPtr<IEventHandle> handle;
+        auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvReplicateDatabaseResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetResponse().operation().status(), Ydb::StatusIds::UNAVAILABLE);
+        CheckTenantGeneration(runtime, TENANT1_1_NAME, 1);
+
+        busy = EBusy::Tenant;
+        const auto drop = ReplicateDatabase(runtime, TTenant::REMOVE, "owner:1").id();
+        runtime.WaitFor("pending transfer at the tenant root", [&] { return busy == EBusy::None; });
+        TBlockEvents<TDescribe> retry(runtime, [](const auto& ev) {
+            const auto& rec = ev->Get()->GetRecord();
+            return rec.HasDatabaseReplicationOwnerConfirmed() && rec.GetPathOwnerId() == SCHEME_SHARD1_ID;
+        });
+        runtime.WaitFor("owner rechecked from the parent", [&] { return !retry.empty(); });
+
+        // then
+        UNIT_ASSERT(!PollTenantOperation(runtime, drop).ready());
+        CheckPoolScope(runtime, TENANT1_1_NAME + ":hdd");
+        retry.Stop().Unblock();
+        WaitForOperationCompletion(runtime, drop, Ydb::StatusIds::SUCCESS);
+    }
+
     Y_UNIT_TEST(ReplicatedDropRequiresTenantSchemeShardOwner) {
         // given
         using TTenant = TTenantsManager::TTenant;
