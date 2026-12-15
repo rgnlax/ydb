@@ -6,6 +6,7 @@
 #include "target_with_stream.h"
 #include "util.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -308,6 +309,11 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
                     replication->GetId(), GetId(), NYdb::TStatus(NYdb::EStatus::CLIENT_CANCELLED, {})));
             }
         } else if (!StreamCreator) {
+            if (GetKind() == TReplication::ETargetKind::Table && replication->IsDiscoveringTargets()
+                && AppData()->FeatureFlags.GetEnableAsyncReplicationSchemaChanges())
+            {
+                return;
+            }
             StreamCreator = ctx.Register(CreateStreamCreator(replication, GetId(), ctx));
         }
         return;

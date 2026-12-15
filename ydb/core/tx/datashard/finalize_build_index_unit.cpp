@@ -77,7 +77,7 @@ public:
         }
 
         if (schemaChanged) {
-            PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo, nullptr, schemeTx.GetColumnConstraintsChanged());
+            PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo, nullptr, {.ColumnConstraintsChanged = schemeTx.GetColumnConstraintsChanged()});
         }
 
         ui64 step = params.GetSnapshotStep();

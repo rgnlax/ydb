@@ -38,6 +38,8 @@
 #include <util/string/printf.h>
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <optional>
 
 namespace NKikimr::NReplication::NController {
@@ -154,6 +156,12 @@ void WaitUntil(TPredicate&& predicate, TStringBuf description) {
     } while (TInstant::Now() < deadline);
     UNIT_FAIL("Timed out waiting for " << description);
 }
+
+struct TTruncateProbe {
+    std::mutex Lock;
+    NKikimrSchemeObjectEvents::TEvent Event;
+    std::atomic<ui64> CompletedTx = 0;
+};
 
 class TSchemeObjectEventsEnv {
 public:
@@ -458,6 +466,55 @@ public:
         const auto report = DescribeReplication();
         return report.GetState().HasStandBy() && AnyOf(report.GetTargets(), [](const auto& target) {
             return target.GetSrcPath() == EventsTopicPath && !target.IssuesSize();
+        });
+    }
+
+    bool SourceStreamReady() {
+        const auto report = DescribeReplication();
+        for (const auto& target : report.GetTargets()) {
+            if (target.GetSrcPath() == "/Root/src/table" && target.GetSrcStreamName()) {
+                return FeedReady(target.GetSrcPath() + "/" + target.GetSrcStreamName());
+            }
+        }
+        return false;
+    }
+
+    auto BlockTruncateCompletion(const std::shared_ptr<TTruncateProbe>& probe) {
+        return Env.GetRuntime().AddObserver([probe](IEventHandle::TPtr& ev) {
+            if (ev->GetTypeRewrite() == TEvService::EvSchemeObjectEventReport) {
+                NKikimrSchemeObjectEvents::TEvent event;
+                if (event.ParseFromString(ev->Get<TEvService::TEvSchemeObjectEventReport>()->Record.GetEvent())
+                    && event.HasTableTruncated())
+                {
+                    std::lock_guard guard(probe->Lock);
+                    probe->Event = std::move(event);
+                }
+            } else if (ev->GetTypeRewrite() == TEvPrivate::EvSchemaChangeDstAlterResult && ev->HasEvent()) {
+                const auto* result = dynamic_cast<TEvPrivate::TEvSchemaChangeDstAlterResult*>(ev->GetBase());
+                if (result && result->IsSuccess() && result->DstAlterTxId && !result->WaitingForIndexEvent) {
+                    probe->CompletedTx = result->DstAlterTxId;
+                    ev.Reset();
+                }
+            }
+        });
+    }
+
+    void ExpectTruncateRejected(const TString& path, TStringBuf reason) {
+        auto session = TableClient.CreateSession().ExtractValueSync();
+        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+        const auto result = session.GetSession().ExecuteSchemeQuery(Sprintf("TRUNCATE TABLE `%s`;", path.c_str())).ExtractValueSync();
+        UNIT_ASSERT(!result.IsSuccess());
+        const TString issues = result.GetIssues().ToString();
+        UNIT_ASSERT_C(issues.Contains(reason), issues);
+    }
+
+    auto HideStreamTimestamps() {
+        return Env.GetRuntime().AddObserver([](IEventHandle::TPtr& ev) {
+            if (ev->GetTypeRewrite() == TEvPrivate::EvCreateStreamResult && ev->HasEvent()) {
+                if (auto* result = dynamic_cast<TEvPrivate::TEvCreateStreamResult*>(ev->GetBase())) {
+                    result->CreatedAt = TRowVersion::Min();
+                }
+            }
         });
     }
 
@@ -1098,6 +1155,111 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteSchemeQuery("DROP TABLE `/Root/dst/occupied`;");
         env.RebootController();
         WaitUntil([&] { return env.HasAce("/Root/dst/occupied", "source@as"); }, "grant after owned join");
+    }
+
+    Y_UNIT_TEST(TruncateReleasesPostBarrierWritesOnceAfterRestart) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
+        WaitUntil([&] { return env.SourceStreamReady(); }, "ready replication changefeed");
+        const TString dst = "/Root/dst/table";
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "old"u), (2u, "removed"u);)");
+        WaitUntil([&] { return env.CountRows(dst) == 2; }, "pre-truncate rows");
+        const auto pathId = env.DescribeSelf(dst).GetPathId();
+        auto probe = std::make_shared<TTruncateProbe>();
+
+        // when
+        {
+            auto observer = env.BlockTruncateCompletion(probe);
+            env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (3u, "pending"u);)");
+            env.ExecuteSchemeQuery("TRUNCATE TABLE `/Root/src/table`;");
+            env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "new"u), (4u, "later"u);)");
+            WaitUntil([&] { return probe->CompletedTx.load() != 0; }, "committed truncate before controller acknowledgement");
+            UNIT_ASSERT(env.CountRows(dst) == 0);
+            UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplicaTable().GetReplicationConfig().GetLastTruncateTxId(), probe->CompletedTx.load());
+        }
+        env.RebootController();
+
+        // then
+        const auto hasPostBarrierRows = [&] {
+            auto result = env.ExecuteDataQuery("SELECT key, value FROM `/Root/dst/table` ORDER BY key;");
+            NYdb::TResultSetParser rows(result.GetResultSet(0));
+            return rows.TryNextRow() && rows.ColumnParser("key").GetOptionalUint32() == 1
+                && rows.ColumnParser("value").GetOptionalUtf8() == "new"
+                && rows.TryNextRow() && rows.ColumnParser("key").GetOptionalUint32() == 4
+                && rows.ColumnParser("value").GetOptionalUtf8() == "later" && !rows.TryNextRow();
+        };
+        WaitUntil(hasPostBarrierRows, "post-truncate rows after restart");
+        NKikimrSchemeObjectEvents::TEvent event;
+        {
+            std::lock_guard guard(probe->Lock);
+            event = probe->Event;
+        }
+        UNIT_ASSERT(event.HasTableTruncated());
+        UNIT_ASSERT(event.GetTableTruncated().GetBarrierTxId());
+        const auto version = env.DescribeReplicaTable().GetTableSchemaVersion();
+        env.WriteEvent(event);
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `after@as`;");
+        WaitUntil([&] { return env.HasAce(dst, "after@as"); }, "event following duplicate truncate");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplicaTable().GetTableSchemaVersion(), version);
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf(dst).GetPathId(), pathId);
+        UNIT_ASSERT(hasPostBarrierRows());
+        env.ExpectTruncateRejected(dst, "Truncating a replica requires");
+        UNIT_ASSERT(hasPostBarrierRows());
+
+        env.ExecuteSchemeQuery("TRUNCATE TABLE `/Root/src/table`;");
+        WaitUntil([&] {
+            return env.CountRows(dst) == 0 && env.DescribeReplicaTable().GetReplicationConfig().GetLastTruncateTxId() != probe->CompletedTx.load();
+        }, "second distinct truncate");
+    }
+
+    Y_UNIT_TEST(StaleTruncateCannotEraseAnotherGeneration) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        env.WaitForCatalog();
+        WaitUntil([&] { return env.SourceStreamReady(); }, "ready replication changefeed");
+        const auto src = env.DescribeSelf("/Root/src/table");
+        const auto dst = env.DescribeSelf("/Root/dst/table").GetPathId();
+        env.ExecuteSchemeQuery("DROP TABLE `/Root/src/table`;");
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/src/table` (key Uint32, value Utf8, PRIMARY KEY(key));");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (9u, "keep"u);)");
+        WaitUntil([&] {
+            return env.CountRows("/Root/dst/table") == 1 && env.DescribeSelf("/Root/dst/table").GetPathId() != dst;
+        }, "current generation");
+        const auto version = env.DescribeReplicaTable().GetTableSchemaVersion();
+
+        // when
+        auto stale = MakeEvent(10000, "/Root/src/table");
+        auto& path = *stale.MutableEntity()->MutablePath();
+        path.SetCreateTxId(src.GetCreateTxId());
+        path.SetPathType(NKikimrSchemeOp::EPathTypeTable);
+        path.MutablePathId()->SetLocalId(src.GetPathId());
+        stale.SetVersion(src.GetCreateStep() + 1);
+        stale.MutableTableTruncated()->SetBarrierTxId(src.GetCreateTxId() + 1);
+        stale.MutableTableTruncated()->SetSourceSchemaVersion(2);
+        env.WriteEvent(stale);
+        env.WriteEvent(MakeGrantsAltered(10001, "/Root/src", "after@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "after@as"); }, "stale truncate skipped");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplicaTable().GetTableSchemaVersion(), version);
+        UNIT_ASSERT(env.CountRows("/Root/dst/table") == 1);
+    }
+
+    Y_UNIT_TEST(TruncateWithGlobalChangefeedIsRejectedBeforeDataLoss) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags(), true);
+        env.WaitForCatalog();
+        WaitUntil([&] { return env.SourceStreamReady(); }, "ready GLOBAL changefeed");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (9u, "keep"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1; }, "replicated GLOBAL row");
+
+        // when
+        env.ExpectTruncateRejected("/Root/src/table", "Cannot truncate table with CDC streams");
+
+        // then
+        UNIT_ASSERT(env.CountRows("/Root/src/table") == 1);
+        UNIT_ASSERT(env.CountRows("/Root/dst/table") == 1);
     }
 
     Y_UNIT_TEST(CatalogReplayFencesOldGenerationAndDuplicateSeqNoAfterReboot) {

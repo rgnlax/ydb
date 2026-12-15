@@ -3230,6 +3230,14 @@ void TSchemeShard::PersistTxState(NIceDb::TNiceDb& db, const TOperationId opId) 
                 NIceDb::TUpdate<Schema::TxInFlightV2::LoadSplitLineage>(txState.LoadSplitLineage)
                 );
 
+    if (const auto& topic = txState.SchemeObjectEventTopic) {
+        db.Table<Schema::TxInFlightV2>().Key(opId.GetTxId(), opId.GetSubTxId()).Update(
+            NIceDb::TUpdate<Schema::TxInFlightV2::EventDomainOwnerId>(topic.Domain.OwnerId),
+            NIceDb::TUpdate<Schema::TxInFlightV2::EventDomainLocalId>(topic.Domain.LocalPathId),
+            NIceDb::TUpdate<Schema::TxInFlightV2::EventTopicOwnerId>(topic.Topic.OwnerId),
+            NIceDb::TUpdate<Schema::TxInFlightV2::EventTopicLocalId>(topic.Topic.LocalPathId));
+    }
+
     for (const auto& shardOp : txState.Shards) {
         PersistUpdateTxShard(db, opId, shardOp.Idx, shardOp.Operation);
     }

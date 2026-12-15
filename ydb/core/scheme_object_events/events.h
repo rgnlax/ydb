@@ -392,6 +392,15 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TTableAltered> {
 };
 
 template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TTableTruncated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TTableTruncated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableTableTruncated();
+    }
+};
+
+template <>
 struct TEventTraits<NKikimrSchemeObjectEvents::TTableDropped> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Existence;
