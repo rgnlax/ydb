@@ -787,8 +787,10 @@ public:
     TTabletId SelectCoordinator(TTxId txId, TPathId pathId) const;
     TTabletId SelectCoordinator(TTxId txId, TPathElement::TPtr pathEl) const;
 
-    bool CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TModifyScheme& scheme, const TPath& path) const;
-    bool CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TReplicateDatabase& guard, const TPath& path) const;
+    std::pair<NKikimrScheme::EStatus, TString> CheckDatabaseReplicationOwner(
+        const NKikimrSchemeOp::TModifyScheme& scheme, const TPath& path) const;
+    std::pair<NKikimrScheme::EStatus, TString> CheckDatabaseReplicationOwner(
+        const NKikimrSchemeOp::TReplicateDatabase& guard, const TPath& path) const;
     bool IsDatabaseReplica(const TPath& path) const;
     void PersistDatabaseOwnerState(NIceDb::TNiceDb& db, const TPathId& pathId, const NKikimrScheme::TDatabaseOwnerState& state);
     bool CheckApplyIf(const NKikimrSchemeOp::TModifyScheme& scheme, TString& errStr, std::optional<TPathElement::EPathType> pathType = {});

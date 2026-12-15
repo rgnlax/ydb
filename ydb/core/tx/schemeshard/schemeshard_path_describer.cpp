@@ -1840,20 +1840,20 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
         DescribeChildren(path);
     }
 
-    if ((Params.HasExpectedDatabaseReplicationOwner() || Params.HasExpectedDatabaseMapping())
-        && path.Base()->IsDomainRoot() && (path.DomainInfo()->DatabaseOwnerState.GetPendingTxId()
-            || (path.Base()->IsRoot() && Self->PendingDatabaseOwnerTxId)))
-    {
-        Result->Record.SetStatus(NKikimrScheme::StatusMultipleModifications);
-        Result->Record.SetReason("Database ownership transfer is pending");
-        return std::move(Result);
-    }
-    if (Params.HasExpectedDatabaseReplicationOwner()) {
+    if (Params.HasExpectedDatabaseReplicationOwner() || Params.HasExpectedDatabaseMapping()) {
         NKikimrSchemeOp::TReplicateDatabase guard;
-        guard.SetReplicationOwner(Params.GetExpectedDatabaseReplicationOwner());
-        Result->Record.SetDatabaseReplicationOwnerConfirmed(Self->CheckDatabaseReplicationOwner(guard, path));
-    } else if (Params.HasExpectedDatabaseMapping()) {
-        Result->Record.SetDatabaseReplicationOwnerConfirmed(Self->CheckDatabaseReplicationOwner(Params.GetExpectedDatabaseMapping(), path));
+        if (Params.HasExpectedDatabaseReplicationOwner()) {
+            guard.SetReplicationOwner(Params.GetExpectedDatabaseReplicationOwner());
+        } else {
+            guard.CopyFrom(Params.GetExpectedDatabaseMapping());
+        }
+        const auto [status, reason] = Self->CheckDatabaseReplicationOwner(guard, path);
+        if (status == NKikimrScheme::StatusMultipleModifications) {
+            Result->Record.SetStatus(status);
+            Result->Record.SetReason(reason);
+            return std::move(Result);
+        }
+        Result->Record.SetDatabaseReplicationOwnerConfirmed(status == NKikimrScheme::StatusSuccess);
     }
     Result->Record.SetStatus(NKikimrScheme::StatusSuccess);
     return std::move(Result);
