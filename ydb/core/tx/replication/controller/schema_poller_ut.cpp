@@ -952,9 +952,9 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             (TVector<TString>{"/Root/app/gap", "/Root/app/split"}));
         UNIT_ASSERT(result->Absent.empty());
 
-        auto global = f.TopicRequest();
-        global.RowConsistency = false;
-        auto refused = f.Run(std::move(global));
+        auto disabled = f.TopicRequest();
+        disabled.FollowTopics = false;
+        auto refused = f.Run(std::move(disabled));
         UNIT_ASSERT_C(refused->Success, refused->Error);
         UNIT_ASSERT(refused->Objects.empty());
         UNIT_ASSERT_VALUES_EQUAL(refused->NotReplicated.size(), 4);
