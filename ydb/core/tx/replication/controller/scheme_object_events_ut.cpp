@@ -10,6 +10,7 @@
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/replication/ut_helpers/write_topic.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
@@ -216,6 +217,35 @@ public:
         return Env.GetDescription(path).GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
     }
 
+    void AlterSourceExternalThreshold(ui64 txId, ui32 threshold) {
+        const auto pathId = Env.GetPathId("/Root/src/table");
+        auto request = MakeHolder<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction>(txId, pathId.OwnerId);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetInternal(true);
+        auto& alter = *tx.MutableAlterTable();
+        pathId.ToProto(alter.MutablePathId());
+        auto& family = *alter.MutablePartitionConfig()->AddColumnFamilies();
+        family.SetId(0);
+        family.MutableStorageConfig()->SetExternalThreshold(threshold);
+        const auto result = Env.Send<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult>(
+            pathId.OwnerId, std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            result->Get()->Record.GetReason());
+        Env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(pathId.OwnerId,
+            new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(txId));
+    }
+
+    std::optional<ui32> ExternalThreshold(const TString& path) {
+        const auto description = Env.GetDescription(path);
+        for (const auto& family : description.GetPathDescription().GetTable().GetPartitionConfig().GetColumnFamilies()) {
+            if (family.GetId() == 0 && family.GetStorageConfig().HasExternalThreshold()) {
+                return family.GetStorageConfig().GetExternalThreshold();
+            }
+        }
+        return std::nullopt;
+    }
+
     NKikimrSchemeOp::TDirEntry DescribeSelf(const TString& path) {
         return Env.GetDescription(path).GetPathDescription().GetSelf();
     }
@@ -287,6 +317,38 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         for (const auto& target : result.GetTargets()) {
             UNIT_ASSERT_VALUES_EQUAL(target.IssuesSize(), 0);
         }
+    }
+
+    Y_UNIT_TEST(AlterStoreExternalBlobsPreservesRows) {
+        // given
+        TSchemeObjectEventsEnv env(MakeCatalogFlags());
+        ui64 txId = 100500;
+        env.WaitForCatalog();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "before"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "initial row");
+
+        // when
+        env.AlterSourceExternalThreshold(++txId, 512u * 1024);
+        UNIT_ASSERT(env.ExternalThreshold("/Root/src/table") == 512u * 1024);
+        WaitUntil([&] { return env.ExternalThreshold("/Root/dst/table") == 512u * 1024; }, "external blobs enabled");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (2u, "during"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "row with external blobs enabled");
+        env.RebootController();
+        env.AlterSourceExternalThreshold(++txId, 0);
+        UNIT_ASSERT(env.ExternalThreshold("/Root/src/table") == 0u);
+        WaitUntil([&] { return env.ExternalThreshold("/Root/dst/table") == 0u; }, "explicitly disabled external blobs");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (3u, "after"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 3u; }, "row after disabling external blobs");
+
+        // then
+        const auto result = env.ExecuteDataQuery("SELECT value FROM `/Root/dst/table` ORDER BY key;");
+        NYdb::TResultSetParser rows(result.GetResultSet(0));
+        for (const auto* expected : {"before", "during", "after"}) {
+            UNIT_ASSERT(rows.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("value").GetOptionalUtf8().value(), expected);
+        }
+        UNIT_ASSERT(!rows.TryNextRow());
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
     }
 
     Y_UNIT_TEST(InitialChangefeedScanOnOwnedTable) {
