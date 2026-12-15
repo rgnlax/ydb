@@ -3731,7 +3731,7 @@ Y_UNIT_TEST_F(ShouldFailDeferredSchemaChangeWriteWhenPartitionBecomesInactive, T
     UNIT_ASSERT(!Ctx->Runtime->GrabEdgeEvent<TEvPQ::TEvError>(TDuration::Seconds(1)));
 }
 
-Y_UNIT_TEST_F(ReplicationDataSentOnlyForSessionStartAndChangedOffsets, TPartitionFixture)
+Y_UNIT_TEST_F(ReplicationDataSentOnSessionStartChangedOffsetsAndSourceIdBackfill, TPartitionFixture)
 {
     const TConfigParams initialConfig{.Version = 1, .Consumers = {
         {.Consumer = "reader", .Offset = 1}, {.Consumer = "other", .Offset = 4},
@@ -3804,6 +3804,25 @@ Y_UNIT_TEST_F(ReplicationDataSentOnlyForSessionStartAndChangedOffsets, TPartitio
     UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 3);
     UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), 3);
     UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("other"), 4);
+    UNIT_ASSERT(!payloads.back().GetConfig().HasTopicPathId());
+
+    SendEvent(new TEvPQ::TEvSubDomainStatus(false, {100, 13}));
+    drain();
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 4);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetConfig().GetVersion(), 2);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetConfig().GetTopicPathId().GetOwnerId(), 100);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetConfig().GetTopicPathId().GetLocalId(), 13);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetOffsetsByConsumers().at("reader"), 3);
+
+    SendEvent(new TEvPQ::TEvSubDomainStatus(false, {100, 13}));
+    SendEvent(new TEvPQ::TEvSubDomainStatus(false, {100, 14}));
+    SendSubDomainStatus();
+    drain();
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 4);
+    establishSession(106, 3);
+    drain();
+    UNIT_ASSERT_VALUES_EQUAL(payloads.size(), 5);
+    UNIT_ASSERT_VALUES_EQUAL(payloads.back().GetConfig().GetTopicPathId().GetLocalId(), 13);
     Ctx->Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
 }
 

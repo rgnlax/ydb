@@ -190,8 +190,12 @@ void TPartition::SendDataToReplicationConsumers(const TActorContext& ctx, bool s
             }
 
             if (sendSchema) {
-                *replicationData.MutableConfig() = Config;
-                replicationData.MutableConfig()->MutablePartitionConfig()->ClearMirrorFrom();
+                auto* snapshot = replicationData.MutableConfig();
+                *snapshot = Config;
+                snapshot->MutablePartitionConfig()->ClearMirrorFrom();
+                if (BalancerTopicPathId && !HasTopicPathId(snapshot->GetTopicPathId())) {
+                    BalancerTopicPathId.ToProto(snapshot->MutableTopicPathId());
+                }
             }
 
             payload = replicationData.SerializeAsString();

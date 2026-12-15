@@ -534,7 +534,7 @@ void TPersQueueReadBalancer::RequestTabletIfNeeded(const ui64 tabletId, const TA
     TActorId pipeClient = GetPipeClient(tabletId, ctx);
 
     if (SchemeShardId != tabletId) {
-        NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(SubDomainOutOfSpace));
+        NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(SubDomainOutOfSpace, {SchemeShardId, PathId}));
     }
 
     auto it = StatsRequestTracker.Cookies.find(tabletId);
@@ -811,7 +811,7 @@ void TPersQueueReadBalancer::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated
         for (auto& p : PartitionsInfo) {
             const ui64& tabletId = p.second.TabletId;
             TActorId pipeClient = GetPipeClient(tabletId, ctx);
-            NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(outOfSpace));
+            NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(outOfSpace, {SchemeShardId, PathId}));
         }
     }
 }
@@ -1131,12 +1131,21 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, 
     }
 
     const auto& sourceConfig = record.GetTabletConfig();
-    if (!NeedsReplicationConfigUpdate(TabletConfig, sourceConfig)) {
+    if (!TReplicatedConfigVersion(TabletConfig).NeedsUpdate(sourceConfig)) {
         return;
     }
 
+    if (!ReplicationSchemaChangedQueue.empty()) {
+        const auto& pending = ReplicationSchemaChangedQueue.begin()->second.GetTopicPathId();
+        if (!MatchesReplicationSource(pending, sourceConfig.GetTopicPathId())) {
+            return;
+        }
+        if (!HasTopicPathId(pending) && HasTopicPathId(sourceConfig.GetTopicPathId())) {
+            ReplicationSchemaChangedQueue.clear();
+        }
+    }
     auto [it, inserted] = ReplicationSchemaChangedQueue.try_emplace(sourceConfig.GetVersion());
-    if (inserted || (!HasTopicPathId(it->second.GetTopicPathId()) && HasTopicPathId(sourceConfig.GetTopicPathId()))) {
+    if (inserted) {
         it->second.Swap(ev->Get()->Record.MutableTabletConfig());
     }
     TryApplyReplicationConfig(ctx);
@@ -1200,9 +1209,13 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
         return;
     }
 
-    while (!ReplicationSchemaChangedQueue.empty()
-        && !NeedsReplicationConfigUpdate(TabletConfig, ReplicationSchemaChangedQueue.begin()->second)) {
-        ReplicationSchemaChangedQueue.erase(ReplicationSchemaChangedQueue.begin());
+    const TReplicatedConfigVersion applied(TabletConfig);
+    for (auto it = ReplicationSchemaChangedQueue.begin(); it != ReplicationSchemaChangedQueue.end();) {
+        if (applied.NeedsUpdate(it->second)) {
+            ++it;
+        } else {
+            it = ReplicationSchemaChangedQueue.erase(it);
+        }
     }
     if (ReplicationSchemaChangedQueue.empty()) {
         return;
