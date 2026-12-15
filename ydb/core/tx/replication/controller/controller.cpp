@@ -111,6 +111,7 @@ STFUNC(TController::StateWork) {
         HFunc(TEvService::TEvSourceOffsetReport, Handle);
         HFunc(TEvService::TEvSchemeObjectEventReport, Handle);
         HFunc(TEvPrivate::TEvSchemeObjectEventApplied, Handle);
+        HFunc(TEvPrivate::TEvColumnSession, Handle);
         HFunc(TEvTxAllocatorClient::TEvAllocateResult, Handle);
         HFunc(TEvTxUserProxy::TEvProposeTransactionStatus, Handle);
         HFunc(TEvPrivate::TEvRetryCommit, Handle);

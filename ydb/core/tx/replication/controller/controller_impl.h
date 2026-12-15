@@ -239,6 +239,7 @@ private:
     void Handle(TEvService::TEvSourceOffsetReport::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvService::TEvSchemeObjectEventReport::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvSchemeObjectEventApplied::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvColumnSession::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvTxAllocatorClient::TEvAllocateResult::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPrivate::TEvRetryCommit::TPtr& ev, const TActorContext& ctx);
@@ -345,6 +346,7 @@ private:
     class TTxResumeDeferredAlter;
     class TTxSchemeObjectEventReport;
     class TTxSchemeObjectEventApplied;
+    class TTxColumnSession;
 
     // tx runners
     void RunTxInitSchema(const TActorContext& ctx);

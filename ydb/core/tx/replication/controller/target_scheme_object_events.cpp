@@ -46,15 +46,50 @@ TTargetSchemeObjectEvents::TTargetSchemeObjectEvents(TReplication* replication, 
 {
 }
 
-void TTargetSchemeObjectEvents::SetColumnReplica(TColumnReplica table) {
+void TTargetSchemeObjectEvents::SetColumnReplica(TColumnReplica table, TString sessionId) {
     auto& entry = ColumnReplicas[table.Source];
     Reset(entry.Actor);
+    Reset(entry.Closer);
     if (!table.DstPathId) {
         ColumnReplicas.erase(table.Source);
         return;
     }
     entry.Table = std::move(table);
+    if (sessionId) {
+        entry.SessionId = std::move(sessionId);
+    }
     entry.Issue.clear();
+}
+
+bool TTargetSchemeObjectEvents::UpdateColumnSession(const TEvPrivate::TEvColumnSession& update, const TActorId& sender) {
+    auto* entry = ColumnReplicas.FindPtr(update.Source);
+    if (!entry || !sender || !update.SessionId) {
+        return false;
+    }
+
+    using EAction = TEvPrivate::TEvColumnSession::EAction;
+    switch (update.Action) {
+    case EAction::Attach:
+        if (entry->Actor != sender || (entry->SessionId && entry->SessionId != update.SessionId)) {
+            return false;
+        }
+        entry->SessionId = update.SessionId;
+        return true;
+    case EAction::Restart:
+        if (entry->Actor != sender || entry->SessionId != update.SessionId) {
+            return false;
+        }
+        Reset(entry->Actor);
+        return true;
+    case EAction::Closed:
+        if (entry->Closer != sender || entry->SessionId != update.SessionId) {
+            return false;
+        }
+        entry->Closer = {};
+        entry->SessionId.clear();
+        return true;
+    }
+    return false;
 }
 
 void TTargetSchemeObjectEvents::InvalidateColumnReplica(const TPathId& source) {
@@ -85,31 +120,45 @@ bool TTargetSchemeObjectEvents::IsColumnWorker(const TPathId& source, const TAct
     return entry && actor && entry->Actor == actor;
 }
 
-void TTargetSchemeObjectEvents::ProgressColumnReplicas(const TActorContext& ctx) {
+bool TTargetSchemeObjectEvents::ProgressColumnReplicas(const TActorContext& ctx) {
     const auto& replication = *GetReplication();
     const auto proxy = replication.GetYdbProxy();
     const bool global = replication.GetConfig().GetConsistencySettings().HasGlobal();
-    const bool ready = proxy && replication.GetState() == TReplication::EState::Ready
+    const bool enabled = AppData()->FeatureFlags.GetEnableSchemeObjectEvents();
+    const bool ready = enabled && proxy && replication.GetState() == TReplication::EState::Ready
         && replication.GetDesiredState() == TReplication::EState::Ready && GetDstState() == EDstState::Ready
         && GetStreamState() == EStreamState::Ready && !global;
+    bool draining = false;
     for (auto& [_, entry] : ColumnReplicas) {
         if (!ready || entry.Proxy != proxy) {
             Reset(entry.Actor);
         }
-        if (global) {
+        if (!enabled) {
+            entry.Issue = "Column table data replication is disabled by EnableSchemeObjectEvents";
+        } else if (global) {
             entry.Issue = "Column table data replication is unavailable in GLOBAL mode";
+        }
+        if (!entry.Actor && entry.SessionId) {
+            if (!entry.Closer) {
+                entry.Closer = ctx.Register(CreateColumnSessionCloser(ctx.SelfID, replication.GetId(),
+                    GetId(), entry.Table.Source, entry.SessionId));
+            }
+            draining = true;
+            continue;
         }
         if (ready && !entry.Actor) {
             entry.Proxy = proxy;
             entry.Actor = ctx.RegisterWithSameMailbox(CreateColumnSnapshotWorker(
-                TReplication::TPtr(GetReplication()), GetId(), entry.Table));
+                ctx.SelfID, TReplication::TPtr(GetReplication()), GetId(), entry.Table));
         }
     }
+    return ready || !draining;
 }
 
 void TTargetSchemeObjectEvents::Progress(const TActorContext& ctx) {
-    TTargetWithStream::Progress(ctx);
-    ProgressColumnReplicas(ctx);
+    if (ProgressColumnReplicas(ctx)) {
+        TTargetWithStream::Progress(ctx);
+    }
 }
 
 void TTargetSchemeObjectEvents::SetDstState(EDstState value) {
@@ -124,6 +173,7 @@ void TTargetSchemeObjectEvents::SetDstState(EDstState value) {
 void TTargetSchemeObjectEvents::Shutdown(const TActorContext& ctx) {
     for (auto& [_, entry] : ColumnReplicas) {
         Reset(entry.Actor);
+        Reset(entry.Closer);
     }
     TTargetWithStream::Shutdown(ctx);
 }

@@ -1,10 +1,12 @@
 #include "column_snapshot.h"
 #include "target_scheme_object_events.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/events/stream.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/common/simple/session_id.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -309,6 +311,63 @@ private:
     THolder<TColumnWindow> Window;
 };
 
+using TEvColumnSession = TEvPrivate::TEvColumnSession;
+
+NKqp::TEvKqp::TEvCloseSessionRequest* CloseSession(const TString& id) {
+    auto ev = MakeHolder<NKqp::TEvKqp::TEvCloseSessionRequest>();
+    ev->Record.MutableRequest()->SetSessionId(id);
+    return ev.Release();
+}
+
+class TColumnSessionCloser: public TActorBootstrapped<TColumnSessionCloser> {
+public:
+    TColumnSessionCloser(const TActorId& controller, ui64 replicationId, ui64 targetId,
+            const TPathId& source, const TString& sessionId)
+        : Controller(controller)
+        , NodeId(NKqp::ValidateSessionId(sessionId))
+        , Closed(MakeHolder<TEvColumnSession>(TEvColumnSession::EAction::Closed, replicationId, targetId, source, sessionId))
+    {}
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+        Close();
+    }
+
+private:
+    void Close() {
+        if (NodeId) {
+            const auto proxy = NKqp::MakeKqpProxyID(*NodeId);
+            Send(proxy, CloseSession(Closed->SessionId));
+            auto probe = MakeHolder<NKqp::TEvKqp::TEvPingSessionRequest>();
+            probe->Record.MutableRequest()->SetSessionId(Closed->SessionId);
+            Send(proxy, probe.Release());
+        }
+        Schedule(TDuration::MilliSeconds(DelayMs), new TEvents::TEvWakeup());
+        DelayMs = Min(DelayMs * 2, 5000u);
+    }
+
+    void Handle(NKqp::TEvKqp::TEvPingSessionResponse::TPtr& ev) {
+        if (ev->Get()->Record.GetStatus() == Ydb::StatusIds::BAD_SESSION && NodeId == ev->Sender.NodeId()) {
+            Send(Controller, Closed.Release());
+            PassAway();
+        }
+    }
+
+    STATEFN(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(NKqp::TEvKqp::TEvPingSessionResponse, Handle);
+            sFunc(TEvents::TEvWakeup, Close);
+            sFunc(TEvents::TEvPoison, PassAway);
+        }
+    }
+
+private:
+    const TActorId Controller;
+    const std::optional<ui32> NodeId;
+    THolder<TEvColumnSession> Closed;
+    ui32 DelayMs = 100;
+};
+
 class TColumnSnapshotWorker: public TActorBootstrapped<TColumnSnapshotWorker> {
     enum class EPhase {
         Idle,
@@ -316,14 +375,18 @@ class TColumnSnapshotWorker: public TActorBootstrapped<TColumnSnapshotWorker> {
         DescribeDestination,
         ReadSource,
         ReadDestination,
+        CreateSession,
+        SaveSession,
         ConfirmSource,
         ConfirmDestination,
         Write,
     };
 
 public:
-    TColumnSnapshotWorker(const TReplication::TPtr& replication, ui64 targetId, const TColumnReplica& table)
-        : Owner(replication)
+    TColumnSnapshotWorker(const TActorId& controller, const TReplication::TPtr& replication,
+            ui64 targetId, const TColumnReplica& table)
+        : Controller(controller)
+        , Owner(replication)
         , TargetId(targetId)
         , Table(table)
         , Proxy(replication->GetYdbProxy())
@@ -350,6 +413,9 @@ private:
 
     void PassAway() override {
         StopScan();
+        if (SessionId) {
+            Send(NKqp::MakeKqpProxyID(SelfId().NodeId()), CloseSession(SessionId));
+        }
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(Destination.OwnerId));
         IActor::PassAway();
     }
@@ -397,12 +463,21 @@ private:
         if (Phase == EPhase::Idle) {
             return StartRound();
         }
+        if (Phase == EPhase::SaveSession) {
+            return SaveSession();
+        }
+        if (Phase == EPhase::Write) {
+            return Restart();
+        }
         Retry("Timed out waiting for a complete snapshot");
     }
 
     void StartRound() {
         if (!GetTarget()) {
             return PassAway();
+        }
+        if (!AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
+            return Retry("Column table data replication is disabled by EnableSchemeObjectEvents");
         }
         if (!Table.CreateTxId || !MakeColumnSnapshotQuery(Table.SrcPath) || !MakeColumnSnapshotQuery(Table.DstPath)) {
             return Retry("Invalid path or generation for column table");
@@ -503,7 +578,47 @@ private:
         if (!Window->Replace.value().items_size() && !Window->Delete.value().items_size()) {
             return Succeeded();
         }
+        if (!SessionId) {
+            Advance(EPhase::CreateSession);
+            auto request = MakeHolder<NKqp::TEvKqp::TEvCreateSessionRequest>();
+            request->Record.MutableRequest()->SetDatabase(Owner->GetDatabase());
+            request->Record.SetDeadlineUs((TActivationContext::Now() + TDuration::Seconds(20)).MicroSeconds());
+            Send(NKqp::MakeKqpProxyID(SelfId().NodeId()), request.Release(), 0, Cookie);
+            return;
+        }
         DescribeSource(EPhase::ConfirmSource);
+    }
+
+    void Handle(NKqp::TEvKqp::TEvCreateSessionResponse::TPtr& ev) {
+        if (Phase != EPhase::CreateSession || ev->Cookie != Cookie) {
+            return;
+        }
+        const auto& record = ev->Get()->Record;
+        if (record.GetYdbStatus() != Ydb::StatusIds::SUCCESS
+            || NKqp::ValidateSessionId(record.GetResponse().GetSessionId()) != SelfId().NodeId())
+        {
+            return Retry("Cannot create column snapshot write session");
+        }
+        SessionId = record.GetResponse().GetSessionId();
+        SaveSession();
+    }
+
+    void SaveSession() {
+        Advance(EPhase::SaveSession);
+        Send(Controller, new TEvColumnSession(TEvColumnSession::EAction::Attach,
+            Owner->GetId(), TargetId, Table.Source, SessionId), 0, Cookie);
+    }
+
+    void Handle(TEvPrivate::TEvColumnSessionSaved::TPtr& ev) {
+        if (Phase == EPhase::SaveSession && ev->Sender == Controller && ev->Cookie == Cookie) {
+            DescribeSource(EPhase::ConfirmSource);
+        }
+    }
+
+    void Restart() {
+        Send(Controller, new TEvColumnSession(TEvColumnSession::EAction::Restart,
+            Owner->GetId(), TargetId, Table.Source, SessionId));
+        PassAway();
     }
 
     void Write() {
@@ -511,7 +626,8 @@ private:
         if (!target) {
             return PassAway();
         }
-        if (Owner->GetState() != TReplication::EState::Ready || Owner->GetDesiredState() != TReplication::EState::Ready
+        if (!AppData()->FeatureFlags.GetEnableSchemeObjectEvents()
+            || Owner->GetState() != TReplication::EState::Ready || Owner->GetDesiredState() != TReplication::EState::Ready
             || Owner->GetConfig().GetConsistencySettings().HasGlobal() || target->GetDstState() != TReplication::EDstState::Ready
             || target->GetStreamState() != TReplication::EStreamState::Ready)
         {
@@ -519,6 +635,8 @@ private:
         }
         auto ev = MakeQuery(Owner->GetDatabase(), Table.DstPath, Destination, DestinationSchema, NKikimrKqp::QUERY_TYPE_SQL_DML);
         auto& request = *ev->Record.MutableRequest();
+        request.SetSessionId(SessionId);
+        request.SetKeepSession(true);
         request.SetTimeoutMs(20000);
         request.MutableTxControl()->set_commit_tx(true);
         request.MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
@@ -550,6 +668,9 @@ private:
             return;
         }
         const auto& record = ev->Get()->Record;
+        if (record.GetYdbStatus() == Ydb::StatusIds::BAD_SESSION || record.GetYdbStatus() == Ydb::StatusIds::SESSION_EXPIRED) {
+            return Restart();
+        }
         if (record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
             return Retry(TStringBuilder() << "KQP write failed with status " << Ydb::StatusIds::StatusCode_Name(record.GetYdbStatus()));
         }
@@ -560,6 +681,8 @@ private:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvYdbProxy::TEvDescribePathResponse, Handle);
             hFunc(TEvScanResult, Handle);
+            hFunc(NKqp::TEvKqp::TEvCreateSessionResponse, Handle);
+            hFunc(TEvPrivate::TEvColumnSessionSaved, Handle);
             hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, Handle);
             hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
             hFunc(NKqp::TEvKqp::TEvAbortExecution, Handle);
@@ -570,6 +693,7 @@ private:
     }
 
 private:
+    const TActorId Controller;
     const TReplication::TPtr Owner;
     const ui64 TargetId;
     const TColumnReplica Table;
@@ -580,6 +704,7 @@ private:
     ui64 Cookie = 0;
     ui32 Backoff = 1;
     TActorId Scanner;
+    TString SessionId;
     TString After;
     ui64 DestinationSchema = 0;
     THolder<TColumnWindow> Window;
@@ -587,8 +712,16 @@ private:
 
 }
 
-IActor* CreateColumnSnapshotWorker(const TReplication::TPtr& replication, ui64 targetId, const TColumnReplica& table) {
-    return new TColumnSnapshotWorker(replication, targetId, table);
+IActor* CreateColumnSnapshotWorker(const TActorId& controller, const TReplication::TPtr& replication,
+        ui64 targetId, const TColumnReplica& table)
+{
+    return new TColumnSnapshotWorker(controller, replication, targetId, table);
+}
+
+IActor* CreateColumnSessionCloser(const TActorId& controller, ui64 replicationId, ui64 targetId,
+        const TPathId& source, const TString& sessionId)
+{
+    return new TColumnSessionCloser(controller, replicationId, targetId, source, sessionId);
 }
 
 }

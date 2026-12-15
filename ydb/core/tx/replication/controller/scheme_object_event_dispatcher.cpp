@@ -1472,7 +1472,7 @@ bool TSchemeObjectEventDispatcher::Load(NIceDb::TNiceDb& db, const THashMap<ui64
                     .SrcPath = paths.GetValue<TPathsTable::ColumnSrcPath>(),
                     .DstPath = paths.GetValue<TPathsTable::ColumnDstPath>(),
                     .DstPathId = paths.GetValue<TPathsTable::DstPathId>(),
-                });
+                }, paths.GetValueOrDefault<TPathsTable::ColumnSessionId>());
             }
         }
         if (!paths.Next()) {
