@@ -1,3 +1,4 @@
+#include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/scheme_object_events/outbox.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/replication/controller/scheme_object_event_handlers.h>
@@ -367,6 +368,64 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         // then
         UNIT_ASSERT(ReadEventsOutbox(runtime).empty());
         UNIT_ASSERT(blockedEnqueue.empty());
+    }
+
+    Y_UNIT_TEST(CoordinationNodeCreatedBeforeTopicDoesNotStartPublishingOnAlter) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        TestCreateKesus(runtime, ++txId, "/MyRoot", R"(Name: "OldCoord")");
+        env.TestWaitNotification(runtime, txId);
+        CreateEventsTopic(runtime, env, txId);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        TestAlterKesus(runtime, ++txId, "/MyRoot", R"(Name: "OldCoord" Config { session_grace_period_millis: 2300 })");
+        env.TestWaitNotification(runtime, txId);
+        TestDropKesus(runtime, ++txId, "/MyRoot", "OldCoord");
+        env.TestWaitNotification(runtime, txId);
+
+        UNIT_ASSERT(ReadEventsOutbox(runtime).empty());
+        UNIT_ASSERT(enqueue.empty());
+    }
+
+    Y_UNIT_TEST(CoordinationNodePublicationPrecedesResourcesAfterReboot) {
+        using TEvents = NSchemeObjectEvents::TEvSchemeObjectEvents;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        TBlockEvents<TEvents::TEvDelivered> delivered(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateKesus(runtime, ++txId, "/MyRoot", R"(Name: "Coord")");
+        env.TestWaitNotification(runtime, txId);
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1);
+        UNIT_ASSERT(events.front().HasCoordinationNodeCreated());
+        const auto pathId = events.front().GetEntity().GetPath().GetPathId();
+        auto check = [&]() {
+            auto request = MakeHolder<TEvents::TEvCheckNodePublished>();
+            request->Record.CopyFrom(pathId);
+            const auto edge = runtime.AllocateEdgeActor();
+            runtime.Send(new IEventHandle(enqueue.back()->Sender, edge, request.Release()));
+            return runtime.GrabEdgeEvent<TEvents::TEvNodePublished>(edge, TDuration::MilliSeconds(100));
+        };
+        UNIT_ASSERT(!enqueue.empty());
+        UNIT_ASSERT(!check());
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        CreateRootDir(runtime, env, txId, "AfterReboot");
+        UNIT_ASSERT(enqueue.size() >= 2);
+        UNIT_ASSERT(!check());
+
+        delivered.Stop();
+        runtime.Send(new IEventHandle(enqueue.back()->Sender, runtime.AllocateEdgeActor(),
+            new TEvents::TEvDelivered(TVector<ui64>{events.front().GetSeqNo()})));
+        env.SimulateSleep(runtime, TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(ReadEventsOutbox(runtime).size(), 1);
+        const auto reply = check();
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetLocalId(), pathId.GetLocalId());
     }
 
     Y_UNIT_TEST(DeliveredRecordsLeaveOutbox) {

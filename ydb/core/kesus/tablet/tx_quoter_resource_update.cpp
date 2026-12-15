@@ -49,6 +49,13 @@ struct TKesusTablet::TTxQuoterResourceUpdate : public TTxBase {
                     "No resource found.");
             return true;
         }
+        if (Record.GetPreserveAccountingConfig()) {
+            if (resource->GetProps().HasAccountingConfig()) {
+                Record.MutableResource()->MutableAccountingConfig()->CopyFrom(resource->GetProps().GetAccountingConfig());
+            } else {
+                Record.MutableResource()->ClearAccountingConfig();
+            }
+        }
         TString errorMessage;
         if (!resource->Update(resourceDesc, errorMessage)) {
             Reply = MakeHolder<TEvKesus::TEvUpdateQuoterResourceResult>(

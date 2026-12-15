@@ -210,7 +210,11 @@ public:
         NKikimrSchemeObjectEvents::TCoordinationNodeCreated change;
         change.MutableConfig()->CopyFrom(kesus->Config);
         change.MutableConfig()->clear_path();
-        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), kesus->Version, std::move(change));
+        if (const auto seqNo = PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), kesus->Version, std::move(change))) {
+            kesus->CreationEventSeqNo = seqNo;
+            db.Table<Schema::KesusInfos>().Key(pathId.LocalPathId).Update<Schema::KesusInfos::CreationEventSeqNo>(seqNo);
+            context.SS->PendingCoordinationNodeCreates.insert(seqNo);
+        }
 
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
         ++parentDir->DirAlterVersion;

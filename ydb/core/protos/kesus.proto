@@ -423,6 +423,8 @@ message TEvDescribeQuoterResourcesResult {
 
 message TEvAddQuoterResource {
     TStreamingQuoterResource Resource = 3;
+    uint64 EventProducerId = 4;
+    uint64 EventSeqNo = 5;
 }
 
 message TEvAddQuoterResourceResult {
@@ -432,6 +434,7 @@ message TEvAddQuoterResourceResult {
 
 message TEvUpdateQuoterResource {
     TStreamingQuoterResource Resource = 3;
+    bool PreserveAccountingConfig = 4;
 }
 
 message TEvUpdateQuoterResourceResult {

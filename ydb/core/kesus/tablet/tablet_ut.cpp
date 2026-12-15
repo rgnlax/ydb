@@ -1594,6 +1594,53 @@ Y_UNIT_TEST_SUITE(TKesusTest) {
         UNIT_ASSERT_VALUES_EQUAL(GetTabletCumulativeCounter(*ctx.Runtime, ctx.TabletId, "Kesus/Requests/QuoterResourceDescribe"), 2);
     }
 
+    Y_UNIT_TEST(ReplayQuoterResourceCreateAndPreserveLocalAccounting) {
+        TTestContext ctx;
+        ctx.Setup();
+        auto create = [&](ui64 seqNo, Ydb::StatusIds::StatusCode status) {
+            const auto edge = ctx.Runtime->AllocateEdgeActor();
+            auto request = MakeHolder<TEvKesus::TEvAddQuoterResource>();
+            request->Record.SetEventProducerId(17);
+            request->Record.SetEventSeqNo(seqNo);
+            auto& resource = *request->Record.MutableResource();
+            resource.SetResourcePath("Root");
+            resource.MutableHierarchicalDRRResourceConfig()->SetMaxUnitsPerSecond(10);
+            ctx.SendFromEdge(edge, std::move(request));
+            auto result = ctx.ExpectEdgeEvent<TEvKesus::TEvAddQuoterResourceResult>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetError().GetStatus(), status);
+            return result->Record.GetResourceId();
+        };
+
+        const auto id = create(1, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(id);
+        ctx.RebootTablet();
+        UNIT_ASSERT_VALUES_EQUAL(create(1, Ydb::StatusIds::SUCCESS), id);
+        create(2, Ydb::StatusIds::ALREADY_EXISTS);
+
+        NKikimrKesus::TStreamingQuoterResource local;
+        local.SetResourceId(id);
+        local.MutableHierarchicalDRRResourceConfig()->SetMaxUnitsPerSecond(12);
+        local.MutableAccountingConfig()->SetReportPeriodMs(2000);
+        ctx.UpdateQuoterResource(local);
+
+        const auto edge = ctx.Runtime->AllocateEdgeActor();
+        auto request = MakeHolder<TEvKesus::TEvUpdateQuoterResource>();
+        request->Record.SetPreserveAccountingConfig(true);
+        request->Record.MutableResource()->SetResourceId(id);
+        request->Record.MutableResource()->MutableHierarchicalDRRResourceConfig()->SetMaxUnitsPerSecond(20);
+        ctx.SendFromEdge(edge, std::move(request));
+        auto result = ctx.ExpectEdgeEvent<TEvKesus::TEvUpdateQuoterResourceResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetError().GetStatus(), Ydb::StatusIds::SUCCESS);
+        ctx.RebootTablet();
+        UNIT_ASSERT_VALUES_EQUAL(create(1, Ydb::StatusIds::SUCCESS), id);
+        const auto resources = ctx.DescribeQuoterResources({id}, {}, false);
+        UNIT_ASSERT_VALUES_EQUAL(resources.GetResources(0).GetAccountingConfig().GetReportPeriodMs(), 2000);
+        UNIT_ASSERT_VALUES_EQUAL(resources.GetResources(0).GetHierarchicalDRRResourceConfig().GetMaxUnitsPerSecond(), 20);
+        ctx.DeleteQuoterResource(id);
+        UNIT_ASSERT_UNEQUAL(ctx.AddQuoterResource("Root", 10.0), id);
+        create(1, Ydb::StatusIds::ALREADY_EXISTS);
+    }
+
     Y_UNIT_TEST(TestQuoterResourceCreation) {
         TTestContext ctx;
         ctx.Setup();
