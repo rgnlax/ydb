@@ -371,6 +371,12 @@ public:
                     return result;
                 }
             }
+            const auto alterData = context.SS->ColumnTables.GetVerified(path->PathId)->AlterData;
+            const bool statisticsChange = alterData && alterData->AlterBody
+                && (alterData->AlterBody->UpsertMultiColumnStatisticsSize() || alterData->AlterBody->DropMultiColumnStatisticsSize());
+            if (statisticsChange && context.SS->AreSchemeObjectEventsEnabledFor(path)) {
+                context.DbChanges.PersistColumnTableStatisticsEvent(path->PathId, alterData->AlterVersion, *alterData->AlterBody);
+            }
             {
                 TUpdateFinishContext fContext(&path, &context, {});
                 auto status = update->Finish(fContext);
@@ -379,11 +385,6 @@ public:
                     return result;
                 }
             }
-            const auto& alter = Transaction.GetAlterColumnTable();
-            const auto& genericAlter = Transaction.GetAlterTable();
-            const bool statisticsChange = Transaction.HasAlterColumnTable()
-                ? (alter.UpsertMultiColumnStatisticsSize() || alter.DropMultiColumnStatisticsSize())
-                : (genericAlter.MultiColumnStatisticsSize() || genericAlter.DropMultiColumnStatisticsSize());
             if (statisticsChange) {
                 // Statistics-only updates must be published before notifying completion.
                 context.OnComplete.PublishToSchemeBoard(OperationId, path->PathId);

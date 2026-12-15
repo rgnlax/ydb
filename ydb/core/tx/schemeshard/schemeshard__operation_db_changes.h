@@ -7,10 +7,12 @@
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
 
 #include <util/generic/ptr.h>
+#include <util/generic/vector.h>
 
 namespace NKikimr::NSchemeShard {
 
 class TSchemeShard;
+struct TProposeContext;
 
 class TStorageChanges: public TSimpleRefCount<TStorageChanges> {
     TDeque<TPathId> Paths;
@@ -19,6 +21,7 @@ class TStorageChanges: public TSimpleRefCount<TStorageChanges> {
     TDeque<TPathId> ColumnTables;
     TDeque<TPathId> ColumnTableAlters;
     TDeque<TPathId> ColumnTableAlterRemoves;
+    TVector<std::tuple<TPathId, ui64, NKikimrSchemeOp::TAlterColumnTable>> ColumnTableStatisticsEvents;
     TDeque<std::tuple<TShardIdx, TPathId, TTxId>> SharedShards;
     TDeque<std::pair<TPathId, TTxId>> TableSnapshots;
     TDeque<std::pair<TPathId, TTxId>> LongLocks;
@@ -105,6 +108,10 @@ public:
 
     void PersistColumnTableAlterRemove(const TPathId& pathId) {
         ColumnTableAlterRemoves.push_back(pathId);
+    }
+
+    void PersistColumnTableStatisticsEvent(const TPathId& pathId, ui64 version, const NKikimrSchemeOp::TAlterColumnTable& alter) {
+        ColumnTableStatisticsEvents.emplace_back(pathId, version, alter);
     }
 
     void PersistSharedShard(const TShardIdx& shardIdx, const TPathId& pathId, TTxId txId = InvalidTxId) {
@@ -220,6 +227,7 @@ public:
     }
 
     void Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext &txc, const TActorContext &ctx);
+    void Apply(TProposeContext& context);
 };
 
 }

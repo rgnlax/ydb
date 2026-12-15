@@ -546,7 +546,8 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
         //
 
         // Actually build commit redo (dbChanges could be empty)
-        dbChanges.Apply(Self, txc, ctx);
+        const auto outboxBeforeApply = Self->SchemeObjectEventsOutbox;
+        dbChanges.Apply(context);
 
         if (Self->Operations.contains(txId)) {
             Y_ABORT_UNLESS(Response->IsDone() || Response->IsAccepted() || Response->IsConditionalAccepted());
@@ -556,6 +557,7 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
             if (IsCommitRedoSizeOverLimit(&reason, context)) {
                 Response = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(NKikimrScheme::StatusSchemeError, ui64(txId), ui64(selfId), reason);
 
+                Self->SchemeObjectEventsOutbox = outboxBeforeApply;
                 AbortOperation(context, txId, reason);
 
                 if (!context.IsUndoChangesSafe()) {

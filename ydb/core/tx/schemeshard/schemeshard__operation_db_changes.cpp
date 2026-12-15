@@ -1,8 +1,19 @@
 #include "schemeshard__operation_db_changes.h"
 
 #include "schemeshard_impl.h"
+#include "schemeshard__scheme_object_events.h"
+
+#include <ydb/core/scheme_object_events/column_tables.h>
 
 namespace NKikimr::NSchemeShard {
+
+void TStorageChanges::Apply(TProposeContext& context) {
+    Apply(context.SS, context.GetTxc(), context.Ctx);
+    NIceDb::TNiceDb db(context.GetTxc().DB);
+    for (const auto& [pathId, version, alter] : ColumnTableStatisticsEvents) {
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), version, NSchemeObjectEvents::MakeColumnTableAltered(alter));
+    }
+}
 
 void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) {
     NIceDb::TNiceDb db(txc.DB);

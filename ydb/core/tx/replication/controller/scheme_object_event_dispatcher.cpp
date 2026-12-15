@@ -116,6 +116,19 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
 
     void Handle(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
         const auto& record = ev->Get()->GetRecord();
+        if (Accepted) {
+            if (record.GetStatus() != NKikimrScheme::StatusSuccess) {
+                return Fail(record.GetStatus(), record.GetReason());
+            }
+            const auto& table = record.GetPathDescription().GetSelf();
+            if (table.GetCreateTxId() != TxId || table.GetSchemeshardId() != SchemeShardId
+                || !table.GetPathId() || table.GetPathType() != NKikimrSchemeOp::EPathTypeColumnTable)
+            {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, "Unexpected column table after creation");
+            }
+            ChangedPathId = table.GetPathId();
+            return Reply(NKikimrScheme::StatusSuccess);
+        }
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusSuccess:
         case NKikimrScheme::StatusPathDoesNotExist:
@@ -367,13 +380,13 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return;
         }
 
-        if (CreatingPath && record.GetStatus() == NKikimrScheme::StatusAccepted) {
-            if (!record.GetPathId()) {
-                return Fail(NKikimrScheme::StatusPreconditionFailed, "Create did not return a path id");
-            }
-            ChangedPathId = record.GetPathId();
-        }
         if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
+            if (CreatingPath && !Event.GetColumnTableCreated().GetSchema().IndexesSize()) {
+                if (!record.GetPathId()) {
+                    return Fail(NKikimrScheme::StatusPreconditionFailed, "Create did not return a path id");
+                }
+                ChangedPathId = record.GetPathId();
+            }
             Accepted = true;
             return AwaitCompletion();
         }
@@ -395,6 +408,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
 
     void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
         if (ev->Get()->Record.GetTxId() == TxId) {
+            if (CreatingPath && !ChangedPathId) {
+                return DescribeDst();
+            }
             Reply(NKikimrScheme::StatusSuccess);
         }
     }
