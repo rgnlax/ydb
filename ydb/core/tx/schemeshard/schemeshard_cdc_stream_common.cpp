@@ -7,6 +7,20 @@
 
 namespace NKikimr::NSchemeShard::NCdcStreamAtTable {
 
+TPathId GetReplicationOwner(const NKikimrSchemeOp::TModifyScheme& tx) {
+    if (tx.GetInternal() && tx.HasExpectedReplicationOwnerPathId() && AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
+        return TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId());
+    }
+    return {};
+}
+
+void SetReplicationOwner(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& owner) {
+    if (owner != TPathId{} && owner.OwnerId && owner.LocalPathId) {
+        owner.ToProto(tx.MutableExpectedReplicationOwnerPathId());
+        tx.SetInternal(true);
+    }
+}
+
 bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type) {
     // Every index whose impl tables are maintained incrementally (and thus can be replicated
     // through the changefeeds of those impl tables).
@@ -171,7 +185,8 @@ void CheckSrcDirOnPropose(
     const TPath::TChecker& checks,
     const TPath& path,
     TTxId op,
-    bool internal)
+    bool internal,
+    TPathId owner)
 {
     checks
         .NotEmpty()
@@ -184,7 +199,7 @@ void CheckSrcDirOnPropose(
 
     if (checks) {
         if (!internal || !path.IsImportingReplica()) {
-            checks.NotAsyncReplicaTable();
+            checks.NotAsyncReplicaTableUnlessOwnedBy(owner);
         }
 
         if (!path.IsInsideTableIndexPath(false)) {

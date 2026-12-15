@@ -14,6 +14,8 @@ option java_package = "ru.yandex.kikimr.proto";
 message TPathEntity {
     optional NKikimrProto.TPathID PathId = 1;
     optional string Path = 2;
+    optional uint64 CreateTxId = 3;
+    optional NKikimrSchemeOp.EPathType PathType = 4;
 }
 
 message TEntity {
@@ -239,6 +241,7 @@ message TChangefeedCreated {
     optional bool UserSIDs = 7;
     optional bool TraceIds = 8;
     optional NKikimrSchemeOp.ECdcStreamPartitioningMode PartitioningMode = 9;
+    optional bool InitialScan = 10;
 }
 
 message TChangefeedAltered {

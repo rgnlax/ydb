@@ -208,6 +208,32 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(result.GetState().HasStandBy());
     }
 
+    Y_UNIT_TEST(CatalogAndEventsShareOneTableTarget) {
+        // given
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(true);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] {
+            const auto result = env.DescribeReplication();
+            return result.GetSchemaSync().GetInitialRoundDone() && env.FindEventsConsumer().has_value();
+        }, "catalog and events consumer");
+
+        // when
+        env.ExecuteSchemeQuery(R"(CREATE TABLE `/Root/src/late` (key Uint32, PRIMARY KEY (key));)");
+        WaitUntil([&] { return env.Exists("/Root/dst/late"); }, "event triggers table discovery");
+        UNIT_ASSERT(env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/late` (key) VALUES (10u);)").IsSuccess());
+
+        // then
+        WaitUntil([&] { return env.CountRows("/Root/dst/late") == 1u; }, "late data");
+        const auto result = env.DescribeReplication();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.TargetsSize(), 3, result.ShortDebugString());
+        UNIT_ASSERT(result.GetState().HasStandBy());
+        for (const auto& target : result.GetTargets()) {
+            UNIT_ASSERT_VALUES_EQUAL(target.IssuesSize(), 0);
+        }
+    }
+
     Y_UNIT_TEST(NoTargetWithoutFlag) {
         // given
         TSchemeObjectEventsEnv env(MakeFeatureFlags(false));

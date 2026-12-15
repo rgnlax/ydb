@@ -184,7 +184,7 @@ public:
 
             // Dropping the table must also remove its CDC streams.
             if (checks && !tablePath.IsUnderDeleting()) {
-                checks.NotAsyncReplicaTable();
+                checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction));
             }
 
             if (checks && !tablePath.IsInsideTableIndexPath()) {
@@ -389,7 +389,7 @@ public:
                 .IsResolved()
                 .NotDeleted()
                 .IsTable()
-                .NotAsyncReplicaTable()
+                .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction))
                 .NotUnderDeleting()
                 .NotUnderOperation();
 
@@ -521,7 +521,8 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoDropStreamPathChecks(
         const TOperationId& opId,
         const TPath& workingDirPath,
         const TString& tableName,
-        const TString& streamName)
+        const TString& streamName,
+        TPathId owner)
 {
     const auto tablePath = workingDirPath.Child(tableName);
     {
@@ -533,7 +534,7 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoDropStreamPathChecks(
             .IsResolved()
             .NotDeleted()
             .IsTable()
-            .NotAsyncReplicaTable()
+            .NotAsyncReplicaTableUnlessOwnedBy(owner)
             .NotUnderDeleting()
             .NotUnderOperation();
 
@@ -590,10 +591,12 @@ void DoDropStream(
         const TPath& tablePath,
         const TVector<TPath>& streamPaths,  // Now handles multiple streams
         const TTxId lockTxId,
-        TOperationContext& context)
+        TOperationContext& context,
+        TPathId owner)
 {
     {
         auto outTx = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropCdcStreamAtTable);
+        NCdcStreamAtTable::SetReplicationOwner(outTx, owner);
         outTx.MutableDropCdcStream()->CopyFrom(op);  // Preserves all stream names
 
         if (lockTxId != InvalidTxId) {
@@ -632,6 +635,7 @@ void DoDropStream(
 
     for (const auto& streamPath : streamPaths) {
         auto outTx = TransactionTemplate(tablePath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropCdcStreamImpl);
+        NCdcStreamAtTable::SetReplicationOwner(outTx, owner);
         outTx.MutableDrop()->SetName(streamPath.Base()->Name);
 
         if (lockTxId != InvalidTxId) {
@@ -711,7 +715,8 @@ bool CreateDropCdcStream(TOperationId opId, const TTxTransaction& tx, TOperation
         return false;
     }
 
-    const auto firstStreamChecksResult = DoDropStreamPathChecks(opId, workingDirPath, tableName, streamNames[0]);
+    const auto owner = NCdcStreamAtTable::GetReplicationOwner(tx);
+    const auto firstStreamChecksResult = DoDropStreamPathChecks(opId, workingDirPath, tableName, streamNames[0], owner);
     if (std::holds_alternative<ISubOperation::TPtr>(firstStreamChecksResult)) {
         result = {std::get<ISubOperation::TPtr>(firstStreamChecksResult)};
         return false;
@@ -721,7 +726,7 @@ bool CreateDropCdcStream(TOperationId opId, const TTxTransaction& tx, TOperation
     streamPaths.push_back(firstStreamPath);
 
     for (size_t i = 1; i < streamNames.size(); ++i) {
-        const auto checksResult = DoDropStreamPathChecks(opId, workingDirPath, tableName, streamNames[i]);
+        const auto checksResult = DoDropStreamPathChecks(opId, workingDirPath, tableName, streamNames[i], owner);
         if (std::holds_alternative<ISubOperation::TPtr>(checksResult)) {
             result = {std::get<ISubOperation::TPtr>(checksResult)};
             return false;
@@ -760,7 +765,7 @@ bool CreateDropCdcStream(TOperationId opId, const TTxTransaction& tx, TOperation
         return false;
     }
 
-    DoDropStream(result, op, opId, workingDirPath, tablePath, streamPaths, lockTxId, context);
+    DoDropStream(result, op, opId, workingDirPath, tablePath, streamPaths, lockTxId, context, owner);
 
     return true;
 }

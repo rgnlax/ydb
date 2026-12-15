@@ -196,6 +196,12 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         tx = std::move(std::get<NKikimrSchemeOp::TModifyScheme>(operation));
         tx.SetInternal(true);
         OperationType = tx.GetOperationType();
+        if (OperationType == NKikimrSchemeOp::ESchemeOpCreateCdcStream
+            || OperationType == NKikimrSchemeOp::ESchemeOpAlterCdcStream
+            || OperationType == NKikimrSchemeOp::ESchemeOpDropCdcStream)
+        {
+            ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
+        }
         switch (OperationType) {
         case NKikimrSchemeOp::ESchemeOpAlterExtSubDomain:
             tx.AddApplyIf()->SetPathId(dst.GetDomainDescription().GetDomainKey().GetPathId());
@@ -500,13 +506,14 @@ std::optional<TString> MapToDst(const TReplication& replication, const NKikimrSc
         if (target->GetKind() != TReplication::ETargetKind::SchemeObjectEvents
             && ToSourcePath(target->GetSrcPath(), database) == path)
         {
-            if (target->GetKind() == TReplication::ETargetKind::Table
+            if (target->GetKind() == TReplication::ETargetKind::Table && !IsSchemaSync(replication.GetConfig())
                 && (event.HasTableCreated() || event.HasTableDropped()))
             {
                 return std::nullopt;
             }
             if (target->GetKind() == TReplication::ETargetKind::Topic
-                && (event.HasTopicCreated() || event.HasTopicAltered() || event.HasTopicDropped()))
+                && (event.HasTopicAltered() || (!replication.GetConfig().GetSchemaSync().GetFollowTopics()
+                    && (event.HasTopicCreated() || event.HasTopicDropped()))))
             {
                 return std::nullopt;
             }
@@ -609,6 +616,12 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     auto dstPath = MapToDst(replication, event);
     if (!dstPath) {
         return {.Action = EAction::Skip};
+    }
+
+    if (IsSchemaSync(replication.GetConfig()) && (event.HasTableCreated() || event.HasTableDropped()
+        || (replication.GetConfig().GetSchemaSync().GetFollowTopics() && (event.HasTopicCreated() || event.HasTopicDropped()))))
+    {
+        return {.Action = EAction::RefreshCatalog, .DstPath = std::move(*dstPath)};
     }
 
     if (event.HasChangefeedCreated()
