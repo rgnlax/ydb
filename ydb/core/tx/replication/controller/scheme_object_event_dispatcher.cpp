@@ -371,8 +371,15 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
                 << "Destination topic is not the expected mirror " << DstPath);
         }
-        const auto applied = dst.GetPersQueueGroup().GetPQTabletConfig().GetReplicatedConfigVersion();
-        if (applied >= Event.GetVersion()) {
+        const auto& config = dst.GetPersQueueGroup().GetPQTabletConfig();
+        if (Catalog->StaticTopicPath && config.HasReplicatedConfigVersion()) {
+            const auto& source = config.GetAfterReplicationConfig().GetSourceTopicId();
+            const auto& expected = Event.GetEntity().GetPath().GetPathId();
+            TopicGenerationMismatch = !source.GetOwnerId() || !source.GetId()
+                || source.GetOwnerId() != expected.GetOwnerId() || source.GetId() != expected.GetLocalId();
+        }
+        const auto applied = config.GetReplicatedConfigVersion();
+        if (!TopicGenerationMismatch && applied >= Event.GetVersion()) {
             return Reply(NKikimrScheme::StatusSuccess);
         }
         YDB_LOG_DEBUG("Waiting for replicated topic configuration",
@@ -384,11 +391,19 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return Reply(NKikimrScheme::StatusNotAvailable);
         }
 
-        const auto timeout = TDuration::Seconds(5);
-        Send(Catalog->SourceProxy, new TEvYdbProxy::TEvListDirectoryRequest(TString(ExtractParent(Catalog->StaticTopicPath)),
-            NYdb::NScheme::TListDirectorySettings().ClientTimeout(timeout)), IEventHandle::FlagTrackDelivery);
-        Schedule(timeout, new TEvents::TEvWakeup());
+        Schedule(TopicLookupTimeout, new TEvents::TEvWakeup());
         Become(&TThis::StateCheckStaticTopic);
+        CheckTopicParent(Catalog->StaticTopicPath);
+    }
+
+    void CheckTopicParent(TString childPath) {
+        const TString parent(ExtractParent(childPath));
+        if (!parent || parent == childPath) {
+            return Reply(NKikimrScheme::StatusNotAvailable);
+        }
+        TopicLookupPath = std::move(childPath);
+        Send(Catalog->SourceProxy, new TEvYdbProxy::TEvListDirectoryRequest(parent,
+            NYdb::NScheme::TListDirectorySettings().ClientTimeout(TopicLookupTimeout)), IEventHandle::FlagTrackDelivery);
     }
 
     STATEFN(StateCheckStaticTopic) {
@@ -403,16 +418,36 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void Handle(TEvYdbProxy::TEvListDirectoryResponse::TPtr& ev) {
+        using EType = NYdb::NScheme::ESchemeEntryType;
         const auto& result = ev->Get()->Result;
         if (!result.IsSuccess()) {
+            if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
+                return CheckTopicParent(TString(ExtractParent(TopicLookupPath)));
+            }
             return Reply(NKikimrScheme::StatusNotAvailable);
         }
         for (const auto& entry : result.GetChildren()) {
-            if (TStringBuf(entry.Name) == ExtractBase(Catalog->StaticTopicPath)) {
-                const bool replaced = entry.CreatedAt.PlanStep && entry.CreatedAt.TxId
-                    && entry.CreatedAt.TxId != Event.GetEntity().GetPath().GetCreateTxId();
-                return Reply(replaced ? NKikimrScheme::StatusSuccess : NKikimrScheme::StatusNotAvailable);
+            if (TStringBuf(entry.Name) != ExtractBase(TopicLookupPath)) {
+                continue;
             }
+            if (TopicLookupPath != Catalog->StaticTopicPath) {
+                const bool directory = EqualToOneOf(entry.Type, EType::Directory, EType::SubDomain, EType::Unknown);
+                return Reply(directory ? NKikimrScheme::StatusNotAvailable : NKikimrScheme::StatusSuccess);
+            }
+            if (entry.Type == EType::Unknown || !entry.CreatedAt.PlanStep || !entry.CreatedAt.TxId) {
+                return Reply(NKikimrScheme::StatusNotAvailable);
+            }
+            if (!EqualToOneOf(entry.Type, EType::Topic, EType::PqGroup)
+                || entry.CreatedAt.TxId != Event.GetEntity().GetPath().GetCreateTxId())
+            {
+                return Reply(NKikimrScheme::StatusSuccess);
+            }
+            if (TopicGenerationMismatch) {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                    << "Static mirror has no matching source topic generation for " << Catalog->StaticTopicPath
+                    << ", recreate the mirror");
+            }
+            return Reply(NKikimrScheme::StatusNotAvailable);
         }
         Reply(NKikimrScheme::StatusSuccess);
     }
@@ -786,6 +821,9 @@ private:
     const TPathId ReplicationPathId;
     const ui64 ExpectedNodeId;
     const TSchemeObjectEventDispatcher::TWorkerSession Session;
+    static constexpr auto TopicLookupTimeout = TDuration::Seconds(5);
+    TString TopicLookupPath;
+    bool TopicGenerationMismatch = false;
     bool CreatingPath = false;
     bool Accepted = false;
     std::optional<ui64> ChangedPathId;
