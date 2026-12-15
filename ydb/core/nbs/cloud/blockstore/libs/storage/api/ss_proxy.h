@@ -297,6 +297,7 @@ NActors::TActorId MakeSSProxyServiceId();
 std::unique_ptr<TEvSSProxy::TEvModifySchemeRequest>
 CreateModifySchemeRequestForAlterVolume(
     TString path,
+    ui64 pathOwnerId,
     ui64 pathId,
     ui64 version,
     const NKikimrBlockStore::TVolumeConfig& volumeConfig);

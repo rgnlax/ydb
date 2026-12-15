@@ -4,6 +4,7 @@
 
 #include <ydb/core/base/hive.h>
 #include <ydb/core/blockstore/core/blockstore.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 
 #include <util/generic/guid.h>
 #include <util/string/cast.h>
@@ -20,6 +21,28 @@ bool IsReplicaDiskId(TStringBuf diskId) {
     TGUID guid;
     return name.SkipPrefix(ReplicaDiskIdPrefix) && name.TrySplit('-', generation, uuid)
         && TryFromString(generation, txId) && GetUuid(uuid, guid);
+}
+
+bool ValidateDirectGeometry(const NKikimrBlockStore::TVolumeConfig& config, TString& error) {
+    if (config.GetTabletVersion() != 3) {
+        return true;
+    }
+    if (config.PartitionsSize() != 1 || config.GetPartitions(0).GetType() != NKikimrBlockStore::Default) {
+        error = "Direct BlockStore requires exactly one default partition";
+        return false;
+    }
+    const ui32 blockSize = config.GetBlockSize();
+    if (!NYdb::NBS::NBlockStore::IsSupportedBlockSize(blockSize)) {
+        error = TStringBuilder() << "Unsupported Direct BlockStore block size " << blockSize;
+        return false;
+    }
+    const ui64 maxBlocks = NYdb::NBS::NBlockStore::MaxVolumeSize / blockSize;
+    const ui64 blocks = config.GetPartitions(0).GetBlockCount();
+    if (!blocks || blocks > maxBlocks) {
+        error = TStringBuilder() << "Direct BlockStore block count must be between 1 and " << maxBlocks;
+        return false;
+    }
+    return true;
 }
 
 bool CheckDirectReplica(const TBlockStoreVolumeInfo& volume, TProposeResponse& result) {

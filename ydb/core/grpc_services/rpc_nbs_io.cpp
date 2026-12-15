@@ -1,4 +1,5 @@
 #include "rpc_deferrable.h"
+#include "service_nbs.h"
 
 #include <ydb/core/grpc_services/rpc_common/rpc_common.h>
 #include <ydb/core/base/auth.h>
@@ -38,7 +39,10 @@ public:
 
         // For now diskIdStr == partition actor id
         NActors::TActorId tabletId;
-        tabletId.Parse(diskIdStr.data(), diskIdStr.size());
+        if (!tabletId.Parse(diskIdStr.data(), diskIdStr.size()) || !tabletId) {
+            Request_->RaiseIssue(NYql::TIssue("Invalid partition adapter id"));
+            return Reply(Ydb::StatusIds::BAD_REQUEST, ctx);
+        }
 
         // Construct WriteBlocks request event from the protobuf request
         auto request = std::make_unique<NYdb::NBS::NBlockStore::TEvService::TEvWriteBlocksRequest>();
@@ -52,7 +56,7 @@ public:
         }
 
         // Send event to partition actor
-        ctx.Send(new IEventHandle(tabletId, ctx.SelfID, request.release()));
+        ctx.Send(tabletId, request.release(), IEventHandle::FlagTrackDelivery);
 
         YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "Grpc service: sent WriteBlocksRequest to partition",
             {"partition", diskIdStr.data()});
@@ -62,13 +66,21 @@ private:
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NYdb::NBS::NBlockStore::TEvService::TEvWriteBlocksResponse, Handle);
+            case TEvents::TEvUndelivered::EventType:
+                Request_->RaiseIssue(NYql::TIssue("Partition adapter is unavailable"));
+                return Reply(Ydb::StatusIds::UNAVAILABLE, ActorContext());
         }
     }
 
     void Handle(NYdb::NBS::NBlockStore::TEvService::TEvWriteBlocksResponse::TPtr& ev) {
         YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "Grpc service: received WriteBlocksResponse from partition",
             {"partition", ev->Sender});
-        ReplyWithResult(Ydb::StatusIds::SUCCESS, ev->Get()->Record, ActorContext());
+        const auto& error = ev->Get()->GetError();
+        if (NYdb::NBS::HasError(error)) {
+            Request_->RaiseIssue(NYql::TIssue(NYdb::NBS::FormatError(error)));
+            return Reply(NbsErrorToYdbStatus(error), ActorContext());
+        }
+        ReplyWithResult(Ydb::StatusIds::SUCCESS, Ydb::Nbs::WriteBlocksResult{}, ActorContext());
     }
 };
 
@@ -90,7 +102,10 @@ public:
 
         // For now diskIdStr == partition actor id
         NActors::TActorId tabletId;
-        tabletId.Parse(diskIdStr.data(), diskIdStr.size());
+        if (!tabletId.Parse(diskIdStr.data(), diskIdStr.size()) || !tabletId) {
+            Request_->RaiseIssue(NYql::TIssue("Invalid partition adapter id"));
+            return Reply(Ydb::StatusIds::BAD_REQUEST, ctx);
+        }
 
         // Construct ReadBlocks request event from the protobuf request
         auto request = std::make_unique<NYdb::NBS::NBlockStore::TEvService::TEvReadBlocksRequest>();
@@ -99,7 +114,7 @@ public:
         request->Record.SetBlocksCount(protoRequest->GetBlocksCount());
 
         // Send event to partition actor
-        ctx.Send(new IEventHandle(tabletId, ctx.SelfID, request.release()));
+        ctx.Send(tabletId, request.release(), IEventHandle::FlagTrackDelivery);
 
         YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "Grpc service: sent ReadBlocksRequest to partition",
             {"partition", diskIdStr.data()});
@@ -109,12 +124,21 @@ private:
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(NYdb::NBS::NBlockStore::TEvService::TEvReadBlocksResponse, Handle);
+            case TEvents::TEvUndelivered::EventType:
+                Request_->RaiseIssue(NYql::TIssue("Partition adapter is unavailable"));
+                return Reply(Ydb::StatusIds::UNAVAILABLE, ActorContext());
         }
     }
 
     void Handle(NYdb::NBS::NBlockStore::TEvService::TEvReadBlocksResponse::TPtr& ev) {
         YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "Grpc service: received ReadBlocksResponse from partition",
             {"partition", ev->Sender});
+
+        const auto& error = ev->Get()->GetError();
+        if (NYdb::NBS::HasError(error)) {
+            Request_->RaiseIssue(NYql::TIssue(NYdb::NBS::FormatError(error)));
+            return Reply(NbsErrorToYdbStatus(error), ActorContext());
+        }
 
         // Convert from NYdb::NBS::NProto::TReadBlocksResponse to Ydb::Nbs::ReadBlocksResult
         Ydb::Nbs::ReadBlocksResult result;

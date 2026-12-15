@@ -8,7 +8,6 @@
 #include <ydb/core/persqueue/public/config.h>
 
 #ifdef YDB_EMBEDDED_NBS_ENABLED
-#include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 #include <ydb/core/nbs/cloud/storage/core/protos/media.pb.h>
 #include <util/generic/guid.h>
 #endif
@@ -300,13 +299,16 @@ public:
         }
 
         auto& config = volume->VolumeConfig;
+        if (!NBSVState::ValidateDirectGeometry(config, errStr)) {
+            result->SetError(context.IsSchemeObjectEvent
+                ? NKikimrScheme::StatusPreconditionFailed
+                : NKikimrScheme::StatusInvalidParameter, errStr);
+            return result;
+        }
         if (context.IsSchemeObjectEvent && config.GetTabletVersion() == 3) {
 #ifdef YDB_EMBEDDED_NBS_ENABLED
-            if (config.PartitionsSize() != 1 || config.GetPartitions(0).GetType() != NKikimrBlockStore::Default
-                || !config.GetPartitions(0).GetBlockCount() || !NYdb::NBS::NBlockStore::IsSupportedBlockSize(config.GetBlockSize())
-                || config.GetStorageMediaKind() != NYdb::NBS::NProto::STORAGE_MEDIA_SSD)
-            {
-                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Unsupported direct BlockStore replica geometry or media");
+            if (config.GetStorageMediaKind() != NYdb::NBS::NProto::STORAGE_MEDIA_SSD) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Direct BlockStore replicas require SSD media");
                 return result;
             }
             volume->ReplicaDiskId = TStringBuilder() << NBSVState::ReplicaDiskIdPrefix << ui64(OperationId.GetTxId())
