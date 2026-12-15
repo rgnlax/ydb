@@ -66,6 +66,71 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/users/tenant"), {NLs::PathExist});
     }
 
+    Y_UNIT_TEST(DelayedFirstTenantUpdateCannotAdoptAManualOwner) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        ui64 txId = 100;
+        const auto configure = [&](TEvTx* request) {
+            request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+            request->Record.SetOwner("admin@builtin");
+            NSchemeObjectEvents::SetDatabaseReplicationOwner(*request->Record.MutableTransaction(0), "mirror:1");
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResult(runtime, txId, NKikimrScheme::StatusAccepted);
+            env.TestWaitNotification(runtime, txId);
+        };
+        TBlockEvents<TEvSchemeShard::TEvUpdateTenantSchemeShard> updates(runtime);
+        configure(CreateExtSubDomainRequest(++txId, "/MyRoot", R"(Name: "tenant")"));
+        configure(AlterExtSubDomainRequest(++txId, "/MyRoot", R"(
+            Name: "tenant" PlanResolution: 50 Coordinators: 1 Mediators: 1
+            TimeCastBucketsPerMediator: 2 ExternalSchemeShard: true
+            StoragePools { Name: "pool-1" Kind: "hdd" }
+        )"));
+        const auto parent = DescribePath(runtime, "/MyRoot/tenant");
+        ui64 tenant = 0;
+        TestDescribeResult(parent, {NLs::PathExist, NLs::ExtractTenantSchemeshard(&tenant)});
+        const auto confirmed = [&] {
+            auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>("/MyRoot/tenant");
+            request->Record.SetExpectedDatabaseReplicationOwner("mirror:1");
+            ForwardToTablet(runtime, tenant, runtime.AllocateEdgeActor(), request.Release());
+            TAutoPtr<IEventHandle> handle;
+            const auto* response = runtime.GrabEdgeEvent<TEvSchemeShard::TEvDescribeSchemeResult>(handle);
+            UNIT_ASSERT(response);
+            UNIT_ASSERT_VALUES_EQUAL(response->GetRecord().GetStatus(), NKikimrScheme::StatusSuccess);
+            return response->GetRecord().GetDatabaseReplicationOwnerConfirmed();
+        };
+        UNIT_ASSERT(confirmed());
+        TestUserAttrs(runtime, ++txId, "/MyRoot", "tenant", AlterUserAttrs({{"key", "value"}}));
+        env.TestWaitNotification(runtime, txId);
+        runtime.WaitFor("first tenant update", [&] { return !updates.empty(); });
+
+        // when
+        TestModifyACL(runtime, tenant, ++txId, "/MyRoot", "tenant", {}, "local@builtin");
+        updates.Stop().Unblock();
+        TestDescribeResult(DescribePath(runtime, tenant, "/MyRoot/tenant"), {NLs::UserAttrsEqual({{"key", "value"}})});
+        UNIT_ASSERT(!confirmed());
+        TestModifyACL(runtime, tenant, ++txId, "/MyRoot", "tenant", {}, "admin@builtin");
+        RebootTablet(runtime, tenant, runtime.AllocateEdgeActor());
+
+        // then
+        UNIT_ASSERT(!confirmed());
+        auto request = MakeHolder<TEvTx>(++txId, tenant);
+        request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+        request->Record.SetOwner("admin@builtin");
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetWorkingDir("/MyRoot");
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpModifyACL);
+        tx.MutableModifyACL()->SetName("tenant");
+        tx.MutableModifyACL()->SetNewOwner("other@builtin");
+        auto& guard = NSchemeObjectEvents::SetDatabaseReplicationOwner(tx, "mirror:1");
+        const auto& id = parent.GetPathDescription().GetDomainDescription().GetDomainKey();
+        TPathId(id.GetSchemeShard(), id.GetPathId()).ToProto(guard.MutableDestinationId());
+        AsyncSend(runtime, tenant, request.Release());
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusPreconditionFailed);
+        UNIT_ASSERT_VALUES_EQUAL(DescribePath(runtime, tenant, "/MyRoot/tenant").GetPathDescription().GetSelf().GetOwner(), "admin@builtin");
+    }
+
     Y_UNIT_TEST(Create) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

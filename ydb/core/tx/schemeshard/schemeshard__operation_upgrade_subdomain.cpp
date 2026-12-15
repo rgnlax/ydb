@@ -419,6 +419,9 @@ public:
             path.Base()->UserAttrs->Attrs, path.Base()->UserAttrs->AlterVersion,
             schemeLimits, ui64(InvalidTabletId));
         event->Record.SetInitiateMigration(true);
+        if (subDomain->DatabaseReplicationOwner && subDomain->ConfirmedDatabaseOwner == path.Base()->Owner) {
+            event->Record.SetDatabaseReplicationOwner(subDomain->DatabaseReplicationOwner);
+        }
 
         Y_ABORT_UNLESS(1 == txState->Shards.size());
         auto &shard = *txState->Shards.begin();

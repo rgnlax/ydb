@@ -220,6 +220,9 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
                 event->Record.SetServerlessComputeResourcesMode(*alterData->GetServerlessComputeResourcesMode());
             }
             event->Record.SetTablesMetricsLevel(alterData->GetTablesMetricsLevel());
+            if (subDomain->DatabaseReplicationOwner && subDomain->ConfirmedDatabaseOwner == path.Base()->Owner) {
+                event->Record.SetDatabaseReplicationOwner(subDomain->DatabaseReplicationOwner);
+            }
             YDB_LOG_DEBUG_CTX(context.Ctx, "Send configure request to schemeshard",
                 {"tabletId", tabletID},
                 {"message", event->Record.ShortDebugString()},
