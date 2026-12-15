@@ -67,6 +67,7 @@ TOlapStoreInfo::TPtr TOlapStoreInfo::BuildStoreWithAlter(const TOlapStoreInfo& i
 void TOlapStoreInfo::SerializeDescription(NKikimrSchemeOp::TColumnStoreDescription& descriptionProto) const {
     descriptionProto.SetName(Name);
     descriptionProto.SetColumnShardCount(ColumnShards.size());
+    *descriptionProto.MutableStorageConfig() = StorageConfig;
     descriptionProto.SetNextSchemaPresetId(NextSchemaPresetId);
     descriptionProto.SetNextTtlSettingsPresetId(NextTtlSettingsPresetId);
 
