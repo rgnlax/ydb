@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/blob_depot/events.h>
@@ -122,6 +123,22 @@ namespace NKikimr::NSchemeShard {
 
                     path->StepCreated = step;
                     context.SS->PersistCreateStep(db, pathId, step);
+
+                    const auto& config = context.SS->BlobDepots.at(pathId)->Description.GetConfig();
+                    NKikimrSchemeObjectEvents::TBlobDepotCreated change;
+                    if (config.HasName()) {
+                        change.SetName(config.GetName());
+                    }
+                    change.SetUnsupportedConfig(config.HasVirtualGroupId() || config.GetIsDecommittingGroup()
+                        || config.HasS3BackendSettings() || config.HasDetachedS3Route() || config.HasHiveParams()
+                        || config.HasBridgeGroupGeneration() || config.HasBackupConfigRevision());
+                    for (const auto& profile : config.GetChannelProfiles()) {
+                        auto& channel = *change.AddChannels();
+                        channel.SetStoragePoolKind(profile.GetStoragePoolKind());
+                        channel.SetChannelKind(profile.GetChannelKind());
+                        channel.SetCount(profile.GetCount());
+                    }
+                    PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step), std::move(change));
 
                     IncParentDirAlterVersionWithRepublish(OperationId, TPath::Init(pathId, context.SS), context);
 

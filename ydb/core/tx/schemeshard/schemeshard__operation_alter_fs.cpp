@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/subdomain.h>
@@ -167,6 +168,12 @@ public:
 
         context.SS->PersistFileStoreInfo(db, pathId, fs);
         context.SS->PersistRemoveFileStoreAlter(db, pathId);
+
+        NKikimrSchemeObjectEvents::TFileStoreAltered change;
+        change.MutableConfig()->CopyFrom(fs->Config);
+        change.MutableConfig()->ClearVersion();
+        change.MutableConfig()->DiscardUnknownFields();
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step), std::move(change));
 
         context.SS->ClearDescribePathCaches(path);
         context.OnComplete.PublishToSchemeBoard(OperationId, pathId);

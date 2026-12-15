@@ -1,5 +1,6 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard__operation_common.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/subdomain.h>
@@ -72,6 +73,8 @@ class TDropTestShardSet : public TSubOperation {
                 context.OnComplete.DeleteShard(shard.Idx);
             }
 
+            PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step),
+                NKikimrSchemeObjectEvents::TTestShardSetDropped{});
             path->SetDropped(step, OperationId.GetTxId());
             context.SS->PersistDropStep(db, pathId, step, OperationId);
             context.SS->TabletCounters->Simple()[COUNTER_TEST_SHARD_SET_COUNT].Sub(1);

@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/subdomain.h>
@@ -53,6 +54,8 @@ public:
 
         auto paths = context.SS->ListSubTree(pathId, context.Ctx);
         Y_ABORT_UNLESS(paths.size() == 1);
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step),
+            NKikimrSchemeObjectEvents::TSolomonVolumeDropped{});
         context.SS->DropPaths(paths, step, OperationId.GetTxId(), db, context.Ctx);
 
         if (!AppData()->DisableSchemeShardCleanupOnDropForTest) {
