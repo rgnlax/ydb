@@ -1,5 +1,6 @@
 import "ydb/core/protos/pqconfig.proto";
 import "ydb/core/protos/pqdata_mlp.proto";
+import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/public/api/protos/ydb_status_codes.proto";
 
 package NKikimrPQ;
@@ -7,6 +8,7 @@ option java_package = "ru.yandex.kikimr.proto";
 
 message TEvSubDomainStatus {
     required bool SubDomainOutOfSpace = 1;
+    optional NKikimrProto.TPathID TopicPathId = 2;
 };
 
 message TEvCheckPartitionStatusRequest {

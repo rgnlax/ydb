@@ -112,6 +112,8 @@ Y_UNIT_TEST_TWIN(ReplicationConfigSavesSourceTopicId, HasSourceId) {
         sourceId.SetId(100);
         sourceId.SetOwnerId(200);
         sourceId.SetTxStep(300);
+        config->MutableTopicPathId()->SetOwnerId(500);
+        config->MutableTopicPathId()->SetLocalId(600);
         if (HasSourceId) {
             config->MutableId()->CopyFrom(sourceId);
         }
@@ -121,6 +123,9 @@ Y_UNIT_TEST_TWIN(ReplicationConfigSavesSourceTopicId, HasSourceId) {
         originalId.SetTxStep(777);
         if (hasReplicatedId) {
             config->MutableReplicatedTopicId()->CopyFrom(originalId);
+            auto* previous = config->MutableAfterReplicationConfig()->MutableSourcePathId();
+            previous->SetOwnerId(700);
+            previous->SetLocalId(800);
         }
         ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
         WaitProposes(tc, captured);
@@ -128,12 +133,119 @@ Y_UNIT_TEST_TWIN(ReplicationConfigSavesSourceTopicId, HasSourceId) {
         const auto& prepared = captured.Records.front().GetTransaction().GetModifyScheme()
             .GetAlterPersQueueGroup().GetPQTabletConfig();
         UNIT_ASSERT_VALUES_EQUAL(prepared.GetId().SerializeAsString(), localId.SerializeAsString());
+        UNIT_ASSERT(!prepared.HasTopicPathId());
+        const auto& sourcePath = prepared.GetAfterReplicationConfig().GetSourcePathId();
+        UNIT_ASSERT_VALUES_EQUAL(sourcePath.GetOwnerId(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(sourcePath.GetLocalId(), 600);
         UNIT_ASSERT_VALUES_EQUAL(prepared.HasReplicatedTopicId(), hasReplicatedId || HasSourceId);
         if (hasReplicatedId || HasSourceId) {
             const auto& expected = hasReplicatedId ? originalId : sourceId;
             UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedTopicId().SerializeAsString(), expected.SerializeAsString());
         }
     }
+}
+
+Y_UNIT_TEST(BalancerSuppliesTopicPathIdToLegacyPartition) {
+    // given
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->SetScheduledLimit(10000);
+    TActorId partition;
+    auto init = tc.Runtime->AddObserver<TEvPQ::TEvInitComplete>([&](auto& ev) {
+        partition = ev->Sender;
+    });
+    PQTabletPrepare({.partitions = 1}, {}, tc);
+    DispatchFor(tc);
+    UNIT_ASSERT(partition);
+    SendBalancerUpdate(tc, TBalancerUpdate{
+        .Partitions = {{0, {tc.TabletId, 1}}},
+        .SsId = 100,
+    });
+
+    // when
+    TPathId received;
+    auto status = tc.Runtime->AddObserver<TEvPQ::TEvSubDomainStatus>([&](auto& ev) {
+        if (ev->Recipient == partition) {
+            received = TPathId::FromProto(ev->Get()->Record.GetTopicPathId());
+        }
+    });
+    ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, new TEvents::TEvWakeup());
+    DispatchFor(tc);
+
+    // then
+    UNIT_ASSERT_VALUES_EQUAL(received.OwnerId, 100);
+    UNIT_ASSERT_VALUES_EQUAL(received.LocalPathId, 1);
+}
+
+Y_UNIT_TEST_TWIN(UpgradesMirrorWithoutSourcePathId, NewerVersion) {
+    // given
+    TTestContext tc;
+    tc.Prepare();
+    tc.Runtime->GetAppData(0).FeatureFlags.SetEnableTopicSchemaReplication(true);
+    tc.Runtime->SetScheduledLimit(10000);
+    PQTabletPrepare({}, {}, tc);
+    SendBalancerUpdate(tc, TBalancerUpdate{
+        .Partitions = {{0, {tc.TabletId, 1}}},
+        .MirrorFrom = NKikimrPQ::TMirrorPartitionConfig{},
+        .ReplicatedConfigVersion = 7,
+    });
+    NotifyDatabasePath(tc);
+    TProposeCapture captured;
+    InstallProposeCapture(tc, captured);
+    const auto sendConfig = [&](ui32 version, ui64 localId) {
+        auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
+        auto* config = request->Record.MutableTabletConfig();
+        config->SetVersion(version);
+        config->AddPartitions()->SetPartitionId(0);
+        config->MutablePartitionConfig()->SetLifetimeSeconds(7200);
+        if (localId) {
+            config->MutableTopicPathId()->SetOwnerId(100);
+            config->MutableTopicPathId()->SetLocalId(localId);
+        }
+        ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge, request.Release());
+    };
+    sendConfig(6, 12);
+    sendConfig(7, 0);
+    DispatchFor(tc);
+    UNIT_ASSERT(captured.Records.empty());
+
+    // when
+    const ui32 version = NewerVersion ? 8 : 7;
+    sendConfig(version, 13);
+
+    // then
+    WaitProposes(tc, captured);
+    const auto& prepared = captured.Records.front().GetTransaction().GetModifyScheme()
+        .GetAlterPersQueueGroup().GetPQTabletConfig();
+    UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedConfigVersion(), version);
+    UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), 7200);
+    const auto& snapshot = prepared.GetAfterReplicationConfig();
+    UNIT_ASSERT_VALUES_EQUAL(snapshot.GetSourcePathId().GetOwnerId(), 100);
+    UNIT_ASSERT_VALUES_EQUAL(snapshot.GetSourcePathId().GetLocalId(), 13);
+    sendConfig(version + 1, 0);
+    sendConfig(version + 2, 14);
+    DispatchFor(tc);
+    UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+    SendBalancerUpdate(tc, TBalancerUpdate{
+        .Partitions = {{0, {tc.TabletId, 1}}},
+        .MirrorFrom = NKikimrPQ::TMirrorPartitionConfig{},
+        .ReplicatedConfigVersion = version,
+        .AfterReplicationConfig = snapshot,
+    });
+    ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
+        new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));
+    sendConfig(version, 13);
+    sendConfig(version, 14);
+    sendConfig(version + 1, 0);
+    sendConfig(version + 2, 14);
+    DispatchFor(tc);
+    UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
+    sendConfig(version + 1, 13);
+    WaitProposes(tc, captured, 2);
+    const auto& newer = captured.Records.back().GetTransaction().GetModifyScheme()
+        .GetAlterPersQueueGroup().GetPQTabletConfig();
+    UNIT_ASSERT_VALUES_EQUAL(newer.GetReplicatedConfigVersion(), version + 1);
+    UNIT_ASSERT_VALUES_EQUAL(newer.GetAfterReplicationConfig().GetSourcePathId().GetLocalId(), 13);
 }
 
 Y_UNIT_TEST(ReplicationConfigSavesAfterReplicationConfig) {
@@ -633,10 +745,13 @@ Y_UNIT_TEST(ReplicationConfigSupersedesRejectedSnapshotWithNewestReadyVersion) {
 
         TProposeCapture captured;
         InstallProposeCapture(tc, captured);
-        const auto sendConfig = [&](ui64 version, ui32 lifetimeSeconds, bool ready) {
+        const auto sendConfig = [&](ui64 version, ui32 lifetimeSeconds, bool ready, ui64 owner = 100) {
             auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
             auto* config = request->Record.MutableTabletConfig();
             config->SetVersion(version);
+            if (owner) {
+                TPathId(owner, 13).ToProto(config->MutableTopicPathId());
+            }
             auto* partition = config->AddPartitions();
             partition->SetPartitionId(0);
             if (!ready) {
@@ -651,6 +766,8 @@ Y_UNIT_TEST(ReplicationConfigSupersedesRejectedSnapshotWithNewestReadyVersion) {
         // Arrival order must not override source version order. Neither snapshot may interrupt an active request.
         sendConfig(3, 1800, newestReady);
         sendConfig(2, 3600, true);
+        sendConfig(4, 600, true, 101);
+        sendConfig(5, 600, true, 0);
         DispatchFor(tc);
         UNIT_ASSERT_VALUES_EQUAL(captured.Records.size(), 1u);
 
@@ -665,6 +782,7 @@ Y_UNIT_TEST(ReplicationConfigSupersedesRejectedSnapshotWithNewestReadyVersion) {
             .GetAlterPersQueueGroup().GetPQTabletConfig();
         const ui64 appliedVersion = newestReady ? 3 : 2;
         UNIT_ASSERT_VALUES_EQUAL(prepared.GetReplicatedConfigVersion(), appliedVersion);
+        UNIT_ASSERT_VALUES_EQUAL(prepared.GetAfterReplicationConfig().GetSourcePathId().GetOwnerId(), 100);
         UNIT_ASSERT_VALUES_EQUAL(prepared.GetPartitionConfig().GetLifetimeSeconds(), newestReady ? 1800 : 3600);
 
         // Persistence retires the applied snapshot and every older version, including the rejected one.
@@ -672,6 +790,7 @@ Y_UNIT_TEST(ReplicationConfigSupersedesRejectedSnapshotWithNewestReadyVersion) {
             .Partitions = {{0, {tc.TabletId, 1}}},
             .MirrorFrom = NKikimrPQ::TMirrorPartitionConfig{},
             .ReplicatedConfigVersion = appliedVersion,
+            .AfterReplicationConfig = prepared.GetAfterReplicationConfig(),
         });
         ForwardToTablet(*tc.Runtime, tc.BalancerTabletId, tc.Edge,
             new TPartitionScaleRequest::TEvPartitionScaleRequestDone(TEvTxUserProxy::TResultStatus::ExecComplete));

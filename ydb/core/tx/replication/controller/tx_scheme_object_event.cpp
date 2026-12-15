@@ -218,6 +218,7 @@ class TController::TTxSchemeObjectEventApplied: public TTxBase {
     TEvPrivate::TEvSchemeObjectEventApplied::TPtr Ev;
     TReplication::TPtr Replication;
     std::optional<TSchemeObjectEventDispatcher::TInFlight> InFlight;
+    bool RefreshCatalog = false;
 
 public:
     explicit TTxSchemeObjectEventApplied(TController* self, TEvPrivate::TEvSchemeObjectEventApplied::TPtr& ev)
@@ -255,6 +256,20 @@ public:
             return true;
         }
 
+        if (auto& probe = InFlight->TopicProbe) {
+            auto& state = Replication->GetSchemaSync();
+            const auto* object = state.FindBySrcPath(probe->SrcPath);
+            if (Ev->Get()->Status == NKikimrScheme::StatusNotAvailable || !object || object->Kind != probe->Kind
+                || object->SrcIdentity != probe->SrcIdentity || object->State != ESchemaObjectState::Active
+                || object->MissingCount)
+            {
+                state.EventProbe = std::move(probe);
+                RefreshCatalog = true;
+                InFlight.reset();
+                return true;
+            }
+        }
+
         if (Ev->Get()->Status == NKikimrScheme::StatusNotAvailable) {
             InFlight.reset();
             return true;
@@ -270,6 +285,11 @@ public:
 
     void Complete(const TActorContext& ctx) override {
         YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
+        if (RefreshCatalog) {
+            Replication->RequestSchemaRound();
+            Replication->Progress(ctx);
+            return;
+        }
         if (!InFlight) {
             return;
         }

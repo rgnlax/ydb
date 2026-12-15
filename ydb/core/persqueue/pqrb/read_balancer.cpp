@@ -11,6 +11,7 @@
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/tablet/tablet_exception.h>
 
@@ -533,7 +534,7 @@ void TPersQueueReadBalancer::RequestTabletIfNeeded(const ui64 tabletId, const TA
     TActorId pipeClient = GetPipeClient(tabletId, ctx);
 
     if (SchemeShardId != tabletId) {
-        NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(SubDomainOutOfSpace));
+        NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(SubDomainOutOfSpace, {SchemeShardId, PathId}));
     }
 
     auto it = StatsRequestTracker.Cookies.find(tabletId);
@@ -810,7 +811,7 @@ void TPersQueueReadBalancer::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated
         for (auto& p : PartitionsInfo) {
             const ui64& tabletId = p.second.TabletId;
             TActorId pipeClient = GetPipeClient(tabletId, ctx);
-            NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(outOfSpace));
+            NTabletPipe::SendData(ctx, pipeClient, new TEvPQ::TEvSubDomainStatus(outOfSpace, {SchemeShardId, PathId}));
         }
     }
 }
@@ -1130,11 +1131,19 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, 
     }
 
     const auto& sourceConfig = record.GetTabletConfig();
-    if (TabletConfig.HasReplicatedConfigVersion()
-        && sourceConfig.GetVersion() <= TabletConfig.GetReplicatedConfigVersion()) {
+    if (!TReplicatedConfigVersion(TabletConfig).NeedsUpdate(sourceConfig)) {
         return;
     }
 
+    if (!ReplicationSchemaChangedQueue.empty()) {
+        const auto& pending = ReplicationSchemaChangedQueue.begin()->second.GetTopicPathId();
+        if (!MatchesReplicationSource(pending, sourceConfig.GetTopicPathId())) {
+            return;
+        }
+        if (!HasTopicPathId(pending) && HasTopicPathId(sourceConfig.GetTopicPathId())) {
+            ReplicationSchemaChangedQueue.clear();
+        }
+    }
     auto [it, inserted] = ReplicationSchemaChangedQueue.try_emplace(sourceConfig.GetVersion());
     if (inserted) {
         it->second.Swap(ev->Get()->Record.MutableTabletConfig());
@@ -1200,10 +1209,13 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
         return;
     }
 
-    const ui64 appliedVersion = TabletConfig.GetReplicatedConfigVersion();
-    while (TabletConfig.HasReplicatedConfigVersion() && !ReplicationSchemaChangedQueue.empty()
-        && ReplicationSchemaChangedQueue.begin()->first <= appliedVersion) {
-        ReplicationSchemaChangedQueue.erase(ReplicationSchemaChangedQueue.begin());
+    const TReplicatedConfigVersion applied(TabletConfig);
+    for (auto it = ReplicationSchemaChangedQueue.begin(); it != ReplicationSchemaChangedQueue.end();) {
+        if (applied.NeedsUpdate(it->second)) {
+            ++it;
+        } else {
+            it = ReplicationSchemaChangedQueue.erase(it);
+        }
     }
     if (ReplicationSchemaChangedQueue.empty()) {
         return;
@@ -1245,6 +1257,9 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
     // Rebuild this message to discard stale values and any source's own restoration metadata.
     auto* afterReplication = config.MutableAfterReplicationConfig();
     afterReplication->Clear();
+    if (HasTopicPathId(sourceConfig.GetTopicPathId())) {
+        afterReplication->MutableSourcePathId()->CopyFrom(sourceConfig.GetTopicPathId());
+    }
     const auto& sourceStrategy = sourceConfig.GetPartitionStrategy();
     if (sourceStrategy.HasMinPartitionCount()) {
         afterReplication->SetMinPartitionCount(sourceStrategy.GetMinPartitionCount());
@@ -1268,6 +1283,7 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
 
     preserveLocalFields(config, localConfig, {
         TConfig::kIdFieldNumber,
+        TConfig::kTopicPathIdFieldNumber,
         TConfig::kReplicationSourceConsumerFieldNumber,
         TConfig::kVersionFieldNumber,
         TConfig::kWriteModeFieldNumber,

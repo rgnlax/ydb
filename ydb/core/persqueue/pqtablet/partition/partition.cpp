@@ -5376,7 +5376,7 @@ TActorId TPartition::GetActiveMirrorer() const {
 
 void TPartition::CreateMirrorerActor() {
     Mirrorer = MakeHolder<TMirrorerInfo>(
-        RegisterWithSameMailbox(CreateMirrorer(TabletId, TabletActorId, SelfId(), TopicConverter, Partition.InternalPartitionId, IsLocalDC, GetEndOffset(), Config.GetPartitionConfig().GetMirrorFrom(), TabletCounters))
+        RegisterWithSameMailbox(CreateMirrorer(TabletId, TabletActorId, SelfId(), TopicConverter, Partition.InternalPartitionId, IsLocalDC, GetEndOffset(), Config, TabletCounters))
     );
 }
 
@@ -5410,6 +5410,13 @@ bool TPartition::IsQuotingEnabled() const
 void TPartition::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext& ctx)
 {
     const TEvPQ::TEvSubDomainStatus& event = *ev->Get();
+
+    if (!BalancerTopicPathId && HasTopicPathId(event.Record.GetTopicPathId())) {
+        BalancerTopicPathId = TPathId::FromProto(event.Record.GetTopicPathId());
+        if (InitDone && !HasTopicPathId(Config.GetTopicPathId())) {
+            SendDataToReplicationConsumers(ctx);
+        }
+    }
 
     bool statusChanged = SubDomainOutOfSpace != event.SubDomainOutOfSpace();
     SubDomainOutOfSpace = event.SubDomainOutOfSpace();
