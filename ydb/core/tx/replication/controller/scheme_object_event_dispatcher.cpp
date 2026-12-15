@@ -215,8 +215,10 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 && config.GetPartitionConfig().GetMirrorFrom().GetConsumer() == Catalog->MirrorConsumer;
         }
         const auto& config = dst.GetTable().GetReplicationConfig();
-        return config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == ReplicationPathId
-            && config.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY;
+        const bool owned = config.HasOwnerPathId()
+            ? TPathId::FromProto(config.GetOwnerPathId()) == ReplicationPathId
+            : Catalog->AllowMissingOwner;
+        return owned && config.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY;
     }
 
     void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
@@ -658,12 +660,16 @@ std::optional<TString> MapToDst(const TReplication& replication, const NKikimrSc
     return CanonizePath(TStringBuilder() << best->second << '/' << path.substr(best->first.size()));
 }
 
+bool IsPathMetadata(const NKikimrSchemeObjectEvents::TEvent& event) {
+    return event.HasGrantsAltered() || event.HasOwnerAltered() || event.HasUserAttributesAltered();
+}
+
 TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObjectEvents::TEvent& event,
         TDecision decision)
 {
     using EKind = TReplication::ETargetKind;
     const auto& path = event.GetEntity().GetPath();
-    const bool metadata = event.HasGrantsAltered() || event.HasOwnerAltered() || event.HasUserAttributesAltered();
+    const bool metadata = IsPathMetadata(event);
     const bool table = event.HasTableCreated() || event.HasTableDropped() || event.HasTableAltered()
         || event.HasStatisticsCreated() || event.HasStatisticsDropped() || event.HasChangefeedCreated()
         || event.HasChangefeedAltered() || event.HasChangefeedDropped()
@@ -825,6 +831,10 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         return {.Action = EAction::Skip};
     }
 
+    if (event.HasGrantsAltered() && !event.GetGrantsAltered().HasAcl()) {
+        return {.Action = EAction::Fail, .Error = TStringBuilder() << "GrantsAltered has no ACL snapshot for " << *dstPath};
+    }
+
     if (event.HasChangefeedCreated()
         && event.GetChangefeedCreated().GetPartitioningMode() != NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
     {
@@ -883,15 +893,31 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     if (IsSchemaSync(replication.GetConfig())) {
         return RouteCatalogEvent(replication, event, std::move(decision));
     }
-    if (event.HasTopicAltered()) {
+    const bool metadata = IsPathMetadata(event);
+    if (event.HasTopicAltered() || metadata) {
         for (const auto* target : replication.GetTargets()) {
-            if (target->GetKind() == TReplication::ETargetKind::Topic && target->GetDstPath() == decision.DstPath) {
-                if (target->GetDstState() != TReplication::EDstState::Ready || !target->GetDstPathId()) {
-                    return {.Action = EAction::Wait};
-                }
-                decision.Catalog = TCatalogGuard{target->GetDstPathId(), target->GetStreamConsumerName()};
-                break;
+            const bool table = metadata && target->GetKind() == TReplication::ETargetKind::Table;
+            if ((!table && target->GetKind() != TReplication::ETargetKind::Topic) || target->GetDstPath() != decision.DstPath) {
+                continue;
             }
+            const auto database = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
+            if (ToSourcePath(target->GetSrcPath(), database) != ToSourcePath(event.GetEntity().GetPath().GetPath(), database)) {
+                return {.Action = EAction::Fail, .Error = TStringBuilder() << "Mismatched replication source for " << decision.DstPath};
+            }
+            if (target->GetDstState() == TReplication::EDstState::Error) {
+                return {.Action = EAction::Fail, .Error = TStringBuilder() << "Failed replication target " << decision.DstPath};
+            }
+            if (target->GetDstState() != TReplication::EDstState::Ready || !target->GetDstPathId()
+                || (!table && target->GetStreamConsumerName().empty()))
+            {
+                return {.Action = EAction::Wait};
+            }
+            decision.Catalog = TCatalogGuard{
+                .PathId = target->GetDstPathId(),
+                .MirrorConsumer = table ? TString() : target->GetStreamConsumerName(),
+                .AllowMissingOwner = table,
+            };
+            break;
         }
     }
     return decision;

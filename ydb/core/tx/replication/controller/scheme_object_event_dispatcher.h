@@ -30,6 +30,7 @@ public:
         TPathId PathId;
         TString MirrorConsumer;
         bool ColumnsFollowStream = false;
+        bool AllowMissingOwner = false;
     };
 
     struct TDecision {

@@ -592,7 +592,9 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
 
         // when
-        env.WriteEvent(MakeGrantsAltered(1, "/Root/src/table", "user1@as"));
+        auto restricted = MakeGrantsAltered(1, "/Root/src/table", "user1@as");
+        restricted.MutableGrantsAltered()->MutableAcl()->SetInterruptInheritance(true);
+        env.WriteEvent(restricted);
         env.WriteEvent(MakeGrantsAltered(1, "/Root/src/table", "user2@as"));
         env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "marker@as"));
 
@@ -600,6 +602,56 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "grants on the replication root");
         UNIT_ASSERT(env.HasAce("/Root/dst/table", "user1@as"));
         UNIT_ASSERT(!env.HasAce("/Root/dst/table", "user2@as"));
+        UNIT_ASSERT(NACLib::TACL(env.DescribeSelf("/Root/dst/table").GetACL()).GetInterruptInheritance());
+
+        // when
+        auto reset = MakeEvent(3, "/Root/src/table");
+        reset.MutableGrantsAltered()->MutableAcl();
+        env.WriteEvent(reset);
+        env.WriteEvent(MakeGrantsAltered(4, "/Root/src", "reset@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "reset@as"); }, "explicitly empty ACL applied");
+        const NACLib::TACL acl(env.DescribeSelf("/Root/dst/table").GetACL());
+        UNIT_ASSERT(!acl.GetInterruptInheritance());
+        UNIT_ASSERT_VALUES_EQUAL(acl.ACESize(), 0);
+    }
+
+    Y_UNIT_TEST_TWIN(RejectedGrantPreservesLocalAcl, ReplaceTable) {
+        // given
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        env.WriteEvent(MakeGrantsAltered(1, "/Root/src/table", "initial@as"));
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "initial@as"); }, "initial grant");
+        auto grant = MakeGrantsAltered(2, "/Root/src/table", "source@as");
+        if (ReplaceTable) {
+            const auto originalId = env.DescribeSelf("/Root/dst/table").GetPathId();
+            env.ExecuteSchemeQuery("DROP TABLE `/Root/dst/table`;");
+            env.ExecuteSchemeQuery("CREATE TABLE `/Root/dst/table` (key Uint32, PRIMARY KEY (key));");
+            UNIT_ASSERT_UNEQUAL(env.DescribeSelf("/Root/dst/table").GetPathId(), originalId);
+        } else {
+            grant.MutableGrantsAltered()->ClearAcl();
+        }
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/dst/table` TO `local@as`;");
+        const auto before = env.DescribeSelf("/Root/dst/table").GetACL();
+
+        // when
+        env.WriteEvent(grant);
+
+        // then
+        const TStringBuf expected = ReplaceTable ? "unowned catalog path" : "no ACL snapshot";
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return AnyOf(report.GetTargets(), [&](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                    && TStringBuf(target.GetIssues(0).message()).Contains(expected);
+            });
+        }, "unsafe grant rejected");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf("/Root/dst/table").GetACL(), before);
+        UNIT_ASSERT(env.HasAce("/Root/dst/table", "local@as"));
+        UNIT_ASSERT(!env.HasAce("/Root/dst/table", "source@as"));
     }
 
     Y_UNIT_TEST(MissingGrantDestinationFailsOnlyEventsTarget) {
