@@ -103,6 +103,16 @@ public:
             }
         }
 
+        for (const auto& [_, childId] : tablePath.Base()->GetChildren()) {
+            const auto& child = Self->PathsById.at(childId);
+            if (child->IsCdcStream() && !child->Dropped() && child->AsyncReplication.IsDefined()
+                && Self->CdcStreams.at(childId)->SchemaChanges)
+            {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
+                    "Cannot alter column defaults or NOT NULL on replicated table");
+            }
+        }
+
         if (settings.NotNullColumnsSize() == 0) {
             return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Failed item check: There are no columns that need to be updated");
         }

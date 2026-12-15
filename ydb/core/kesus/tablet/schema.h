@@ -60,7 +60,24 @@ struct TKesusSchema : NIceDb::Schema {
         using TColumns = TableColumns<Id, ParentId, Props>;
     };
 
-    using TTables = SchemaTables<SysParams, Sessions, Semaphores, SessionSemaphores, QuoterResources>;
+    struct SchemeObjectEventsOutbox : Table<6> {
+        struct SeqNo : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Body : Column<2, NScheme::NTypeIds::String> {};
+
+        using TKey = TableKey<SeqNo>;
+        using TColumns = TableColumns<SeqNo, Body>;
+    };
+
+    struct SchemeObjectEventsOutboxState : Table<7> {
+        struct Id : Column<1, NScheme::NTypeIds::Uint32> {};
+        struct NextSeqNo : Column<2, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<Id>;
+        using TColumns = TableColumns<Id, NextSeqNo>;
+    };
+
+    using TTables = SchemaTables<SysParams, Sessions, Semaphores, SessionSemaphores, QuoterResources,
+        SchemeObjectEventsOutbox, SchemeObjectEventsOutboxState>;
 
     using TSettings = SchemaSettings<
         ExecutorLogBatching<true>,
@@ -80,6 +97,9 @@ struct TKesusSchema : NIceDb::Schema {
     static constexpr ui64 SysParam_StrictMarkerCounter = 12;
     static constexpr ui64 SysParam_NextQuoterResourceId = 13;
     static constexpr ui64 SysParam_RateLimiterCountersMode = 14;
+    static constexpr ui64 SysParam_EventTopic = 15;
+    static constexpr ui64 SysParam_SchemeShardId = 16;
+    static constexpr ui64 SysParam_NodePathId = 17;
 };
 
 }

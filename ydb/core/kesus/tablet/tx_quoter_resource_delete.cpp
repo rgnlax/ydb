@@ -8,6 +8,7 @@ namespace NKesus {
 struct TKesusTablet::TTxQuoterResourceDelete : public TTxBase {
     const TActorId Sender;
     const ui64 Cookie;
+    NSchemeObjectEvents::TOutboxRecord Event;
     NKikimrKesus::TEvDeleteQuoterResource Record;
 
     THolder<TEvKesus::TEvDeleteQuoterResourceResult> Reply;
@@ -66,6 +67,10 @@ struct TKesusTablet::TTxQuoterResourceDelete : public TTxBase {
             {"resourceId", resourceId},
             {"resourcePath", resourcePath});
 
+        NKikimrSchemeObjectEvents::TRateLimiterResourceDropped change;
+        change.SetName(resourcePath);
+        change.SetResourceId(resourceId);
+        Event = Self->PublishResource(db, std::move(change));
         ReplyOk();
         return true;
     }
@@ -76,6 +81,7 @@ struct TKesusTablet::TTxQuoterResourceDelete : public TTxBase {
             {"sender", Sender},
             {"cookie", Cookie});
 
+        Self->EnqueueResource(ctx, std::move(Event));
         Y_ABORT_UNLESS(Reply);
         ctx.Send(Sender, std::move(Reply), 0, Cookie);
     }
