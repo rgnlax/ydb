@@ -198,6 +198,7 @@ public:
         tableInfo->ResetDescriptionCache();
 
         context.SS->PersistTableAlterVersion(db, txState->TargetPathId, tableInfo);
+        context.SS->ConfirmColumnBuildProposalOnPlan(db, tableId, OperationId.GetTxId());
 
         context.SS->TabletCounters->Simple()[COUNTER_SNAPSHOTS_COUNT].Sub(1);
 

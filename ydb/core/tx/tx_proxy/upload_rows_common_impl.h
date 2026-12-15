@@ -613,10 +613,12 @@ private:
         }
 
         if (ColumnBuild) {
-            const bool matchesValueColumns = ValueColumnPositions.size() == 1
-                && ValueColumnPositions.front().ColId == ColumnBuild->ColumnId;
-            if (!ColumnBuild->BuildId || !ColumnBuild->ColumnId || isColumnTable || !matchesValueColumns) {
-                return TConclusionStatus::Fail("Generated-column build target changed");
+            const bool matches = ColumnBuild->ReplicaTableId
+                ? !ColumnBuild->ColumnId && entry.TableId.PathId == ColumnBuild->ReplicaTableId && !ValueColumnPositions.empty()
+                : ColumnBuild->ColumnId && ValueColumnPositions.size() == 1
+                    && ValueColumnPositions.front().ColId == ColumnBuild->ColumnId;
+            if (!ColumnBuild->BuildId || isColumnTable || !matches) {
+                return TConclusionStatus::Fail("Column build target changed");
             }
         }
 
@@ -1365,7 +1367,11 @@ private:
                 if (ColumnBuild) {
                     auto& target = *ev->Record.MutableFillIfUnset();
                     target.SetBuildIndexId(ColumnBuild->BuildId);
-                    target.SetColumnId(ColumnBuild->ColumnId);
+                    if (ColumnBuild->ReplicaTableId) {
+                        ColumnBuild->ReplicaTableId.ToProto(target.MutableReplicaTableId());
+                    } else {
+                        target.SetColumnId(ColumnBuild->ColumnId);
+                    }
                 }
                 if (DisableChangeCollection) {
                     ev->Record.SetDisableChangeCollection(true);

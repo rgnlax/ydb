@@ -40,6 +40,9 @@ public:
         );
 
         NIceDb::TNiceDb db(context.GetDB());
+        const auto* txState = context.SS->FindTx(OperationId);
+        Y_ABORT_UNLESS(txState && txState->TxType == TTxState::TxDropLock);
+        context.SS->ConfirmColumnBuildProposalOnPlan(db, txState->TargetPathId, OperationId.GetTxId());
         context.SS->ChangeTxState(db, OperationId, TTxState::Done);
 
         return true;

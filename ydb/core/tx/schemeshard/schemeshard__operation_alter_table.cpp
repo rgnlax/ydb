@@ -518,6 +518,16 @@ void PrepareChanges(TOperationId opId, TPathElement::TPtr path, TTableInfo::TPtr
 
     TTxState& txState = context.SS->CreateTx(opId, TTxState::TxAlterTable, path->PathId);
     txState.SchemeObjectEventTopic = eventTopic;
+    if (table->IsAsyncReplica()) {
+        const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(opId.GetTxId());
+        const auto* build = buildId ? context.SS->IndexBuilds.FindPtr(*buildId) : nullptr;
+        if (build && *build && (*build)->IsBuildColumns() && (*build)->AlterMainTableTxId == opId.GetTxId()
+            && (*build)->TablePathId == path->PathId && (*build)->ReplicationOwner
+            && (*build)->ReplicationOwner == TPathId::FromProto(table->ReplicationConfig().GetOwnerPathId()))
+        {
+            txState.BuildIndexId = TTxId(ui64(*buildId));
+        }
+    }
     txState.State = TTxState::CreateParts;
 
     NIceDb::TNiceDb db(context.GetDB());
@@ -648,7 +658,8 @@ public:
             );
 
             const auto seqNo = context.SS->StartRound(*txState);
-            const auto txBody = context.SS->FillAlterTableTxBody(txState->TargetPathId, idx, seqNo, changedConstraints);
+            const auto txBody = context.SS->FillAlterTableTxBody(txState->TargetPathId, idx, seqNo,
+                changedConstraints, ui64(txState->BuildIndexId));
             auto event = context.SS->MakeDataShardProposal(txState->TargetPathId, OperationId, txBody, context.Ctx);
             context.OnComplete.BindMsgToPipe(OperationId, datashardId, idx, event.Release());
         }
@@ -814,6 +825,7 @@ public:
         }
 
         context.SS->PersistTableAltered(db, pathId, table);
+        context.SS->ConfirmColumnBuildProposalOnPlan(db, pathId, OperationId.GetTxId());
 
         context.SS->ClearDescribePathCaches(path);
         context.OnComplete.PublishToSchemeBoard(OperationId, pathId);

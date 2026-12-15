@@ -2,9 +2,63 @@
 #include "datashard_common_upload.h"
 #include "datashard_user_db.h"
 
+#include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/library/aclib/user_context.h>
 
+#include <util/memory/pool.h>
+
 namespace NKikimr::NDataShard {
+
+bool IsReplicaColumnBuild(const TDataShard& self, const NKikimrTxDataShard::TEvUploadRowsRequest& record) {
+    const auto& target = record.GetFillIfUnset();
+    if (!target.HasReplicaTableId() || target.HasColumnId() || !target.GetBuildIndexId()
+        || !record.GetUpsertIfExists() || !record.GetDisableChangeCollection() || record.GetWriteToTableShadow()
+        || !record.GetRowScheme().ValueColumnIdsSize()
+        || TPathId::FromProto(target.GetReplicaTableId()) != TPathId(self.GetPathOwnerId(), record.GetTableId()))
+    {
+        return false;
+    }
+    const auto* table = self.GetUserTables().FindPtr(record.GetTableId());
+    using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+    if (!table || (*table)->ReplicationConfig.Mode != TConfig::REPLICATION_MODE_READ_ONLY
+        || (*table)->ReplicationConfig.ImportState == TConfig::WAITING_IMPORT
+        || (*table)->ReplicationConfig.ImportState == TConfig::IMPORTING)
+    {
+        return false;
+    }
+    absl::flat_hash_set<ui32> seen;
+    for (const auto id : record.GetRowScheme().GetValueColumnIds()) {
+        const auto* column = (*table)->Columns.FindPtr(id);
+        if (!column || column->IsKey || !column->BuildDefault || !column->MatchesActiveBuild(target.GetBuildIndexId())
+            || !seen.insert(id).second)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool MatchesReplicaDefaults(const TUserTable& table, const NKikimrTxDataShard::TEvUploadRowsRequest& record) {
+    TMemoryPool pool(256);
+    TVector<TCell> defaults;
+    defaults.reserve(record.GetRowScheme().ValueColumnIdsSize());
+    for (const auto id : record.GetRowScheme().GetValueColumnIds()) {
+        const auto& column = table.Columns.at(id);
+        const auto& literal = *column.BuildDefault;
+        const i32 typeMod = literal.type().has_pg_type() ? literal.type().pg_type().typmod() : -1;
+        TString error;
+        auto& cell = defaults.emplace_back();
+        if (!CellFromProtoVal(column.Type, typeMod, &literal.value(), false, cell, error, pool)
+            || (column.NotNull && cell.IsNull()))
+        {
+            return false;
+        }
+    }
+    const auto expected = TSerializedCellVec::Serialize(defaults);
+    return AllOf(record.GetRows(), [&](const auto& row) {
+        return row.GetValueColumns() == expected;
+    });
+}
 
 TString CheckUploadKeySizeLimit(TConstArrayRef<TCell> keys) {
     ui64 keyBytes = 0;
@@ -98,13 +152,22 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     const bool writeToTableShadow = record.GetWriteToTableShadow();
     const bool fillIfUnset = record.HasFillIfUnset();
 
+    const bool replicaBuild = record.GetFillIfUnset().HasReplicaTableId();
+    if (replicaBuild && !IsReplicaColumnBuild(*self, record)) {
+        SetError(NKikimrTxDataShard::TError::SCHEME_CHANGED, "Replica default column build is no longer active");
+        return true;
+    }
+    if (replicaBuild && !MatchesReplicaDefaults(tableInfo, record)) {
+        SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Column upload does not match the replica build defaults");
+        return true;
+    }
     if (fillIfUnset && (!upsertIfExists || !record.GetDisableChangeCollection() || writeToTableShadow
-        || record.GetRowScheme().ValueColumnIdsSize() != 1)) {
+        || (!replicaBuild && record.GetRowScheme().ValueColumnIdsSize() != 1))) {
         SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, "Invalid conditional column upload");
         return true;
     }
 
-    if (fillIfUnset) {
+    if (fillIfUnset && !replicaBuild) {
         const auto& target = record.GetFillIfUnset();
         const ui32 columnId = target.GetColumnId();
         const ui64 buildIndexId = target.GetBuildIndexId();
@@ -203,7 +266,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
                 // in upsert if exists mode we must be sure that we insert only existing rows.
                 continue;
             }
-            if (fillIfUnset && rowState.GetCellOp(0) != NTable::ECellOp::Empty) {
+            if (fillIfUnset && !replicaBuild && rowState.GetCellOp(0) != NTable::ECellOp::Empty) {
                 // An explicit NULL counts as a value already written.
                 continue;
             }
@@ -215,10 +278,15 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         }
 
         value.clear();
-        size_t vi = 0;
-        for (const auto& vt : valueCols) {
+        for (size_t vi = 0; vi < valueCols.size(); ++vi) {
+            if (replicaBuild && rowState.GetCellOp(vi) != NTable::ECellOp::Empty) {
+                continue;
+            }
+            const auto& vt = valueCols[vi];
             value.emplace_back(NTable::TUpdateOp(vt.first, NTable::ECellOp::Set, TRawTypeValue(valueCells.GetCells()[vi].AsRef(), vt.second.GetTypeId())));
-            ++vi;
+        }
+        if (replicaBuild && value.empty()) {
+            continue;
         }
 
         if (!writeToTableShadow) {
