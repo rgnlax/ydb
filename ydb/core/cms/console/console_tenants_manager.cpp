@@ -4296,6 +4296,8 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolFailed::TPtr &ev, const TActorCo
     if (FinishAllocationDuringRemoval(tenant, pool, ctx)) {
         return;
     }
+    constexpr size_t maxGroupFitErrors = 10;
+    const bool groupFitError = issue.Contains("Group fit error");
     if (tenant->State == TTenant::REMOVING_POOLS) {
         YDB_LOG_CRIT_CTX(ctx, "Couldn't delete storage pool",
             {"poolName", pool->Config.GetName()},
@@ -4310,6 +4312,13 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolFailed::TPtr &ev, const TActorCo
     } else if (tenant->IsCreating()) {
         Counters.Inc(COUNTER_ALLOC_POOL_FAILED);
         pool->Worker = TActorId();
+        // CMS has already created the destination domain. A temporarily full
+        // disk must not roll it back and permanently fail the CREATE event.
+        if (tenant->ReplicationOwner && groupFitError && ++pool->GroupFitErrors < maxGroupFitErrors) {
+            pool->Issue = issue;
+            ctx.Schedule(TDuration::Seconds(10), new TEvPrivate::TEvRetryAllocateResources(tenant->Path));
+            return;
+        }
         pool->GroupFitErrors = 0;
         tenant->Issue = issue;
         const auto rollback = tenant->ReplicationOwner && tenant->DomainId
@@ -4323,8 +4332,8 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolFailed::TPtr &ev, const TActorCo
 
         pool->Issue = issue;
 
-        if (issue.Contains("Group fit error")) {
-            if (++pool->GroupFitErrors >= 10) {
+        if (groupFitError) {
+            if (++pool->GroupFitErrors >= maxGroupFitErrors) {
                 pool->GroupFitErrors = 0;
                 TxProcessor->ProcessTx(CreateTxRevertPoolState(tenant, pool, ev->Sender), ctx);
                 return;
@@ -4481,7 +4490,7 @@ public:
             || rec.HasAttributes() != bool(rec.GetAttributesVersion())
             || !(rec.HasChange() || rec.HasGrants() || rec.HasOwner() || rec.HasAttributes())
             || (rec.HasChange() && !settings.ParseFromString(rec.GetChange()))
-            || (rec.HasGrants() && !grants.ParseFromString(rec.GetGrants()))
+            || (rec.HasGrants() && (!grants.ParseFromString(rec.GetGrants()) || !grants.HasAcl()))
             || (rec.HasOwner() && (!owner.ParseFromString(rec.GetOwner()) || !owner.GetOwner()))
             || (rec.HasAttributes() && !attributes.ParseFromString(rec.GetAttributes())))
         {
