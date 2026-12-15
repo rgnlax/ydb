@@ -55,7 +55,7 @@ public:
     void Clear();
     void Shutdown(const TActorContext& ctx);
 
-    TDecision Decide(TReplication& replication, ui64 targetId, const NKikimrSchemeObjectEvents::TEvent& event) const;
+    TDecision Decide(TReplication& replication, ui64 targetId, NKikimrSchemeObjectEvents::TEvent& event) const;
     void Begin(const TWorkerId& worker, ui64 offset, const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath);
     void Start(const TReplication& replication, ui64 targetId, NKikimrSchemeObjectEvents::TEvent event,
         const TDecision& decision, const TActorContext& ctx);

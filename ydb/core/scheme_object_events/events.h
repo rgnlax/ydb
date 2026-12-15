@@ -319,6 +319,60 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TExternalTableDropped> {
 };
 
 template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnStoreCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TColumnStoreCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnStoreCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnStoreAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TColumnStoreAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnStoreAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnStoreDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TColumnStoreDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnStoreDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnTableCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TColumnTableCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnTableCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnTableAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TColumnTableAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnTableAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnTableDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TColumnTableDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnTableDropped();
+    }
+};
+
+template <>
 struct TEventTraits<NKikimrSchemeObjectEvents::TTableCreated> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Existence;
