@@ -17,6 +17,10 @@ namespace NKikimr::NReplication::NController {
 
 class ISchemeObjectEventHandler;
 
+// nullopt means this event never pairs with table CDC. A zero id denotes
+// an unpaired event of a type which also has a barrier-backed form.
+std::optional<ui64> GetTableBarrierTxId(const NKikimrSchemeObjectEvents::TEvent& event);
+
 class TSchemeObjectEventDispatcher {
 public:
     enum class EAction {

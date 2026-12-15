@@ -650,7 +650,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         : TDuration::Seconds(AppData()->ReplicationConfig.GetConsumerAvailabilityPeriodSeconds());
 
     const bool hasObjectEvents = schemaChanges
-        && (IsSchemaSync(config) || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership())
+        && (IsSchemaSync(config) || config.GetNestedTableOnly() || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership())
         && AnyOf(replication->GetTargets(), [](const auto* item) {
             return item->GetKind() == TReplication::ETargetKind::SchemeObjectEvents
                 && item->GetDstState() != TReplication::EDstState::Error;

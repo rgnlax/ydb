@@ -41,6 +41,30 @@ namespace NKikimr::NReplication::NController {
 
 using namespace NSchemeShard;
 
+std::optional<ui64> GetTableBarrierTxId(const NKikimrSchemeObjectEvents::TEvent& event) {
+    using TEvent = NKikimrSchemeObjectEvents::TEvent;
+    switch (event.GetChangeCase()) {
+    case TEvent::kTableTruncated:
+        return event.GetTableTruncated().GetBarrierTxId();
+    case TEvent::kColumnConstraintsChanged:
+        return event.GetColumnConstraintsChanged().GetBarrierTxId();
+    case TEvent::kPrimaryKeyExtended:
+        return event.GetPrimaryKeyExtended().GetBarrierTxId();
+    case TEvent::kChangefeedCreated:
+        return event.GetChangefeedCreated().GetBarrierTxId();
+    case TEvent::kChangefeedAltered:
+        return event.GetChangefeedAltered().GetBarrierTxId();
+    case TEvent::kChangefeedDropped:
+        return event.GetChangefeedDropped().GetBarrierTxId();
+    case TEvent::kIndexCreated:
+        return event.GetIndexCreated().GetBarrierTxId();
+    case TEvent::kIndexDropped:
+        return event.GetIndexDropped().GetBarrierTxId();
+    default:
+        return std::nullopt;
+    }
+}
+
 namespace {
 
 using TProducersTable = TControllerSchema::SchemeObjectEventProducers;
@@ -1294,6 +1318,10 @@ bool HasInternalName(const TString& path) {
 }
 
 std::optional<TString> MapByRoot(const TReplication& replication, const TString& database, const TString& path) {
+    if (replication.GetConfig().GetNestedTableOnly()) {
+        return std::nullopt;
+    }
+
     std::optional<std::pair<TString, TString>> best;
     for (const auto& root : replication.GetConfig().GetSpecific().GetTargets()) {
         const auto src = ToSourcePath(root.GetSrcPath(), database);
@@ -1314,6 +1342,45 @@ std::optional<TString> MapToDst(const TReplication& replication, const NKikimrSc
     const auto database = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
     const auto path = ToSourcePath(event.GetEntity().GetPath().GetPath(), database);
     if (HasInternalName(path)) {
+        return std::nullopt;
+    }
+
+    // The database-wide reader of a nested task exists only to pair the
+    // table's CDC markers with their schema payloads. A name match alone
+    // cannot authorize an ACL, a replacement object or an index impl table.
+    const auto& config = replication.GetConfig();
+    if (config.GetNestedTableOnly()) {
+        const auto& source = event.GetEntity().GetPath();
+        if (source.GetPathType() != NKikimrSchemeOp::EPathTypeTable || source.GetPath() != path
+            || !event.GetVersion() || !GetTableBarrierTxId(event).value_or(0)
+            || config.GetSpecific().TargetsSize() != 1)
+        {
+            return std::nullopt;
+        }
+        const auto& root = config.GetSpecific().GetTargets(0);
+        if (ToSourcePath(root.GetSrcPath(), database) != path) {
+            return std::nullopt;
+        }
+        for (const auto* target : replication.GetTargets()) {
+            if (target->GetKind() == TReplication::ETargetKind::Table
+                && ToSourcePath(target->GetSrcPath(), database) == path && target->GetDstPath() == root.GetDstPath())
+            {
+                // A user feed published before our stream was created (or
+                // after it was retired) has no paired CDC record. Never use
+                // bootstrap or direct ROW DDL by name for such a feed.
+                const auto subscribed = [&](const auto& change) {
+                    return target->GetStreamName() && target->GetStreamSchemaChanges().value_or(true)
+                        && IsIn(change.GetSubscribers().GetStreamNames(), target->GetStreamName());
+                };
+                if ((event.HasChangefeedCreated() && !subscribed(event.GetChangefeedCreated()))
+                    || (event.HasChangefeedAltered() && !subscribed(event.GetChangefeedAltered()))
+                    || (event.HasChangefeedDropped() && !subscribed(event.GetChangefeedDropped())))
+                {
+                    return std::nullopt;
+                }
+                return target->GetDstPath();
+            }
+        }
         return std::nullopt;
     }
 

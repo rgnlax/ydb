@@ -1,6 +1,8 @@
 #include "private_events.h"
 #include "public_events.h"
+#include "scheme_object_event_dispatcher.h"
 #include "scheme_object_event_handlers.h"
+#include "target_table.h"
 
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tablet.h>
@@ -175,6 +177,7 @@ struct TSchemeObjectEventsOptions {
     bool DelayDestination = false;
     TMaybe<ui32> SourcePartitions = Nothing();
     Tests::TServerSettings::TAdditionalTablets AdditionalTablets = {};
+    TString NestedJob = {};
 };
 
 TSchemeObjectEventsOptions WithFakeFileStore() {
@@ -222,6 +225,14 @@ public:
         auto& defaults = runtime.GetAppData().ReplicationConfig;
         defaults.SetSchemaSyncPollIntervalSeconds(3600);
         defaults.SetEnableIndependentTopicMirrorsInGlobalCatalog(options.IndependentTopicMirrors);
+        if (options.NestedJob) {
+            defaults.SetInitialScan(false);
+            auto& mapping = *defaults.AddNestedJobMappings();
+            mapping.SetKind(NKikimrReplication::TReplicationDefaults::TNestedJobMapping::ASYNC_REPLICATION);
+            mapping.SetSourceEndpoint(Env.GetEndpoint());
+            mapping.SetSourcePath("/Root/src/" + options.NestedJob);
+            mapping.SetDestinationPath("/Root/dst/" + options.NestedJob);
+        }
         const auto service = runtime.Register(CreateReplicationService());
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
 
@@ -282,8 +293,9 @@ public:
         }
         ExecuteSchemeQuery(Sprintf(R"(
             CREATE ASYNC REPLICATION `/Root/replication` FOR %s
-            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin"%s);
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin"%s%s);
         )", targets, endpoint.c_str(),
+            options.NestedJob ? ", INITIAL_SCAN = TRUE" : "",
             globalConsistency ? R"(, CONSISTENCY_LEVEL = "GLOBAL", COMMIT_INTERVAL = Interval("PT1S"))" : ""));
     }
 
@@ -364,11 +376,19 @@ public:
         return consumers.front();
     }
 
-    NKikimrReplication::TEvDescribeReplicationResult DescribeReplication() {
-        const auto controllerId = Env.GetDescription("/Root/replication")
+    const TString& Endpoint() const {
+        return Env.GetEndpoint();
+    }
+
+    NKikimrReplication::TReplicationConfig ReplicationConfig(const TString& path) {
+        return Env.GetDescription(path).GetPathDescription().GetReplicationDescription().GetConfig();
+    }
+
+    NKikimrReplication::TEvDescribeReplicationResult DescribeReplication(const TString& path = "/Root/replication") {
+        const auto controllerId = Env.GetDescription(path)
             .GetPathDescription().GetReplicationDescription().GetControllerId();
         auto request = MakeHolder<TEvController::TEvDescribeReplication>();
-        Env.GetPathId("/Root/replication").ToProto(request->Record.MutablePathId());
+        Env.GetPathId(path).ToProto(request->Record.MutablePathId());
         const auto result = Env.Send<TEvController::TEvDescribeReplicationResult>(controllerId, std::move(request));
         return result->Get()->Record;
     }
@@ -383,8 +403,8 @@ public:
         }, message);
     }
 
-    NKikimrSchemeOp::TTableDescription DescribeReplicaTable() {
-        return Env.GetDescription("/Root/dst/table").GetPathDescription().GetTable();
+    NKikimrSchemeOp::TTableDescription DescribeReplicaTable(const TString& path = "/Root/dst/table") {
+        return Env.GetDescription(path).GetPathDescription().GetTable();
     }
 
     ui64 SourceSchemaVersion() {
@@ -3248,6 +3268,275 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(!env.Exists("/Root/dst/copy"));
         UNIT_ASSERT(!env.Exists("/Root/dst/transfer"));
         UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST_TWIN(MappedNestedReplicationScansOnlyOneTable, Directory) {
+        // given
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(false);
+        flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
+        TSchemeObjectEventsEnv env(flags, false, {.NestedJob = "job"});
+        env.WaitForCatalog();
+        env.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/input` (
+                key Uint32, value Uint32, PRIMARY KEY (key), INDEX by_value GLOBAL ON (value)
+            );
+        )");
+        env.ExecuteDataQuery("UPSERT INTO `/Root/input` (key, value) VALUES (10u, 1u);");
+
+        auto event = MakeEvent(1, "/Root/src/job");
+        event.MutableEntity()->MutablePath()->SetPathType(NKikimrSchemeOp::EPathTypeReplication);
+        event.MutableEntity()->MutablePath()->MutablePathId()->SetLocalId(91);
+        auto& job = *event.MutableAsyncReplicationCreated();
+        job.SetEndpoint(env.Endpoint());
+        job.SetDatabase("/Root");
+        job.SetSource(Directory ? "/Root/src" : "/Root/input");
+        job.SetDestination("copy");
+
+        // when
+        env.WriteEvent(event);
+        env.WriteEvent(event);
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "after_job@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "after_job@as"); }, "event after nested CREATE replay");
+        UNIT_ASSERT(env.Exists("/Root/dst/job"));
+        const auto config = env.ReplicationConfig("/Root/dst/job");
+        UNIT_ASSERT(config.GetNestedTableOnly());
+        UNIT_ASSERT(config.HasInitialScan() && config.GetInitialScan());
+        UNIT_ASSERT(!config.GetSchemaSync().GetEnabled());
+        if (Directory) {
+            WaitUntil([&] {
+                const auto report = env.DescribeReplication("/Root/dst/job");
+                const auto& error = report.GetState().GetError();
+                return error.IssuesSize() && TStringBuf(error.GetIssues(0).message()).Contains("requires a row table");
+            }, "directory rejected during nested discovery");
+            UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplication("/Root/dst/job").TargetsSize(), 0);
+            UNIT_ASSERT(!env.Exists("/Root/dst/copy"));
+        } else {
+            WaitUntil([&] { return env.CountRows("/Root/dst/copy") == 1u; }, "nested initial scan");
+            const auto jobPath = env.DescribeSelf("/Root/dst/job");
+            const auto copy = env.DescribeReplicaTable("/Root/dst/copy");
+            const auto& owner = copy.GetReplicationConfig().GetOwnerPathId();
+            UNIT_ASSERT_VALUES_EQUAL(owner.GetOwnerId(), jobPath.GetSchemeshardId());
+            UNIT_ASSERT_VALUES_EQUAL(owner.GetLocalId(), jobPath.GetPathId());
+            const auto report = env.DescribeReplication("/Root/dst/job");
+            UNIT_ASSERT(report.GetState().HasStandBy());
+            size_t tables = 0;
+            size_t indexes = 0;
+            size_t readers = 0;
+            for (const auto& target : report.GetTargets()) {
+                if (target.GetSrcPath() == EventsTopicPath) {
+                    ++readers;
+                    continue;
+                }
+                if (target.GetSrcPath() == "/Root/input/by_value") {
+                    UNIT_ASSERT_VALUES_EQUAL(target.GetDstPath(), "/Root/dst/copy/by_value/indexImplTable");
+                    ++indexes;
+                    continue;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(target.GetSrcPath(), "/Root/input");
+                UNIT_ASSERT_VALUES_EQUAL(target.GetDstPath(), "/Root/dst/copy");
+                ++tables;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(tables, 1);
+            UNIT_ASSERT_VALUES_EQUAL(indexes, 1);
+            UNIT_ASSERT_VALUES_EQUAL(readers, 1);
+
+            // A changefeed from a different generation must not bootstrap by
+            // name. A subsequent real pair must still advance this reader.
+            auto stale = MakeEvent(3, "/Root/input");
+            stale.SetVersion(10);
+            auto& path = *stale.MutableEntity()->MutablePath();
+            path.SetPathType(NKikimrSchemeOp::EPathTypeTable);
+            path.MutablePathId()->SetLocalId(92);
+            path.SetCreateTxId(17);
+            auto& change = *stale.MutableChangefeedCreated();
+            change.SetName("obsolete");
+            change.SetBarrierTxId(18);
+            change.SetMode(NKikimrSchemeOp::ECdcStreamModeKeysOnly);
+            change.SetFormat(NKikimrSchemeOp::ECdcStreamFormatJson);
+            change.SetPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+            change.MutableSubscribers()->AddStreamNames("another_stream");
+            env.WriteEvent(stale);
+            env.ExecuteSchemeQuery(R"(
+                ALTER TABLE `/Root/input` ADD CHANGEFEED feed WITH (MODE = 'KEYS_ONLY', FORMAT = 'JSON');
+            )");
+            WaitUntil([&] { return env.FeedReady("/Root/dst/copy/feed"); }, "nested changefeed barrier");
+            UNIT_ASSERT(!env.Exists("/Root/dst/copy/obsolete"));
+            env.ExecuteDataQuery("UPSERT INTO `/Root/input` (key, value) VALUES (20u, 2u);");
+            WaitUntil([&] { return env.CountRows("/Root/dst/copy") == 2u; }, "nested live change");
+            WaitUntil([&] { return env.FeedOffset("/Root/dst/copy/feed") == 1u; }, "nested changefeed record");
+
+            env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/dst/job` SET (STATE = 'PAUSED');");
+            const auto checkSourcePinned = [&](const TString& endpoint, const TString& database) {
+                const auto result = env.RunSchemeQuery(Sprintf(R"(
+                    ALTER ASYNC REPLICATION `/Root/dst/job`
+                    SET (CONNECTION_STRING = "grpc://%s/?database=%s");
+                )", endpoint.c_str(), database.c_str()));
+                UNIT_ASSERT(!result.IsSuccess());
+                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "source endpoint or database of a nested replication");
+            };
+            checkSourcePinned("localhost:1", "/Root");
+            checkSourcePinned(env.Endpoint(), "/Other");
+        }
+    }
+
+    Y_UNIT_TEST(MappedNestedReplicationRefusesUnmarkedReplica) {
+        // given
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(false);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(false);
+        TSchemeObjectEventsEnv env(flags, false, {.NestedJob = "job"});
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "original"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u && env.FindEventsConsumer().has_value(); }, "legacy replica");
+        const auto id = env.DescribeSelf("/Root/dst/table").GetPathId();
+        UNIT_ASSERT(!env.DescribeReplicaTable().GetReplicationConfig().HasOwnerPathId());
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/input` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/input` (key, value) VALUES (20u, "other"u);)");
+
+        // when
+        auto event = MakeEvent(1, "/Root/src/job");
+        event.MutableEntity()->MutablePath()->SetPathType(NKikimrSchemeOp::EPathTypeReplication);
+        event.MutableEntity()->MutablePath()->MutablePathId()->SetLocalId(91);
+        auto& job = *event.MutableAsyncReplicationCreated();
+        job.SetEndpoint(env.Endpoint());
+        job.SetDatabase("/Root");
+        job.SetSource("/Root/input");
+        job.SetDestination("table");
+        env.WriteEvent(event);
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "after_conflict@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "after_conflict@as"); }, "event after nested CREATE");
+        UNIT_ASSERT(env.Exists("/Root/dst/job"));
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication("/Root/dst/job");
+            const auto& error = report.GetState().GetError();
+            return error.IssuesSize() && TStringBuf(error.GetIssues(0).message()).Contains("owned by another replication");
+        }, "nested ownership refusal");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf("/Root/dst/table").GetPathId(), id);
+        UNIT_ASSERT(!env.DescribeReplicaTable().GetReplicationConfig().HasOwnerPathId());
+        UNIT_ASSERT(env.CountRows("/Root/dst/table") == 1u);
+    }
+
+    Y_UNIT_TEST(NestedTableIgnoresEventsFromReplacementAtSamePath) {
+        // given
+        NKikimrReplication::TReplicationConfig config;
+        config.SetNestedTableOnly(true);
+        auto& root = *config.MutableSpecific()->AddTargets();
+        root.SetSrcPath("/Root/input");
+        root.SetDstPath("/Root/dst/copy");
+        TReplication replication(1, TPathId(1, 1), config, "/Root");
+        const auto tid = replication.AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>(root.GetSrcPath(), root.GetDstPath()));
+        auto* table = replication.FindTarget(tid);
+        table->SetStreamName("nested_stream");
+        table->SetStreamMetadata(true, TRowVersion(1, 1));
+        replication.AddTarget(TReplication::ETargetKind::IndexTable,
+            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/input/by_value", "/Root/dst/copy/by_value/indexImplTable", false));
+        TSchemeObjectEventDispatcher dispatcher;
+        const auto checkSkipped = [&](NKikimrSchemeObjectEvents::TEvent event) {
+            UNIT_ASSERT(dispatcher.Decide(replication, 3, event).Action == TSchemeObjectEventDispatcher::EAction::Skip);
+        };
+        const auto checkPair = [&](NKikimrSchemeObjectEvents::TEvent event) {
+            const auto decision = dispatcher.Decide(replication, 3, event);
+            UNIT_ASSERT_C(decision.Action == TSchemeObjectEventDispatcher::EAction::Apply, decision.Error);
+            UNIT_ASSERT_VALUES_EQUAL(decision.DstPath, "/Root/dst/copy");
+        };
+
+        // when / then
+        checkSkipped(MakeGrantsAltered(1, "/Root/input", "replacement@as"));
+        checkSkipped(MakeGrantsAltered(2, "/Root/input/child", "replacement@as"));
+        auto event = MakeEvent(3, "/Root/input");
+        event.MutableOwnerAltered();
+        checkSkipped(event);
+        event.MutableDirectoryCreated();
+        checkSkipped(event);
+        event.MutableTopicCreated();
+        checkSkipped(event);
+
+        auto& source = *event.MutableEntity()->MutablePath();
+        source.SetPathType(NKikimrSchemeOp::EPathTypeTable);
+        source.SetCreateTxId(17);
+        event.SetVersion(10);
+        event.MutableTableAltered();
+        checkSkipped(event);
+        event.MutableTableTruncated()->SetSourceSchemaVersion(2);
+        checkSkipped(event);
+        event.MutableTableTruncated()->SetBarrierTxId(18);
+        checkPair(event);
+        source.SetPathType(NKikimrSchemeOp::EPathTypeDir);
+        checkSkipped(event);
+        source.SetPathType(NKikimrSchemeOp::EPathTypeTable);
+        source.SetPath("/Root/input/by_value");
+        checkSkipped(event);
+        source.SetPath("/Root/input/child");
+        checkSkipped(event);
+        source.SetPath("/Root/input");
+        auto& key = *event.MutablePrimaryKeyExtended();
+        key.SetBarrierTxId(18);
+        key.SetPreviousPrimaryKeySize(1);
+        key.AddKeyColumnNames("key");
+        key.AddKeyColumnNames("value");
+        checkPair(event);
+        auto& constraints = *event.MutableColumnConstraintsChanged();
+        constraints.SetBarrierTxId(18);
+        constraints.AddColumns()->SetName("value");
+        checkPair(event);
+        auto& index = *event.MutableIndexCreated();
+        index.MutableDefinition()->SetName("by_id");
+        index.MutableDefinition()->SetType(NKikimrSchemeOp::EIndexTypeGlobal);
+        checkSkipped(event);
+        index.SetBarrierTxId(18);
+        checkPair(event);
+        event.MutableIndexDropped()->SetName("by_id");
+        event.MutableIndexDropped()->SetBarrierTxId(18);
+        checkPair(event);
+        event.MutableChangefeedCreated()->SetPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect);
+        checkSkipped(event);
+        event.MutableChangefeedCreated()->SetBarrierTxId(18);
+        checkSkipped(event);
+        event.MutableChangefeedCreated()->MutableSubscribers()->AddStreamNames("previous_stream");
+        checkSkipped(event);
+        event.MutableChangefeedCreated()->MutableSubscribers()->AddStreamNames("nested_stream");
+        checkPair(event);
+        event.MutableChangefeedAltered()->SetBarrierTxId(18);
+        event.MutableChangefeedAltered()->MutableSubscribers()->AddStreamNames("nested_stream");
+        checkPair(event);
+        event.MutableChangefeedDropped()->SetBarrierTxId(18);
+        event.MutableChangefeedDropped()->MutableSubscribers()->AddStreamNames("nested_stream");
+        checkPair(event);
+        table->SetStreamMetadata(false, TRowVersion(1, 1));
+        checkSkipped(event);
+    }
+
+    Y_UNIT_TEST(MappedNestedDropIgnoresLocalJob) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, {.NestedJob = "job"});
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer().has_value(); }, "outer replication");
+        env.ExecuteSchemeQuery(Sprintf(R"(
+            CREATE ASYNC REPLICATION `/Root/dst/job` FOR `/Root/src/table` AS `/Root/dst/local`
+            WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin");
+        )", env.Endpoint().c_str()));
+        const auto id = env.DescribeSelf("/Root/dst/job").GetPathId();
+        auto drop = MakeEvent(1, "/Root/src/job");
+        drop.MutableEntity()->MutablePath()->SetPathType(NKikimrSchemeOp::EPathTypeReplication);
+        drop.MutableEntity()->MutablePath()->MutablePathId()->SetLocalId(91);
+        drop.MutableAsyncReplicationDropped();
+
+        // when
+        env.WriteEvent(drop);
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "after_drop@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "after_drop@as"); }, "event after stale nested DROP");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf("/Root/dst/job").GetPathId(), id);
+        const auto config = env.ReplicationConfig("/Root/dst/job");
+        UNIT_ASSERT(!config.GetNestedTableOnly());
+        UNIT_ASSERT(!config.GetInitialScan());
     }
 
     Y_UNIT_TEST(GrantsAlteredReplacesDestinationAcl) {

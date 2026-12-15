@@ -296,6 +296,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         Ydb::Table::CreateTableRequest scheme;
         const auto description = result.GetTableDescription();
+        // A table target was admitted as a row table. Its path may have been
+        // replaced between discovery and the controller's create attempt.
+        if (Kind == TReplication::ETargetKind::Table && description.GetStoreType() != NYdb::NTable::EStoreType::Row) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Replication source is no longer a row table");
+        }
         description.SerializeTo(scheme);
 
         // SDK table descriptions do not retain literal defaults when serialized.
@@ -729,7 +734,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {
         const auto& config = table.GetReplicationConfig();
         if (StrictOwnership && Kind == TReplication::ETargetKind::Table && !NeedsSwitchover(table)) {
-            // Schema sync creates and never adopts: only a table carrying this replication's mark is ours.
+            // Strict targets may only resume a table with this replication's mark.
             return HasOwnMark(table);
         }
         // Tables without an owner keep the legacy behavior.
@@ -1574,7 +1579,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
         IsSwitchover(replication->GetConfig()),
         target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString(),
-        IsSchemaSync(replication->GetConfig())
+        IsSchemaSync(replication->GetConfig()) || replication->GetConfig().GetNestedTableOnly()
             || (target->GetKind() == TReplication::ETargetKind::Table && replication->CanReplicateColumnConstraints()),
         probeOnly);
 }
