@@ -32,8 +32,13 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
             }
 
             const auto createdAt = table->GetStreamCreatedAt();
+            if (!createdAt.Step || !createdAt.TxId) {
+                Decision->Action = EAction::Fail;
+                Decision->Error = TStringBuilder() << "Missing source changefeed creation timestamp for " << table->GetSrcPath();
+                return;
+            }
             const TRowVersion expected(Event.GetVersion(), txId);
-            if (createdAt.Step && expected.Step && (expected.Step < createdAt.Step || (txId && expected <= createdAt))) {
+            if (expected.Step && (expected.Step < createdAt.Step || (txId && expected <= createdAt))) {
                 Decision->Action = EAction::Skip;
                 return;
             }

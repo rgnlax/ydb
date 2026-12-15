@@ -281,6 +281,9 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         const auto& created = result.GetTopicDescription().GetCreationTimestamp();
         StreamCreatedAt = TRowVersion(created.PlanStep, created.TxId);
+        if (DescribeOnly) {
+            return DescribeStreamTable();
+        }
         const auto& consumers = result.GetTopicDescription().GetConsumers();
         const auto consumer = FindIf(consumers, [&](const auto& consumer) {
             return consumer.GetConsumerName() == SrcConsumerName;
@@ -463,9 +466,7 @@ public:
             return Finish(NYdb::TStatus(NYdb::EStatus::BAD_REQUEST, std::move(issues)));
         }
 
-        if (DescribeOnly) {
-            DescribeStreamTable();
-        } else if (NeedCreate) {
+        if (NeedCreate && !DescribeOnly) {
             RequestPermission();
         } else {
             CheckConsumerExists();

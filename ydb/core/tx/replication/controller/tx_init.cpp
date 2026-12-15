@@ -162,7 +162,7 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
-    bool LoadTargets(NIceDb::TNiceDb& db) {
+    bool LoadTargets(NIceDb::TNiceDb& db, THashSet<ui64>& withEvents) {
         auto rowset = db.Table<Schema::Targets>().Select();
         if (!rowset.IsReady()) {
             return false;
@@ -202,6 +202,7 @@ class TController::TTxInit: public TTxBase {
                 config = std::make_shared<TTargetTopic::TTopicConfig>(srcPath, dstPath);
                 break;
             case TReplication::ETargetKind::SchemeObjectEvents:
+                withEvents.insert(rid);
                 config = std::make_shared<TTargetSchemeObjectEvents::TSchemeObjectEventsConfig>(srcPath, dstPath);
                 break;
             }
@@ -255,7 +256,7 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
-    bool LoadSrcStreams(NIceDb::TNiceDb& db) {
+    bool LoadSrcStreams(NIceDb::TNiceDb& db, const THashSet<ui64>& withEvents) {
         auto rowset = db.Table<Schema::SrcStreams>().Select();
         if (!rowset.IsReady()) {
             return false;
@@ -280,9 +281,14 @@ class TController::TTxInit: public TTxBase {
             target->SetStreamState(state);
             target->SetStreamConsumerName(consumerName);
             if (rowset.HaveValue<Schema::SrcStreams::SchemaChanges>()) {
-                target->SetStreamMetadata(rowset.GetValue<Schema::SrcStreams::SchemaChanges>(),
-                    TRowVersion(rowset.GetValueOrDefault<Schema::SrcStreams::CreateStep>(0),
-                        rowset.GetValueOrDefault<Schema::SrcStreams::CreateTxId>(0)));
+                const TRowVersion createdAt(rowset.GetValueOrDefault<Schema::SrcStreams::CreateStep>(0),
+                    rowset.GetValueOrDefault<Schema::SrcStreams::CreateTxId>(0));
+                const bool needsDiscovery = state == TReplication::EStreamState::Ready
+                    && target->GetKind() == TReplication::ETargetKind::Table && withEvents.contains(rid)
+                    && (!createdAt.Step || !createdAt.TxId);
+                if (!needsDiscovery) {
+                    target->SetStreamMetadata(rowset.GetValue<Schema::SrcStreams::SchemaChanges>(), createdAt);
+                }
             }
 
             if (!rowset.Next()) {
@@ -493,12 +499,13 @@ class TController::TTxInit: public TTxBase {
 
     inline bool Load(NIceDb::TNiceDb& db) {
         Self->Reset();
+        THashSet<ui64> withEvents;
         return LoadSysParams(db)
             && LoadReplications(db)
             && LoadSchemaSync(db)
             && LoadSchemaObjects(db)
-            && LoadTargets(db)
-            && LoadSrcStreams(db)
+            && LoadTargets(db, withEvents)
+            && LoadSrcStreams(db, withEvents)
             && LoadTxIds(db)
             && LoadWorkers(db)
             && LoadCompletedSplitMergeWorkers(db)
