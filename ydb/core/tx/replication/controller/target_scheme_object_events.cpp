@@ -58,7 +58,9 @@ TString GetEventsSourceDatabase(const NKikimrReplication::TReplicationConfig& co
 }
 
 TString MakeEventsTargetSrcPath(const NKikimrReplication::TReplicationConfig& config, const TString& database) {
-    if (!AppData()->FeatureFlags.GetEnableSchemeObjectEvents() || !config.HasSpecific()) {
+    // The nested task follows its table's change stream. A database-wide
+    // subscription would also observe unrelated generations of the same path.
+    if (config.GetNestedTableOnly() || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents() || !config.HasSpecific()) {
         return {};
     }
 

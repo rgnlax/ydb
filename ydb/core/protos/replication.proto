@@ -209,6 +209,9 @@ message TReplicationConfig {
     }
     // 14 and 15 are claimed by the seeded-bootstrap and link plans.
     optional TSchemaSync SchemaSync = 16;
+    // Persisted at CREATE for nested jobs replayed from SchemeObjectEvents.
+    // Every discovery must resolve the mapped source to a single row table.
+    optional bool NestedTableOnly = 17 [default = false];
 
     reserved 6; // InitialSync
 }
