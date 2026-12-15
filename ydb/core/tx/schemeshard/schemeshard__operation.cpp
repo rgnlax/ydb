@@ -585,6 +585,11 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
             const auto originalTxId = receipt.GetValue<TReceipts::TxId>();
             const auto pathId = receipt.GetValue<TReceipts::PathId>();
             const auto& tx = record.GetTransaction(0);
+            if ((tx.HasModifyACL() || tx.HasAlterUserAttributes()) && pathId
+                && (tx.GetApplyIf().empty() || tx.GetApplyIf(0).GetPathId() != pathId))
+            {
+                return reject("Replicated metadata target has been replaced");
+            }
             if (tx.GetFailOnExist() && !tx.GetReplaceIfExists()) {
                 const TPathId created(Self->TabletID(), pathId);
                 if (!pathId || !Self->PathsById.contains(created)) {
@@ -621,11 +626,14 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
     void SaveSchemeObjectEvent(NIceDb::TNiceDb& db) {
         const auto& event = Request->Get()->Record.GetSchemeObjectEvent();
         const auto& owner = event.GetReplicationPathId();
+        const auto& tx = Request->Get()->Record.GetTransaction(0);
+        const auto pathId = (tx.HasModifyACL() || tx.HasAlterUserAttributes()) && !tx.GetApplyIf().empty()
+            ? tx.GetApplyIf(0).GetPathId() : Response->Record.GetPathId();
         db.Table<TReceipts>().Key(owner.GetOwnerId(), owner.GetLocalId(), event.GetTargetId(), event.GetProducerId())
             .Update(NIceDb::TUpdate<TReceipts::SeqNo>(event.GetSeqNo()),
                 NIceDb::TUpdate<TReceipts::Fingerprint>(event.GetFingerprint()),
                 NIceDb::TUpdate<TReceipts::TxId>(Request->Get()->Record.GetTxId()),
-                NIceDb::TUpdate<TReceipts::PathId>(Response->Record.GetPathId()),
+                NIceDb::TUpdate<TReceipts::PathId>(pathId),
                 NIceDb::TUpdate<TReceipts::Status>(Response->Record.GetStatus()));
     }
 

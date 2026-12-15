@@ -30,6 +30,7 @@ public:
         TPathId PathId;
         TString MirrorConsumer;
         bool ColumnsFollowStream = false;
+        bool AllowMissingOwner = false;
     };
 
     struct TDecision {
@@ -64,13 +65,19 @@ public:
     std::optional<TInFlight> Finish(ui64 replicationId, ui64 targetId, const TActorId& applier);
 
     void PersistApplied(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId, ui64 producerId, ui64 seqNo);
-    void SavePath(NIceDb::TNiceDb& db, const TWorkerId& worker, ui64 producerId, ui64 srcPathId, ui64 dstPathId);
+    void SavePath(NIceDb::TNiceDb& db, const TWorkerId& worker, ui64 producerId, ui64 srcPathId, ui64 dstPathId,
+        bool observedDirectory = false);
     void Cancel(ui64 replicationId, ui64 targetId);
     void RemoveTarget(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId);
 
 private:
     TMap<std::tuple<ui64, ui64, ui64>, ui64> LastSeqNo;
-    TMap<std::tuple<ui64, ui64, ui64, ui64>, ui64> CreatedPaths;
+    struct TPathBinding {
+        ui64 Owned = 0;
+        ui64 ObservedDirectory = 0;
+    };
+
+    TMap<std::tuple<ui64, ui64, ui64, ui64>, TPathBinding> PathBindings;
     TMap<std::pair<ui64, ui64>, TInFlight> InFlight;
 
 }; // TSchemeObjectEventDispatcher

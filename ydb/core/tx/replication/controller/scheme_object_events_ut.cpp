@@ -592,7 +592,9 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
 
         // when
-        env.WriteEvent(MakeGrantsAltered(1, "/Root/src/table", "user1@as"));
+        auto restricted = MakeGrantsAltered(1, "/Root/src/table", "user1@as");
+        restricted.MutableGrantsAltered()->MutableAcl()->SetInterruptInheritance(true);
+        env.WriteEvent(restricted);
         env.WriteEvent(MakeGrantsAltered(1, "/Root/src/table", "user2@as"));
         env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "marker@as"));
 
@@ -600,6 +602,56 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "grants on the replication root");
         UNIT_ASSERT(env.HasAce("/Root/dst/table", "user1@as"));
         UNIT_ASSERT(!env.HasAce("/Root/dst/table", "user2@as"));
+        UNIT_ASSERT(NACLib::TACL(env.DescribeSelf("/Root/dst/table").GetACL()).GetInterruptInheritance());
+
+        // when
+        auto reset = MakeEvent(3, "/Root/src/table");
+        reset.MutableGrantsAltered()->MutableAcl();
+        env.WriteEvent(reset);
+        env.WriteEvent(MakeGrantsAltered(4, "/Root/src", "reset@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "reset@as"); }, "explicitly empty ACL applied");
+        const NACLib::TACL acl(env.DescribeSelf("/Root/dst/table").GetACL());
+        UNIT_ASSERT(!acl.GetInterruptInheritance());
+        UNIT_ASSERT_VALUES_EQUAL(acl.ACESize(), 0);
+    }
+
+    Y_UNIT_TEST_TWIN(RejectedGrantPreservesLocalAcl, ReplaceTable) {
+        // given
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        env.WriteEvent(MakeGrantsAltered(1, "/Root/src/table", "initial@as"));
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "initial@as"); }, "initial grant");
+        auto grant = MakeGrantsAltered(2, "/Root/src/table", "source@as");
+        if (ReplaceTable) {
+            const auto originalId = env.DescribeSelf("/Root/dst/table").GetPathId();
+            env.ExecuteSchemeQuery("DROP TABLE `/Root/dst/table`;");
+            env.ExecuteSchemeQuery("CREATE TABLE `/Root/dst/table` (key Uint32, PRIMARY KEY (key));");
+            UNIT_ASSERT_UNEQUAL(env.DescribeSelf("/Root/dst/table").GetPathId(), originalId);
+        } else {
+            grant.MutableGrantsAltered()->ClearAcl();
+        }
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/dst/table` TO `local@as`;");
+        const auto before = env.DescribeSelf("/Root/dst/table").GetACL();
+
+        // when
+        env.WriteEvent(grant);
+
+        // then
+        const TStringBuf expected = ReplaceTable ? "unowned catalog path" : "no ACL snapshot";
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return AnyOf(report.GetTargets(), [&](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                    && TStringBuf(target.GetIssues(0).message()).Contains(expected);
+            });
+        }, "unsafe grant rejected");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf("/Root/dst/table").GetACL(), before);
+        UNIT_ASSERT(env.HasAce("/Root/dst/table", "local@as"));
+        UNIT_ASSERT(!env.HasAce("/Root/dst/table", "source@as"));
     }
 
     Y_UNIT_TEST(MissingGrantDestinationFailsOnlyEventsTarget) {
@@ -732,6 +784,63 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.HasAce("/Root/dst", "after_missing@as"); }, "missing DROP was a no-op");
     }
 
+    Y_UNIT_TEST(RetryRootGrantAfterConcurrentChildCreation) {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
+        const auto rootId = env.DescribeSelf("/Root/dst").GetPathId();
+        TAutoPtr<IEventHandle> held;
+        ui64 firstTxId = 0;
+        ui64 firstVersion = 0;
+        bool stale = false;
+        bool retried = false;
+        auto describe = runtime.AddObserver<TEvSchemeShard::TEvDescribeScheme>([&](const auto& ev) {
+            if (ev->Get()->Record.GetPath() == "/Root/dst") {
+                runtime.EnableScheduleForActor(ev->Sender);
+            }
+        });
+        auto proposals = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetSchemeObjectEvent().GetProducerId() != ProducerId) {
+                return;
+            }
+            const auto& fence = record.GetTransaction(0).GetApplyIf(0);
+            UNIT_ASSERT_VALUES_EQUAL(fence.GetPathId(), rootId);
+            UNIT_ASSERT(fence.HasPathVersion());
+            if (!firstTxId) {
+                firstTxId = record.GetTxId();
+                firstVersion = fence.GetPathVersion();
+                held.Reset(ev.Release());
+            } else {
+                UNIT_ASSERT(stale);
+                UNIT_ASSERT_UNEQUAL(record.GetTxId(), firstTxId);
+                UNIT_ASSERT_GT(fence.GetPathVersion(), firstVersion);
+                retried = true;
+            }
+        });
+        auto replies = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransactionResult>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (firstTxId && record.GetTxId() == firstTxId) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
+                UNIT_ASSERT_STRING_CONTAINS(record.GetReason(), "ApplyIf");
+                stale = true;
+            }
+        });
+
+        // when
+        env.WriteEvent(MakeGrantsAltered(1, "/Root/src", "root_grant@as"));
+        runtime.WaitFor("first grant proposal", [&] { return !!held; }, TDuration::Seconds(60));
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/dst/new_child` (id Uint64, PRIMARY KEY (id));");
+        runtime.Send(held.Release());
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "root_grant@as"); }, "root grant retried");
+        UNIT_ASSERT(stale && retried);
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf("/Root/dst").GetPathId(), rootId);
+    }
+
     Y_UNIT_TEST(DelayedMkdirDoesNotAdoptImplicitDirectory) {
         // given
         TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, NTestHelpers::ERuntimeMode::RealThreads, "dir/table");
@@ -750,7 +859,10 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
 
         // then
         WaitUntil([&] { return env.HasAce("/Root/dst", "after_mkdir@as"); }, "delayed directory events");
-        auto drop = MakeEvent(4, "/Root/src/dir");
+        env.RestartSchemeShardAndController();
+        env.WriteEvent(MakeGrantsAltered(4, "/Root/src/dir", "observed@as"));
+        WaitUntil([&] { return env.HasAce("/Root/dst/dir", "observed@as"); }, "metadata for the observed generation");
+        auto drop = MakeEvent(5, "/Root/src/dir");
         drop.MutableDirectoryDropped();
         env.WriteEvent(drop);
         WaitUntil([&] { return env.EventsIssue("unowned destination path"); }, "no ownership from implicit MkDir");
@@ -771,6 +883,40 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         // then
         WaitUntil([&] { return env.EventsIssue("unowned destination directory"); }, "rejected local MkDir");
         UNIT_ASSERT(env.Exists("/Root/dst/dir/child"));
+    }
+
+    Y_UNIT_TEST_TWIN(RejectGrantOnUnownedDescendant, ReplacedDirectory) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
+        const TString path = "/Root/dst/dir";
+        if (ReplacedDirectory) {
+            auto create = MakeEvent(1, "/Root/src/dir");
+            create.MutableDirectoryCreated();
+            env.WriteEvent(create);
+            env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "created@as"));
+            WaitUntil([&] { return env.HasAce("/Root/dst", "created@as"); }, "directory ownership");
+            const auto originalId = env.DescribeSelf(path).GetPathId();
+            env.RestartSchemeShardAndController();
+            auto drop = MakeEvent(3, "/Root/src/dir");
+            drop.MutableDirectoryDropped();
+            const auto local = TSchemeObjectEventsEnv::EOrigin::Local;
+            UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(drop, path, local).GetStatus(), NKikimrScheme::StatusAccepted);
+            UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(create, path, local).GetStatus(), NKikimrScheme::StatusAccepted);
+            UNIT_ASSERT_UNEQUAL(env.DescribeSelf(path).GetPathId(), originalId);
+        } else {
+            env.ExecuteSchemeQuery("CREATE TABLE `/Root/dst/dir` (id Uint64, PRIMARY KEY (id));");
+        }
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/dst/dir` TO `local@as`;");
+        const auto before = env.DescribeSelf(path).GetACL();
+
+        // when
+        env.WriteEvent(MakeGrantsAltered(ReplacedDirectory ? 3 : 1, "/Root/src/dir", "source@as"));
+
+        // then
+        WaitUntil([&] { return env.EventsIssue("unowned destination path"); }, "unowned descendant rejected");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf(path).GetACL(), before);
+        UNIT_ASSERT(!env.HasAce(path, "source@as"));
     }
 
     Y_UNIT_TEST_TWIN(RejectMetadataOnReplacedSequence, Grants) {
