@@ -190,8 +190,9 @@ namespace NSchemeShardUT_Private {
 
         void SetupLogging(TTestActorRuntime& runtime);
 
-    private:
         static std::function<IActor*(const TActorId&, TTabletStorageInfo*)> GetTabletCreationFunc(ui32 type);
+
+    private:
         void AddDomain(TTestActorRuntime& runtime, TAppPrepare& app, ui32 domainUid, ui64 hive, ui64 schemeRoot, ui32 storagePoolCount);
 
         void BootSchemeShard(TTestActorRuntime& runtime, ui64 schemeRoot);
