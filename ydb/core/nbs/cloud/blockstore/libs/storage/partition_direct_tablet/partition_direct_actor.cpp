@@ -13,6 +13,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/classic_volume.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/direct_block_group_impl.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/fast_path_service.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/region_geometry.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/vchunk_config.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/protos/partition_direct.pb.h>
@@ -23,6 +24,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/vhost/server.h>
 
 #include <ydb/core/nbs/cloud/storage/core/libs/actors/helpers.h>
+#include <ydb/core/nbs/cloud/storage/core/libs/common/error.h>
 
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/tabletid.h>
@@ -32,6 +34,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/mon.h>
 
+#include <util/generic/algorithm.h>
 #include <util/system/fs.h>
 
 #include <unistd.h>
@@ -47,6 +50,82 @@ namespace {
 
 using TEvStatVolumeResponse =
     NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeResponse;
+
+using TDirectBlockGroupsConnections =
+    ::NYdb::NBS::PartitionDirect::NProto::TDirectBlockGroupsConnections;
+
+TResultOrError<TDirectBlockGroupsConnections> ParseInitialAllocation(
+    const NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult&
+        record,
+    ui32 expectedVChunks)
+{
+    if (!record.HasStatus()) {
+        return MakeError(E_REJECTED, "Missing BSController allocation status");
+    }
+
+    if (record.GetStatus() != NKikimrProto::EReplyStatus::OK) {
+        return MakeError(
+            E_REJECTED,
+            TStringBuilder() << "BSController error " << record.GetStatus()
+                             << ": " << record.GetErrorReason());
+    }
+
+    if (record.ResponsesSize() != DefaultVolumeDirectBlockGroupCount) {
+        return MakeError(
+            E_REJECTED,
+            TStringBuilder() << "BSController returned "
+                             << record.ResponsesSize()
+                             << " groups, expected "
+                             << DefaultVolumeDirectBlockGroupCount);
+    }
+
+    TDirectBlockGroupsConnections ids;
+    for (const auto& group: record.GetResponses()) {
+        const size_t dbgId = ids.DirectBlockGroupConnectionsSize();
+        if (!group.HasDirectBlockGroupId() ||
+            group.GetDirectBlockGroupId() != dbgId)
+        {
+            return MakeError(
+                E_REJECTED,
+                TStringBuilder() << "Expected DirectBlockGroup " << dbgId
+                                 << ", got " << group.GetDirectBlockGroupId());
+        }
+        if (group.NodesSize() < DirectBlockGroupHostCount ||
+            group.NodesSize() > MaxHostCount)
+        {
+            return MakeError(
+                E_REJECTED,
+                TStringBuilder() << "Invalid host count " << group.NodesSize()
+                                 << " for DirectBlockGroup " << dbgId);
+        }
+        if (!group.HasActualNumVChunks() ||
+            group.GetActualNumVChunks() != expectedVChunks)
+        {
+            return MakeError(
+                E_REJECTED,
+                TStringBuilder() << "DirectBlockGroup " << dbgId << " has "
+                                 << group.GetActualNumVChunks()
+                                 << " vchunks, expected " << expectedVChunks);
+        }
+
+        auto* connections = ids.AddDirectBlockGroupConnections();
+        for (const auto& node: group.GetNodes()) {
+            if (!node.GetDDiskId().GetNodeId() ||
+                !node.GetPersistentBufferDDiskId().GetNodeId())
+            {
+                return MakeError(
+                    E_REJECTED,
+                    TStringBuilder() << "Incomplete DDisk/PBuffer pair for "
+                                     << "DirectBlockGroup " << dbgId);
+            }
+            auto* connection = connections->AddConnections();
+            connection->MutableDDiskId()->CopyFrom(node.GetDDiskId());
+            connection->MutablePersistentBufferDDiskId()->CopyFrom(
+                node.GetPersistentBufferDDiskId());
+        }
+    }
+    return ids;
+}
 
 }   // namespace
 
@@ -436,17 +515,25 @@ TFastPathServicePtr TPartitionActor::CreateFastPathService(
 
 ///////////////////////////////////////////////////////////////////////////////
 
-void TPartitionActor::AllocateDDiskBlockGroup(const NActors::TActorContext& ctx)
+ui32 TPartitionActor::GetInitialVChunksPerGroup() const
 {
-    auto request = MakeAllocateDDiskBlockGroupRequest();
-
     const ui64 regionsCount = GetRegionCount(
         VolumeConfig.GetPartitions(0).GetBlockCount(),
         VolumeConfig.GetBlockSize(),
         StorageConfig->GetVChunkSize());
-    const ui32 vChunkPerDbgCount = GetVChunkCountPerDirectBlockGroup(
+    return GetVChunkCountPerDirectBlockGroup(
         regionsCount,
         DefaultVolumeDirectBlockGroupCount);
+}
+
+void TPartitionActor::AllocateDDiskBlockGroup(const NActors::TActorContext& ctx)
+{
+    if (PendingVolumeConfigStores) {
+        return;
+    }
+
+    auto request = MakeAllocateDDiskBlockGroupRequest();
+    const ui32 vChunkPerDbgCount = GetInitialVChunksPerGroup();
 
     for (size_t i = 0; i < DefaultVolumeDirectBlockGroupCount; i++) {
         auto* query = request->Record.AddQueries();
@@ -454,10 +541,25 @@ void TPartitionActor::AllocateDDiskBlockGroup(const NActors::TActorContext& ctx)
         query->SetTargetNumVChunks(vChunkPerDbgCount);
     }
 
+    EraseNodesIf(
+        BscRequestsInFlight,
+        [](const auto& pending)
+        { return pending.second == EBscRequest::InitialAllocation; });
     SendToBsc(
         ctx,
         EBscRequest::InitialAllocation,
         THolder<IEventBase>(request.release()));
+}
+
+void TPartitionActor::RetryInitialAllocation(const NActors::TActorContext& ctx)
+{
+    if (!InitialAllocationRetryScheduled) {
+        return;
+    }
+    InitialAllocationRetryScheduled = false;
+    if (!DDiskBlockGroupAllocated && BscRequestsInFlight.empty()) {
+        AllocateDDiskBlockGroup(ctx);
+    }
 }
 
 std::unique_ptr<TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>
@@ -758,35 +860,31 @@ void TPartitionActor::HandleInitialAllocationResult(
         return;
     }
 
-    const auto* msg = ev->Get();
+    if (PendingVolumeConfigStores) {
+        return;
+    }
 
-    if (msg->Record.GetStatus() == NKikimrProto::EReplyStatus::OK) {
-        TDirectBlockGroupsConnections ids;
-        for (size_t i = 0; i < VChunkPerRegionCount; i++) {
-            auto* directBlockGroupConnections =
-                ids.AddDirectBlockGroupConnections();
-            const auto& response = msg->Record.GetResponses()[i];
-            for (const auto& node: response.GetNodes()) {
-                auto* connection =
-                    directBlockGroupConnections->AddConnections();
-                connection->MutableDDiskId()->CopyFrom(node.GetDDiskId());
-                connection->MutablePersistentBufferDDiskId()->CopyFrom(
-                    node.GetPersistentBufferDDiskId());
-            }
-        }
-
-        DDiskBlockGroupAllocated = true;
-        ExecuteTx(ctx, CreateTx<TStorePartitionIds>(std::move(ids)));
-    } else {
+    auto ids = ParseInitialAllocation(
+        ev->Get()->Record,
+        GetInitialVChunksPerGroup());
+    if (HasError(ids)) {
         LOG_ERROR(
             ctx,
             NKikimrServices::NBS_PARTITION,
-            "%s HandleControllerAllocateDDiskBlockGroupResult finished with "
-            "error: %d, reason: %s",
+            "%s Initial allocation failed: %s",
             LogTitle.GetWithTime().c_str(),
-            msg->Record.GetStatus(),
-            msg->Record.GetErrorReason().data());
+            FormatError(ids.GetError()).c_str());
+        if (!InitialAllocationRetryScheduled && BscRequestsInFlight.empty()) {
+            InitialAllocationRetryScheduled = true;
+            ctx.Schedule(
+                InitialAllocationRetryDelay.GetDelayAndIncrease(),
+                new TEvents::TEvWakeup());
+        }
+        return;
     }
+
+    DDiskBlockGroupAllocated = true;
+    ExecuteTx(ctx, CreateTx<TStorePartitionIds>(ids.ExtractResult()));
 }
 
 void TPartitionActor::HandleGetLoadActorAdapterActorId(
@@ -880,6 +978,7 @@ void TPartitionActor::HandleUpdateVolumeConfig(
         LogTitle.GetWithTime().c_str(),
         volumeConfig.DebugString().c_str());
 
+    ++PendingVolumeConfigStores;
     ExecuteTx(ctx, CreateTx<TStoreVolumeConfig>(volumeConfig));
 
     ReplyUpdateVolumeConfig(ctx, ev, NKikimrBlockStore::OK);
@@ -1094,6 +1193,7 @@ STFUNC(TPartitionActor::StateWork)
         ev->Sender.LocalId());
 
     switch (ev->GetTypeRewrite()) {
+        CFunc(TEvents::TEvWakeup::EventType, RetryInitialAllocation);
         HFunc(
             TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult,
             HandleControllerAllocateDDiskBlockGroupResult);

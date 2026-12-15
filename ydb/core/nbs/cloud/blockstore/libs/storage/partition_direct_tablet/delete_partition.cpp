@@ -431,6 +431,7 @@ STFUNC(TPartitionActor::StateDelete)
         // The Run() future is not cancelled by Stop(); ignore a late ready
         // signal
         IgnoreFunc(TEvPartitionDirectPrivate::TEvFastPathServiceReady);
+        IgnoreFunc(TEvents::TEvWakeup);
         default:
             HandleCommonEvents(ev);
             break;
