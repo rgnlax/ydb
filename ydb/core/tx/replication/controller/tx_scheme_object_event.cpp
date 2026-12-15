@@ -206,6 +206,12 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                         }
                     }
                 }
+                // MOVE can retire the source feed before its TRUNCATE record reaches us.
+                // Its DROP and CREATE are behind this event on the same reader. A catalog
+                // walk can establish that the old generation is gone without ACKing it early.
+                if (truncate && Decision->Action == EAction::Wait && IsSchemaSync(Replication->GetConfig())) {
+                    Decision->Action = EAction::RefreshCatalog;
+                }
                 return;
             }
 
@@ -274,6 +280,11 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
             const auto& record = Ev->Get()->Record;
             barrier.ObjectReporter.emplace(TWorkerId::Parse(record.GetWorker()), record.GetOffset());
             barrier.WaitingForIndexEvent = false;
+            if (truncate && barrier.Phase == ESchemaBarrierPhase::Collecting && IsSchemaSync(Replication->GetConfig())) {
+                // Some partitions can still be missing when the feed is retired.
+                Decision->Action = EAction::RefreshCatalog;
+                return;
+            }
             ResumeBarrier = key;
             return;
         }

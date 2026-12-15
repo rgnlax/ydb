@@ -222,10 +222,13 @@ class TReplication::TImpl: public TLagProvider {
         for (const auto& target : Config.GetSpecific().GetTargets()) {
             request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
         }
-        for (const auto& [_, object] : SchemaSync.Objects) {
+        for (auto& [_, object] : SchemaSync.Objects) {
             if (object.State == ESchemaObjectState::Active) {
+                if (object.StreamCheck) {
+                    object.StreamCheck->RoundId = SchemaRoundId + 1;
+                }
                 request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind,
-                    object.Kind == ETargetKind::Table && HeldTargets.contains(object.TargetId)});
+                    object.Kind == ETargetKind::Table && (object.StreamCheck || HeldTargets.contains(object.TargetId))});
             }
         }
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
