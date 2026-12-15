@@ -7,12 +7,22 @@
 #include <ydb/core/scheme_object_events/sender.h>
 #include <ydb/library/query_actor/query_actor.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
 #include <util/random/random.h>
 
 namespace NKikimr::NWorkloadManager {
 
 TString GetClassifierOutboxPath() {
     return TResourcePoolClassifierConfig::GetBehaviour()->GetStorageTablePath() + "_events";
+}
+
+TString GetClassifierProgressPath() {
+    return TResourcePoolClassifierConfig::GetBehaviour()->GetStorageTablePath() + "_progress";
+}
+
+TString GetClassifierPoolDrainsPath() {
+    return TResourcePoolClassifierConfig::GetBehaviour()->GetStorageTablePath() + "_pool_drains";
 }
 
 TString GetClassifierOwnersPath() {
@@ -75,6 +85,8 @@ NKikimrSchemeObjectEvents::TEvent MakeClassifierEvent(const TString& database, c
 struct TEvOutboxBatch: TEventLocal<TEvOutboxBatch, EventSpaceBegin(TEvents::ES_PRIVATE)> {
     TString Database;
     ui64 Producer = 0;
+    TEventTopicIdentity Topic;
+    TPathId Pool;
     TVector<TOutboxRecord> Records;
 };
 
@@ -94,10 +106,15 @@ private:
             params.AddParam("$database").Utf8(Database).Build();
             params.AddParam("$delivered").Uint64(Delivered).Build();
             RunDataQuery(TStringBuilder() << "DECLARE $database AS Utf8; DECLARE $delivered AS Uint64;"
-                << " DELETE FROM `" << table << "` WHERE database = $database AND seq_no > 0ul AND seq_no <= $delivered;", &params);
+                << " DELETE FROM `" << table << "` WHERE database = $database AND seq_no > 0ul AND seq_no <= $delivered;",
+                &params, TTxControl::BeginAndCommitTx(), TDuration::Seconds(5));
         } else {
-            RunDataQuery(TStringBuilder() << "SELECT database, seq_no, producer, body FROM `" << table
-                << "` WHERE seq_no > 0ul ORDER BY database, seq_no LIMIT 100;");
+            NYdb::TParamsBuilder params;
+            params.AddParam("$cursor").Utf8(Database).Build();
+            RunDataQuery(TStringBuilder() << "DECLARE $cursor AS Utf8;"
+                << " SELECT database, seq_no, producer, body FROM `" << table
+                << "` WHERE database > $cursor AND seq_no > 0ul ORDER BY database, seq_no LIMIT 100;",
+                &params, TTxControl::BeginAndCommitTx(), TDuration::Seconds(5));
         }
     }
 
@@ -117,14 +134,26 @@ private:
             }
             const auto producer = rows.ColumnParser("producer").GetOptionalUint64().value_or(0);
             const auto seqNo = rows.ColumnParser("seq_no").GetOptionalUint64().value_or(0);
-            NKikimrSchemeObjectEvents::TEvent event;
+            Batch->Database = database;
+            NKikimrSchemeObjectEvents::TClassifierPublication item;
             if (!database || !producer || !seqNo || (Batch->Producer && producer != Batch->Producer)
-                || !event.ParseFromString(rows.ColumnParser("body").GetOptionalString().value_or(""))
-                || event.GetEntity().GetPath().GetPath() != database)
+                || !item.ParseFromString(rows.ColumnParser("body").GetOptionalString().value_or(""))
+                || !item.HasTopic() || !item.GetEvent().GetEntity().GetPath().HasPathId()
+                || item.GetEvent().GetEntity().GetPath().GetPath() != database)
             {
                 return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Malformed classifier outbox row");
             }
-            Batch->Database = database;
+            auto& event = *item.MutableEvent();
+            const TEventTopicIdentity topic{TPathId::FromProto(event.GetEntity().GetPath().GetPathId()), TPathId::FromProto(item.GetTopic())};
+            const auto pool = item.HasPool() ? TPathId::FromProto(item.GetPool()) : TPathId{};
+            if (!topic.Domain || !topic.Topic || (item.HasPool() && !pool)) {
+                return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Missing classifier publication identity");
+            }
+            if (!Batch->Records.empty() && (Batch->Topic != topic || Batch->Pool != pool)) {
+                break;
+            }
+            Batch->Topic = topic;
+            Batch->Pool = pool;
             Batch->Producer = producer;
             event.SetProducerId(producer);
             event.SetSeqNo(seqNo);
@@ -148,6 +177,110 @@ private:
     THolder<TEvOutboxBatch> Batch = MakeHolder<TEvOutboxBatch>();
 };
 
+struct TEvPoolDrainResult: TEventLocal<TEvPoolDrainResult, EventSpaceBegin(TEvents::ES_PRIVATE) + 1> {
+    bool Pending = false;
+    TString Error;
+};
+
+class TPoolDrainQuery: public TQueryBase {
+public:
+    TPoolDrainQuery(const TString& database, const TString& databaseId, const TString& poolId)
+        : TQueryBase(NKikimrServices::METADATA_PROVIDER, {}, {}, true)
+        , DatabasePath(database)
+        , DatabaseId(databaseId)
+        , PoolId(poolId)
+    {}
+
+private:
+    void OnRunQuery() override {
+        NYdb::TParamsBuilder params;
+        params.AddParam("$database").Utf8(DatabasePath).Build();
+        params.AddParam("$database_id").Utf8(DatabaseId).Build();
+        params.AddParam("$pool").Utf8(PoolId).Build();
+        RunDataQuery(TStringBuilder()
+            << "DECLARE $database AS Utf8; DECLARE $database_id AS Utf8; DECLARE $pool AS Utf8;"
+            << " SELECT name FROM `" << TResourcePoolClassifierConfig::GetBehaviour()->GetStorageTablePath()
+            << "` WHERE database = $database_id AND JSON_VALUE(config, '$.resource_pool' RETURNING Utf8) = $pool LIMIT 1;"
+            << " SELECT seq_no FROM `" << GetClassifierOutboxPath()
+            << "` WHERE database = $database AND seq_no IN (SELECT seq_no FROM `" << GetClassifierPoolDrainsPath()
+            << "` WHERE database = $database_id AND pool = $pool);",
+            &params, TTxControl::BeginAndCommitTx(), TDuration::Seconds(5));
+    }
+
+    void OnQueryResult() override {
+        if (ResultSets.size() != 2) {
+            return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Missing classifier publication result");
+        }
+        if (ResultSets[0].RowsCount()) {
+            return Finish(Ydb::StatusIds::PRECONDITION_FAILED, "A classifier still references the resource pool");
+        }
+        Result->Pending = ResultSets[1].RowsCount() != 0;
+        Finish();
+    }
+
+    void OnFinish(Ydb::StatusIds::StatusCode status, NYql::TIssues&& issues) override {
+        if (status != Ydb::StatusIds::SUCCESS) {
+            Result->Error = TStringBuilder() << "Cannot verify classifier publication before dropping pool " << PoolId
+                << ": " << issues.ToOneLineString();
+        }
+        Send(Owner, Result.Release());
+    }
+
+    const TString DatabasePath;
+    const TString DatabaseId;
+    const TString PoolId;
+    THolder<TEvPoolDrainResult> Result = MakeHolder<TEvPoolDrainResult>();
+};
+
+class TPoolDrainBarrier: public TActorBootstrapped<TPoolDrainBarrier> {
+public:
+    TPoolDrainBarrier(const TString& database, const TString& databaseId, const TString& poolId,
+        std::function<void(const TString&)> callback)
+        : Database(CanonizePath(database))
+        , DatabaseId(databaseId)
+        , PoolId(poolId)
+        , Callback(std::move(callback))
+    {}
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+        Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup(1));
+        Check();
+    }
+
+private:
+    STRICT_STFUNC(StateWork,
+        hFunc(TEvPoolDrainResult, Handle);
+        hFunc(TEvents::TEvWakeup, Handle);
+    )
+
+    void Check() {
+        Register(new TPoolDrainQuery(Database, DatabaseId, PoolId));
+    }
+
+    void Handle(TEvPoolDrainResult::TPtr& ev) {
+        if (ev->Get()->Pending && !ev->Get()->Error) {
+            Schedule(TDuration::MilliSeconds(250), new TEvents::TEvWakeup());
+            return;
+        }
+        Callback(ev->Get()->Error);
+        PassAway();
+    }
+
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        if (!ev->Get()->Tag) {
+            return Check();
+        }
+        Callback(TStringBuilder() << "Timed out waiting for classifier publication before dropping pool " << PoolId);
+        PassAway();
+    }
+
+    const TString Database;
+    const TString DatabaseId;
+    const TString PoolId;
+    const std::function<void(const TString&)> Callback;
+};
+
 class TClassifierPublisher: public TActorBootstrapped<TClassifierPublisher> {
 public:
     void Bootstrap() {
@@ -163,50 +296,109 @@ public:
 private:
     STATEFN(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            sFunc(NMetadata::NProvider::TEvRefreshSubscriberData, ReadOutbox);
-            sFunc(TEvents::TEvWakeup, ReadOutbox);
+            sFunc(NMetadata::NProvider::TEvRefreshSubscriberData, PollOutbox);
+            sFunc(TEvents::TEvWakeup, PollOutbox);
             hFunc(TEvOutboxBatch, Handle);
             hFunc(TEvSchemeObjectEvents::TEvDelivered, Handle);
+            hFunc(TEvSchemeObjectEvents::TEvTopicReplaced, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
 
+    void PollOutbox() {
+        const auto now = TActivationContext::Now();
+        if (Scan && now >= ScanDeadline) {
+            Scan = {};
+        }
+        for (auto it = Deliveries.begin(); it != Deliveries.end();) {
+            if (it->second.Deadline <= now) {
+                if (!it->second.Confirming) {
+                    Send(it->first, new TEvents::TEvPoison());
+                }
+                Deliveries.erase(it++);
+            } else {
+                ++it;
+            }
+        }
+        ReadOutbox();
+        Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+    }
+
     void ReadOutbox() {
-        Register(new TOutboxQuery());
+        if (!Scan && Deliveries.size() < MaxSenders) {
+            Scan = Register(new TOutboxQuery(Cursor));
+            ScanDeadline = TActivationContext::Now() + DeliveryTimeout;
+        }
     }
 
     void Handle(TEvOutboxBatch::TPtr& ev) {
-        auto& batch = *ev->Get();
-        if (batch.Records.empty()) {
-            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+        if (ev->Sender != Scan) {
+            if (Deliveries.erase(ev->Sender)) {
+                ReadOutbox();
+            }
             return;
         }
-
-        Database = std::move(batch.Database);
-        LastSeqNo = batch.Records.back().SeqNo;
-        Sender = Register(CreateEventSender(SelfId(), batch.Producer, MakeEventsTopicPath(Database), std::move(batch.Records)));
+        Scan = {};
+        auto& batch = *ev->Get();
+        Cursor = batch.Database;
+        if (!Cursor) {
+            return;
+        }
+        const bool busy = AnyOf(Deliveries, [&](const auto& entry) { return entry.second.Database == Cursor; });
+        if (!busy && !batch.Records.empty()) {
+            const auto lastSeqNo = batch.Records.back().SeqNo;
+            const auto sender = Register(CreateEventSender(SelfId(), batch.Producer, MakeEventsTopicPath(Cursor),
+                std::move(batch.Records), batch.Pool, batch.Topic));
+            Deliveries.emplace(sender, TDelivery{Cursor, lastSeqNo, TActivationContext::Now() + DeliveryTimeout});
+        }
+        ReadOutbox();
     }
 
     void Handle(TEvSchemeObjectEvents::TEvDelivered::TPtr& ev) {
         const auto& delivered = ev->Get()->SeqNos;
-        if (ev->Sender != Sender || delivered.empty() || delivered.back() != LastSeqNo) {
-            return;
+        const auto* pending = Deliveries.FindPtr(ev->Sender);
+        if (pending && !delivered.empty() && delivered.back() == pending->LastSeqNo) {
+            ConfirmBatch(ev->Sender);
         }
-        Send(Sender, new TEvents::TEvPoison());
-        Sender = {};
-        Register(new TOutboxQuery(Database, LastSeqNo));
+    }
+
+    void Handle(TEvSchemeObjectEvents::TEvTopicReplaced::TPtr& ev) {
+        if (const auto* pending = Deliveries.FindPtr(ev->Sender)) {
+            YDB_LOG_WARN_COMP(NKikimrServices::METADATA_PROVIDER, "Obsolete classifier outbox destination",
+                {"database", pending->Database}, {"lastSeqNo", pending->LastSeqNo});
+            ConfirmBatch(ev->Sender);
+        }
+    }
+
+    void ConfirmBatch(const TActorId& sender) {
+        Send(sender, new TEvents::TEvPoison());
+        const auto pending = Deliveries.at(sender);
+        Deliveries.erase(sender);
+        const auto query = Register(new TOutboxQuery(pending.Database, pending.LastSeqNo));
+        Deliveries.emplace(query, TDelivery{pending.Database, pending.LastSeqNo, TActivationContext::Now() + DeliveryTimeout, true});
     }
 
     void PassAway() override {
-        if (Sender) {
-            Send(Sender, new TEvents::TEvPoison());
+        for (const auto& entry : Deliveries) {
+            if (!entry.second.Confirming) {
+                Send(entry.first, new TEvents::TEvPoison());
+            }
         }
         TActorBootstrapped<TClassifierPublisher>::PassAway();
     }
 
-    TActorId Sender;
-    TString Database;
-    ui64 LastSeqNo = 0;
+    struct TDelivery {
+        TString Database;
+        ui64 LastSeqNo;
+        TInstant Deadline;
+        bool Confirming = false;
+    };
+    static constexpr size_t MaxSenders = 4;
+    static constexpr auto DeliveryTimeout = TDuration::Seconds(10);
+    THashMap<TActorId, TDelivery> Deliveries;
+    TActorId Scan;
+    TInstant ScanDeadline;
+    TString Cursor;
 };
 
 }
@@ -221,6 +413,9 @@ std::vector<TStage::TPtr> TResourcePoolClassifierManager::GetPreconditions(
     const auto database = CanonizePath(context.GetExternalData().GetDatabase());
     const auto outbox = GetClassifierOutboxPath();
     for (const auto& object : objects) {
+        if (object.IsReplay()) {
+            continue;
+        }
         Ydb::Table::ExecuteDataQueryRequest request;
         TStringBuilder sql;
         sql << "DECLARE $database_id AS Utf8; DECLARE $name AS Utf8;";
@@ -232,22 +427,41 @@ std::vector<TStage::TPtr> TResourcePoolClassifierManager::GetPreconditions(
         addParam("$database_id", Ydb::Type::UTF8, TYDBValue::Utf8(object.GetDatabase()));
         addParam("$name", Ydb::Type::UTF8, TYDBValue::Utf8(object.GetName()));
         if (object.GetEventDomain()) {
-            const auto event = MakeClassifierEvent(database, object, context.GetActivityType());
+            NKikimrSchemeObjectEvents::TClassifierPublication item;
+            *item.MutableEvent() = MakeClassifierEvent(database, object, context.GetActivityType());
+            object.GetEventTopic().ToProto(item.MutableTopic());
+            if (object.GetPoolPathId()) {
+                object.GetPoolPathId().ToProto(item.MutablePool());
+            }
             sql << " DECLARE $database AS Utf8; DECLARE $producer AS Uint64; DECLARE $body AS String;"
+                << " $old = SELECT JSON_VALUE(config, '$.resource_pool' RETURNING Utf8) AS pool FROM `"
+                << TResourcePoolClassifierConfig::GetBehaviour()->GetStorageTablePath()
+                << "` WHERE database = $database_id AND name = $name;"
                 << " $next = SELECT (MAX(last_seq_no) ?? 0ul) + 1ul AS seq_no, (MAX(producer) ?? $producer) AS producer"
                 << " FROM `" << outbox << "` WHERE database = $database AND seq_no = 0ul;"
                 << " UPSERT INTO `" << outbox << "` (database, seq_no, producer, last_seq_no, body)"
                 << " SELECT $database AS database, 0ul AS seq_no, producer, seq_no AS last_seq_no, '' AS body FROM $next"
-                << " UNION ALL SELECT $database AS database, seq_no, producer, seq_no AS last_seq_no, $body AS body FROM $next;";
+                << " UNION ALL SELECT $database AS database, seq_no, producer, seq_no AS last_seq_no, $body AS body FROM $next;"
+                << " UPSERT INTO `" << GetClassifierPoolDrainsPath() << "` (database, pool, seq_no)"
+                << " SELECT $database_id AS database, previous.pool AS pool, counter.seq_no AS seq_no"
+                << " FROM $old AS previous CROSS JOIN $next AS counter WHERE previous.pool IS NOT NULL;";
             addParam("$database", Ydb::Type::UTF8, TYDBValue::Utf8(database));
             addParam("$producer", Ydb::Type::UINT64, TYDBValue::UInt64(RandomNumber<ui64>() | (1ull << 63)));
-            addParam("$body", Ydb::Type::STRING, TYDBValue::RawBytes(event.SerializeAsString()));
+            addParam("$body", Ydb::Type::STRING, TYDBValue::RawBytes(item.SerializeAsString()));
         }
-        sql << " DELETE FROM `" << GetClassifierOwnersPath() << "` WHERE database = $database_id AND name = $name;";
+        sql << " UPSERT INTO `" << GetClassifierProgressPath() << "` SELECT database, name, owner_id, local_id, producer, seq_no"
+            << " FROM `" << GetClassifierOwnersPath() << "` WHERE database = $database_id AND name = $name;"
+            << " DELETE FROM `" << GetClassifierOwnersPath() << "` WHERE database = $database_id AND name = $name;";
         request.mutable_query()->set_yql_text(sql);
         stages.push_back(std::make_shared<TStage>(std::move(request)));
     }
     return stages;
+}
+
+IActor* CreatePoolDrainBarrier(const TString& database, const TString& databaseId, const TString& poolId,
+    std::function<void(const TString&)> callback)
+{
+    return new TPoolDrainBarrier(database, databaseId, poolId, std::move(callback));
 }
 
 IActor* CreateClassifierPublisher() {

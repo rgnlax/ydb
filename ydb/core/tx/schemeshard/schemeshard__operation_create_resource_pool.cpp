@@ -44,7 +44,8 @@ public:
             const auto& pool = *context.SS->ResourcePools.at(pathId);
             change.SetName(path.LeafName());
             *change.MutableProperties() = pool.Properties.GetProperties();
-            PublishSchemeObjectEvent(context, db, database, pool.AlterVersion, std::move(change), pathId);
+            const auto seqNo = PublishSchemeObjectEvent(context, db, database, pool.AlterVersion, std::move(change), pathId);
+            context.SS->PendingResourcePoolCreates.emplace(seqNo, pathId);
         }
 
         context.SS->TabletCounters->Simple()[COUNTER_RESOURCE_POOL_COUNT].Add(1);

@@ -18,6 +18,9 @@ class TResourcePoolClassifierConfig: public NMetadata::NModifications::TObject<T
     YDB_ACCESSOR_DEF(TString, Database);
     YDB_ACCESSOR_DEF(TString, Name);
     YDB_ACCESSOR_DEF(TPathId, EventDomain);
+    YDB_ACCESSOR_DEF(TPathId, EventTopic);
+    YDB_ACCESSOR_DEF(TPathId, PoolPathId);
+    YDB_FLAG_ACCESSOR(Replay, false);
 
     NResourcePool::TClassifierSettings Settings;
 

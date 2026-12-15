@@ -28,13 +28,22 @@ struct TReplayStamp: TDecoderBase {
             && Read(GetFieldIndex(result, "seq_no"), SeqNo, row);
     }
 
-    TModificationStage::TPtr MakeStage(const TTableRecords& key) const {
+    TTableRecords ProgressKey(const TTableRecords& key) const {
         auto records = key;
         records.AddColumn(TYDBColumn::UInt64("owner_id"), TYDBValue::UInt64(Replication.OwnerId));
         records.AddColumn(TYDBColumn::UInt64("local_id"), TYDBValue::UInt64(Replication.LocalPathId));
         records.AddColumn(TYDBColumn::UInt64("producer"), TYDBValue::UInt64(Producer));
+        return records;
+    }
+
+    std::vector<TModificationStage::TPtr> MakeStages(const TTableRecords& key, bool dropping) const {
+        auto records = ProgressKey(key);
         records.AddColumn(TYDBColumn::UInt64("seq_no"), TYDBValue::UInt64(SeqNo));
-        return std::make_shared<TModificationStage>(records.BuildUpsertQuery(GetClassifierOwnersPath()));
+        return {
+            std::make_shared<TModificationStage>(records.BuildUpsertQuery(GetClassifierProgressPath())),
+            std::make_shared<TModificationStage>(dropping ? key.BuildDeleteQuery(GetClassifierOwnersPath())
+                : records.BuildUpsertQuery(GetClassifierOwnersPath())),
+        };
     }
 };
 
@@ -80,6 +89,7 @@ private:
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvRestoreFinished<TClassifier>, CheckOwner);
             hFunc(TRequestResult, CheckOwner);
+            hFunc(TEvAlterPreparationProblem, CheckProgressAfterFailure);
             sFunc(TEvModificationProblem, Retry);
             sFunc(NMetadata::NRequest::TEvRequestFailed, Retry);
             sFunc(TEvRestoreProblem, Retry);
@@ -96,9 +106,25 @@ private:
     void CheckOwner(TEvRestoreFinished<TClassifier>::TPtr& ev) {
         TransactionId = ev->Get()->GetTransactionId();
         Current = std::move(ev->Get()->MutableObjects());
-        auto request = RestoreObjectIds.BuildSelectQuery(GetClassifierOwnersPath());
+        ReadStamp();
+    }
+
+    void CheckProgressAfterFailure(TEvAlterPreparationProblem::TPtr& ev) {
+        PreparationError = ev->Get()->GetErrorMessage();
+        ReadStamp();
+    }
+
+    void ReadStamp(bool owner = false) {
+        ReadingOwner = owner;
+        auto request = owner ? RestoreObjectIds.BuildSelectQuery(GetClassifierOwnersPath())
+            : Stamp.ProgressKey(RestoreObjectIds).BuildSelectQuery(GetClassifierProgressPath());
         request.set_session_id(SessionId);
-        request.mutable_tx_control()->set_tx_id(TransactionId);
+        if (PreparationError) {
+            request.mutable_tx_control()->mutable_begin_tx()->mutable_serializable_read_write();
+            request.mutable_tx_control()->set_commit_tx(true);
+        } else {
+            request.mutable_tx_control()->set_tx_id(TransactionId);
+        }
         Register(new NMetadata::NRequest::TYDBCallbackRequest<NMetadata::NRequest::TDialogYQLRequest>(request, UserToken, SelfId()));
     }
 
@@ -118,6 +144,13 @@ private:
             ExternalController->OnAlteringFinished();
             return PassAway();
         }
+        if (PreparationError) {
+            ExternalController->OnAlteringProblem(*PreparationError);
+            return PassAway();
+        }
+        if (!ReadingOwner) {
+            return ReadStamp(true);
+        }
         if (Context.GetActivityType() == TActivity::Create ? !Current.empty() : Current.empty() || !owned) {
             ExternalController->OnAlteringProblem("Refusing to overwrite an unowned or missing classifier");
             return PassAway();
@@ -128,6 +161,7 @@ private:
                 return PassAway();
             }
         }
+        Current.front().SetReplay(true);
         Manager->PrepareObjectsBeforeModification(std::move(Current), InternalController, Context,
             TAlterOperationContext(SessionId, TransactionId, RestoreObjectIds));
     }
@@ -137,7 +171,7 @@ private:
     }
 
     bool ProcessPreparedObjects(TTableRecords&& records) const override {
-        const std::vector<TModificationStage::TPtr> stages{Stamp.MakeStage(RestoreObjectIds)};
+        const auto stages = Stamp.MakeStages(RestoreObjectIds, Context.GetActivityType() == TActivity::Drop);
         const auto& token = Context.GetExternalData().GetUserToken();
         switch (Context.GetActivityType()) {
         case TActivity::Create:
@@ -159,6 +193,8 @@ private:
 
     const TReplayStamp Stamp;
     std::vector<TClassifier> Current;
+    bool ReadingOwner = false;
+    std::optional<TString> PreparationError;
 };
 
 class TReplayCommand: public IObjectModificationCommand {
@@ -177,7 +213,20 @@ private:
     const TReplayStamp Stamp;
 };
 
-std::optional<TString> DecodeSettings(const NKikimrSchemeObjectEvents::TClassifierSettings& payload, TClassifier& classifier) {
+TString RemapPattern(const TString& pattern, const NKikimrSchemeObjectEvents::TApplyClassifier& request) {
+    const auto& path = request.GetEvent().GetEntity().GetPath().GetPath();
+    if (path.empty()) {
+        return pattern;
+    }
+    const auto source = CanonizePath(path);
+    if (pattern != source && !pattern.StartsWith(source + "/")) {
+        return pattern;
+    }
+    return CanonizePath(request.GetDatabase()) + pattern.substr(source.size());
+}
+
+std::optional<TString> DecodeSettings(const NKikimrSchemeObjectEvents::TClassifierSettings& payload,
+    const NKikimrSchemeObjectEvents::TApplyClassifier& request, TClassifier& classifier) {
     NResourcePool::TClassifierSettings settings;
     if (!payload.HasRank() || payload.GetRank() < 0) {
         return "Classifier event needs a resolved rank";
@@ -197,10 +246,10 @@ std::optional<TString> DecodeSettings(const NKikimrSchemeObjectEvents::TClassifi
     }
     try {
         if (payload.HasFullScan()) {
-            settings.HasFullScan = NResourcePool::TRegexPredicate::FromGlob(payload.GetFullScan());
+            settings.HasFullScan = NResourcePool::TRegexPredicate::FromGlob(RemapPattern(payload.GetFullScan(), request));
         }
         if (payload.HasPath()) {
-            settings.HasPath = NResourcePool::TRegexPredicate::FromGlob(payload.GetPath());
+            settings.HasPath = NResourcePool::TRegexPredicate::FromGlob(RemapPattern(payload.GetPath(), request));
         }
     } catch (const yexception&) {
         return "Invalid classifier pattern";
@@ -262,7 +311,7 @@ void ApplyClassifierEvent(const NKikimrSchemeObjectEvents::TApplyClassifier& req
         return onResult("Invalid classifier name", false);
     }
     if (settings) {
-        if (auto error = DecodeSettings(*settings, classifier)) {
+        if (auto error = DecodeSettings(*settings, request, classifier)) {
             return onResult(*error, false);
         }
     }

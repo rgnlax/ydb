@@ -63,6 +63,20 @@ void TResourcePoolClassifierInitializer::DoPrepare(NMetadata::NInitializer::IIni
         AddColumn(owners, "producer", Ydb::Type::UINT64);
         AddColumn(owners, "seq_no", Ydb::Type::UINT64);
         registerPrivateTable(owners, "scheme_owners");
+
+        auto progress = owners;
+        progress.set_path(GetClassifierProgressPath());
+        progress.add_primary_key("owner_id");
+        progress.add_primary_key("local_id");
+        progress.add_primary_key("producer");
+        registerPrivateTable(progress, "scheme_progress");
+
+        Ydb::Table::CreateTableRequest drains;
+        drains.set_path(GetClassifierPoolDrainsPath());
+        AddColumn(drains, "database", Ydb::Type::UTF8, true);
+        AddColumn(drains, "pool", Ydb::Type::UTF8, true);
+        AddColumn(drains, "seq_no", Ydb::Type::UINT64);
+        registerPrivateTable(drains, "scheme_pool_drains");
     }
     controller->OnPreparationFinished(result);
 }
