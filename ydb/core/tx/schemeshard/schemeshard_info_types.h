@@ -3484,6 +3484,7 @@ struct TKesusInfo : public TSimpleRefCount<TKesusInfo> {
     TTabletId KesusTabletId = InvalidTabletId;
     Ydb::Coordination::Config Config;
     ui64 Version = 0;
+    ui64 CreationEventSeqNo = 0;
     THolder<Ydb::Coordination::Config> AlterConfig;
     ui64 AlterVersion = 0;
 

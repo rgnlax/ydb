@@ -642,7 +642,7 @@ public:
         }
         const auto tablePath = TPath::Init(pathId, context.SS);
         if (!table->IsBackup && !table->IsRestore && !table->IsTemporary && !table->IsAsyncReplica()
-            && tablePath.Parent().Base()->IsLikeDirectory() && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
+            && IsUserTablePath(tablePath) && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
         {
             NKikimrSchemeObjectEvents::TTableAltered change;
             for (const auto& [id, column] : table->AlterData->Columns) {
@@ -654,7 +654,8 @@ public:
             const auto previous = table->TableDescription;
             table->FinishAlter();
             PublishTableAltered(context, db, tablePath, *table, previous, std::move(change));
-        } else if (tablePath.Parent().IsTableIndex() && tablePath.LeafName() == NTableIndex::ImplTable
+        } else if (parentIndex != context.SS->Indexes.end() && parentIndex->second->State == NKikimrSchemeOp::EIndexStateReady
+            && !disablesShadowData && tablePath.LeafName() == NTableIndex::ImplTable
             && !table->IsAsyncReplica() && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
         {
             const auto previous = table->TableDescription.GetPartitionConfig();

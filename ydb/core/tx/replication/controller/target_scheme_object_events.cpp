@@ -4,7 +4,7 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/replication.pb.h>
-#include <ydb/core/scheme_object_events/sender.h>
+#include <ydb/core/scheme_object_events/events.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/services/services.pb.h>
 

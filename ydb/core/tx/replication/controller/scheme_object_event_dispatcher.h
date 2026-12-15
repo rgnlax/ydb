@@ -48,7 +48,7 @@ public:
 
     TDecision Decide(const TReplication& replication, ui64 targetId, const NKikimrSchemeObjectEvents::TEvent& event) const;
     void Begin(const TWorkerId& worker, ui64 offset, const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath);
-    void Start(const TReplication& replication, ui64 targetId, const NKikimrSchemeObjectEvents::TEvent& event,
+    void Start(const TReplication& replication, ui64 targetId, NKikimrSchemeObjectEvents::TEvent event,
         const ISchemeObjectEventHandler& handler, const TActorContext& ctx);
     std::optional<TInFlight> Finish(ui64 replicationId, ui64 targetId, const TActorId& applier);
 

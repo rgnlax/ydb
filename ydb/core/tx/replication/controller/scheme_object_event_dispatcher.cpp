@@ -71,10 +71,10 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return TString(ExtractParent(DstPath)) + "/" + Event.GetTransferCreated().GetDestination();
         }
         if (Event.HasChangefeedDropped()) {
-            return DstPath + "/" + Event.GetChangefeedDropped().GetName();
+            return DstPath + "/" + Event.GetChangefeedDropped().GetName() + "/streamImpl";
         }
         if (Event.HasChangefeedAltered()) {
-            return DstPath + "/" + Event.GetChangefeedAltered().GetName();
+            return DstPath + "/" + Event.GetChangefeedAltered().GetName() + "/streamImpl";
         }
         if (Event.HasResourcePoolDropped()) {
             return DstPath + "/.metadata/workload_manager/pools/" + Event.GetResourcePoolDropped().GetName();
@@ -172,7 +172,11 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
 
     void Handle(NKesus::TEvKesus::TEvDeleteQuoterResourceResult::TPtr& ev) {
         ChangedPathId = 0;
-        FinishResource(ev->Get()->Record.GetError());
+        const auto& error = ev->Get()->Record.GetError();
+        if (error.GetStatus() == Ydb::StatusIds::NOT_FOUND) {
+            return Reply(NKikimrScheme::StatusSuccess);
+        }
+        FinishResource(error);
     }
 
     void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
@@ -215,13 +219,22 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrSchemeOp::ESchemeOpCreateView:
         case NKikimrSchemeOp::ESchemeOpCreateSequence:
         case NKikimrSchemeOp::ESchemeOpCreateSecret:
-        case NKikimrSchemeOp::ESchemeOpCreateExternalDataSource:
-        case NKikimrSchemeOp::ESchemeOpCreateExternalTable:
         case NKikimrSchemeOp::ESchemeOpCreateStreamingQuery:
         case NKikimrSchemeOp::ESchemeOpCreateKesus:
         case NKikimrSchemeOp::ESchemeOpCreateBackupCollection:
         case NKikimrSchemeOp::ESchemeOpCreateResourcePool:
         case NKikimrSchemeOp::ESchemeOpCreateSysView:
+        case NKikimrSchemeOp::ESchemeOpCreateExternalDataSource:
+        case NKikimrSchemeOp::ESchemeOpCreateExternalTable:
+            if (tx.GetReplaceIfExists()) {
+                if (!exists || !ExpectedPathId || dst.GetSelf().GetPathId() != ExpectedPathId
+                    || dst.GetSelf().GetSchemeshardId() != SchemeShardId)
+                {
+                    return Fail(NKikimrScheme::StatusPreconditionFailed, "Refusing to replace an unowned destination path");
+                }
+                tx.AddApplyIf()->SetPathId(ExpectedPathId);
+                break;
+            }
             tx.SetFailOnExist(OperationType != NKikimrSchemeOp::ESchemeOpMkDir);
             CreatingPath = true;
             break;
@@ -261,7 +274,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             break;
         }
 
-        if (CreatingPath || ChangedPathId.has_value() || OperationType == NKikimrSchemeOp::ESchemeOpAlterCdcStream) {
+        if (CreatingPath || ChangedPathId.has_value() || tx.GetReplaceIfExists()
+            || OperationType == NKikimrSchemeOp::ESchemeOpAlterCdcStream)
+        {
             const auto& id = Event.GetEntity().GetPath().GetPathId();
             if (!Event.GetProducerId() || !id.GetLocalId() || id.GetOwnerId() != Event.GetProducerId()) {
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Invalid source object identity");
@@ -408,13 +423,13 @@ public:
     }
 
     explicit TSchemeObjectEventApplier(const TActorId& parent, ui64 schemeShardId, ui64 rid, ui64 tid,
-            const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath, const ISchemeObjectEventHandler& handler,
+            NKikimrSchemeObjectEvents::TEvent&& event, const TString& dstPath, const ISchemeObjectEventHandler& handler,
             ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
         , TargetId(tid)
-        , Event(event)
+        , Event(std::move(event))
         , DstPath(dstPath)
         , Handler(handler)
         , ExpectedPathId(expectedPathId)
@@ -596,6 +611,12 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         return {.Action = EAction::Skip};
     }
 
+    if (event.HasChangefeedCreated()
+        && event.GetChangefeedCreated().GetPartitioningMode() != NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
+    {
+        return {.Action = EAction::Fail, .Error = "Unsupported partitioning of a user changefeed"};
+    }
+
     if (event.HasTransferAltered() || event.HasTransferDropped()
         || event.HasAsyncReplicationAltered() || event.HasAsyncReplicationDropped())
     {
@@ -624,6 +645,17 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         return {.Action = EAction::Fail, .Error = "Nested replication requires the same source and a sibling destination"};
     }
 
+    if (event.HasViewCreated() && !event.GetViewCreated().GetPathPrefix().empty()) {
+        const auto prefix = CanonizePath(event.GetViewCreated().GetPathPrefix());
+        const auto srcDatabase = CanonizePath(GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase()));
+        const auto dstDatabase = CanonizePath(replication.GetDatabase());
+        if (prefix != srcDatabase || !AnyOf(replication.GetConfig().GetSpecific().GetTargets(), [&](const auto& root) {
+            return ToSourcePath(root.GetSrcPath(), srcDatabase) == srcDatabase && CanonizePath(root.GetDstPath()) == dstDatabase;
+        })) {
+            return {.Action = EAction::Fail, .Error = "View path prefix requires a database root mapping"};
+        }
+    }
+
     if (handler->RequiresDatabaseRoot()) {
         const auto srcDatabase = CanonizePath(GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase()));
         if (CanonizePath(event.GetEntity().GetPath().GetPath()) != srcDatabase
@@ -650,7 +682,7 @@ void TSchemeObjectEventDispatcher::Begin(const TWorkerId& worker, ui64 offset,
 }
 
 void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 targetId,
-        const NKikimrSchemeObjectEvents::TEvent& event, const ISchemeObjectEventHandler& handler, const TActorContext& ctx)
+        NKikimrSchemeObjectEvents::TEvent event, const ISchemeObjectEventHandler& handler, const TActorContext& ctx)
 {
     auto it = InFlight.find(std::make_pair(replication.GetId(), targetId));
     if (it == InFlight.end() || it->second.Applier) {
@@ -660,11 +692,19 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
     const ui64 lookupId = event.HasTransferCreated() ? event.GetTransferCreated().GetOutputId() : it->second.SrcPathId;
     const auto key = std::make_tuple(replication.GetId(), targetId, it->second.ProducerId, lookupId);
     const auto* expected = CreatedPaths.FindPtr(key);
-    const auto& node = event.GetEntity().GetPath().GetPathId();
-    const auto* expectedNode = CreatedPaths.FindPtr(std::make_tuple(replication.GetId(), targetId, node.GetOwnerId(), node.GetLocalId()));
+    ui64 expectedNodeId = 0;
+    if (ResourceId(event)) {
+        const auto& node = event.GetEntity().GetPath().GetPathId();
+        if (const auto* expectedNode = CreatedPaths.FindPtr(std::make_tuple(replication.GetId(), targetId, node.GetOwnerId(), node.GetLocalId()))) {
+            expectedNodeId = *expectedNode;
+        }
+    }
+    if (event.HasViewCreated() && !event.GetViewCreated().GetPathPrefix().empty()) {
+        event.MutableViewCreated()->SetPathPrefix(CanonizePath(replication.GetDatabase()));
+    }
     it->second.Applier = ctx.Register(new TSchemeObjectEventApplier(ctx.SelfID, replication.GetSchemeShardId(),
-        replication.GetId(), targetId, event, it->second.DstPath, handler, expected ? *expected : 0,
-        replication.GetPathId(), expectedNode ? *expectedNode : 0));
+        replication.GetId(), targetId, std::move(event), it->second.DstPath, handler, expected ? *expected : 0,
+        replication.GetPathId(), expectedNodeId));
 }
 
 std::optional<TSchemeObjectEventDispatcher::TInFlight> TSchemeObjectEventDispatcher::Finish(

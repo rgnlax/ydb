@@ -86,7 +86,7 @@ bool HasReplicationStream(TOperationContext& context, const TPath& path) {
 
 void PublishTableCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table) {
     if (table.IsBackup || table.IsRestore || table.IsTemporary || table.IsAsyncReplica()
-        || !path.Parent().Base()->IsLikeDirectory() || !context.SS->AreSchemeObjectEventsEnabledFor(path))
+        || !IsUserTablePath(path) || !context.SS->AreSchemeObjectEventsEnabledFor(path))
     {
         return;
     }

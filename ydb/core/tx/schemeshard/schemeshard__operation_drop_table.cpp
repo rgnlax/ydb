@@ -1,6 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
-#include "schemeshard__scheme_object_events.h"
+#include "schemeshard__table_events.h"
 #include "schemeshard__operation.h"
 #include "schemeshard_impl.h"
 
@@ -31,7 +31,7 @@ void DropPath(NIceDb::TNiceDb& db,
     Y_ABORT_UNLESS(txState.PlanStep);
     path->SetDropped(txState.PlanStep, operationId.GetTxId());
     context.SS->PersistDropStep(db, path->PathId, txState.PlanStep, operationId);
-    if (path.Parent().Base()->IsLikeDirectory() && !context.SS->IsBackupTable(path->PathId)) {
+    if (IsUserTablePath(path) && !context.SS->IsBackupTable(path->PathId)) {
         PublishSchemeObjectEvent(context, db, path, ui64(txState.PlanStep), NKikimrSchemeObjectEvents::TTableDropped());
     }
 
