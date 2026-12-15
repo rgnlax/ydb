@@ -583,6 +583,17 @@ NKikimrReplication::TIndexBuildState ReadIndexBuild(TTestEnv& env, ui64 controll
     return build;
 }
 
+void ReportIndexProgress(TTestEnv& env, ui64 controllerId, const TWorkerId& worker, ui64 offset, const TRowVersion& heartbeat) {
+    auto event = MakeHolder<TEvService::TEvIndexBuildProgress>();
+    worker.Serialize(*event->Record.MutableWorker());
+    auto& progress = *event->Record.MutableProgress();
+    progress.SetOffset(offset);
+    progress.SetSwitchOffset(1);
+    TRowVersion(200, 9).ToProto(progress.MutableMaxVersion());
+    heartbeat.ToProto(progress.MutableHeartbeat());
+    env.Send<TEvService::TEvIndexBuildProgressResult>(controllerId, std::move(event));
+}
+
 struct TIndexBuildTestEnv: public TTestEnv {
     const TReplicationTestInfo Info;
     const TWorkerId Base;
@@ -651,14 +662,7 @@ struct TIndexBuildTestEnv: public TTestEnv {
     }
 
     void ReportProgress(const TWorkerId& worker, ui64 offset, const TRowVersion& heartbeat) {
-        auto event = MakeHolder<TEvService::TEvIndexBuildProgress>();
-        worker.Serialize(*event->Record.MutableWorker());
-        auto& progress = *event->Record.MutableProgress();
-        progress.SetOffset(offset);
-        progress.SetSwitchOffset(1);
-        TRowVersion(200, 9).ToProto(progress.MutableMaxVersion());
-        heartbeat.ToProto(progress.MutableHeartbeat());
-        Send<TEvService::TEvIndexBuildProgressResult>(Info.ControllerId, std::move(event));
+        ReportIndexProgress(*this, Info.ControllerId, worker, offset, heartbeat);
     }
 
     auto RequestTxId(const TWorkerId& worker, ui64 step) {
@@ -6773,6 +6777,91 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         index.SetType("GlobalSync");
         index.AddIndexColumns("value");
         return schema;
+    }
+
+    void ModelTwoIndexImplTargetsOnRestart(TTestEnv& env, ui64 controllerId, const TWorkerId& first, const TWorkerId& second) {
+        const auto build = ReadIndexBuild(env, controllerId, second);
+        UNIT_ASSERT(build.GetSnapshotTxId());
+        TStringBuilder escaped;
+        for (const unsigned char byte : build.SerializeAsString()) {
+            escaped << Sprintf("\\x%02x", byte);
+        }
+        const auto description = env.GetDescription("/Root/table1/by_value2/indexImplTable");
+        const auto& streams = description.GetPathDescription().GetTable().GetCdcStreams();
+        UNIT_ASSERT_VALUES_EQUAL_C(streams.size(), 1, description.DebugString());
+        NKikimrMiniKQL::TResult result;
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(env.GetRuntime(), controllerId, Sprintf(R"((
+            (let target '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (let stream '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+            (return (AsList
+                (UpdateRow 'Targets target '(
+                    '('SrcPath (Utf8 '@@/Root/table1/by_value2/indexImplTable@@))
+                    '('SrcIsImpl (Bool 'true))
+                    '('IndexBuild (String '"%s"))))
+                (UpdateRow 'SrcStreams stream '('('Name (Utf8 '@@%s@@))))))
+        ))", first.ReplicationId(), first.TargetId(), first.ReplicationId(), first.TargetId(),
+            escaped.c_str(), streams.at(0).GetName().c_str()), result), NKikimrProto::OK);
+        RestartController(env, controllerId);
+    }
+
+    Y_UNIT_TEST(ShouldJoinAllIndexImplTargetsAtOneBoundaryAfterRestart) {
+        // given
+        using TBuild = NKikimrReplication::TIndexBuildState;
+        TTestEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        const auto controllerId = info.ControllerId;
+        const auto [base, first] = AttachBaseAndIndexWorkers(env, info);
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        AddSyncIndex(session, "/Root/table1", "by_value2");
+        const auto schema = MakeTwoSyncIndexesSchemaChange();
+        env.SendAsync(controllerId, MakeSchemaChangeReport(base, schema));
+        auto& runtime = env.GetRuntime();
+        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        const auto second = TWorkerId::Parse(runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, controllerId, {base, first, second});
+        CompleteSchemaChange(env, controllerId, base, schema);
+        SendHeartbeat(env, controllerId, base, TRowVersion(300, 0));
+        SendHeartbeat(env, controllerId, first, TRowVersion(300, 0));
+        WaitForAppliedSchemaBarrier(env, controllerId, base);
+        ModelTwoIndexImplTargetsOnRestart(env, controllerId, first, second);
+        AttachWorkers(env, controllerId, {base, first, second});
+        ReportIndexProgress(env, controllerId, first, 1, TRowVersion(20100, 0));
+        UNIT_ASSERT(ReadIndexBuild(env, controllerId, first).GetPhase() == TBuild::FILLING);
+        RestartController(env, controllerId);
+        AttachWorkers(env, controllerId, {base, first, second});
+
+        // when
+        ReportIndexProgress(env, controllerId, second, 1, TRowVersion(300, 0));
+
+        // then
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadIndexBuild(env, controllerId, second).GetPhase() == TBuild::JOINING;
+        }));
+        for (const auto& worker : {first, second}) {
+            const auto joined = ReadIndexBuild(env, controllerId, worker);
+            UNIT_ASSERT_VALUES_EQUAL(joined.GetPhase(), TBuild::JOINING);
+            UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(joined.GetJoinVersion()), TRowVersion(30000, 0));
+        }
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        SendHeartbeat(env, controllerId, base, TRowVersion(40000, 0));
+        ReportIndexProgress(env, controllerId, first, 2, TRowVersion(40000, 0));
+        ReportIndexProgress(env, controllerId, second, 2, TRowVersion(40000, 0));
+        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto& writes = commit->Get()->Record.GetTransaction().GetCommitWrites();
+        UNIT_ASSERT_VALUES_EQUAL(writes.TablesSize(), 3);
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
+        runtime.Send(commit->Forward(txProxy));
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadIndexBuild(env, controllerId, first).GetPhase() == TBuild::READY
+                && ReadIndexBuild(env, controllerId, second).GetPhase() == TBuild::READY;
+        }));
+        const auto readyTxId = ReadIndexBuild(env, controllerId, first).GetReadyTxId();
+        UNIT_ASSERT(readyTxId);
+        UNIT_ASSERT_VALUES_EQUAL(ReadIndexBuild(env, controllerId, second).GetReadyTxId(), readyTxId);
     }
 
     struct TUnrelatedIndexJoinEnv: public TTestEnv {
