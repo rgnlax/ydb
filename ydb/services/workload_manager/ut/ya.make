@@ -78,6 +78,7 @@ PEERDIR(
     ydb/services/metadata/ds_table
     ydb/services/workload_manager/actors
     ydb/services/workload_manager/common
+    ydb/services/workload_manager/metadata_subscription
     ydb/services/workload_manager/metadata_subscription/resource_pool_classifier
     ydb/services/workload_manager/service
     ydb/services/workload_manager/tables

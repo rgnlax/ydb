@@ -90,7 +90,7 @@ private:
             hFunc(TEvRestoreFinished<TClassifier>, CheckOwner);
             hFunc(TRequestResult, CheckOwner);
             hFunc(TEvAlterPreparationProblem, CheckProgressAfterFailure);
-            sFunc(TEvModificationProblem, Retry);
+            hFunc(TEvModificationProblem, CheckProgressAfterFailure);
             sFunc(NMetadata::NRequest::TEvRequestFailed, Retry);
             sFunc(TEvRestoreProblem, Retry);
         default:
@@ -106,6 +106,14 @@ private:
     void CheckOwner(TEvRestoreFinished<TClassifier>::TPtr& ev) {
         TransactionId = ev->Get()->GetTransactionId();
         Current = std::move(ev->Get()->MutableObjects());
+        ReadStamp();
+    }
+
+    void CheckProgressAfterFailure(TEvModificationProblem::TPtr& ev) {
+        if (ev->Get()->GetErrorMessage() != UnconfirmedPoolDrop) {
+            return Retry();
+        }
+        PreparationError = ev->Get()->GetErrorMessage();
         ReadStamp();
     }
 

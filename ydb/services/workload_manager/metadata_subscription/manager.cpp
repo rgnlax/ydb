@@ -98,6 +98,8 @@ struct TFeatureFlagExtractor: public NKqp::IFeatureFlagExtractor {
 
 class TClassifiersCheckResult {
 public:
+    TPoolDrainResult Drain;
+
     // Interface required by NYql::NCommon::ResultFromIssues/ResultFromError
     void SetStatus(NYql::EYqlIssueCode status) {
         Status = status;
@@ -124,11 +126,11 @@ private:
     NYql::TIssues Issues;
 };
 
-TAsyncStatus CheckPoolNotReferencedByClassifiers(
+NThreading::TFuture<TClassifiersCheckResult> CheckPoolNotReferencedByClassifiers(
     const TString& poolId, ui32 nodeId, const TResourcePoolManager::TExternalModificationContext& context, ui64 token) {
     // The default pool is recreated on demand, so a dangling classifier reference to it is not possible
     if (poolId == NResourcePool::DEFAULT_POOL_ID || !NMetadata::NProvider::TServiceOperator::IsEnabled()) {
-        return NThreading::MakeFuture<TYqlConclusionStatus>(TYqlConclusionStatus::Success());
+        return NThreading::MakeFuture(TClassifiersCheckResult{});
     }
 
     using TRequest = NMetadata::NProvider::TEvAskSnapshot;
@@ -160,12 +162,9 @@ TAsyncStatus CheckPoolNotReferencedByClassifiers(
                                              << ", it is referenced by resource pool classifiers: " << JoinSeq(", ", referencingClassifiers)));
             } else if (token) {
                 TActivationContext::AsActorContext().Register(CreatePoolDrainBarrier(database, databaseId, poolId, token,
-                    [promise](const TString& error) mutable {
+                    [promise](TPoolDrainResult drain) mutable {
                         TClassifiersCheckResult checked;
-                        if (error) {
-                            checked.SetStatus(NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED);
-                            checked.AddIssue(NYql::TIssue(error));
-                        }
+                        checked.Drain = std::move(drain);
                         promise.SetValue(std::move(checked));
                     }));
                 return;
@@ -173,9 +172,7 @@ TAsyncStatus CheckPoolNotReferencedByClassifiers(
             promise.SetValue(std::move(result));
         }));
 
-    return promise.GetFuture().Apply([](const NThreading::TFuture<TClassifiersCheckResult>& f) {
-        return f.GetValue().ToConclusion();
-    });
+    return promise.GetFuture();
 }
 
 [[nodiscard]] TYqlConclusionStatus ErrorFromActivityType(TResourcePoolManager::EActivityType activityType) {
@@ -306,6 +303,7 @@ TYqlConclusionStatus TResourcePoolManager::PrepareDropResourcePool(
     schemeTx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropResourcePool);
 
     schemeTx.MutableDrop()->SetName(settings.GetObjectId());
+    schemeTx.SetSuccessOnNotExist(settings.GetMissingOk());
 
     return TYqlConclusionStatus::Success();
 }
@@ -338,28 +336,49 @@ TAsyncStatus TResourcePoolManager::ExecutePrepared(const NKqpProto::TKqpSchemeOp
 
 TAsyncStatus TResourcePoolManager::ExecuteSchemeRequest(const NKikimrSchemeOp::TModifyScheme& schemeTx,
     const TExternalModificationContext& context, ui32 nodeId, NKqpProto::TKqpSchemeOperation::OperationCase operationCase) const {
-    TAsyncStatus validationFuture = NThreading::MakeFuture<TYqlConclusionStatus>(TYqlConclusionStatus::Success());
-    ui64 dropToken = 0;
-    if (operationCase == NKqpProto::TKqpSchemeOperation::kDropResourcePool) {
-        if (schemeTx.GetDrop().GetName() != NResourcePool::DEFAULT_POOL_ID && NMetadata::NProvider::TServiceOperator::IsEnabled()
-            && AppData(context.GetActorSystem())->FeatureFlags.GetEnableSchemeObjectEvents())
-        {
-            dropToken = RandomNumber<ui64>() | 1;
-        }
-        validationFuture = NKqp::ChainFeatures(validationFuture, [poolId = schemeTx.GetDrop().GetName(), nodeId, context, dropToken] {
-            return CheckPoolNotReferencedByClassifiers(poolId, nodeId, context, dropToken);
-        });
-    } else {
-        validationFuture = NKqp::ChainFeatures(validationFuture, [context, nodeId] {
-            return CheckFeatureFlag(nodeId, MakeIntrusive<TFeatureFlagExtractor>(), context);
+    if (operationCase != NKqpProto::TKqpSchemeOperation::kDropResourcePool) {
+        auto validation = CheckFeatureFlag(nodeId, MakeIntrusive<TFeatureFlagExtractor>(), context);
+        return NKqp::ChainFeatures(validation, [schemeTx, context] {
+            return NKqp::SendSchemeRequest(schemeTx, context);
         });
     }
-    return NKqp::ChainFeatures(validationFuture, [schemeTx, context, dropToken] {
-        auto result = NKqp::SendSchemeRequest(schemeTx, context);
-        if (!dropToken) {
-            return result;
+
+    const auto& poolId = schemeTx.GetDrop().GetName();
+    ui64 dropToken = 0;
+    if (poolId != NResourcePool::DEFAULT_POOL_ID && NMetadata::NProvider::TServiceOperator::IsEnabled()
+        && AppData(context.GetActorSystem())->FeatureFlags.GetEnableSchemeObjectEvents())
+    {
+        dropToken = RandomNumber<ui64>() | 1;
+    }
+    auto validation = CheckPoolNotReferencedByClassifiers(poolId, nodeId, context, dropToken);
+    return validation.Apply([schemeTx, context, dropToken](const NThreading::TFuture<TClassifiersCheckResult>& validated) {
+        const auto& checked = validated.GetValue();
+        if (auto status = checked.ToConclusion(); status.IsFail()) {
+            return NThreading::MakeFuture(std::move(status));
         }
+        if (!dropToken) {
+            return NKqp::SendSchemeRequest(schemeTx, context);
+        }
+        if (checked.Drain.Missing) {
+            return NThreading::MakeFuture(schemeTx.GetSuccessOnNotExist() ? TYqlConclusionStatus::Success()
+                : TYqlConclusionStatus::Fail(NYql::TIssuesIds::KIKIMR_SCHEME_ERROR, checked.Drain.Error));
+        }
+        if (checked.Drain.Error) {
+            return NThreading::MakeFuture(TYqlConclusionStatus::Fail(NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED, checked.Drain.Error));
+        }
+        auto request = schemeTx;
+        auto result = checked.Drain.BindDrop(request)
+            ? NKqp::SendSchemeRequest(request, context)
+            : NThreading::MakeFuture(TYqlConclusionStatus::Fail(NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED,
+                "Resource pool identity changed before drop"));
         return result.Apply([context, poolId = schemeTx.GetDrop().GetName(), dropToken](const TAsyncStatus& completed) {
+            const auto& outcome = completed.GetValue();
+            if (outcome.IsFail() && outcome.GetStatus() != NYql::TIssuesIds::KIKIMR_ACCESS_DENIED
+                && outcome.GetStatus() != NYql::TIssuesIds::KIKIMR_BAD_REQUEST
+                && outcome.GetStatus() != NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED)
+            {
+                return completed;
+            }
             auto promise = NThreading::NewPromise<TYqlConclusionStatus>();
             context.GetActorSystem()->Register(CreateReleasePoolDrop(context.GetDatabaseId(), poolId, dropToken,
                 [promise, completed]() mutable { promise.SetValue(completed.GetValue()); }));
