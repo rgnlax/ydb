@@ -21,6 +21,8 @@ struct TSchemaChangeDstAlterSettings {
     bool RequireIndexEvent = false;
     TString IndexEventIssue;
     std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> IndexEvent;
+    std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> ChangefeedEvent;
+    ui64 ChangefeedPathId = 0;
     TPathId ReplicationPathId;
     TString Database;
 };
