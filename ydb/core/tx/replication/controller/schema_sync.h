@@ -46,6 +46,15 @@ struct TSchemaObject {
 };
 
 struct TSchemaSyncState {
+    struct TEventProbe {
+        TString SrcPath;
+        TString SrcIdentity;
+        TReplication::ETargetKind Kind;
+        ui64 RoundId = 0;
+        bool Gone = false;
+        bool Unsupported = false;
+    };
+
     std::optional<ui64> Version;
     TInstant LastRoundTime;
     TInstant LastWalkTime;
@@ -54,6 +63,7 @@ struct TSchemaSyncState {
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
     TVector<TString> NotReplicated; // last round only, not persisted
+    std::optional<TEventProbe> EventProbe;
 
     TSchemaObject* FindBySrcPath(const TString& path);
     TSchemaObject* FindByDstPath(const TString& path);

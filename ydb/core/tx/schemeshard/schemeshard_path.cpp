@@ -446,7 +446,7 @@ const TPath::TChecker& TPath::TChecker::NotAsyncReplicaTable(EStatus status) con
 }
 
 const TPath::TChecker& TPath::TChecker::NotAsyncReplicaTableUnlessOwnedBy(const TPathId& owner, bool rowOnly) const {
-    if (!Failed && owner != TPathId{} && owner.OwnerId && owner.LocalPathId && Path.IsAsyncReplicaTable() && Path.IsCommonSensePath()) {
+    if (!Failed && owner && owner.OwnerId && owner.LocalPathId && Path.IsAsyncReplicaTable() && Path.IsCommonSensePath()) {
         using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
         const auto& config = Path.SS->Tables.at(Path.Base()->PathId)->ReplicationConfig();
         if (config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == owner

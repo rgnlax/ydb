@@ -58,9 +58,13 @@ public:
         switch (Decision->Action) {
         case EAction::Acknowledge:
         case EAction::Wait:
-            break;
         case EAction::RefreshCatalog:
+            break;
         case EAction::Skip:
+            if (const auto& changed = Decision->ChangedPathId) {
+                Self->SchemeObjectEventDispatcher.SavePath(db, id, Event.GetProducerId(),
+                    Event.GetEntity().GetPath().GetPathId().GetLocalId(), *changed);
+            }
             Self->SchemeObjectEventDispatcher.PersistApplied(db, id.ReplicationId(), id.TargetId(),
                 Event.GetProducerId(), Event.GetSeqNo());
             break;
@@ -87,14 +91,14 @@ public:
         case EAction::RefreshCatalog:
             Replication->RequestSchemaRound();
             Replication->Progress(ctx);
-            [[fallthrough]];
+            return;
         case EAction::Acknowledge:
         case EAction::Skip:
             return Self->SendSchemeObjectEventResult(id, record.GetOffset(), ctx);
         case EAction::Wait:
             return;
         case EAction::Apply:
-            return Self->SchemeObjectEventDispatcher.Start(*Replication, id.TargetId(), Event, *Decision->Handler, ctx);
+            return Self->SchemeObjectEventDispatcher.Start(*Replication, id.TargetId(), Event, *Decision, ctx);
         case EAction::Fail:
             if (const auto* target = Replication->FindTarget(id.TargetId())) {
                 Self->StopTargetWorkers(id.ReplicationId(), *target);
@@ -139,7 +143,8 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         if (Ev->Get()->IsSuccess()) {
             if (const auto& changed = Ev->Get()->ChangedPathId) {
-                Self->SchemeObjectEventDispatcher.SavePath(db, *InFlight, *changed);
+                Self->SchemeObjectEventDispatcher.SavePath(db, InFlight->Worker, InFlight->ProducerId,
+                    InFlight->SrcPathId, *changed);
             }
             Self->SchemeObjectEventDispatcher.PersistApplied(db, rid, tid, InFlight->ProducerId, InFlight->SeqNo);
             return true;

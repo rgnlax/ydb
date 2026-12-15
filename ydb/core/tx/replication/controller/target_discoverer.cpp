@@ -497,7 +497,7 @@ public:
         , Backoff(5)
     {
         if (Config.HasSpecific()) {
-            if (IsSchemaSync(Config)) {
+            if (EventsTopicPath && IsSchemaSync(Config)) {
                 return;
             }
             for (const auto& target : Config.GetSpecific().GetTargets()) {
