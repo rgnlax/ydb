@@ -1,3 +1,4 @@
+#include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
@@ -40,6 +41,7 @@ class TAssignBlockStoreVolume: public TSubOperationBase {
                 .IsResolved()
                 .NotDeleted()
                 .IsBlockStoreVolume()
+                .NotUnderDeleting()
                 .IsCommonSensePath(); //forbid alter impl index tables
 
             if (!checks) {
@@ -56,6 +58,17 @@ class TAssignBlockStoreVolume: public TSubOperationBase {
         TBlockStoreVolumeInfo::TPtr volume = context.SS->BlockStoreVolumes.at(path.Base()->PathId);
         if (volume->AlterVersion == 0) {
             result->SetError(NKikimrScheme::StatusMultipleModifications, "Block store volume is not created yet");
+            return result;
+        }
+
+        if (context.IsSchemeObjectEvent && !NBSVState::CheckDirectReplica(*volume, *result)) {
+            return result;
+        }
+        if (context.IsSchemeObjectEvent && (!volume->MountToken.empty() || !mountToken.empty()
+            || !assignment.HasTokenVersion() || Transaction.GetApplyIf().size() != 1
+            || Transaction.GetApplyIf(0).GetPathId() != path.Base()->PathId.LocalPathId))
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot change a local BlockStore assignment through replication");
             return result;
         }
 

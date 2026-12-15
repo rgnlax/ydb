@@ -1028,9 +1028,10 @@ struct Schema : NIceDb::Schema {
         struct AlterVersion : Column<3, NScheme::NTypeIds::Uint64> {};
         struct MountToken : Column<4, NScheme::NTypeIds::Utf8> {};
         struct TokenVersion : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct ReplicaDiskId : Column<6, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<PathId>;
-        using TColumns = TableColumns<PathId, VolumeConfig, AlterVersion, MountToken, TokenVersion>;
+        using TColumns = TableColumns<PathId, VolumeConfig, AlterVersion, MountToken, TokenVersion, ReplicaDiskId>;
     };
 
     struct BlockStoreVolumeAlters : Table<24> {

@@ -212,6 +212,11 @@ private:
 
 namespace NBSVState {
 
+inline constexpr TStringBuf ReplicaDiskIdPrefix = "ydb-replica-";
+
+bool IsReplicaDiskId(TStringBuf diskId);
+bool CheckDirectReplica(const TBlockStoreVolumeInfo& volume, TProposeResponse& result);
+
 class TConfigureParts: public TSubOperationState {
 private:
     TOperationId OperationId;

@@ -6,6 +6,10 @@
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/blockstore/core/blockstore.h>
 
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/api/service.h>
+#endif
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace {
@@ -15,6 +19,43 @@ constexpr char RateLimiterCapacityAttrName[] = "drop_blockstore_volume_rate_limi
 
 using namespace NKikimr;
 using namespace NSchemeShard;
+
+class TDropDirectPartition: public TSubOperationState {
+    const TOperationId OperationId;
+
+    const char* Name() const override {
+        return "TDropDirectPartition";
+    }
+
+public:
+    explicit TDropDirectPartition(TOperationId id)
+        : OperationId(id)
+    {}
+
+    bool ProgressState(TOperationContext& context) override {
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+        auto* txState = context.SS->FindTxSafe(OperationId, TTxState::TxDropBlockStoreVolume);
+        const auto& volume = context.SS->BlockStoreVolumes.at(txState->TargetPathId);
+        const auto partition = volume->Shards.begin()->first;
+        const auto tablet = context.SS->ShardInfos.at(partition).TabletID;
+        const TPipeMessageId cookie(0, OperationId.GetTxId());
+        if (!txState->ShardStatuses[partition].Success) {
+            txState->ShardsInProgress.insert(partition);
+            context.OnComplete.BindMsgToPipe(OperationId, tablet, cookie,
+                new NYdb::NBS::NBlockStore::TEvService::TEvDeletePartitionRequest());
+            return false;
+        }
+
+        context.OnComplete.UnbindMsgFromPipe(OperationId, tablet, cookie);
+        NIceDb::TNiceDb db(context.GetDB());
+        context.SS->ChangeTxState(db, OperationId, TTxState::DeleteParts);
+        return true;
+#else
+        YDB_LOG_ERROR_CTX(context.Ctx, "Cannot resume direct partition cleanup without embedded NBS");
+        return false;
+#endif
+    }
+};
 
 class TPropose: public TSubOperationState {
     virtual const char* Name() const override final { return "TPropose"; }
@@ -105,12 +146,10 @@ public:
 class TDropBlockStoreVolume: public TSubOperation {
     virtual const char* Name() const override final { return "TDropBlockStoreVolume"; }
 
-    static TTxState::ETxState NextState() {
-        return TTxState::DeleteParts;
-    }
-
     TTxState::ETxState NextState(TTxState::ETxState state) const override {
         switch (state) {
+        case TTxState::DropParts:
+            return TTxState::DeleteParts;
         case TTxState::Waiting:
         case TTxState::DeleteParts:
             return TTxState::Propose;
@@ -121,6 +160,8 @@ class TDropBlockStoreVolume: public TSubOperation {
 
     TSubOperationState::TPtr SelectStateFunc(TTxState::ETxState state) override {
         switch (state) {
+        case TTxState::DropParts:
+            return MakeHolder<TDropDirectPartition>(OperationId);
         case TTxState::Waiting:
         case TTxState::DeleteParts:
             return MakeHolder<TDeleteParts>(OperationId);
@@ -178,6 +219,23 @@ public:
 
         TBlockStoreVolumeInfo::TPtr volume = context.SS->BlockStoreVolumes.at(path.Base()->PathId);
         Y_ABORT_UNLESS(volume);
+
+        if (context.IsSchemeObjectEvent && !volume->MountToken.empty()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot drop a locally assigned BlockStore volume");
+            return result;
+        }
+        const bool cleanupPartition = context.IsSchemeObjectEvent && volume->VolumeConfig.GetTabletVersion() == 3;
+        if (cleanupPartition) {
+            if (!NBSVState::CheckDirectReplica(*volume, *result)) {
+                return result;
+            }
+            if (OperationId.GetSubTxId() != 0 || volume->Shards.size() != 1
+                || context.SS->ShardInfos.at(volume->Shards.begin()->first).TabletType != ETabletType::BlockStorePartitionDirect)
+            {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Expected a single direct BlockStore partition");
+                return result;
+            }
+        }
 
         {
             const NKikimrSchemeOp::TDropBlockStoreVolume& dropParams = Transaction.GetDropBlockStoreVolume();
@@ -243,7 +301,7 @@ public:
         Y_ABORT_UNLESS(change.SerializeToString(&txState.PendingServiceChange));
         // Dirty hack: drop step must not be zero because 0 is treated as "hasn't been dropped"
         txState.MinStep = TStepId(1);
-        txState.State = TTxState::DeleteParts;
+        txState.State = cleanupPartition ? TTxState::DropParts : TTxState::DeleteParts;
 
         NIceDb::TNiceDb db(context.GetDB());
 
@@ -282,7 +340,7 @@ public:
             context.OnComplete.PublishToSchemeBoard(OperationId, path.Base()->PathId);
         }
 
-        SetState(NextState());
+        SetState(txState.State);
         return result;
     }
 

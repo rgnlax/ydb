@@ -9,10 +9,29 @@ TString MakeEventsTopicPath(const TString& database) {
 }
 
 bool IsPortableBlockStoreConfig(const NKikimrBlockStore::TVolumeConfig& config) {
+    if (config.GetTabletVersion() == 3 && (config.PartitionsSize() != 1
+        || config.GetPartitions(0).GetType() != NKikimrBlockStore::Default))
+    {
+        return false;
+    }
     return !config.HasOpaque() && !config.HasEncryptionDesc() && !config.HasBaseDiskTabletId()
         && !config.HasBaseDiskId() && !config.HasBaseDiskCheckpointId() && config.GetStoragePoolName().empty()
         && !config.GetChannelProfileId() && !config.AgentIdsSize() && !config.HasPlacementGroupId()
         && !config.HasPlacementPartitionId() && !config.HasPlacementPartitionIndex() && config.GetTabletVersion() <= 3;
+}
+
+std::optional<NKikimrBlockStore::TVolumeConfig> MakePortableBlockStoreConfig(NKikimrBlockStore::TVolumeConfig config) {
+    if (config.GetTabletVersion() != 3 && !config.GetStoragePoolName().empty()) {
+        return std::nullopt;
+    }
+    config.ClearStoragePoolName();
+    if (!IsPortableBlockStoreConfig(config)) {
+        return std::nullopt;
+    }
+    config.ClearVersion();
+    config.ClearChannelProfileId();
+    config.DiscardUnknownFields();
+    return config;
 }
 
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key) {

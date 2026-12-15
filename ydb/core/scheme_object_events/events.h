@@ -862,6 +862,7 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TTestShardSetDropped> {
 };
 
 bool IsPortableBlockStoreConfig(const NKikimrBlockStore::TVolumeConfig& config);
+std::optional<NKikimrBlockStore::TVolumeConfig> MakePortableBlockStoreConfig(NKikimrBlockStore::TVolumeConfig config);
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key);
 
 template <class TChange>
