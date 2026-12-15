@@ -8,6 +8,7 @@
 #include <ydb/core/scheme_object_events/sender.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/library/query_actor/query_actor.h>
+#include <ydb/services/metadata/service.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -538,6 +539,7 @@ public:
 private:
     STRICT_STFUNC(StateWork,
         hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+        sFunc(NMetadata::NProvider::TEvManagerPrepared, Check);
         hFunc(TEvPoolDrainResult, Handle);
         hFunc(TEvents::TEvWakeup, Handle);
     )
@@ -557,7 +559,9 @@ private:
                 Domain = pool.DomainInfo->DomainKey;
                 PoolPath = TPathId::FromProto(pool.ResourcePoolInfo->Description.GetPathId());
                 if (Domain && PoolPath) {
-                    return Check();
+                    Send(NMetadata::NProvider::MakeServiceId(SelfId().NodeId()),
+                        new NMetadata::NProvider::TEvPrepareManager(TResourcePoolClassifierConfig::GetBehaviour()));
+                    return;
                 }
             }
         }
