@@ -384,6 +384,20 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
         Send(YdbProxy, new TEvYdbProxy::TEvListDirectoryRequest(it->second.first, {}), 0, it->first);
     }
 
+    bool IsDatabaseMapping(const std::pair<TString, TString>& path) const {
+        if (!EventsTopicPath) {
+            return false;
+        }
+        const auto& connection = Config.GetSrcConnectionParams();
+        const auto source = CanonizePath(IsStartWithSlash(path.first)
+            ? path.first : connection.GetDatabase() + "/" + path.first);
+        const auto destination = CanonizePath(path.second);
+        return AnyOf(AppData()->ReplicationConfig.GetDatabaseMappings(), [&](const auto& mapping) {
+            return mapping.GetSourceEndpoint() == connection.GetEndpoint()
+                && mapping.GetSourceDirectory() == source && mapping.GetDestinationDirectory() == destination;
+        });
+    }
+
     void Handle(TEvYdbProxy::TEvListDirectoryResponse::TPtr& ev) {
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
@@ -405,8 +419,10 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 switch (child.Type) {
                 case NYdb::NScheme::ESchemeEntryType::SubDomain:
                 case NYdb::NScheme::ESchemeEntryType::Directory:
-                    if (child.Type != NYdb::NScheme::ESchemeEntryType::Directory
-                        || !NNaming::IsInternalName(child.Name))
+                    // Entering a mapped tenant here can create the destination as a
+                    // directory before CMS CREATE. Its tables need a separate stream.
+                    if (child.Type == NYdb::NScheme::ESchemeEntryType::SubDomain
+                        ? !IsDatabaseMapping(path) : !NNaming::IsInternalName(child.Name))
                     {
                         ListDirectory(std::make_pair(
                             path.first  + '/' + child.Name,
