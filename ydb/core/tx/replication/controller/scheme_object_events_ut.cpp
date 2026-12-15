@@ -802,7 +802,10 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
 
         // then
         WaitUntil([&] { return env.HasAce("/Root/dst", "after_mkdir@as"); }, "delayed directory events");
-        auto drop = MakeEvent(4, "/Root/src/dir");
+        env.RestartSchemeShardAndController();
+        env.WriteEvent(MakeGrantsAltered(4, "/Root/src/dir", "observed@as"));
+        WaitUntil([&] { return env.HasAce("/Root/dst/dir", "observed@as"); }, "metadata for the observed generation");
+        auto drop = MakeEvent(5, "/Root/src/dir");
         drop.MutableDirectoryDropped();
         env.WriteEvent(drop);
         WaitUntil([&] { return env.EventsIssue("unowned destination path"); }, "no ownership from implicit MkDir");
@@ -823,6 +826,40 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         // then
         WaitUntil([&] { return env.EventsIssue("unowned destination directory"); }, "rejected local MkDir");
         UNIT_ASSERT(env.Exists("/Root/dst/dir/child"));
+    }
+
+    Y_UNIT_TEST_TWIN(RejectGrantOnUnownedDescendant, ReplacedDirectory) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
+        const TString path = "/Root/dst/dir";
+        if (ReplacedDirectory) {
+            auto create = MakeEvent(1, "/Root/src/dir");
+            create.MutableDirectoryCreated();
+            env.WriteEvent(create);
+            env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "created@as"));
+            WaitUntil([&] { return env.HasAce("/Root/dst", "created@as"); }, "directory ownership");
+            const auto originalId = env.DescribeSelf(path).GetPathId();
+            env.RestartSchemeShardAndController();
+            auto drop = MakeEvent(3, "/Root/src/dir");
+            drop.MutableDirectoryDropped();
+            const auto local = TSchemeObjectEventsEnv::EOrigin::Local;
+            UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(drop, path, local).GetStatus(), NKikimrScheme::StatusAccepted);
+            UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(create, path, local).GetStatus(), NKikimrScheme::StatusAccepted);
+            UNIT_ASSERT_UNEQUAL(env.DescribeSelf(path).GetPathId(), originalId);
+        } else {
+            env.ExecuteSchemeQuery("CREATE TABLE `/Root/dst/dir` (id Uint64, PRIMARY KEY (id));");
+        }
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/dst/dir` TO `local@as`;");
+        const auto before = env.DescribeSelf(path).GetACL();
+
+        // when
+        env.WriteEvent(MakeGrantsAltered(ReplacedDirectory ? 3 : 1, "/Root/src/dir", "source@as"));
+
+        // then
+        WaitUntil([&] { return env.EventsIssue("unowned destination path"); }, "unowned descendant rejected");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf(path).GetACL(), before);
+        UNIT_ASSERT(!env.HasAce(path, "source@as"));
     }
 
     Y_UNIT_TEST_TWIN(RejectMetadataOnReplacedSequence, Grants) {

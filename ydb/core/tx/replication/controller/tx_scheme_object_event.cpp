@@ -144,7 +144,7 @@ public:
         if (Ev->Get()->IsSuccess()) {
             if (const auto& changed = Ev->Get()->ChangedPathId) {
                 Self->SchemeObjectEventDispatcher.SavePath(db, InFlight->Worker, InFlight->ProducerId,
-                    InFlight->SrcPathId, *changed);
+                    InFlight->SrcPathId, *changed, Ev->Get()->ObservedDirectory);
             }
             Self->SchemeObjectEventDispatcher.PersistApplied(db, rid, tid, InFlight->ProducerId, InFlight->SeqNo);
             return true;
