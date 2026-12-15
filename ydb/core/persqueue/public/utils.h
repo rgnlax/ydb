@@ -3,6 +3,7 @@
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/scheme/protos/pathid.pb.h>
 #include <ydb/public/api/protos/draft/persqueue_error_codes.pb.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
@@ -30,8 +31,18 @@ ui64 TopicPartitionReserveThroughput(const NKikimrPQ::TPQTabletConfig& config);
 bool MirroringEnabled(const NKikimrPQ::TPQTabletConfig& config);
 bool ReplicationEnabled(const NKikimrPQ::TPQTabletConfig& config);
 bool HasTopicPathId(const NKikimrProto::TPathID& pathId);
-bool NeedsReplicationConfigUpdate(const NKikimrPQ::TPQTabletConfig& destination, const NKikimrPQ::TPQTabletConfig& source);
+bool MatchesReplicationSource(const NKikimrProto::TPathID& bound, const NKikimrProto::TPathID& source);
 bool SplitMergeEnabled(const NKikimrPQ::TPQTabletConfig& config);
+
+class TReplicatedConfigVersion {
+public:
+    explicit TReplicatedConfigVersion(const NKikimrPQ::TPQTabletConfig& destination);
+    bool NeedsUpdate(const NKikimrPQ::TPQTabletConfig& source) const;
+
+private:
+    NKikimrProto::TPathID SourcePathId;
+    std::optional<ui64> Version;
+};
 
 // Empty when writes are allowed. WRITE_UNAVAILABLE is retryable, WRITE_PROHIBITED is not.
 struct TWriteModeError {

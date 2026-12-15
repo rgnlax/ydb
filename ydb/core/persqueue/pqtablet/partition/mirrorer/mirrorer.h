@@ -4,6 +4,7 @@
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/public/counters/percentile_counter.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/library/persqueue/counter_time_keeper/counter_time_keeper.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -120,7 +121,7 @@ public:
         ui32 partition,
         bool isLocalDC,
         ui64 endOffset,
-        const NKikimrPQ::TMirrorPartitionConfig& config,
+        const NKikimrPQ::TPQTabletConfig& config,
         const TTabletCountersBase& counters
     );
     void Bootstrap(const TActorContext& ctx);
@@ -156,6 +157,7 @@ private:
     ui64 OffsetToRead;
     TMaybe<ui64> LastReadOffset;
     NKikimrPQ::TMirrorPartitionConfig Config;
+    TReplicatedConfigVersion AppliedConfig;
 
     TDeque<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage> Queue;
     TDeque<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent::TCompressedMessage> WriteInFlight;
@@ -199,8 +201,7 @@ private:
     TInstant LastReplicationDataTimestamp;
     TMaybe<ui64> MirroredOffsetToSend;
     TMaybe<NKikimrPQ::TPQTabletConfig> NewTabletConfig;
-    TMaybe<ui64> LastSentConfigVersion;
-    bool LastSentConfigHasPathId = false;
+    bool ConfigSent = false;
 };
 
 bool AppendToWriteRequest(

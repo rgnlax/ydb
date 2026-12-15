@@ -98,7 +98,7 @@ TMirrorer::TMirrorer(
     ui32 partition,
     bool localDC,
     ui64 endOffset,
-    const NKikimrPQ::TMirrorPartitionConfig& config,
+    const NKikimrPQ::TPQTabletConfig& config,
     const TTabletCountersBase& counters
 )
     : TBaseTabletActor(tabletId, tabletActor, NKikimrServices::PQ_MIRRORER)
@@ -109,7 +109,8 @@ TMirrorer::TMirrorer(
     , EndOffset(endOffset)
     , ConfirmedEndOffset(endOffset)
     , OffsetToRead(endOffset)
-    , Config(config)
+    , Config(config.GetPartitionConfig().GetMirrorFrom())
+    , AppliedConfig(config)
 {
     Counters.Populate(counters);
     Counters.ResetCounters();
@@ -449,7 +450,8 @@ void TMirrorer::Handle(TEvPQ::TEvUpdateCounters::TPtr& /*ev*/, const TActorConte
 
 void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, const TActorContext& ctx) {
     const auto& tabletConfig = ev->Get()->Config;
-    if (NewTabletConfig && !NeedsReplicationConfigUpdate(tabletConfig, *NewTabletConfig)) {
+    AppliedConfig = TReplicatedConfigVersion(tabletConfig);
+    if (NewTabletConfig && !AppliedConfig.NeedsUpdate(*NewTabletConfig)) {
         NewTabletConfig = Nothing();
     }
     bool equalConfigs = google::protobuf::util::MessageDifferencer::Equals(
@@ -552,11 +554,9 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
     const bool schemaReplicationEnabled = AppData(ctx)->FeatureFlags.GetEnableTopicSchemaReplication();
     if (!schemaReplicationEnabled) {
         // The receiver may have dropped the last sent config while the flag was disabled.
-        LastSentConfigVersion = Nothing();
+        ConfigSent = false;
     }
-    const bool sendConfig = schemaReplicationEnabled && NewTabletConfig
-        && (!LastSentConfigVersion || *LastSentConfigVersion != NewTabletConfig->GetVersion()
-            || (!LastSentConfigHasPathId && HasTopicPathId(NewTabletConfig->GetTopicPathId())));
+    const bool sendConfig = schemaReplicationEnabled && NewTabletConfig && !ConfigSent;
     if (OffsetsByConsumers.empty() && !MirroredOffsetToSend && !sendConfig) {
         return;
     }
@@ -588,8 +588,7 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
 
     if (sendConfig) {
         event->TabletConfig = *NewTabletConfig;
-        LastSentConfigVersion = NewTabletConfig->GetVersion();
-        LastSentConfigHasPathId = HasTopicPathId(NewTabletConfig->GetTopicPathId());
+        ConfigSent = true;
     }
 
     if (MirroredOffsetToSend) {
@@ -617,7 +616,7 @@ void TMirrorer::Handle(TEvPQ::TEvPersistDone::TPtr& ev, const TActorContext& ctx
 
 void TMirrorer::Handle(TEvPQ::TEvReadBalancerChanged::TPtr&, const TActorContext& ctx) {
     // The new balancer needs pending configs even if they were sent to its predecessor.
-    LastSentConfigVersion = Nothing();
+    ConfigSent = false;
     TryToSendReplicationData(ctx);
 }
 
@@ -828,12 +827,22 @@ void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceive
                 for (const auto& [consumer, offset] : replicationData.GetOffsetsByConsumers()) {
                     OffsetsByConsumers[consumer] = offset;
                 }
-                if (replicationData.HasConfig() && (!NewTabletConfig
-                    || NewTabletConfig->GetVersion() != replicationData.GetConfig().GetVersion()
-                    || !HasTopicPathId(NewTabletConfig->GetTopicPathId())))
-                {
-                    NewTabletConfig = std::move(*replicationData.MutableConfig());
+                const auto& config = replicationData.GetConfig();
+                if (!replicationData.HasConfig() || !AppliedConfig.NeedsUpdate(config)) {
+                    continue;
                 }
+                if (NewTabletConfig) {
+                    const auto& pending = NewTabletConfig->GetTopicPathId();
+                    if (!MatchesReplicationSource(pending, config.GetTopicPathId())) {
+                        continue;
+                    }
+                    const bool addsPathId = !HasTopicPathId(pending) && HasTopicPathId(config.GetTopicPathId());
+                    if (!addsPathId && config.GetVersion() <= NewTabletConfig->GetVersion()) {
+                        continue;
+                    }
+                }
+                NewTabletConfig = std::move(*replicationData.MutableConfig());
+                ConfigSent = false;
             } else {
                 LOG_E("Failed to parse replication service message", {"payloadSize", msg.GetData().size()});
             }
@@ -1104,7 +1113,7 @@ NActors::IActor* CreateMirrorer(const ui64 tabletId,
                                 const ui32 partition,
                                 const bool localDC,
                                 const ui64 endOffset,
-                                const NKikimrPQ::TMirrorPartitionConfig& config,
+                                const NKikimrPQ::TPQTabletConfig& config,
                                 const TTabletCountersBase& counters) {
     return new TMirrorer(tabletId, tabletActor, partitionActor, topicConverter, partition, localDC, endOffset, config, counters);
 }
