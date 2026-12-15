@@ -3402,6 +3402,9 @@ struct TFileStoreInfo : public TSimpleRefCount<TFileStoreInfo> {
 
         AlterConfig = MakeHolder<NKikimrFileStore::TConfig>();
         AlterConfig->CopyFrom(alterConfig);
+        if (!AlterConfig->ExplicitChannelProfilesSize()) {
+            AlterConfig->MutableExplicitChannelProfiles()->CopyFrom(Config.GetExplicitChannelProfiles());
+        }
 
         Y_ENSURE(!AlterConfig->GetBlockSize());
         AlterConfig->SetBlockSize(Config.GetBlockSize());
