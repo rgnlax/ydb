@@ -237,6 +237,9 @@ class TController::TTxInit: public TTxBase {
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);
+                if (barrier.Schema.HasReplacedIndex()) {
+                    barrier.IndexDropTxId = rowset.GetValueOrDefault<Schema::Targets::IndexDropTxId>(0);
+                }
                 barrier.AppliedChangefeeds = rowset.GetValueOrDefault<Schema::Targets::AppliedChangefeeds>(0);
                 barrier.BootstrapTableId = rowset.GetValueOrDefault<Schema::Targets::BootstrapTableId>(0);
                 if (const auto encoded = rowset.GetValueOrDefault<Schema::Targets::ObjectEvent>(TString())) {
