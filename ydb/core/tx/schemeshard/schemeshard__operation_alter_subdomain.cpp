@@ -130,6 +130,12 @@ public:
         Y_ABORT_UNLESS(context.SS->SubDomains.contains(subDomain->PathId));
         auto subDomainInfo = context.SS->SubDomains.at(subDomain->PathId);
         Y_ABORT_UNLESS(subDomainInfo);
+        if (const auto [status, reason] = context.SS->CheckDatabaseReplicationOwner(Transaction, path);
+            status != NKikimrScheme::StatusSuccess)
+        {
+            result->SetError(status, reason);
+            return result;
+        }
 
         if (subDomainInfo->GetAlter()) {
             result->SetError(NKikimrScheme::StatusPathDoesNotExist, "SubDomain is under another alter 2");

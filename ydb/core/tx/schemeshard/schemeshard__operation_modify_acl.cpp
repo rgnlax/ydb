@@ -3,6 +3,7 @@
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/auth.h>
+#include <ydb/core/scheme_object_events/database.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -58,6 +59,13 @@ public:
             }
         }
 
+        if (const auto [status, reason] = context.SS->CheckDatabaseReplicationOwner(Transaction, path);
+            status != NKikimrScheme::StatusSuccess)
+        {
+            result->SetError(status, reason);
+            return result;
+        }
+
         TString errStr;
         if (!context.SS->CheckApplyIf(Transaction, errStr, path->PathType)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
@@ -97,6 +105,32 @@ public:
             }
         }
 
+        const bool manualTransfer = owner && owner != path.Base()->Owner
+            && !NSchemeObjectEvents::GetDatabaseReplicationGuard(Transaction) && context.SS->IsDatabaseReplica(path);
+        if (manualTransfer && !path.DomainInfo()->DatabaseOwnerState.GetRevoked()) {
+            const auto& flags = AppData()->FeatureFlags;
+            const bool administrator = isAdmin && !AppData()->AdministrationAllowedSIDs.empty();
+            const bool currentOwner = context.UserToken && context.UserToken->IsExist(path.Base()->Owner)
+                && !(flags.GetEnableStrictUserManagement() && flags.GetEnableDatabaseAdmin());
+            if (!context.UserToken || !context.UserToken->GetUserSID() || (!administrator && !currentOwner)) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Only the authorized database owner or administrator can transfer ownership");
+                return result;
+            }
+            if (path.IsUnderOperation()) {
+                result->SetError(NKikimrScheme::StatusMultipleModifications, "Database operation is in progress");
+                return result;
+            }
+            if (context.SS->IsDomainSchemeShard && path.DomainInfo()->GetTenantSchemeShardID()) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Change the external database owner through its tenant SchemeShard");
+                return result;
+            }
+            if (path.Base()->IsRoot() && !context.DatabaseOwnerPrepared) {
+                context.PrepareDatabaseOwnerChange = !context.SS->PendingDatabaseOwnerTxId;
+                result->SetError(NKikimrScheme::StatusMultipleModifications, "Database ownership transfer is pending");
+                return result;
+            }
+        }
+
         THashSet<TPathId> subTree;
         if (acl || (owner && path.Base()->IsTable())) {
             subTree = context.SS->ListSubTree(path.Base()->PathId, context.Ctx);
@@ -132,6 +166,21 @@ public:
 
                 auto pathEl = context.SS->PathsById.at(pathId);
 
+                if (pathEl->IsDomainRoot() && (!pathEl->IsRoot() || !context.SS->IsDomainSchemeShard) && pathEl->Owner != owner) {
+                    auto& domain = *context.SS->SubDomains.at(pathId);
+                    if (manualTransfer && !domain.DatabaseOwnerState.GetRevoked()) {
+                        NKikimrScheme::TDatabaseOwnerState revoked;
+                        revoked.SetRevoked(true);
+                        revoked.SetCommittedTxId(ui64(OperationId.GetTxId()));
+                        context.SS->PersistDatabaseOwnerState(db, pathId, revoked);
+                    }
+                    domain.ConfirmedDatabaseOwner = NSchemeObjectEvents::GetDatabaseReplicationGuard(Transaction) ? owner : TString();
+                    if (auto alter = domain.GetAlter()) {
+                        alter->ConfirmedDatabaseOwner = domain.ConfirmedDatabaseOwner;
+                    }
+                    db.Table<Schema::SubDomains>().Key(pathId.LocalPathId).Update(
+                        NIceDb::TUpdate<Schema::SubDomains::ConfirmedDatabaseOwner>(domain.ConfirmedDatabaseOwner));
+                }
                 pathEl->Owner = owner;
                 context.SS->PersistOwner(db, pathEl);
 

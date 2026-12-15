@@ -37,8 +37,16 @@ public:
             return true;
         }
 
-        if (Tenant->State == State)
+        if (State == TTenant::CONFIGURING_SUBDOMAIN) {
+            if (Worker && (Tenant->Worker != Worker || !Tenant->IsReplicationCreateFailed())) {
+                return true;
+            }
+            if (!Worker && Tenant->State != TTenant::CREATING_POOLS) {
+                return true;
+            }
+        } else if (Tenant->State == State) {
             return true;
+        }
 
         Self->DbUpdateTenantState(Tenant, State, txc, ctx);
         Update = true;
@@ -56,6 +64,9 @@ public:
             if (Tenant->Worker == Worker)
                 Tenant->Worker = TActorId();
             Self->ChangeTenantState(Tenant, State, ctx);
+            if (Tenant->IsReplicationCreateFailed()) {
+                Self->SendTenantNotifications(Tenant, TTenant::CREATE, Tenant->ErrorCode, ctx);
+            }
             Self->ProcessTenantActions(Tenant, ctx);
         }
 

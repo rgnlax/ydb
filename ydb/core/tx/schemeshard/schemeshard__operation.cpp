@@ -13,6 +13,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/auth.h>
+#include <ydb/core/scheme_object_events/database.h>
 #include <ydb/core/tablet/tablet_exception.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/core/tablet_flat/tablet_flat_executor.h>
@@ -309,12 +310,55 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
             "Client schema modifications are disabled for non-administrators");
     }
 
+    for (auto& transaction : *record.MutableTransaction()) {
+        bool guarded = false;
+        for (const auto& condition : transaction.GetApplyIf()) {
+            if (!condition.HasReplicateDatabase()) {
+                continue;
+            }
+            const auto& guard = condition.GetReplicateDatabase();
+            if (guarded || record.TransactionSize() != 1 || !condition.HasPathId() || condition.GetPathId()
+                || !guard.HasOperationType() || guard.GetOperationType() != transaction.GetOperationType()
+                || !context.UserToken || !context.UserToken->GetUserSID()
+                || !IsAdministrator(AppData(context.Ctx), context.UserToken.Get()))
+            {
+                return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                    NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Database replication requires an authorized administrator");
+            }
+            guarded = true;
+            switch (guard.GetOperationType()) {
+            case NKikimrSchemeOp::ESchemeOpCreateSubDomain:
+            case NKikimrSchemeOp::ESchemeOpCreateExtSubDomain:
+                transaction.SetFailOnExist(false);
+                [[fallthrough]];
+            case NKikimrSchemeOp::ESchemeOpForceDropSubDomain:
+            case NKikimrSchemeOp::ESchemeOpForceDropExtSubDomain:
+                if (!guard.GetReplicationOwner()) {
+                    return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                        NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Database lifecycle requires a replication owner");
+                }
+                break;
+            case NKikimrSchemeOp::ESchemeOpAlterSubDomain:
+            case NKikimrSchemeOp::ESchemeOpAlterExtSubDomain:
+            case NKikimrSchemeOp::ESchemeOpAlterUserAttributes:
+            case NKikimrSchemeOp::ESchemeOpModifyACL:
+                break;
+            default:
+                return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                    NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Unsupported database replication operation");
+            }
+        }
+    }
+
     TOperation::TPtr operation = new TOperation(txId);
 
     for (const auto& transaction : record.GetTransaction()) {
         if (IsDatabaseFreezeBlocking(transaction)) {
             return MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
                 NKikimrScheme::StatusPreconditionFailed, ui64(txId), ui64(selfId), "Database is frozen for schema changes");
+        }
+        if (context.DatabaseOwnerPrepared) {
+            continue;
         }
         auto quotaResult = operation->ConsumeQuota(transaction, context);
         if (quotaResult.Status != NKikimrScheme::StatusSuccess) {
@@ -489,9 +533,14 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
 
     TSideEffects OnComplete;
 
-    TTxOperationPropose(TSchemeShard* self, TEvSchemeShard::TEvModifySchemeTransaction::TPtr request)
+    const std::optional<NKikimrScheme::EStatus> DatabaseOwnerStatus;
+    bool PrepareDatabaseOwnerChange = false;
+
+    TTxOperationPropose(TSchemeShard* self, TEvSchemeShard::TEvModifySchemeTransaction::TPtr request,
+            std::optional<NKikimrScheme::EStatus> databaseOwnerStatus)
         : TBase(self)
         , Request(request)
+        , DatabaseOwnerStatus(databaseOwnerStatus)
     {}
 
     TTxType GetTxType() const override { return TXTYPE_PROPOSE; }
@@ -526,10 +575,25 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
         TStorageChanges dbChanges;
         TProposeContext context{Self, txc, ctx, OnComplete, memChanges, dbChanges, std::move(userToken)};
         context.PeerName = PeerName;
+        if (DatabaseOwnerStatus) {
+            if (*DatabaseOwnerStatus != NKikimrScheme::StatusSuccess || Self->IsReadOnlyMode) {
+                Response = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                    Self->IsReadOnlyMode ? NKikimrScheme::StatusReadOnly : *DatabaseOwnerStatus,
+                    ui64(txId), ui64(selfId), "Database owner unchanged, could not reserve the database at the root SchemeShard");
+                return true;
+            }
+            context.DatabaseOwnerPrepared = true;
+        }
 
         //NOTE: Successful IgniteOperation will leave created operation in Self->Operations and accumulated changes in the context.
         // Unsuccessful IgniteOperation will leave no operation and context will also be clean.
         Response = Self->IgniteOperation(*Request->Get(), context);
+        if (context.PrepareDatabaseOwnerChange && record.TransactionSize() == 1 && record.GetTxId()) {
+            Self->PendingDatabaseOwnerTxId = record.GetTxId();
+            ++Self->DatabaseOwnerRevision;
+            PrepareDatabaseOwnerChange = true;
+            return true;
+        }
 
         //NOTE: Successfully created operation also must be checked for the size of this local tx.
         //
@@ -576,6 +640,18 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
 
     void Complete(const TActorContext& ctx) override {
         Y_ABORT_UNLESS(Response);
+
+        if (PrepareDatabaseOwnerChange) {
+            Self->PendingDatabaseOwnerRequest = Request;
+            ctx.Schedule(TDuration::Seconds(30), new TEvPrivate::TEvDatabaseOwnerTimeout(Self->DatabaseOwnerRevision));
+            Self->ParentDomainLink.SendSync(ctx);
+            return;
+        }
+        if (DatabaseOwnerStatus) {
+            Self->PendingDatabaseOwnerTxId = 0;
+            ++Self->DatabaseOwnerRevision;
+            Self->ParentDomainLink.SendSync(ctx);
+        }
 
         const auto& record = Request->Get()->Record;
         const auto txId = TTxId(record.GetTxId());
@@ -891,8 +967,10 @@ NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPropose(TEvSch
     return new TTxOperationProposeCancelTx(this, ev);
 }
 
-NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev) {
-    return new TTxOperationPropose(this, ev);
+NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPropose(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev,
+        std::optional<NKikimrScheme::EStatus> ownerStatus)
+{
+    return new TTxOperationPropose(this, ev, ownerStatus);
 }
 
 NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxOperationPlanStep(TEvTxProcessing::TEvPlanStep::TPtr& ev) {

@@ -28,7 +28,10 @@ public:
             {"tenantPath", Tenant->Path},
             {"txId", Tenant->TxId});
 
-        Self->DbUpdateTenantState(Tenant, TTenant::RUNNING, txc, ctx);
+        if (Tenant->ReplicationOwner && !Tenant->ConfirmedSubdomain) {
+            RestoreState = TTenant::CONFIGURING_SUBDOMAIN;
+        }
+        Self->DbUpdateTenantState(Tenant, RestoreState, txc, ctx);
         Self->DbUpdateRemovedTenant(Tenant, Code, txc, ctx);
 
         return true;
@@ -42,7 +45,8 @@ public:
         Self->SendTenantNotifications(Tenant, TTenant::REMOVE, Code, ctx);
         Self->Counters.Inc(Ydb::StatusIds::SUCCESS, COUNTER_REMOVE_RESPONSES);
 
-        Tenant->State = TTenant::RUNNING;
+        Tenant->State = RestoreState;
+        Tenant->Worker = TActorId();
 
         Self->RemoveTenantFailed(Tenant, Code);
         Self->ProcessTenantActions(Tenant, ctx);
@@ -52,6 +56,7 @@ public:
 
 private:
     TTenant::TPtr Tenant;
+    TTenant::EState RestoreState = TTenant::RUNNING;
     Ydb::StatusIds::StatusCode Code;
 };
 

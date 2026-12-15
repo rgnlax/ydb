@@ -11,6 +11,7 @@
 
 #include <util/generic/yexception.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
@@ -2457,6 +2458,9 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     void SetAlter(TPtr alterData) {
         Y_ENSURE(alterData);
         Y_ENSURE(GetVersion() < alterData->GetVersion());
+        alterData->DatabaseReplicationOwner = DatabaseReplicationOwner;
+        alterData->ConfirmedDatabaseOwner = ConfirmedDatabaseOwner;
+        alterData->DatabaseOwnerState = DatabaseOwnerState;
         AlterData = alterData;
     }
 
@@ -3159,6 +3163,10 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         TablesMetricsLevel = level;
     }
 
+    TString DatabaseReplicationOwner;
+    TString ConfirmedDatabaseOwner;
+    NKikimrScheme::TDatabaseOwnerState DatabaseOwnerState;
+
 private:
     bool InitiatedAsGlobal = false;
     NKikimrSubDomains::TProcessingParams ProcessingParams;
@@ -3485,6 +3493,7 @@ struct TKesusInfo : public TSimpleRefCount<TKesusInfo> {
     Ydb::Coordination::Config Config;
     ui64 Version = 0;
     ui64 CreationEventSeqNo = 0;
+    TPathId CreationEventTopic;
     THolder<Ydb::Coordination::Config> AlterConfig;
     ui64 AlterVersion = 0;
 

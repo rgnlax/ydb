@@ -1228,7 +1228,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
     }
 
     typedef std::tuple<TPathId, TString, ui64> TKesusInfosRec;
-    using TKesusInfosRows = TDeque<std::tuple<TPathId, TString, ui64, ui64>>;
+    using TKesusInfosRows = TDeque<std::tuple<TPathId, TString, ui64, ui64, TPathId>>;
 
     template <typename SchemaTable, typename TRowSet>
     static TKesusInfosRec MakeKesusInfosRec(const TPathId& pathId, TRowSet& rowSet) {
@@ -1247,7 +1247,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             while (!rowSet.EndOfSet()) {
                 const auto pathId = Self->MakeLocalId(rowSet.GetValue<Schema::KesusInfos::PathId>());
                 kesusInfosData.push_back(std::tuple_cat(MakeKesusInfosRec<Schema::KesusInfos>(pathId, rowSet),
-                    std::make_tuple(rowSet.GetValueOrDefault<Schema::KesusInfos::CreationEventSeqNo>(0))));
+                    std::make_tuple(rowSet.GetValueOrDefault<Schema::KesusInfos::CreationEventSeqNo>(0),
+                        TPathId(rowSet.GetValueOrDefault<Schema::KesusInfos::CreationTopicOwnerId>(InvalidOwnerId),
+                                rowSet.GetValueOrDefault<Schema::KesusInfos::CreationTopicLocalId>(InvalidLocalPathId)))));
 
                 if (!rowSet.Next()) {
                     return false;
@@ -1265,7 +1267,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     rowSet.GetValue<Schema::MigratedKesusInfos::LocalPathId>()
                 );
                 kesusInfosData.push_back(std::tuple_cat(MakeKesusInfosRec<Schema::MigratedKesusInfos>(pathId, rowSet),
-                    std::make_tuple(ui64{0})));
+                    std::make_tuple(ui64{0}, TPathId{})));
 
                 if (!rowSet.Next()) {
                     return false;
@@ -1702,6 +1704,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         timeCastBuckets,
                         resourcesDomainId);
                     Self->SubDomains.Set(pathId, domainInfo);
+                    domainInfo->DatabaseReplicationOwner = rowset.GetValueOrDefault<Schema::SubDomains::DatabaseReplicationOwner>(TString());
+                    domainInfo->ConfirmedDatabaseOwner = rowset.GetValueOrDefault<Schema::SubDomains::ConfirmedDatabaseOwner>(TString());
+                    if (rowset.HaveValue<Schema::SubDomains::DatabaseOwnerState>()) {
+                        Y_ABORT_UNLESS(domainInfo->DatabaseOwnerState.ParseFromString(rowset.GetValue<Schema::SubDomains::DatabaseOwnerState>()));
+                    }
 
                     TTabletId sharedHiveId = rowset.GetValue<Schema::SubDomains::SharedHiveId>();
                     domainInfo->SetSharedHive(sharedHiveId);
@@ -3898,6 +3905,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     Y_ABORT_UNLESS(parseOk);
                     kesus->Version = version;
                     kesus->CreationEventSeqNo = std::get<3>(rec);
+                    kesus->CreationEventTopic = std::get<4>(rec);
                 }
                 Self->KesusInfos.Set(pathId, kesus);
 

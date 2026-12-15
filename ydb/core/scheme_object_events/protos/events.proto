@@ -6,6 +6,7 @@ import "ydb/core/protos/pqconfig.proto";
 import "ydb/core/protos/table_metrics_settings.proto";
 import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/library/aclib/protos/acl/acl.proto";
+import "ydb/public/api/protos/ydb_cms.proto";
 import "ydb/public/api/protos/ydb_coordination.proto";
 
 package NKikimrSchemeObjectEvents;
@@ -319,8 +320,27 @@ message TIndexAltered {
     optional uint64 FollowerCount = 3;
 }
 
+message TDatabaseCreated {
+    optional Ydb.Cms.Resources Resources = 1;
+    optional bool Shared = 2;
+    optional string SharedDatabase = 3;
+    repeated TUserAttribute Attributes = 4;
+    optional Ydb.Cms.DatabaseOptions Options = 5;
+    optional Ydb.Cms.SchemaOperationQuotas SchemaOperationQuotas = 6;
+    optional Ydb.Cms.DatabaseQuotas DatabaseQuotas = 7;
+    optional Ydb.Cms.ScaleRecommenderPolicies ScaleRecommenderPolicies = 8;
+    optional NKikimrProto.TPathID SharedDatabaseId = 9;
+}
+
+message TDatabaseDropped {
+}
+
 message TDatabaseAltered {
     optional NKikimrSchemeOp.TTableDetailedMetricsSettings.EMetricsLevel TablesMetricsLevel = 1;
+    optional uint64 MaxPaths = 2;
+    optional uint64 MaxShards = 3;
+    optional uint64 MaxShardsInPath = 4;
+    optional uint64 MaxChildrenInDir = 5;
 }
 
 message TTransferCreated {
@@ -391,6 +411,12 @@ message TEvent {
         TAsyncReplicationDropped AsyncReplicationDropped = 157;
         TIndexAltered IndexAltered = 150;
         TDatabaseAltered DatabaseAltered = 151;
+        TDatabaseCreated DatabaseCreated = 220;
+        TDatabaseDropped DatabaseDropped = 221;
+        TDatabaseAltered DatabaseSettingsChanged = 222;
+        TGrantsAltered DatabaseGrantsAltered = 223;
+        TOwnerAltered DatabaseOwnerAltered = 224;
+        TUserAttributesAltered DatabaseUserAttributesAltered = 225;
         TGroupRenamed GroupRenamed = 149;
         TStreamingQueryCreated StreamingQueryCreated = 146;
         TStreamingQueryAltered StreamingQueryAltered = 147;

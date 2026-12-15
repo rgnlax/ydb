@@ -39,6 +39,19 @@ THolder<TEvSchemeShard::TEvSyncTenantSchemeShard> TParentDomainLink::MakeSyncMsg
         .TenantWasmCompileController = ui64(rootSubdomain->GetTenantWasmCompileControllerID()),
         .RootACL = rootPath->ACL
     });
+    if (Self->DatabaseOwnerRevision || rootSubdomain->DatabaseOwnerState.GetRevoked()
+        || Self->IsDatabaseReplica(TPath::Root(Self)))
+    {
+        auto& state = *ptr->Record.MutableDatabaseOwnerState();
+        state.SetGeneration(Self->Generation());
+        state.SetRevision(Self->DatabaseOwnerRevision);
+        state.SetPendingTxId(Self->PendingDatabaseOwnerTxId);
+        if (!Self->PendingDatabaseOwnerTxId && rootSubdomain->DatabaseOwnerState.GetRevoked()) {
+            state.SetRevoked(true);
+            state.SetCommittedTxId(rootSubdomain->DatabaseOwnerState.GetCommittedTxId());
+        }
+        ptr->Record.SetDatabaseReplicationOwner(rootSubdomain->DatabaseReplicationOwner);
+    }
     return THolder<TEvSchemeShard::TEvSyncTenantSchemeShard>(ptr);
 }
 

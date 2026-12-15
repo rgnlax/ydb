@@ -14,14 +14,56 @@ using namespace NTabletFlatExecutor;
 
 struct TSchemeShard::TTxSyncTenant : public TSchemeShard::TRwTxBase {
     TPathId PathId;
+    TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr Ev;
     TSideEffects SideEffects;
 
-    TTxSyncTenant(TSelf *self, TPathId pathId)
+    TTxSyncTenant(TSelf *self, TPathId pathId, TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev)
         : TRwTxBase(self)
           , PathId(pathId)
+          , Ev(ev)
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SYNC_TENANT; }
+
+    NKikimrScheme::EStatus SyncDatabaseOwner(TTransactionContext& txc) {
+        const auto& record = Ev->Get()->Record;
+        const auto& state = record.GetDatabaseOwnerState();
+        const auto& link = Self->SubDomainsLinks.GetLink(PathId);
+        const auto& domain = *Self->SubDomains.at(PathId);
+        const auto& current = domain.DatabaseOwnerState;
+        if (link.ActorId != Ev->Sender || link.Generation != record.GetGeneration()
+            || state.GetGeneration() != record.GetGeneration()
+            || domain.GetTenantSchemeShardID() != TTabletId(record.GetTabletID())
+            || domain.DatabaseReplicationOwner != record.GetDatabaseReplicationOwner()
+            || state.GetGeneration() < current.GetGeneration()
+            || (state.GetGeneration() == current.GetGeneration() && state.GetRevision() < current.GetRevision()))
+        {
+            return NKikimrScheme::StatusPreconditionFailed;
+        }
+        if (current.GetRevoked()
+            || (state.GetRevoked() && (!state.GetCommittedTxId() || state.GetCommittedTxId() != current.GetPendingTxId())))
+        {
+            return NKikimrScheme::StatusPreconditionFailed;
+        }
+        if (state.GetPendingTxId()) {
+            auto path = TPath::Init(PathId, Self);
+            if (!Self->IsDatabaseReplica(path) || state.GetRevoked() || Self->IsReadOnlyMode) {
+                return NKikimrScheme::StatusPreconditionFailed;
+            }
+            if (path.IsUnderOperation()) {
+                return NKikimrScheme::StatusMultipleModifications;
+            }
+        }
+        if (state.GetGeneration() == current.GetGeneration() && state.GetRevision() == current.GetRevision()) {
+            return state.GetPendingTxId() == current.GetPendingTxId()
+                ? NKikimrScheme::StatusSuccess : NKikimrScheme::StatusPreconditionFailed;
+        }
+        if (state.GetRevision() || state.GetRevoked() || current.GetPendingTxId()) {
+            NIceDb::TNiceDb db(txc.DB);
+            Self->PersistDatabaseOwnerState(db, PathId, state);
+        }
+        return NKikimrScheme::StatusSuccess;
+    }
 
     void DoExecute(TTransactionContext &txc, const TActorContext &ctx) override {
         YDB_LOG_DEBUG_CTX(ctx, "TTxSyncTenant DoExecute",
@@ -29,7 +71,20 @@ struct TSchemeShard::TTxSyncTenant : public TSchemeShard::TRwTxBase {
             {"schemeshard", Self->TabletID()},
         );
         Y_ABORT_UNLESS(Self->IsDomainSchemeShard);
+        if (!Self->SubDomains.contains(PathId) || !Self->PathsById.contains(PathId) || Self->PathsById.at(PathId)->Dropped()) {
+            return;
+        }
 
+        const auto& record = Ev->Get()->Record;
+        if (record.HasDatabaseOwnerState()) {
+            const auto status = SyncDatabaseOwner(txc);
+            if (record.GetDatabaseOwnerState().GetPendingTxId()) {
+                auto reply = MakeHolder<TEvSchemeShard::TEvUpdateTenantSchemeShard>(Self->TabletID(), Self->Generation());
+                *reply->Record.MutablePreparedDatabaseOwner() = record.GetDatabaseOwnerState();
+                reply->Record.SetDatabaseOwnerStatus(status);
+                SideEffects.Send(Ev->Sender, reply.Release());
+            }
+        }
         SideEffects.UpdateTenants({PathId});
         SideEffects.ApplyOnExecute(Self, txc, ctx);
     }
@@ -42,8 +97,8 @@ struct TSchemeShard::TTxSyncTenant : public TSchemeShard::TRwTxBase {
     }
 };
 
-NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxSyncTenant(TPathId pathId) {
-    return new TTxSyncTenant(this, pathId);
+NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxSyncTenant(TPathId pathId, TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev) {
+    return new TTxSyncTenant(this, pathId, ev);
 }
 
 struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
@@ -117,7 +172,22 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
                 Self->PersistSubDomainDatabaseQuotas(db, Self->RootPathId(), *subdomain);
             }
 
+            NKikimrSchemeObjectEvents::TDatabaseAltered change;
             if (record.HasSchemeLimits()) {
+                const auto& limits = record.GetSchemeLimits();
+                const auto& previous = subdomain->GetSchemeLimits();
+                if (limits.HasMaxPaths() && limits.GetMaxPaths() != previous.MaxPaths) {
+                    change.SetMaxPaths(limits.GetMaxPaths());
+                }
+                if (limits.HasMaxShards() && limits.GetMaxShards() != previous.MaxShards) {
+                    change.SetMaxShards(limits.GetMaxShards());
+                }
+                if (limits.HasMaxShardsInPath() && limits.GetMaxShardsInPath() != previous.MaxShardsInPath) {
+                    change.SetMaxShardsInPath(limits.GetMaxShardsInPath());
+                }
+                if (limits.HasMaxChildrenInDir() && limits.GetMaxChildrenInDir() != previous.MaxChildrenInDir) {
+                    change.SetMaxChildrenInDir(limits.GetMaxChildrenInDir());
+                }
                 subdomain->MergeSchemeLimits(record.GetSchemeLimits(), Self);
                 Self->PersistSchemeLimits(db, Self->RootPathId(), *subdomain);
             }
@@ -133,18 +203,22 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
             }
 
             if (record.HasTablesMetricsLevel()) {
-                const auto root = TPath::Init(Self->RootPathId(), Self);
-                if (subdomain->GetTablesMetricsLevel() != record.GetTablesMetricsLevel() && Self->AreSchemeObjectEventsEnabledFor(root)) {
-                    NKikimrSchemeObjectEvents::TDatabaseAltered change;
+                if (subdomain->GetTablesMetricsLevel() != record.GetTablesMetricsLevel()) {
                     change.SetTablesMetricsLevel(record.GetTablesMetricsLevel());
-                    auto event = Self->SchemeObjectEventsOutbox.Publish<Schema>(db,
-                        NSchemeObjectEvents::TPathKey{Self->RootPathId(), root.PathString()},
-                        record.GetSubdomainVersion(), std::move(change));
-                    SideEffects.Send(Self->SchemeObjectEventSender,
-                        new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(event)}));
                 }
                 subdomain->SetTablesMetricsLevel(record.GetTablesMetricsLevel());
                 Self->PersistSubDomainTablesMetricsLevel(db, Self->RootPathId(), *subdomain);
+            }
+            const auto root = TPath::Init(Self->RootPathId(), Self);
+            if (change.ByteSizeLong() && !subdomain->DatabaseReplicationOwner
+                && Self->AreSchemeObjectEventsEnabledFor(root) && !IsDatabaseSnapshotSource(root.PathString()))
+            {
+                auto event = Self->SchemeObjectEventsOutbox.Publish<Schema>(db,
+                    NSchemeObjectEvents::TPathKey{Self->ParentDomainId, root.PathString(),
+                        ui64(root.Base()->CreateTxId), NKikimrSchemeOp::EPathTypeExtSubDomain},
+                    record.GetSubdomainVersion(), std::move(change), Self->GetSchemeObjectEventTopic());
+                SideEffects.Send(Self->SchemeObjectEventSender,
+                    new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(event)}));
             }
 
             Self->PersistStoragePools(db, Self->RootPathId(), *subdomain);
@@ -154,6 +228,7 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
 
         TPathElement::TPtr path = Self->PathsById.at(Self->RootPathId());
         if (record.GetUserAttributesVersion() > path->UserAttrs->AlterVersion) {
+            const auto previous = path->UserAttrs;
             {
                 TString errStr;
                 TUserAttributes::TPtr userAttrs = new TUserAttributes(record.GetUserAttributesVersion());
@@ -163,6 +238,18 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
             }
 
             Self->ApplyAndPersistUserAttrs(db, path->PathId);
+            const auto root = TPath::Init(Self->RootPathId(), Self);
+            if (previous->Attrs != path->UserAttrs->Attrs && !subdomain->DatabaseReplicationOwner
+                && Self->AreSchemeObjectEventsEnabledFor(root) && !IsDatabaseSnapshotSource(root.PathString()))
+            {
+                auto event = Self->SchemeObjectEventsOutbox.Publish<Schema>(db,
+                    NSchemeObjectEvents::TPathKey{Self->ParentDomainId, root.PathString(),
+                        ui64(path->CreateTxId), NKikimrSchemeOp::EPathTypeExtSubDomain},
+                    path->UserAttrs->AlterVersion, MakeUserAttributesAltered(*previous, *path->UserAttrs),
+                    Self->GetSchemeObjectEventTopic());
+                SideEffects.Send(Self->SchemeObjectEventSender,
+                    new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(event)}));
+            }
             SideEffects.PublishToSchemeBoard(InvalidOperationId, Self->RootPathId());
             MakeSync();
         }
@@ -269,6 +356,7 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
         }
 
         if (HasSync()) {
+            PublishDatabaseSnapshot(Self, SideEffects, TPath::Init(Self->RootPathId(), Self));
             SideEffects.Send(Ev->Sender, ReleaseSync());
         }
 

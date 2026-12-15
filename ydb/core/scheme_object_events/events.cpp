@@ -23,10 +23,13 @@ void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key)
 std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEvent& event) {
     switch (event.GetChangeCase()) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseGrantsAltered:
         return TEventTraits<NKikimrSchemeObjectEvents::TGrantsAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kOwnerAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseOwnerAltered:
         return TEventTraits<NKikimrSchemeObjectEvents::TOwnerAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kUserAttributesAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseUserAttributesAltered:
         return TEventTraits<NKikimrSchemeObjectEvents::TUserAttributesAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kDirectoryCreated:
         return TEventTraits<NKikimrSchemeObjectEvents::TDirectoryCreated>::Axis;
@@ -125,7 +128,12 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
     case NKikimrSchemeObjectEvents::TEvent::kIndexAltered:
         return TEventTraits<NKikimrSchemeObjectEvents::TIndexAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kDatabaseAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseSettingsChanged:
         return TEventTraits<NKikimrSchemeObjectEvents::TDatabaseAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TDatabaseCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TDatabaseDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kTransferCreated:
         return TEventTraits<NKikimrSchemeObjectEvents::TTransferCreated>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kTransferAltered:

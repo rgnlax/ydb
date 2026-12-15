@@ -1,4 +1,6 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/scheme_object_events/database.h>
+#include <ydb/library/aclib/aclib.h>
 #include <ydb/core/testlib/actors/wait_events.h>  // for TWaitForFirstEvent
 #include <ydb/core/testlib/actors/block_events.h>  // for TBlockEvents
 
@@ -11,6 +13,310 @@ using namespace NSchemeShardUT_Private;
 
 Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
     Y_UNIT_TEST(Fake) {
+    }
+
+    Y_UNIT_TEST(ReplicationOwnerFencesSubdomainReplayAfterReboot) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        const TString tenant = R"(Name: "users/tenant")";
+        const auto propose = [&](TEvTx* request, const TString& owner, NKikimrScheme::EStatus status, const TString& sid = "admin@builtin") {
+            request->Record.SetUserToken(NACLib::TUserToken(sid, {}).SerializeAsString());
+            request->Record.SetOwner(sid);
+            NSchemeObjectEvents::SetDatabaseReplicationOwner(*request->Record.MutableTransaction(0), owner);
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResult(runtime, txId, status);
+        };
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:1", NKikimrScheme::StatusPreconditionFailed, "other@builtin");
+        auto* legacy = CreateExtSubDomainRequest(++txId, "/MyRoot", R"(Name: "legacy")");
+        auto& legacyTx = *legacy->Record.MutableTransaction(0);
+        NSchemeObjectEvents::SetDatabaseReplicationOwner(legacyTx, "mirror:1");
+        legacyTx.MutableApplyIf(0)->ClearReplicateDatabase();
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, legacy);
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusPreconditionFailed);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/legacy"), {NLs::PathNotExist});
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:1", NKikimrScheme::StatusAccepted);
+        env.TestWaitNotification(runtime, txId);
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "manual")");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        // then
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:1", NKikimrScheme::StatusAlreadyExists);
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:2", NKikimrScheme::StatusPreconditionFailed);
+        propose(AlterExtSubDomainRequest(++txId, "/MyRoot/users", R"(Name: "tenant")"), "mirror:2", NKikimrScheme::StatusPreconditionFailed);
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", R"(Name: "manual")"), "mirror:1", NKikimrScheme::StatusPreconditionFailed);
+        auto* chown = new TEvTx(++txId, TTestTxConfig::SchemeShard);
+        auto& change = *chown->Record.AddTransaction();
+        change.SetOperationType(NKikimrSchemeOp::ESchemeOpModifyACL);
+        change.SetWorkingDir("/MyRoot/users");
+        change.MutableModifyACL()->SetName("tenant");
+        change.MutableModifyACL()->SetNewOwner("new@builtin");
+        propose(chown, "mirror:1", NKikimrScheme::StatusSuccess);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:1", NKikimrScheme::StatusAlreadyExists);
+        TestModifyACL(runtime, ++txId, "/MyRoot/users", "tenant", {}, "manual@builtin");
+        TestModifyACL(runtime, ++txId, "/MyRoot/users", "tenant", {}, "new@builtin");
+        propose(CreateExtSubDomainRequest(++txId, "/MyRoot", tenant), "mirror:1", NKikimrScheme::StatusPreconditionFailed);
+        propose(ForceDropExtSubDomainRequest(++txId, "/MyRoot/users", "tenant"), "mirror:1", NKikimrScheme::StatusPreconditionFailed);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/users/tenant"), {NLs::PathExist});
+    }
+
+    Y_UNIT_TEST(DelayedFirstTenantUpdateCannotAdoptAManualOwner) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        ui64 txId = 100;
+        const auto configure = [&](TEvTx* request) {
+            request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+            request->Record.SetOwner("admin@builtin");
+            NSchemeObjectEvents::SetDatabaseReplicationOwner(*request->Record.MutableTransaction(0), "mirror:1");
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResult(runtime, txId, NKikimrScheme::StatusAccepted);
+            env.TestWaitNotification(runtime, txId);
+        };
+        TBlockEvents<TEvSchemeShard::TEvUpdateTenantSchemeShard> updates(runtime);
+        configure(CreateExtSubDomainRequest(++txId, "/MyRoot", R"(Name: "tenant")"));
+        configure(AlterExtSubDomainRequest(++txId, "/MyRoot", R"(
+            Name: "tenant" PlanResolution: 50 Coordinators: 1 Mediators: 1
+            TimeCastBucketsPerMediator: 2 ExternalSchemeShard: true
+            StoragePools { Name: "pool-1" Kind: "hdd" }
+        )"));
+        const auto parent = DescribePath(runtime, "/MyRoot/tenant");
+        ui64 tenant = 0;
+        TestDescribeResult(parent, {NLs::PathExist, NLs::ExtractTenantSchemeshard(&tenant)});
+        const auto confirmed = [&] {
+            auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>("/MyRoot/tenant");
+            request->Record.SetExpectedDatabaseReplicationOwner("mirror:1");
+            ForwardToTablet(runtime, tenant, runtime.AllocateEdgeActor(), request.Release());
+            TAutoPtr<IEventHandle> handle;
+            const auto* response = runtime.GrabEdgeEvent<TEvSchemeShard::TEvDescribeSchemeResult>(handle);
+            UNIT_ASSERT(response);
+            UNIT_ASSERT_VALUES_EQUAL(response->GetRecord().GetStatus(), NKikimrScheme::StatusSuccess);
+            return response->GetRecord().GetDatabaseReplicationOwnerConfirmed();
+        };
+        UNIT_ASSERT(confirmed());
+        TestUserAttrs(runtime, ++txId, "/MyRoot", "tenant", AlterUserAttrs({{"key", "value"}}));
+        env.TestWaitNotification(runtime, txId);
+        runtime.WaitFor("first tenant update", [&] { return !updates.empty(); });
+
+        // when
+        TestModifyACL(runtime, tenant, ++txId, "/MyRoot", "tenant", {}, "local@builtin");
+        updates.Stop().Unblock();
+        TestDescribeResult(DescribePath(runtime, tenant, "/MyRoot/tenant"), {NLs::UserAttrsEqual({{"key", "value"}})});
+        UNIT_ASSERT(!confirmed());
+        TestModifyACL(runtime, tenant, ++txId, "/MyRoot", "tenant", {}, "admin@builtin");
+        RebootTablet(runtime, tenant, runtime.AllocateEdgeActor());
+
+        // then
+        UNIT_ASSERT(!confirmed());
+        auto request = MakeHolder<TEvTx>(++txId, tenant);
+        request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+        request->Record.SetOwner("admin@builtin");
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetWorkingDir("/MyRoot");
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpModifyACL);
+        tx.MutableModifyACL()->SetName("tenant");
+        tx.MutableModifyACL()->SetNewOwner("other@builtin");
+        auto& guard = NSchemeObjectEvents::SetDatabaseReplicationOwner(tx, "mirror:1");
+        const auto& id = parent.GetPathDescription().GetDomainDescription().GetDomainKey();
+        TPathId(id.GetSchemeShard(), id.GetPathId()).ToProto(guard.MutableDestinationId());
+        AsyncSend(runtime, tenant, request.Release());
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusPreconditionFailed);
+        UNIT_ASSERT_VALUES_EQUAL(DescribePath(runtime, tenant, "/MyRoot/tenant").GetPathDescription().GetSelf().GetOwner(), "admin@builtin");
+    }
+
+    void CheckDatabaseOwnerHandoff(bool existing, bool drop) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true).EnableAlterDatabase(true));
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        ui64 txId = 100;
+        const TString path = "/MyRoot/tenant";
+        const ui64 root = TTestTxConfig::SchemeShard;
+        const auto configure = [&](TEvTx* request) {
+            request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+            request->Record.SetOwner("admin@builtin");
+            if (!existing) {
+                NSchemeObjectEvents::SetDatabaseReplicationOwner(*request->Record.MutableTransaction(0), "mirror:1");
+            }
+            AsyncSend(runtime, root, request);
+            TestModificationResult(runtime, txId, NKikimrScheme::StatusAccepted);
+            env.TestWaitNotification(runtime, txId);
+        };
+        configure(CreateExtSubDomainRequest(++txId, "/MyRoot", R"(Name: "tenant")"));
+        configure(AlterExtSubDomainRequest(++txId, "/MyRoot", R"(
+            Name: "tenant" PlanResolution: 50 Coordinators: 1 Mediators: 1
+            TimeCastBucketsPerMediator: 2 ExternalSchemeShard: true
+            StoragePools { Name: "pool-1" Kind: "hdd" }
+        )"));
+        const auto parent = DescribePath(runtime, path);
+        const auto& id = parent.GetPathDescription().GetDomainDescription().GetDomainKey();
+        const TPathId destination(id.GetSchemeShard(), id.GetPathId());
+        const TPathId source(root, 12345);
+        ui64 tenant = 0;
+        TestDescribeResult(parent, {NLs::PathExist, NLs::ExtractTenantSchemeshard(&tenant)});
+        if (existing) {
+            auto& mapping = *runtime.GetAppData().ReplicationConfig.AddExistingDatabaseMappings();
+            mapping.SetSourceEndpoint("source:2136");
+            mapping.SetSourceDatabase("/MyRoot/src");
+            mapping.SetDestinationDatabase(path);
+            mapping.SetDestinationOwner("admin@builtin");
+            destination.ToProto(mapping.MutableDestinationId());
+            source.ToProto(mapping.MutableSourceId());
+        }
+        const auto protect = [&](NKikimrSchemeOp::TModifyScheme& tx) {
+            auto& guard = NSchemeObjectEvents::SetDatabaseReplicationOwner(tx, existing ? "" : "mirror:1");
+            destination.ToProto(guard.MutableDestinationId());
+            if (existing) {
+                guard.SetSourceEndpoint("source:2136");
+                guard.SetSourceDatabase("/MyRoot/src");
+                source.ToProto(guard.MutableSourceId());
+            }
+        };
+        const auto changeOwner = [&](const TString& owner, bool replicated, const TString& sid = "admin@builtin") {
+            auto request = MakeHolder<TEvTx>(++txId, tenant);
+            request->Record.SetUserToken(NACLib::TUserToken(sid, {}).SerializeAsString());
+            request->Record.SetOwner(sid);
+            auto& tx = *request->Record.AddTransaction();
+            tx.SetWorkingDir("/MyRoot");
+            tx.SetOperationType(NKikimrSchemeOp::ESchemeOpModifyACL);
+            tx.MutableModifyACL()->SetName("tenant");
+            tx.MutableModifyACL()->SetNewOwner(owner);
+            if (replicated) {
+                protect(tx);
+            }
+            AsyncSend(runtime, tenant, request.Release());
+        };
+        const auto makeRequest = [&] {
+            auto* request = drop
+                ? ForceDropExtSubDomainRequest(++txId, "/MyRoot", "tenant")
+                : AlterExtSubDomainRequest(++txId, "/MyRoot", R"(Name: "tenant" SchemeLimits { MaxPaths: 1234567 })");
+            request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+            request->Record.SetOwner("admin@builtin");
+            auto& tx = *request->Record.MutableTransaction(0);
+            if (drop) {
+                tx.MutableDrop()->SetId(destination.LocalPathId);
+                auto& condition = *tx.AddApplyIf();
+                condition.SetPathOwnerId(destination.OwnerId);
+                condition.SetPathId(destination.LocalPathId);
+            }
+            protect(tx);
+            return request;
+        };
+        const auto propose = [&](NKikimrScheme::EStatus status) {
+            AsyncSend(runtime, root, makeRequest());
+            TestModificationResult(runtime, txId, status);
+            if (status == NKikimrScheme::StatusAccepted) {
+                env.TestWaitNotification(runtime, txId);
+            }
+        };
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "ordinary")");
+        env.TestWaitNotification(runtime, txId);
+        TestModifyACL(runtime, ++txId, "/MyRoot", "ordinary", {}, "local@builtin");
+        TestModifyACL(runtime, tenant, ++txId, "/MyRoot", "tenant", {}, "local@builtin", NKikimrScheme::StatusPreconditionFailed);
+        changeOwner("local@builtin", false, "other@builtin");
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusPreconditionFailed);
+        changeOwner("replicated@builtin", true);
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+
+        // when
+        const ui64 alterId = ++txId;
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> plan(runtime, [alterId](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransactions()) {
+                if (tx.GetTxId() == alterId) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        TestUserAttrs(runtime, alterId, "/MyRoot", "tenant", AlterUserAttrs({{"key", "value"}}));
+        runtime.WaitFor("alter in progress", [&] { return !plan.empty(); });
+        changeOwner("local@builtin", false);
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusMultipleModifications);
+        plan.Stop().Unblock();
+        env.TestWaitNotification(runtime, alterId);
+        // Both roots confirm the mapping before the guarded proposal is sent.
+        auto* request = makeRequest();
+        const auto proposalId = txId;
+        const auto guard = *NSchemeObjectEvents::GetDatabaseReplicationGuard(request->Record.GetTransaction(0));
+        const auto checkOwners = [&](NKikimrScheme::EStatus status) {
+            for (const ui64 shard : {root, tenant}) {
+                auto describe = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(path);
+                if (existing) {
+                    *describe->Record.MutableExpectedDatabaseMapping() = guard;
+                } else {
+                    describe->Record.SetExpectedDatabaseReplicationOwner(guard.GetReplicationOwner());
+                }
+                ForwardToTablet(runtime, shard, runtime.AllocateEdgeActor(), describe.Release());
+                TAutoPtr<IEventHandle> handle;
+                const auto* response = runtime.GrabEdgeEvent<TEvSchemeShard::TEvDescribeSchemeResult>(handle);
+                UNIT_ASSERT(response);
+                UNIT_ASSERT_VALUES_EQUAL(response->GetRecord().GetStatus(), status);
+                UNIT_ASSERT_VALUES_EQUAL(response->GetRecord().GetDatabaseReplicationOwnerConfirmed(),
+                    status == NKikimrScheme::StatusSuccess);
+            }
+        };
+        checkOwners(NKikimrScheme::StatusSuccess);
+        TBlockEvents<TEvTx> proposals(runtime, [proposalId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == proposalId;
+        });
+        AsyncSend(runtime, root, request);
+        runtime.WaitFor("guarded proposal after describe", [&] { return !proposals.empty(); });
+        TBlockEvents<TEvSchemeShard::TEvUpdateTenantSchemeShard> replies(runtime, [](const auto& ev) {
+            return ev->Get()->Record.HasPreparedDatabaseOwner();
+        });
+        changeOwner("local@builtin", false);
+        runtime.WaitFor("database reserved before owner change", [&] { return !replies.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetDatabaseOwnerStatus(), NKikimrScheme::StatusSuccess);
+        proposals.Stop().Unblock();
+        TestModificationResult(runtime, proposalId, NKikimrScheme::StatusMultipleModifications);
+        checkOwners(NKikimrScheme::StatusMultipleModifications);
+        changeOwner("other@builtin", true);
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusMultipleModifications);
+        RebootTablet(runtime, root, runtime.AllocateEdgeActor());
+        propose(NKikimrScheme::StatusMultipleModifications);
+        TWaitForFirstEvent<TEvSchemeShard::TEvSyncTenantSchemeShard> recovered(runtime, [tenant](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.GetTabletID() == tenant && record.HasDatabaseOwnerState()
+                && !record.GetDatabaseOwnerState().GetPendingTxId();
+        });
+        RebootTablet(runtime, tenant, runtime.AllocateEdgeActor());
+        recovered.Wait();
+        recovered.Stop();
+        replies.Stop().Unblock();
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(DescribePath(runtime, tenant, path).GetPathDescription().GetSelf().GetOwner(), "replicated@builtin");
+        checkOwners(NKikimrScheme::StatusSuccess);
+        propose(NKikimrScheme::StatusAccepted);
+        if (drop) {
+            TestDescribeResult(DescribePath(runtime, path), {NLs::PathNotExist});
+            return;
+        }
+        changeOwner("local@builtin", false);
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+        changeOwner("admin@builtin", false);
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusSuccess);
+        RebootTablet(runtime, tenant, runtime.AllocateEdgeActor());
+        RebootTablet(runtime, root, runtime.AllocateEdgeActor());
+        propose(NKikimrScheme::StatusPreconditionFailed);
+        changeOwner("other@builtin", true);
+        TestModificationResult(runtime, txId, NKikimrScheme::StatusPreconditionFailed);
+        UNIT_ASSERT_VALUES_EQUAL(DescribePath(runtime, tenant, path).GetPathDescription().GetSelf().GetOwner(), "admin@builtin");
+    }
+
+    Y_UNIT_TEST_FLAG(DatabaseOwnerHandoffFencesConcurrentChanges, Existing) {
+        CheckDatabaseOwnerHandoff(Existing, false);
+    }
+
+    Y_UNIT_TEST(GuardedDropRetriesOwnerReservationAfterDescribe) {
+        CheckDatabaseOwnerHandoff(false, true);
     }
 
     Y_UNIT_TEST(Create) {

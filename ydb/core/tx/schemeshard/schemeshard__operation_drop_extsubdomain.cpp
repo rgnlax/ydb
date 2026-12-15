@@ -312,6 +312,12 @@ public:
             }
         }
 
+        if (const auto [status, reason] = context.SS->CheckDatabaseReplicationOwner(Transaction, path);
+            status != NKikimrScheme::StatusSuccess)
+        {
+            result->SetError(status, reason);
+            return result;
+        }
         TString errStr;
         if (!context.SS->CheckApplyIf(Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);

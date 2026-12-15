@@ -1840,6 +1840,21 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
         DescribeChildren(path);
     }
 
+    if (Params.HasExpectedDatabaseReplicationOwner() || Params.HasExpectedDatabaseMapping()) {
+        NKikimrSchemeOp::TReplicateDatabase guard;
+        if (Params.HasExpectedDatabaseReplicationOwner()) {
+            guard.SetReplicationOwner(Params.GetExpectedDatabaseReplicationOwner());
+        } else {
+            guard.CopyFrom(Params.GetExpectedDatabaseMapping());
+        }
+        const auto [status, reason] = Self->CheckDatabaseReplicationOwner(guard, path);
+        if (status == NKikimrScheme::StatusMultipleModifications) {
+            Result->Record.SetStatus(status);
+            Result->Record.SetReason(reason);
+            return std::move(Result);
+        }
+        Result->Record.SetDatabaseReplicationOwnerConfirmed(status == NKikimrScheme::StatusSuccess);
+    }
     Result->Record.SetStatus(NKikimrScheme::StatusSuccess);
     return std::move(Result);
 }

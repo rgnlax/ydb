@@ -1,4 +1,5 @@
 #include "schemeshard__operation_common_subdomain.h"
+#include "schemeshard__scheme_object_events.h"
 
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
@@ -219,6 +220,9 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
                 event->Record.SetServerlessComputeResourcesMode(*alterData->GetServerlessComputeResourcesMode());
             }
             event->Record.SetTablesMetricsLevel(alterData->GetTablesMetricsLevel());
+            if (subDomain->DatabaseReplicationOwner && subDomain->ConfirmedDatabaseOwner == path.Base()->Owner) {
+                event->Record.SetDatabaseReplicationOwner(subDomain->DatabaseReplicationOwner);
+            }
             YDB_LOG_DEBUG_CTX(context.Ctx, "Send configure request to schemeshard",
                 {"tabletId", tabletID},
                 {"message", event->Record.ShortDebugString()},
@@ -321,6 +325,7 @@ bool TPropose::HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationCon
     context.SS->UpdateDatabaseSpaceSubscriptions();
     context.SS->PersistSubDomain(db, pathId, *alter);
     context.SS->PersistSubDomainSchemeQuotas(db, pathId, *alter);
+    PublishDatabaseSnapshot(context.SS, context.OnComplete, TPath::Init(pathId, context.SS));
 
     if (txState->TxType == TTxState::TxCreateSubDomain || txState->TxType == TTxState::TxCreateExtSubDomain) {
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
