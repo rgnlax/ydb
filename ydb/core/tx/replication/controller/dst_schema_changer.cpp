@@ -19,6 +19,8 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <google/protobuf/util/message_differencer.h>
+
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/stream/output.h>
@@ -100,7 +102,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     }
 
     void Handle(TEvPrivate::TEvSchemaChangeDstAlterTxIdSaved::TPtr& ev) {
-        TxId = ev->Get()->TxId;
+        if (ReplacingIndex()) {
+            IndexDropTxId = ev->Get()->TxId;
+        } else {
+            TxId = ev->Get()->TxId;
+        }
         ProposeAlter();
     }
 
@@ -567,6 +573,47 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 index.GetDataColumnNames().begin(), index.GetDataColumnNames().end());
     }
 
+    static bool ValidIndexSettings(const NKikimrSchemeOp::TIndexCreationConfig& index) {
+        switch (index.GetType()) {
+        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+            return index.GetVectorIndexKmeansTreeDescription().HasSettings();
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
+            return index.GetHnswIndexDescription().HasSettings()
+                && !index.GetHnswIndexDescription().HasTablePath()
+                && !index.GetHnswIndexDescription().HasIndexPath()
+                && !index.GetHnswIndexDescription().HasEmbeddingColumnId();
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
+            return index.GetFulltextIndexDescription().HasSettings();
+        case NKikimrSchemeOp::EIndexTypeGlobalJson:
+        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+            if (index.HasFulltextIndexDescription()) {
+                return !index.GetFulltextIndexDescription().HasSettings() && index.GetFulltextIndexDescription().GetUseRowIdAsDocId();
+            }
+            [[fallthrough]];
+        case NKikimrSchemeOp::EIndexTypeGlobal:
+        case NKikimrSchemeOp::EIndexTypeGlobalUnique:
+        case NKikimrSchemeOp::EIndexTypeGlobalAsync:
+            return !index.HasVectorIndexKmeansTreeDescription() && !index.HasHnswIndexDescription()
+                && !index.HasFulltextIndexDescription() && !index.HasBloomFilterDescription()
+                && !index.HasBloomNGrammFilterDescription();
+        default:
+            return false;
+        }
+    }
+
+    static bool MatchesIndexSettings(const NKikimrSchemeOp::TIndexCreationConfig& definition,
+            const NKikimrSchemeOp::TIndexDescription& index)
+    {
+        using google::protobuf::util::MessageDifferencer;
+        return MessageDifferencer::Equivalent(definition.GetHnswIndexDescription().GetSettings(),
+                index.GetHnswIndexDescription().GetSettings())
+            && MessageDifferencer::Equivalent(definition.GetVectorIndexKmeansTreeDescription(), index.GetVectorIndexKmeansTreeDescription())
+            && MessageDifferencer::Equivalent(definition.GetFulltextIndexDescription(), index.GetFulltextIndexDescription());
+    }
+
     bool IsAsyncBuild() const {
         return IndexEvent && IndexEvent->HasIndexCreated()
             && IndexEvent->GetIndexCreated().GetDefinition().GetType() == NKikimrSchemeOp::EIndexTypeGlobalAsync;
@@ -585,6 +632,16 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 error = "schema change contains duplicate indexes";
                 return false;
             }
+        }
+
+        const auto& replaced = DesiredSchema.GetReplacedIndex();
+        if (replaced && !IndexEvent) {
+            if (!RequireIndexEvent) {
+                error = "index replacement requires a matching scheme object event";
+                return false;
+            }
+            WaitingForIndexEvent = true;
+            return true;
         }
 
         const auto* definition = IndexEvent && IndexEvent->HasIndexCreated()
@@ -606,13 +663,21 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 error = "replica owner changed before the index operation";
                 return false;
             }
+            if (IndexEvent->GetIndexCreated().GetReplacedIndex() != replaced
+                || (replaced && (!GlobalConsistency || !definition || !NTableIndex::HasReplicatedImplTables(definition->GetType())
+                    || (definition->GetName() == replaced
+                        && definition->GetType() != NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
+                        && definition->GetType() != NKikimrSchemeOp::EIndexTypeGlobalHnsw)
+                    || (definition->GetName() != replaced && desired.contains(replaced)) || HasTableChanges())))
+            {
+                error = "index replacement does not match the CDC barrier";
+                return false;
+            }
             if (definition) {
                 const auto it = desired.find(definition->GetName());
                 if (it == desired.end() || definition->GetType() == NKikimrSchemeOp::EIndexTypeInvalid
                     || !MatchesIndex(*it->second, *definition) || definition->IndexImplTableDescriptionsSize()
-                    || definition->HasState() || definition->GetHnswIndexDescription().HasTablePath()
-                    || definition->GetHnswIndexDescription().HasIndexPath()
-                    || definition->GetHnswIndexDescription().HasEmbeddingColumnId())
+                    || definition->HasState() || !ValidIndexSettings(*definition))
                 {
                     error = "index creation event does not match the CDC schema";
                     return false;
@@ -626,6 +691,18 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         const NKikimrSchemeOp::TIndexDescription* dropped = nullptr;
         for (const auto& index : current.GetTableIndexes()) {
             if (index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                continue;
+            }
+            if (replaced && !TxId && index.GetName() == replaced) {
+                if (IndexDropComplete || dropped || !index.GetLocalPathId() || index.GetPathOwnerId() != SchemeShardId
+                    || index.GetType() != definition->GetType()
+                    || (replaced != definition->GetName() && (!MatchesIndex(*desired.at(definition->GetName()), index)
+                        || !MatchesIndexSettings(*definition, index))))
+                {
+                    error = "unexpected destination index to replace";
+                    return false;
+                }
+                dropped = &index;
                 continue;
             }
             const auto it = desired.find(index.GetName());
@@ -642,6 +719,12 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 return false;
             }
             if (definition && definition->GetName() == index.GetName()) {
+                if (!MatchesIndexSettings(*definition, index) || (replaced && (!TxId
+                    || index.GetState() == NKikimrSchemeOp::EIndexStateReady)))
+                {
+                    error = "destination index settings or generation differ from the creation event";
+                    return false;
+                }
                 DstIndexPathId = index.GetLocalPathId();
                 if (IsAsyncBuild() && AlterCompletionConfirmed && index.GetState() != NKikimrSchemeOp::EIndexStateReady) {
                     error = "destination asynchronous index did not reach Ready";
@@ -653,6 +736,14 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 DstIndexPathId = index.GetLocalPathId();
             }
             desired.erase(it);
+        }
+
+        if (replaced && dropped) {
+            if (TxId || dropped->GetName() != replaced || desired.size() != 1 || !desired.contains(definition->GetName())) {
+                error = "unexpected index to drop during replacement";
+                return false;
+            }
+            return BuildIndexDrop(*dropped, path, error);
         }
 
         if (RequireIndexEvent && !IndexEvent && dropped && dropped->GetType() == NKikimrSchemeOp::EIndexTypeGlobalAsync
@@ -742,6 +833,10 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return false;
         }
 
+        return BuildIndexDrop(*dropped, path, error);
+    }
+
+    bool BuildIndexDrop(const NKikimrSchemeOp::TIndexDescription& dropped, const TString& path, TString& error) {
         const auto parts = SplitPath(path);
         if (parts.empty()) {
             error = "destination table path is missing";
@@ -753,11 +848,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         Alter.SetInternal(true);
         Alter.SetWorkingDir(TString(ExtractParent(path)));
         Alter.MutableDropIndex()->SetTableName(parts.back());
-        Alter.MutableDropIndex()->SetIndexName(dropped->GetName());
+        Alter.MutableDropIndex()->SetIndexName(dropped.GetName());
         if (IndexEvent) {
             ReplicationPathId.ToProto(Alter.MutableExpectedReplicationOwnerPathId());
         }
-        Alter.AddApplyIf()->SetPathId(dropped->GetLocalPathId());
+        Alter.AddApplyIf()->SetPathId(dropped.GetLocalPathId());
         return true;
     }
 
@@ -1077,11 +1172,16 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return PassAway();
         }
 
+        if (!TxId && IndexDropTxId && !ReplacingIndex() && !IndexDropComplete) {
+            return SubscribeTx(IndexDropTxId);
+        }
+
         if (!TxId) {
             // A no-op description must not leave an unproposed transaction id
             // in durable barrier state: recovery would wait for it forever.
-            TxId = AllocatedTxId;
-            Send(Parent, new TEvPrivate::TEvSchemaChangeDstAlterTxId(ReplicationId, TargetId, TxId));
+            auto request = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterTxId>(ReplicationId, TargetId, AllocatedTxId);
+            request->IndexDrop = ReplacingIndex();
+            Send(Parent, request.Release());
             Become(&TThis::StatePersistTxId);
             return;
         }
@@ -1252,11 +1352,19 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
     }
 
+    bool ReplacingIndex() const {
+        return DesiredSchema.HasReplacedIndex() && Alter.HasDropIndex();
+    }
+
+    ui64 ProposalTxId() const {
+        return TxId ? TxId : IndexDropTxId;
+    }
+
     void ProposeAlter() {
         if (IsAsyncBuild() || IsColumnBuild() || IsConstraintValidation()) {
             return StartBuild();
         }
-        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
+        auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(ProposalTxId(), SchemeShardId);
         *ev->Record.AddTransaction() = Alter;
         MayHaveProposedTxId = true;
         Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
@@ -1277,9 +1385,17 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
     void Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
         const auto& record = ev->Get()->Record;
+        if (TxId && IndexDropTxId && record.GetTxId() == IndexDropTxId) {
+            return;
+        }
+        if (ReplacingIndex() && (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist
+            || record.GetStatus() == NKikimrScheme::StatusPreconditionFailed))
+        {
+            return SubscribeTx(IndexDropTxId);
+        }
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusAccepted:
-            if (record.GetTxId() != TxId) {
+            if (record.GetTxId() != ProposalTxId()) {
                 return Error(NKikimrScheme::StatusSchemeError, "SchemeShard returned an unexpected transaction id");
             }
             return SubscribeTx(record.GetTxId());
@@ -1315,9 +1431,18 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     }
 
     void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
-        if (ev->Get()->Record.GetTxId() != TxId) {
+        if (TxId && IndexDropTxId && ev->Get()->Record.GetTxId() == IndexDropTxId) {
+            return;
+        }
+        if (ev->Get()->Record.GetTxId() != ProposalTxId()) {
             return Error(NKikimrScheme::StatusSchemeError,
                 "SchemeShard completed an unexpected transaction id");
+        }
+
+        if (!TxId && IndexDropTxId) {
+            IndexDropComplete = true;
+            MayHaveProposedTxId = false;
+            return AllocateTxId();
         }
 
         AlterCompletionConfirmed = true;
@@ -1396,6 +1521,7 @@ public:
         , DesiredSchema(desiredSchema)
         , LogPrefix(CreateActorLogPrefix("SchemaChangeDstAlterer", ReplicationId, TargetId))
         , TxId(settings.TxId)
+        , IndexDropTxId(settings.IndexDropTxId)
         , StopBeforeTableChange(settings.StopBeforeTableChange)
         , GlobalConsistency(settings.GlobalConsistency)
         , ReadyIndex(settings.IndexName)
@@ -1440,6 +1566,8 @@ private:
     NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     ui64 TxId = 0;
+    ui64 IndexDropTxId = 0;
+    bool IndexDropComplete = false;
     ui64 AllocatedTxId = 0;
     const bool StopBeforeTableChange;
     const bool GlobalConsistency;

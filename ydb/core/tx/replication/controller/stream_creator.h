@@ -17,6 +17,6 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
     TDuration consumerAvailabilityPeriod = TDuration::Days(1),
     bool consumerImportant = false, bool enableOmitBackupAttribute = false,
     bool supportsKeyRangeAutopartitioning = false, bool supportsColumnConstraints = false,
-    bool exactSchemaVersions = false, bool supportsTruncate = false, const TString& tableMoveRoot = {});
+    bool exactSchemaVersions = false, bool supportsTruncate = false, const TString& tableMoveRoot = {}, bool supportsIndexReplacement = false);
 
 }

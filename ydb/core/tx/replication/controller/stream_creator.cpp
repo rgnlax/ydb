@@ -42,6 +42,7 @@ struct TStreamCreationSettings {
     bool SupportsColumnConstraints;
     bool ExactSchemaVersions;
     bool SupportsTruncate;
+    bool SupportsIndexReplacement;
     bool SupportsPrimaryKeyExtension;
     TString TableMoveRoot;
     TString CatalogTableIdentity;
@@ -536,6 +537,7 @@ public:
             {"path", config->GetDstPath()},
             {"id", ToString(rid)},
             {"supports_truncate", settings.SupportsTruncate},
+            {"supports_index_replacement", settings.SupportsIndexReplacement},
             // A schema barrier snapshots its partition membership, so topic
             // repartitioning is unsupported for schema-aware streams.
             {"supports_topic_autopartitioning", settings.SupportsTopicAutopartitioning && !settings.SchemaChanges},
@@ -638,12 +640,16 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         : config.GetAvailabilityPeriod().HasDuration() ? GetDuration(config.GetAvailabilityPeriod().GetDuration())
         : TDuration::Seconds(AppData()->ReplicationConfig.GetConsumerAvailabilityPeriodSeconds());
 
-    const bool ownedRowTable = schemaChanges && !consistency.HasGlobal() && target->GetKind() == TReplication::ETargetKind::Table
+    const bool hasObjectEvents = schemaChanges
         && (IsSchemaSync(config) || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership())
         && AnyOf(replication->GetTargets(), [](const auto* item) {
             return item->GetKind() == TReplication::ETargetKind::SchemeObjectEvents
                 && item->GetDstState() != TReplication::EDstState::Error;
         });
+
+    const bool ownedRowTable = hasObjectEvents && !consistency.HasGlobal() && target->GetKind() == TReplication::ETargetKind::Table;
+    const bool supportsIndexReplacement = hasObjectEvents && consistency.HasGlobal()
+        && (target->GetKind() == TReplication::ETargetKind::Table || target->GetKind() == TReplication::ETargetKind::IndexTable);
 
     const auto* object = IsSchemaSync(config) && target->GetKind() == TReplication::ETargetKind::Table
         ? replication->GetSchemaSync().FindByTargetId(targetId) : nullptr;
@@ -666,6 +672,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
             .SupportsColumnConstraints = supportsColumnConstraints,
             .ExactSchemaVersions = replication->HasExactSchemaVersions() && target->GetKind() == TReplication::ETargetKind::Table,
             .SupportsTruncate = ownedRowTable,
+            .SupportsIndexReplacement = supportsIndexReplacement,
             .SupportsPrimaryKeyExtension = ownedRowTable,
             .TableMoveRoot = std::move(tableMoveRoot),
             .CatalogTableIdentity = object ? object->SrcIdentity : TString(),
@@ -678,7 +685,7 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
         const std::optional<TDuration>& resolvedTimestamps,
         bool supportsTopicAutopartitioning, bool needCreate, bool schemaChanges, bool initialScan, bool describeOnly,
         TDuration streamRetentionPeriod, TDuration consumerAvailabilityPeriod, bool consumerImportant, bool enableOmitBackupAttribute,
-        bool supportsKeyRangeAutopartitioning, bool supportsColumnConstraints, bool exactSchemaVersions, bool supportsTruncate, const TString& tableMoveRoot)
+        bool supportsKeyRangeAutopartitioning, bool supportsColumnConstraints, bool exactSchemaVersions, bool supportsTruncate, const TString& tableMoveRoot, bool supportsIndexReplacement)
 {
     return new TStreamCreator(parent, proxy, rid, tid, config, streamName, streamPath, consumerName,
         TStreamCreationSettings{
@@ -697,6 +704,7 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
             .SupportsColumnConstraints = supportsColumnConstraints,
             .ExactSchemaVersions = exactSchemaVersions,
             .SupportsTruncate = supportsTruncate,
+            .SupportsIndexReplacement = supportsIndexReplacement,
             .SupportsPrimaryKeyExtension = false,
             .TableMoveRoot = tableMoveRoot,
             .CatalogTableIdentity = {},
