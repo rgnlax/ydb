@@ -6556,13 +6556,27 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
 
             if (settings.Restart) {
                 RestartController(env, info.ControllerId);
-                // The detached index worker can now be removed; the base must
-                // remain in replica mode until cancellation is confirmed.
-                AttachWorkers(env, info.ControllerId, {base});
+                using TCancelGate = TTargetEventGate<TEvPrivate::TEvSchemaChangeDstAlterTxId>;
+                TActorId cancelGate;
                 if (settings.Scenario == EIndexCancellationScenario::Interrupted) {
                     UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
 
+                    const auto notify = runtime.AllocateEdgeActor();
+                    cancelGate = InstallControllerGate(env, info.ControllerId,
+                        [targetId = worker.TargetId(), notify](THolder<IActor> actor, TActorId) {
+                            return new TCancelGate(std::move(actor), targetId, notify);
+                        });
                     env.AlterReplication(MakeDoneRequest(info, 1006));
+                    UNIT_ASSERT_VALUES_EQUAL(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(notify)->Get()->Tag,
+                        TCancelGate::Blocked);
+                }
+
+                // The detached index worker can now be removed; the base must
+                // remain in replica mode until cancellation is confirmed.
+                AttachWorkers(env, info.ControllerId, {base});
+                if (cancelGate) {
+                    UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
+                    env.SendAsync(cancelGate, new TEvents::TEvWakeup(TCancelGate::Release));
                 }
             } else if (!removalGate) {
                 SendWorkerStopped(env, info.ControllerId, worker);
