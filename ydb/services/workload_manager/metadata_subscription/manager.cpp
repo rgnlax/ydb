@@ -162,7 +162,7 @@ NThreading::TFuture<TClassifiersCheckResult> CheckPoolNotReferencedByClassifiers
                                              << ", it is referenced by resource pool classifiers: " << JoinSeq(", ", referencingClassifiers)));
             } else if (token) {
                 TActivationContext::AsActorContext().Register(CreatePoolDrainBarrier(database, databaseId, poolId, token,
-                    [promise](TPoolDrainResult drain) {
+                    [promise](TPoolDrainResult drain) mutable {
                         TClassifiersCheckResult checked;
                         checked.Drain = std::move(drain);
                         promise.SetValue(std::move(checked));
@@ -381,7 +381,7 @@ TAsyncStatus TResourcePoolManager::ExecuteSchemeRequest(const NKikimrSchemeOp::T
             }
             auto promise = NThreading::NewPromise<TYqlConclusionStatus>();
             context.GetActorSystem()->Register(CreateReleasePoolDrop(context.GetDatabaseId(), poolId, dropToken,
-                [promise, completed] { promise.SetValue(completed.GetValue()); }));
+                [promise, completed]() mutable { promise.SetValue(completed.GetValue()); }));
             return promise.GetFuture();
         });
     });
