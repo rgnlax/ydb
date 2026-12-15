@@ -1,6 +1,7 @@
 #include "controller_impl.h"
 #include "dst_schema_changer.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 
 #include <algorithm>
@@ -162,7 +163,7 @@ bool TController::CanCommitIndexBuilds(const TRowVersion& version) const {
 
 class TController::TTxIndexBuild: public TTxBase {
     TVector<std::pair<ui64, THolder<TEvService::TEvIndexBuildProgressResult>>> Checkpoints;
-    TVector<std::pair<ui64, THolder<TEvService::TEvTxIdResult>>> Assignments;
+    TVector<std::tuple<ui64, ui64, THolder<TEvService::TEvTxIdResult>>> Assignments;
     TVector<std::pair<ui64, TVector<TString>>> Commits;
 
     void Checkpoint(NIceDb::TNiceDb& db) {
@@ -226,7 +227,24 @@ class TController::TTxIndexBuild: public TTxBase {
                 const bool global = build.GetPhase() != TBuild::FILLING && version >= join;
                 ui64 txId = 0;
                 if (global) {
-                    const auto writeTx = Self->GlobalWriteTxs.AssignIndexWriteTx(end, join, Self->CommittingTxId);
+                    if (replication->DrainsGlobalWrites() && version.Step >= replication->GetDoneDrainStep()) {
+                        reply->Record.SetDrainAtStep(Max(join.Step, replication->GetDoneDrainStep()));
+                        continue;
+                    }
+                    if (replication->HasExactSchemaVersions()) {
+                        end = version.Next();
+                        const auto& assigned = Self->GlobalWriteTxs.GetAssignedTxIds();
+                        if (version.IsMax() || (!assigned.contains(end)
+                            && assigned.size() >= AppData()->ReplicationConfig.GetMaxExactGlobalWriteVersions()))
+                        {
+                            reply->Record.SetError("Invalid source version or MaxExactGlobalWriteVersions exceeded during index join");
+                            blocked = false;
+                            break;
+                        }
+                    }
+                    const auto writeTx = replication->HasExactSchemaVersions()
+                        ? Self->GlobalWriteTxs.AssignExactWriteTx(end, Self->CommittingTxId)
+                        : Self->GlobalWriteTxs.AssignIndexWriteTx(end, join, Self->CommittingTxId);
                     Self->SaveGlobalWriteTxs(db);
                     if (writeTx) {
                         txId = writeTx->WriteTxId;
@@ -277,12 +295,12 @@ class TController::TTxIndexBuild: public TTxBase {
                 auto& assigned = *reply->Record.AddVersionTxIds();
                 end.ToProto(assigned.MutableVersion());
                 assigned.SetTxId(txId);
-                const auto begin = IntervalBegin(version, interval);
+                const auto begin = global && replication->HasExactSchemaVersions() ? version : IntervalBegin(version, interval);
                 (global ? Max(begin, join) : begin).ToProto(assigned.MutableBegin());
             }
 
-            if (reply->Record.VersionTxIdsSize()) {
-                Assignments.emplace_back((*it)->Sender.NodeId(), std::move(reply));
+            if (reply->Record.VersionTxIdsSize() || reply->Record.HasError() || reply->Record.HasDrainAtStep()) {
+                Assignments.emplace_back((*it)->Sender.NodeId(), (*it)->Cookie, std::move(reply));
             }
 
             if (blocked) {
@@ -382,7 +400,7 @@ class TController::TTxIndexBuild: public TTxBase {
                 continue;
             }
             const auto heartbeat = FindScanHeartbeat(key, *target);
-            if (build.GetPhase() == TBuild::FILLING) {
+            if (build.GetPhase() == TBuild::FILLING && !replication->DrainsGlobalWrites()) {
                 auto& join = joins[MakeBuildGroupKey(key.first, build, *target)];
                 join.Targets.push_back(key);
                 auto maxVersion = TRowVersion::Min();
@@ -443,8 +461,8 @@ public:
         for (auto& [node, ev] : Checkpoints) {
             ctx.Send(MakeReplicationServiceId(node), std::move(ev));
         }
-        for (auto& [node, ev] : Assignments) {
-            ctx.Send(MakeReplicationServiceId(node), std::move(ev));
+        for (auto& [node, cookie, ev] : Assignments) {
+            ctx.Send(MakeReplicationServiceId(node), std::move(ev), 0, cookie);
         }
         for (auto& [txId, paths] : Commits) {
             ctx.Send(MakeTxProxyID(), MakeCommitProposal(txId, paths).Release(), 0, txId);

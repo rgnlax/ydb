@@ -4,6 +4,7 @@
 
 #include <ydb/core/base/row_version.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tx/replication/common/worker_id.h>
 
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
@@ -14,7 +15,7 @@
 
 namespace NKikimr::NReplication::NController {
 
-using TWriteTxRequester = std::pair<ui32, ui64>; // service node, request cookie
+using TWriteTxRequester = std::tuple<ui32, ui64, TWorkerId>; // service node, request cookie, exact worker
 using TPendingWriteVersions = TMap<TRowVersion, THashSet<TWriteTxRequester>>;
 using TIndexBuilds = TMap<std::pair<ui64, ui64>, NKikimrReplication::TIndexBuildState>;
 
@@ -74,6 +75,7 @@ public:
         TAllocatedTxIds::TPtr allocatedTxIds,
         TAssignedTxIds assignedTxIds);
 
+    std::optional<TAssignedWriteTx> AssignExactWriteTx(const TRowVersion& end, ui64 committingWriteTxId);
     TWriteTxAssignment AssignTableWriteTxs(
         const TPendingWriteVersions& pendingVersions,
         const TIndexBuilds& indexBuilds,

@@ -53,6 +53,8 @@ class TController::TTxAssignTxId: public TTxBase {
     bool TxIdsExhausted = false;
     size_t AllocatedTxIdsAfterExecute = 0;
     ui64 CommitIntervalMs = 0;
+    bool Exact = false;
+    ui64 WaitingForCommit = 0;
 
     void Reply(const TVector<ui64>& pendingWriteTxIds) {
         auto it = Self->PendingTxId.begin();
@@ -67,7 +69,10 @@ class TController::TTxAssignTxId: public TTxBase {
 
                 auto& item = *ev->Record.AddVersionTxIds();
                 it->first.ToProto(item.MutableVersion());
-                if (CommitIntervalMs) {
+                if (Exact) {
+                    std::get<2>(requester).Serialize(*ev->Record.MutableWorker());
+                    it->first.Prev().ToProto(item.MutableBegin());
+                } else if (CommitIntervalMs) {
                     TRowVersion(it->first.Step - CommitIntervalMs, 0).ToProto(item.MutableBegin());
                 }
                 item.SetTxId(writeTxId);
@@ -80,6 +85,9 @@ class TController::TTxAssignTxId: public TTxBase {
     bool ShouldAssignAgain() const {
         if (!Self->PendingTxId) {
             return false;
+        }
+        if (WaitingForCommit) {
+            return Self->CommittingTxId != WaitingForCommit;
         }
         if (!TxIdsExhausted) {
             return true;
@@ -120,8 +128,25 @@ public:
         if (replication && Self->DiscardOrphanedWrites(db, *replication)) {
             return true;
         }
-        const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(
-            Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId, alreadyCommittedVersion);
+        Exact = replication && replication->HasExactSchemaVersions();
+        TWriteTxAssignment assignment;
+        if (Exact) {
+            for (const auto& [end, _] : Self->PendingTxId) {
+                const auto tx = Self->GlobalWriteTxs.AssignExactWriteTx(end, Self->CommittingTxId);
+                if (!tx) {
+                    if (Self->GlobalWriteTxs.GetAssignedTxIds().contains(end)) {
+                        WaitingForCommit = Self->CommittingTxId;
+                    } else {
+                        assignment.StopReason = EWriteTxAssignStop::TxIdsExhausted;
+                    }
+                    break;
+                }
+                assignment.PendingWriteTxIds.push_back(tx->WriteTxId);
+            }
+        } else {
+            assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(
+                Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId, alreadyCommittedVersion);
+        }
         Self->SaveGlobalWriteTxs(db);
         Reply(assignment.PendingWriteTxIds);
 
@@ -135,7 +160,7 @@ public:
         case EWriteTxAssignStop::None:
             break;
         }
-        TxIdsExhausted = !Self->PendingTxId.empty();
+        TxIdsExhausted = !Self->PendingTxId.empty() && !WaitingForCommit;
         AllocatedTxIdsAfterExecute = Self->AllocatedTxIds->Count();
         return true;
     }
@@ -154,12 +179,18 @@ public:
 
         if (Self->ReplicationsWithSourceOffsetMismatch.empty()) {
             for (auto& [requester, ev] : Result) {
-                const auto [nodeId, cookie] = requester;
+                const auto& [nodeId, cookie, id] = requester;
+                if (Exact && !Self->HasWorkerSession(id, nodeId)) {
+                    continue;
+                }
                 ctx.Send(MakeReplicationServiceId(nodeId), std::move(ev), 0, cookie);
             }
         }
 
         Self->AllocateTxIds(ctx);
+        if (!Result.empty() && (Exact || !Self->DeferredAlters.empty())) {
+            Self->RunTxHeartbeat(ctx);
+        }
 
         if (ShouldAssignAgain()) {
             Self->Execute(new TTxAssignTxId(Self), ctx);
@@ -180,7 +211,8 @@ void TController::AllocateTxIds(const TActorContext& ctx) {
     }
 
     AllocateTxIdInFlight = true;
-    ctx.Send(TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(MaxOpenTxIds));
+    const auto count = replication && replication->HasExactSchemaVersions() ? 128 : MaxOpenTxIds;
+    ctx.Send(TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(count));
 }
 
 void TController::SaveGlobalWriteTxs(NIceDb::TNiceDb& db) {

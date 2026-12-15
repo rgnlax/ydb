@@ -169,6 +169,10 @@ public:
     TVector<ITarget*> GetTargets() const;
     bool HasTableTargets() const;
     bool HasGlobalCatalog() const;
+    bool HasExactSchemaVersions() const;
+    bool DrainsGlobalWrites() const;
+    ui64 GetDoneDrainStep() const;
+    void SetDoneDrainStep(ui64 step);
     bool WaitsForCatalogWalk() const;
     TVector<TString> GetTargetTablePaths() const;
     bool CanReplicateColumnConstraints() const;

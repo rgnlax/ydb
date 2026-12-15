@@ -197,16 +197,25 @@ TReplicationTestInfo StartReplication(
         const auto handshake = env.GetRuntime().GrabEdgeEvent<TEvService::TEvHandshake>(env.GetSender());
         info.Generation = handshake->Get()->Record.GetController().GetGeneration();
         if (mockService) {
-            env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
+            if (info.Config.GetConsistencySettings().GetGlobal().GetExactSchemaVersions()) {
+                AttachWorkers(env, info.ControllerId, {}, true);
+            } else {
+                env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
+            }
         }
     }
 
     return info;
 }
 
-void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers) {
+void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers, bool exact) {
     auto status = MakeHolder<TEvService::TEvStatus>();
     status->Record.SetSupportsTxIdCookie(true);
+    status->Record.SetSupportsGlobalDrain(true);
+    if (exact) {
+        status->Record.SetSupportsSourceOffsets(true);
+        status->Record.SetSupportsExactSchemaVersions(true);
+    }
     for (const auto& id : workers) {
         id.Serialize(*status->Record.AddWorkers());
     }

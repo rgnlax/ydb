@@ -350,7 +350,10 @@ public:
         }
 
         if (alter && desiredState == TReplication::EState::Done) {
-            ResumeGlobalWrites = Replication->HasGlobalCatalog() && Replication->GetSchemaSync().PendingCommitWalk;
+            if (Replication->DrainsGlobalWrites()) {
+                Self->FreezeDoneDrainStep(db, *Replication);
+                ResumeGlobalWrites = Replication->GetSchemaSync().PendingCommitWalk || Replication->GetDoneDrainStep();
+            }
             for (const auto& [key, build] : Self->IndexBuilds) {
                 if (key.first != Replication->GetId() || build.GetPhase() != NKikimrReplication::TIndexBuildState::CANCELLING) {
                     continue;

@@ -224,9 +224,13 @@ public:
         return true;
     }
 
-    void Complete(const TActorContext&) override {
+    void Complete(const TActorContext& ctx) override {
         if (Accepted) {
             Self->CompleteWorkerSets.insert({Event->Get()->ReplicationId, Event->Get()->TargetId});
+            const auto replication = Self->Find(Event->Get()->ReplicationId);
+            if (replication && replication->HasExactSchemaVersions()) {
+                Self->RunTxHeartbeat(ctx);
+            }
         }
     }
 };

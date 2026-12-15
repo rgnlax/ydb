@@ -101,6 +101,17 @@ private:
             return Phase == ESchemaBarrierPhase::Verifying || Phase == ESchemaBarrierPhase::Applied;
         }
 
+        bool IsPendingTableDdl() const {
+            return !BootstrapTableId && !Schema.HasChecksumCheckpoint() && !Schema.HasChecksumResult()
+                && (Phase == ESchemaBarrierPhase::Collecting || Phase == ESchemaBarrierPhase::Altering);
+        }
+
+        // Immediate writes just before a planned DDL can share its version.
+        // The CDC marker covers these writes as well.
+        TRowVersion ExclusiveEnd() const {
+            return TRowVersion::FromProto(Schema.GetVersion()).Next();
+        }
+
         bool IsWaitingForChangefeed() const {
             return Schema.ChangefeedIdsSize() && (Phase == ESchemaBarrierPhase::Collecting || Phase == ESchemaBarrierPhase::Altering);
         }
@@ -390,6 +401,8 @@ private:
     void StopSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, const TActorContext& ctx);
     void EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, ui64>& key);
     bool HasActiveSchemaBarrier(ui64 replicationId) const;
+    void FreezeDoneDrainStep(NIceDb::TNiceDb& db, TReplication& replication);
+    bool HasPendingGlobalWrites(const TReplication& replication) const;
     bool HasPendingAlter(ui64 replicationId) const;
     bool IsReadingWorker(const TWorkerId& id) const;
     void AddReadingSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& id, NIceDb::TNiceDb& db);
@@ -402,6 +415,10 @@ private:
     bool AllWritersAtChangefeedBarrier(const TSchemaBarrier& barrier) const;
     std::optional<TRowVersion> ChangefeedCommitBoundary(ui64 writeTxId) const;
     bool CanCommitWriteTx(const TAssignedWriteTx& tx) const;
+    std::optional<TRowVersion> FirstSchemaCut() const;
+    bool HasExactQuorum(const TRowVersion& end) const;
+    bool CanCloseSchemaCut(const TReplication& replication, const TRowVersion& end) const;
+    bool CloseSchemaCut(NIceDb::TNiceDb& db, const TReplication& replication);
     bool BlocksGlobalCommit(const TSchemaBarrier& barrier) const;
     void AdvanceVerifyingSchemaBarriers(NIceDb::TNiceDb& db);
 

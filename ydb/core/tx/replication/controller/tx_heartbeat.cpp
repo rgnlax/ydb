@@ -50,7 +50,7 @@ THolder<TEvTxUserProxy::TEvProposeTransaction> TController::PrepareGlobalCommit(
 {
     CommittingTxId = tx.WriteTxId;
     auto proposal = MakeCommitProposal(tx.WriteTxId, GetCommitTablePaths(tx.Version));
-    if (IsSchemaSync(replication.GetConfig())) {
+    if (IsSchemaSync(replication.GetConfig()) || replication.HasExactSchemaVersions()) {
         // A CDC report can retire index targets while the proposal is outstanding.
         // Freeze the exact participants until the assignment itself is deleted.
         CatalogCommit.CopyFrom(proposal->Record.GetTransaction().GetCommitWrites());
@@ -83,11 +83,27 @@ size_t TController::CountHeartbeatParticipants() const {
     });
 }
 
+bool TController::HasPendingGlobalWrites(const TReplication& replication) const {
+    if (CommittingTxId || !GlobalWriteTxs.GetAssignedTxIds().empty() || !PendingTxId.empty()) {
+        return true;
+    }
+    const auto step = replication.GetDoneDrainStep();
+    if (!step || !replication.HasTableTargets()) {
+        return false;
+    }
+    return !AllTablesHaveCompleteWorkerSets(replication, CompleteWorkerSets)
+        || WorkersByHeartbeat.empty() || CountHeartbeatParticipants() != WorkersWithHeartbeat.size()
+        || WorkersByHeartbeat.begin()->first.Step < step || !CanCommitIndexBuilds(TRowVersion(step, 0));
+}
+
 bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
     if (!CountHeartbeatParticipants()) {
         return false;
     }
 
+    if (const auto replication = GetSingle(); replication && replication->HasExactSchemaVersions()) {
+        return HasExactQuorum(barrier.ExclusiveEnd());
+    }
     const auto barrierVersion = TRowVersion::FromProto(barrier.Schema.GetVersion());
     return AllOf(Workers, [this, barrierVersion](const auto& item) {
         return !IsHeartbeatParticipant(item.first)
@@ -120,7 +136,76 @@ std::optional<TRowVersion> TController::ChangefeedCommitBoundary(ui64 writeTxId)
     return std::nullopt;
 }
 
+std::optional<TRowVersion> TController::FirstSchemaCut() const {
+    std::optional<TRowVersion> first;
+    for (const auto& [_, barrier] : SchemaBarriers) {
+        if (barrier.IsPendingTableDdl() && (!first || barrier.ExclusiveEnd() < *first)) {
+            first = barrier.ExclusiveEnd();
+        }
+    }
+    return first;
+}
+
+bool TController::HasExactQuorum(const TRowVersion& end) const {
+    if (!CountHeartbeatParticipants() || (!PendingTxId.empty() && PendingTxId.begin()->first <= end)) {
+        return false;
+    }
+    for (const auto& [id, worker] : Workers) {
+        if (!IsHeartbeatParticipant(id) || (worker.HasHeartbeat() && worker.GetHeartbeat() >= end)) {
+            continue;
+        }
+        // A resolved timestamp H covers only versions below H. A native
+        // marker D, reported after durable CDC offset advancement, also
+        // covers D itself, but only for the reporting partition.
+        const auto* barrier = SchemaBarriers.FindPtr(std::make_pair(id.ReplicationId(), id.TargetId()));
+        if (!barrier || !barrier->IsPendingTableDdl() || !barrier->ReportedWorkers.contains(id)
+            || barrier->ExclusiveEnd() < end)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TController::CanCloseSchemaCut(const TReplication& replication, const TRowVersion& end) const {
+    const auto next = GlobalWriteTxs.GetWriteTxToCommit();
+    return !CommittingTxId && !replication.WaitsForCatalogWalk()
+        && !ReplicationsWithSourceOffsetMismatch.contains(replication.GetId())
+        && (!next || next->Version > end) && FirstSchemaCut() == end
+        && AllTablesHaveCompleteWorkerSets(replication, CompleteWorkerSets)
+        && HasExactQuorum(end) && CanCommitIndexBuilds(end)
+        && !AnyOf(SchemaBarriers, [this, end](const auto& item) {
+            const auto& barrier = item.second;
+            return BlocksGlobalCommit(barrier) || (barrier.IsPendingTableDdl() && barrier.ExclusiveEnd() == end
+                && barrier.Phase == ESchemaBarrierPhase::Collecting);
+        });
+}
+
+bool TController::CloseSchemaCut(NIceDb::TNiceDb& db, const TReplication& replication) {
+    if (!replication.HasExactSchemaVersions()) {
+        return false;
+    }
+    const auto cut = FirstSchemaCut();
+    if (!cut || !CanCloseSchemaCut(replication, *cut)) {
+        return false;
+    }
+    // There may be no writes at D. Persist the proven empty suffix without
+    // advancing any worker's actual resolved timestamp.
+    auto& frontier = CommittedVersions[replication.GetId()];
+    if (frontier < *cut) {
+        frontier = *cut;
+        db.Table<Schema::Replications>().Key(replication.GetId()).Update(
+            NIceDb::TUpdate<Schema::Replications::CommittedStep>(frontier.Step),
+            NIceDb::TUpdate<Schema::Replications::CommittedTxId>(frontier.TxId));
+    }
+    return true;
+}
+
 bool TController::CanCommitWriteTx(const TAssignedWriteTx& tx) const {
+    if (const auto replication = GetSingle(); replication && replication->HasExactSchemaVersions()) {
+        const auto cut = FirstSchemaCut();
+        return (!cut || tx.Version <= *cut) && HasExactQuorum(tx.Version);
+    }
     return (!WorkersByHeartbeat.empty() && CountHeartbeatParticipants() == WorkersWithHeartbeat.size()
         && WorkersByHeartbeat.begin()->first >= tx.Version)
         || ChangefeedCommitBoundary(tx.WriteTxId).has_value();
@@ -158,6 +243,7 @@ class TController::TTxHeartbeat: public TTxBase {
     // TODO(ilnaz): configurable
     static constexpr ui32 MaxBatchSize = 1000;
     bool HadHeartbeats = false;
+    bool ClosedSchemaCut = false;
 
     THolder<TEvTxUserProxy::TEvProposeTransaction> CommitProposal;
 
@@ -249,6 +335,7 @@ public:
             return true; // global consistency is temporarily degraded
         }
 
+        ClosedSchemaCut = Self->CloseSchemaCut(db, *replication);
         const auto nextWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
         if (!nextWriteTx) {
             return true; // nothing to commit
@@ -289,6 +376,9 @@ public:
             ctx.Send(MakeTxProxyID(), std::move(ev), 0, Self->CommittingTxId);
         }
 
+        if (ClosedSchemaCut) {
+            Self->ProgressChecksumsAndAlters(ctx);
+        }
         if (HadHeartbeats && Self->ReplicationsWithSourceOffsetMismatch.empty()) {
             Self->RunTxIndexBuild(ctx);
         }
@@ -377,7 +467,8 @@ public:
             }
         }
         auto& frontier = Self->CommittedVersions[replication->GetId()];
-        const auto boundary = Self->ChangefeedCommitBoundary(Self->CommittingTxId);
+        const auto boundary = replication->HasExactSchemaVersions() ? std::nullopt
+            : Self->ChangefeedCommitBoundary(Self->CommittingTxId);
         frontier = Max(frontier, boundary ? Min(writeTxEnd, *boundary) : writeTxEnd);
         db.Table<Schema::Replications>().Key(replication->GetId()).Update(
             NIceDb::TUpdate<Schema::Replications::CommittedStep>(frontier.Step),
@@ -393,6 +484,7 @@ public:
         }
 
         Self->AdvanceVerifyingSchemaBarriers(db);
+        Self->CloseSchemaCut(db, *replication);
 
         if (replication->WaitsForCatalogWalk() || !nextWriteTx || !Self->CanCommitWriteTx(*nextWriteTx)) {
             return true;
