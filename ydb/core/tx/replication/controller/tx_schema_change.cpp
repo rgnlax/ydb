@@ -639,7 +639,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             // The source DROP has already removed the index stream.
             target->SetDstState(TReplication::EDstState::Removing);
             target->SetStreamState(TReplication::EStreamState::Removed);
-            const auto actor = Self->IndexReadyActors.find({key.first, target->GetId()});
+            const auto actor = Self->IndexReadyActors.find(std::make_pair(key.first, target->GetId()));
             if (actor != Self->IndexReadyActors.end()) {
                 StoppedIndexActors.push_back(actor->second);
                 Self->IndexReadyActors.erase(actor);
