@@ -3,11 +3,11 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_element.h>
-#include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 
 #include <yql/essentials/minikql/mkql_type_ops.h>
 
@@ -23,7 +23,7 @@ ISubOperation::TPtr CheckReplicaIndex(TOperationId id, const TTxTransaction& tx,
     }
     if (tx.HasExpectedReplicationOwnerPathId()) {
         const auto checks = table.Check();
-        checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(tx), false);
+        checks.NotAsyncReplicaTableUnlessOwnedBy(TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId()), false);
         if (!checks) {
             return CreateReject(id, checks.GetStatus(), checks.GetError());
         }
