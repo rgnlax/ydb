@@ -136,6 +136,7 @@ void TSchemeShard::PersistCreateSetColumnConstraint(NIceDb::TNiceDb& db, const T
         NIceDb::TUpdate<Schema::SetColumnConstraint::DomainOwnerId>(operationInfo.DomainPathId.OwnerId),
         NIceDb::TUpdate<Schema::SetColumnConstraint::DomainLocalId>(operationInfo.DomainPathId.LocalPathId)
     );
+    operationInfo.PersistEventTopic<Schema::SetColumnConstraint>(db);
     if (operationInfo.UserSID) {
         db.Table<Schema::SetColumnConstraint>().Key(ui64(operationInfo.Id)).Update(
             NIceDb::TUpdate<Schema::SetColumnConstraint::UserSID>(*operationInfo.UserSID)

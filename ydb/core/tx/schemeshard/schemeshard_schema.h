@@ -1537,6 +1537,10 @@ struct Schema : NIceDb::Schema {
         struct HnswProbeRound : Column<63, NScheme::NTypeIds::Uint64> {};
         struct ReplicationOwnerId : Column<64, NScheme::NTypeIds::Uint64> {};
         struct ReplicationLocalId : Column<65, NScheme::NTypeIds::Uint64> {};
+        struct EventDomainOwnerId : Column<66, NScheme::NTypeIds::Uint64> {};
+        struct EventDomainLocalId : Column<67, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicOwnerId : Column<68, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicLocalId : Column<69, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -1604,7 +1608,11 @@ struct Schema : NIceDb::Schema {
             HnswPhase,
             HnswProbeRound,
             ReplicationOwnerId,
-            ReplicationLocalId
+            ReplicationLocalId,
+            EventDomainOwnerId,
+            EventDomainLocalId,
+            EventTopicOwnerId,
+            EventTopicLocalId
         >;
     };
 
@@ -2733,6 +2741,10 @@ struct Schema : NIceDb::Schema {
         struct DomainLocalId :          Column<17, NScheme::NTypeIds::Uint64> { using Type = TLocalPathId; };
         struct ReplicationOwnerId :     Column<18, NScheme::NTypeIds::Uint64> { using Type = TOwnerId; };
         struct ReplicationLocalId :     Column<19, NScheme::NTypeIds::Uint64> { using Type = TLocalPathId; };
+        struct EventDomainOwnerId :     Column<20, NScheme::NTypeIds::Uint64> {};
+        struct EventDomainLocalId :     Column<21, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicOwnerId :      Column<22, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicLocalId :      Column<23, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<OperationId>;
         using TColumns = TableColumns<
@@ -2754,7 +2766,11 @@ struct Schema : NIceDb::Schema {
             DomainOwnerId,
             DomainLocalId,
             ReplicationOwnerId,
-            ReplicationLocalId
+            ReplicationLocalId,
+            EventDomainOwnerId,
+            EventDomainLocalId,
+            EventTopicOwnerId,
+            EventTopicLocalId
         >;
     };
 

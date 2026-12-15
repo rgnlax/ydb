@@ -97,6 +97,29 @@ bool CanPublishIndex(TOperationContext& context, const TPath& table, const TPath
 
 }
 
+bool ResolveColumnConstraintTopic(TSchemeShard& ss, const TPath& path, NSchemeObjectEvents::TEventTopicIdentity& topic) {
+    topic = {};
+    bool needsBarrier = false;
+    bool allSupportBarrier = true;
+    for (const auto& [_, childId] : path.Base()->GetChildren()) {
+        const auto& child = ss.PathsById.at(childId);
+        if (!child->IsCdcStream() || child->Dropped() || !child->AsyncReplication.IsDefined()) {
+            continue;
+        }
+        const bool schemaChanges = ss.CdcStreams.at(childId)->SchemaChanges;
+        needsBarrier |= schemaChanges;
+        allSupportBarrier &= schemaChanges && SupportsColumnConstraints(*child);
+    }
+    if (!needsBarrier) {
+        return true;
+    }
+    if (!allSupportBarrier || !IsUserTablePath(path) || !AppData()->FeatureFlags.GetEnableAsyncReplicationColumnConstraints()) {
+        return false;
+    }
+    topic = ss.GetSchemeObjectEventTopic(path);
+    return bool(topic);
+}
+
 NKikimrSchemeObjectEvents::TColumnConstraintsChanged ColumnConstraintsChange(
     TOperationContext& context, const TPathId& tableId, bool finishingBuild)
 {
@@ -152,13 +175,14 @@ NKikimrSchemeObjectEvents::TColumnConstraintsChanged ColumnConstraintsChange(
     return change;
 }
 
-void PublishColumnConstraintsChange(TOperationContext& context, NIceDb::TNiceDb& db, const TPathId& tableId,
+void PublishColumnConstraintsChange(TOperationContext& context, NIceDb::TNiceDb& db, const TTxState& txState,
     TStepId step, TTxId txId, bool finishingBuild)
 {
-    auto change = ColumnConstraintsChange(context, tableId, finishingBuild);
+    auto change = ColumnConstraintsChange(context, txState.TargetPathId, finishingBuild);
     if (change.ColumnsSize()) {
         change.SetBarrierTxId(ui64(txId));
-        EnqueueSchemeObjectEvent(context, db, TPath::Init(tableId, context.SS), ui64(step), std::move(change));
+        EnqueueSchemeObjectEvent(context, db, TPath::Init(txState.TargetPathId, context.SS), ui64(step), std::move(change),
+            txState.SchemeObjectEventTopic);
     }
 }
 
