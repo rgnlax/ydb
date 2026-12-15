@@ -68,6 +68,7 @@ namespace TEvPrivate {
         EvImportKesusResult,
         EvProgressHnswIndexBuild,
         EvDatabaseOwnerTimeout,
+        EvRetryColumnBuild,
         EvEnd
     };
 
@@ -118,6 +119,11 @@ namespace TEvPrivate {
 
     struct TEvProgressHnswIndexBuild : TEventLocal<TEvProgressHnswIndexBuild, EvProgressHnswIndexBuild> {
         explicit TEvProgressHnswIndexBuild(ui64 buildId) : BuildId(buildId) {}
+        const ui64 BuildId;
+    };
+
+    struct TEvRetryColumnBuild : TEventLocal<TEvRetryColumnBuild, EvRetryColumnBuild> {
+        explicit TEvRetryColumnBuild(ui64 buildId) : BuildId(buildId) {}
         const ui64 BuildId;
     };
 

@@ -125,6 +125,7 @@ protected:
     TTags ScanTags;                                             // first: columns we scan, order as in IndexTable
     std::shared_ptr<NTxProxy::TUploadTypes> UploadColumnsTypes; // columns types we upload to indexTable
     NTxProxy::EUploadRowsMode UploadMode;
+    TPathId ReplicaTableId;
 
     const TTags KeyColumnIds;
     const TVector<NScheme::TTypeInfo> KeyTypes;
@@ -442,16 +443,12 @@ protected:
             {"lastKey", DebugPrintPoint(KeyTypes, WriteBuf.GetLastKey().GetCells(), *AppData()->TypeRegistry)},
             {"debug", Debug()});
 
-        auto actor = NTxProxy::CreateUploadRowsInternal(
-            this->SelfId(),
-            DatabaseName,
-            TargetTable,
-            UploadColumnsTypes,
-            WriteBuf.GetRowsData(),
-            UploadMode,
-            true /*writeToPrivateTable*/,
-            true /*writeToIndexImplTable*/,
-            DisableChangeCollection);
+        auto actor = ReplicaTableId
+            ? NTxProxy::CreateUploadColumnBuild(this->SelfId(), DatabaseName, TargetTable, UploadColumnsTypes,
+                WriteBuf.GetRowsData(), {.BuildId = BuildIndexId, .ReplicaTableId = ReplicaTableId})
+            : NTxProxy::CreateUploadRowsInternal(this->SelfId(), DatabaseName, TargetTable, UploadColumnsTypes,
+                WriteBuf.GetRowsData(), UploadMode, true /*writeToPrivateTable*/, true /*writeToIndexImplTable*/,
+                DisableChangeCollection);
 
         Uploader = this->Register(actor, TMailboxType::HTSwap, AppData()->BatchPoolId);
     }
@@ -536,11 +533,13 @@ public:
                       const TSerializedTableRange& range,
                       const NKikimrIndexBuilder::TColumnBuildSettings& columnBuildSettings,
                       const TUserTable& tableInfo,
-                      const TIndexBuildScanSettings& scanSettings)
+                      const TIndexBuildScanSettings& scanSettings,
+                      TPathId replicaTableId)
         : TBuildScanUpload(buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, tableInfo, scanSettings, true) {
         Y_ENSURE(columnBuildSettings.columnSize() > 0);
         UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
         UploadMode = NTxProxy::EUploadRowsMode::UpsertIfExists;
+        ReplicaTableId = replicaTableId;
 
         TMemoryPool valueDataPool(256);
         TString err;
@@ -765,10 +764,11 @@ TAutoPtr<NTable::IScan> CreateBuildIndexScan(
     TProtoColumnsCRef targetDataColumns,
     const NKikimrIndexBuilder::TColumnBuildSettings& columnsToBuild,
     const TUserTable& tableInfo,
-    const TIndexBuildScanSettings& scanSettings) {
+    const TIndexBuildScanSettings& scanSettings,
+    TPathId replicaTableId) {
     if (columnsToBuild.columnSize() > 0) {
-        return new TBuildColumnsScan(
-            buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, columnsToBuild, tableInfo, scanSettings);
+        return new TBuildColumnsScan(buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId,
+            range, columnsToBuild, tableInfo, scanSettings, replicaTableId);
     }
     return new TBuildIndexScan(
         buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, targetIndexColumns, targetDataColumns, tableInfo, scanSettings);
@@ -965,6 +965,17 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         }
 
         auto tags = GetAllTags(userTable);
+        if (userTable.IsReplicated()) {
+            for (const auto& column : request.GetColumnBuildSettings().Getcolumn()) {
+                const auto* tag = tags.FindPtr(column.GetColumnName());
+                if (tableId.PathId.OwnerId != GetPathOwnerId() || !column.has_default_from_literal()
+                    || !column.default_from_sequence().empty() || !tag || !userTable.Columns.at(*tag).MatchesActiveBuild(id))
+                {
+                    badRequest("Replica default column build is no longer active");
+                    break;
+                }
+            }
+        }
         for (auto column : request.GetIndexColumns()) {
             if (!tags.contains(column)) {
                 badRequest(TStringBuilder() << "Unknown index column: " << column);
@@ -992,7 +1003,8 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             request.GetDataColumns(),
             request.GetColumnBuildSettings(),
             userTable,
-            request.GetScanSettings());
+            request.GetScanSettings(),
+            userTable.IsReplicated() ? tableId.PathId : TPathId{});
 
         StartScan(this, std::move(scan), id, seqNo, rowVersion, userTable.LocalTid);
     } catch (const std::exception& exc) {

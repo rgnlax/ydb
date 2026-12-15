@@ -303,6 +303,31 @@ public:
         return CreateVolatileSnapshot(Server, {"/Root/Table"});
     }
 
+    TPathId MarkAsReplica() {
+        auto& shard = FirstShard();
+        const auto& active = *shard.GetUserTables().at(TableId.PathId.LocalPathId);
+        NKikimrSchemeOp::TTableDescription schema;
+        active.GetSchema(schema);
+        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+        auto& config = *schema.MutableReplicationConfig();
+        config.SetMode(TConfig::REPLICATION_MODE_READ_ONLY);
+        config.SetConsistencyLevel(TConfig::CONSISTENCY_LEVEL_ROW);
+        for (auto& column : *schema.MutableColumns()) {
+            if (column.GetId() == KeyColumn) {
+                continue;
+            }
+            column.SetIsBuildInProgress(true);
+            column.SetBuildIndexId(BuildId);
+            column.SetNotNull(column.GetId() != ValueColumn);
+            auto& literal = *column.MutableDefaultFromLiteral();
+            literal.mutable_type()->set_type_id(Ydb::Type::UINT32);
+            literal.mutable_value()->set_uint32_value(column.GetId() == ValueColumn ? 0u : 17u);
+        }
+        shard.SetUserTable(TableId.PathId, MakeIntrusive<NDataShard::TUserTable>(active, schema));
+        UNIT_ASSERT(shard.IsReplicated());
+        return TableId.PathId;
+    }
+
     void PublishColumnForReads() {
         auto& shard = FirstShard();
         const auto& active = *shard.GetUserTables().at(TableId.PathId.LocalPathId);
@@ -469,6 +494,103 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
 
         test.Fill({1, 2, 3, 4}, 100);
         test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
+    }
+
+    Y_UNIT_TEST(ReplicaAcceptsOnlyMatchingActiveColumnBuild) {
+        // given
+        TFillIfUnsetTest test;
+        test.UpsertRows({{1, 11}, {2, std::nullopt}});
+        test.InsertKeys({3});
+        const auto tableId = test.MarkAsReplica();
+        const auto request = [&](ui32 value) {
+            auto event = test.MakeFillRequest({1, 2, 3, 4}, value);
+            auto& target = *event->Record.MutableFillIfUnset();
+            target.ClearColumnId();
+            tableId.ToProto(target.MutableReplicaTableId());
+            return event;
+        };
+        const auto reject = [&](THolder<TUpload> event) {
+            test.SendFill(std::move(event));
+            test.WaitFill(NKikimrTxDataShard::TError::READONLY);
+        };
+
+        // when
+        auto ordinary = request(10);
+        ordinary->Record.ClearFillIfUnset();
+        reject(std::move(ordinary));
+        reject(test.MakeFillRequest({3}, 10));
+        auto stale = request(10);
+        stale->Record.MutableFillIfUnset()->SetBuildIndexId(43);
+        reject(std::move(stale));
+        auto foreign = request(10);
+        foreign->Record.MutableFillIfUnset()->MutableReplicaTableId()->SetOwnerId(tableId.OwnerId + 1);
+        reject(std::move(foreign));
+        auto badColumn = request(10);
+        badColumn->Record.MutableRowScheme()->AddValueColumnIds(1);
+        reject(std::move(badColumn));
+        auto insert = request(10);
+        insert->Record.SetUpsertIfExists(false);
+        reject(std::move(insert));
+        auto collect = request(10);
+        collect->Record.SetDisableChangeCollection(false);
+        reject(std::move(collect));
+        test.SendFill(request(20));
+        test.WaitFill(NKikimrTxDataShard::TError::BAD_ARGUMENT);
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, std::nullopt}});
+
+        // then
+        test.SendFill(request(0));
+        test.WaitFill();
+        test.SendFill(request(0));
+        test.WaitFill();
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 0}});
+        test.PublishColumnForReads();
+        reject(request(30));
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 0}});
+    }
+
+    Y_UNIT_TEST(ReplicaValidatesWholeBatchAndFillsColumnsIndependently) {
+        // given
+        TFillIfUnsetTest test(TShardedTableOptions().Columns({
+            {"key", "Uint32", true, false},
+            {"value", "Uint32", false, false},
+            {"second", "Uint32", false, false},
+        }));
+        test.UpsertRows({{1, 11}, {2, std::nullopt}});
+        test.InsertKeys({3});
+        const auto tableId = test.MarkAsReplica();
+        const auto request = [&] {
+            auto event = test.MakeFillRequest({3, 1, 2}, 0u);
+            auto& target = *event->Record.MutableFillIfUnset();
+            target.ClearColumnId();
+            tableId.ToProto(target.MutableReplicaTableId());
+            event->Record.MutableRowScheme()->AddValueColumnIds(3);
+            for (auto& row : *event->Record.MutableRows()) {
+                row.SetValueColumns(TSerializedCellVec::Serialize({TCell::Make(0u), TCell::Make(17u)}));
+            }
+            return event;
+        };
+
+        // when
+        auto invalid = request();
+        invalid->Record.MutableRows(2)->SetValueColumns(TSerializedCellVec::Serialize({TCell::Make(0u), TCell()}));
+        test.SendFill(std::move(invalid));
+        test.WaitFill(NKikimrTxDataShard::TError::BAD_ARGUMENT);
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, std::nullopt}});
+        test.SendFill(request());
+        test.WaitFill();
+
+        // then
+        test.PublishColumnForReads();
+        test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 0}});
+        const auto result = test.ReadRows();
+        UNIT_ASSERT_VALUES_EQUAL(result->GetRowsCount(), 3u);
+        for (ui32 i = 0; i < result->GetRowsCount(); ++i) {
+            const auto row = result->GetCells(i);
+            UNIT_ASSERT_VALUES_EQUAL(row.size(), 3u);
+            UNIT_ASSERT(!row[2].IsNull());
+            UNIT_ASSERT_VALUES_EQUAL(row[2].AsValue<ui32>(), 17u);
+        }
     }
 
     Y_UNIT_TEST(UploadActorFillsUnsetCellsOfExistingRows) {

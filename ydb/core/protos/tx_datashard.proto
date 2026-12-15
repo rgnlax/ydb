@@ -1245,6 +1245,7 @@ message TEvUploadRowsRequest {
     message TFillIfUnset {
         optional uint64 BuildIndexId = 1;
         optional uint32 ColumnId = 2;
+        optional NKikimrProto.TPathID ReplicaTableId = 3;
     }
 
     optional uint64 TableId = 1;

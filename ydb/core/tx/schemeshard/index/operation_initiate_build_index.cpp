@@ -149,6 +149,7 @@ public:
         NIceDb::TNiceDb db(context.GetDB());
         context.SS->SnapshotsStepIds[OperationId.GetTxId()] = step;
         context.SS->PersistSnapshotStepId(db, OperationId.GetTxId(), step);
+        context.SS->ConfirmColumnBuildProposalOnPlan(db, txState->TargetPathId, OperationId.GetTxId());
 
         const TTableInfo::TPtr tableInfo = context.SS->Tables.at(txState->TargetPathId);
         tableInfo->AlterVersion += 1;

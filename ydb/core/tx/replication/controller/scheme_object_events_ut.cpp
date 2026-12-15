@@ -2512,6 +2512,46 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplicaTable().GetReplicationConfig().HasOwnerPathId(), Ownership);
     }
 
+    Y_UNIT_TEST_TWIN(AddZeroDefaultOnOwnedReplicaWithRows, Required) {
+        // given
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+        TSchemeObjectEventsEnv env(flags);
+        env.WaitForTableTarget("/Root/src/table");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, NULL), (20u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "original rows");
+
+        // when
+        env.ExecuteSchemeQuery(Required
+            ? "ALTER TABLE `/Root/src/table` ADD COLUMN base27 Uint64 NOT NULL DEFAULT 0ul;"
+            : "ALTER TABLE `/Root/src/table` ADD COLUMN base27 Uint64 DEFAULT 0ul;");
+        env.ExecuteDataQuery("INSERT INTO `/Root/src/table` (key) VALUES (101u);");
+        env.RebootController();
+        env.ExecuteDataQuery("INSERT INTO `/Root/src/table` (key, base27) VALUES (103u, 42ul);");
+
+        // then
+        WaitUntil([&] {
+            const auto table = env.DescribeReplicaTable();
+            return AnyOf(table.GetColumns(), [&](const auto& column) {
+                return column.GetName() == "base27" && column.GetNotNull() == Required
+                    && !column.GetIsBuildInProgress() && column.HasDefaultFromLiteral()
+                    && column.GetDefaultFromLiteral().value().has_uint64_value()
+                    && column.GetDefaultFromLiteral().value().uint64_value() == 0;
+            }) && env.CountRows("/Root/dst/table") == 4u && env.EventsHealthy();
+        }, "backfill and subsequent writes");
+        const auto blocked = env.TryExecuteDataQuery("UPSERT INTO `/Root/dst/table` (key, base27) VALUES (10u, 9ul);");
+        UNIT_ASSERT(!blocked.IsSuccess());
+        const auto rows = env.ExecuteDataQuery(R"(
+            SELECT key FROM `/Root/dst/table` WHERE
+                (key = 10u AND value IS NULL AND base27 = 0ul) OR
+                (key = 20u AND value = "old"u AND base27 = 0ul) OR
+                (key = 101u AND base27 = 0ul) OR (key = 103u AND base27 = 42ul);
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetResultSet(0).RowsCount(), 4);
+    }
+
     Y_UNIT_TEST_TWIN(DefaultAndNotNullWithExistingRows, Global) {
         auto flags = MakeCatalogFlags();
         flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
