@@ -4,7 +4,7 @@
 #include <util/generic/fwd.h>
 
 namespace NKikimrPQ {
-class TMirrorPartitionConfig;
+class TPQTabletConfig;
 }
 
 namespace NPersQueue {
@@ -25,7 +25,7 @@ NActors::IActor* CreateMirrorer(const ui64 tabletId,
                                 const ui32 partition,
                                 const bool localDC,
                                 const ui64 endOffset,
-                                const NKikimrPQ::TMirrorPartitionConfig& config,
+                                const NKikimrPQ::TPQTabletConfig& config,
                                 const TTabletCountersBase& counters);
 
 } // namespace NPQ
