@@ -3082,7 +3082,9 @@ void TSchemeShard::PersistTxState(NIceDb::TNiceDb& db, const TOperationId opId) 
     Y_ABORT_UNLESS(txState.TxType != TTxState::TxInvalid);
     Y_ABORT_UNLESS(txState.State != TTxState::Invalid);
     TString extraData;
-    if (txState.TxType == TTxState::TxDropReplication || txState.TxType == TTxState::TxDropReplicationCascade) {
+    if (txState.TxType == TTxState::TxDropBlockStoreVolume || txState.TxType == TTxState::TxCreateSolomonVolume) {
+        extraData = txState.PendingServiceChange;
+    } else if (txState.TxType == TTxState::TxDropReplication || txState.TxType == TTxState::TxDropReplicationCascade) {
         if (txState.ReplicationSourceCleanup != NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP) {
             NKikimrSchemeOp::TDrop drop;
             drop.SetReplicationSourceCleanup(txState.ReplicationSourceCleanup);

@@ -318,6 +318,215 @@ public:
     }
 };
 
+class TBlockStoreVolumeCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateBlockStoreVolume, dstPath);
+        auto& volume = *tx.MutableCreateBlockStoreVolume();
+        volume.SetName(TString(ExtractBase(dstPath)));
+        volume.MutableVolumeConfig()->CopyFrom(event.GetBlockStoreVolumeCreated().GetConfig());
+        volume.MutableVolumeConfig()->ClearVersion();
+        volume.MutableVolumeConfig()->ClearStoragePoolName();
+        volume.MutableVolumeConfig()->ClearChannelProfileId();
+        volume.MutableVolumeConfig()->DiscardUnknownFields();
+        return tx;
+    }
+};
+
+class TBlockStoreVolumeAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterBlockStoreVolume, dstPath);
+        const auto& current = dst.GetBlockStoreVolumeDescription();
+        auto& volume = *tx.MutableAlterBlockStoreVolume();
+        volume.SetName(TString(ExtractBase(dstPath)));
+        volume.SetPathId(dst.GetSelf().GetPathId());
+        auto& config = *volume.MutableVolumeConfig();
+        config.CopyFrom(event.GetBlockStoreVolumeAltered().GetConfig());
+        config.DiscardUnknownFields();
+        config.SetVersion(current.GetAlterVersion());
+        config.ClearBlockSize();
+        config.ClearStripeSize();
+        config.ClearTabletVersion();
+        config.ClearStoragePoolName();
+        config.ClearChannelProfileId();
+        if (current.GetVolumeConfig().GetStorageMediaKind()) {
+            config.ClearStorageMediaKind();
+        }
+        return tx;
+    }
+};
+
+class TBlockStoreVolumeAssignedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAssignBlockStoreVolume, dstPath);
+        auto& assignment = *tx.MutableAssignBlockStoreVolume();
+        assignment.SetName(TString(ExtractBase(dstPath)));
+        assignment.SetTokenVersion(event.GetBlockStoreVolumeAssigned().GetTokenVersion() - 1);
+        return tx;
+    }
+};
+
+class TFileStoreCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateFileStore, dstPath);
+        auto& store = *tx.MutableCreateFileStore();
+        store.SetName(TString(ExtractBase(dstPath)));
+        store.MutableConfig()->CopyFrom(event.GetFileStoreCreated().GetConfig());
+        store.MutableConfig()->DiscardUnknownFields();
+        store.MutableConfig()->ClearVersion();
+        return tx;
+    }
+};
+
+class TFileStoreAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterFileStore, dstPath);
+        auto& store = *tx.MutableAlterFileStore();
+        store.SetName(TString(ExtractBase(dstPath)));
+        store.SetPathId(dst.GetSelf().GetPathId());
+        auto& config = *store.MutableConfig();
+        config.CopyFrom(event.GetFileStoreAltered().GetConfig());
+        config.DiscardUnknownFields();
+        config.ClearBlockSize();
+        config.SetVersion(dst.GetFileStoreDescription().GetVersion());
+        return tx;
+    }
+};
+
+class TSolomonVolumeCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateSolomonVolume, dstPath);
+        const auto& change = event.GetSolomonVolumeCreated();
+        auto& volume = *tx.MutableCreateSolomonVolume();
+        volume.SetName(TString(ExtractBase(dstPath)));
+        volume.SetPartitionCount(change.GetPartitionCount());
+        if (change.GetStorageConfig().ChannelSize()) {
+            volume.MutableStorageConfig()->CopyFrom(change.GetStorageConfig());
+        } else {
+            volume.SetChannelProfileId(0);
+        }
+        return tx;
+    }
+};
+
+class TSolomonVolumeAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterSolomonVolume, dstPath);
+        const auto& change = event.GetSolomonVolumeAltered();
+        auto& volume = *tx.MutableAlterSolomonVolume();
+        volume.SetName(TString(ExtractBase(dstPath)));
+        volume.SetPartitionCount(change.GetPartitionCount());
+        volume.SetUpdateChannelsBinding(change.GetUpdateChannelsBinding());
+        if (change.GetStorageConfig().ChannelSize()) {
+            volume.MutableStorageConfig()->CopyFrom(change.GetStorageConfig());
+        } else {
+            volume.SetChannelProfileId(0);
+        }
+        return tx;
+    }
+};
+
+class TBlobDepotCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateBlobDepot, dstPath);
+        auto& depot = *tx.MutableBlobDepot();
+        depot.SetName(TString(ExtractBase(dstPath)));
+        const auto& change = event.GetBlobDepotCreated();
+        if (change.HasName()) {
+            depot.MutableConfig()->SetName(change.GetName());
+        }
+        for (const auto& channel : change.GetChannels()) {
+            auto& profile = *depot.MutableConfig()->AddChannelProfiles();
+            profile.SetStoragePoolKind(channel.GetStoragePoolKind());
+            profile.SetChannelKind(channel.GetChannelKind());
+            profile.SetCount(channel.GetCount());
+        }
+        return tx;
+    }
+};
+
+class TRtmrVolumeCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateRtmrVolume, dstPath);
+        auto& volume = *tx.MutableCreateRtmrVolume();
+        volume.SetName(TString(ExtractBase(dstPath)));
+        volume.SetPartitionsCount(event.GetRtmrVolumeCreated().PartitionsSize());
+        for (const auto& partition : event.GetRtmrVolumeCreated().GetPartitions()) {
+            auto& part = *volume.AddPartitions();
+            part.SetPartitionId(partition.GetPartitionId());
+            part.SetBusKey(partition.GetBusKey());
+        }
+        return tx;
+    }
+};
+
+class TTestShardSetCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateTestShardSet, dstPath);
+        const auto& change = event.GetTestShardSetCreated();
+        auto& shards = *tx.MutableCreateTestShardSet();
+        shards.SetName(TString(ExtractBase(dstPath)));
+        shards.SetCount(change.GetCount());
+        shards.MutableStorageConfig()->CopyFrom(change.GetStorageConfig());
+        shards.MutableCmdInitialize()->CopyFrom(change.GetCmdInitialize());
+        shards.MutableCmdInitialize()->DiscardUnknownFields();
+        return tx;
+    }
+};
+
+class TDropServiceObjectHandler: public ISchemeObjectEventHandler {
+public:
+    explicit TDropServiceObjectHandler(NKikimrSchemeOp::EOperationType type)
+        : Type(type)
+    {}
+
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const override
+    {
+        auto tx = MakeOperation(Type, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        if (Type != NKikimrSchemeOp::ESchemeOpDropTestShardSet) {
+            tx.MutableDrop()->SetId(dst.GetSelf().GetPathId());
+        }
+        if (Type == NKikimrSchemeOp::ESchemeOpDropBlockStoreVolume) {
+            tx.MutableDropBlockStoreVolume()->SetFillGeneration(event.GetBlockStoreVolumeDropped().GetFillGeneration());
+        }
+        return tx;
+    }
+
+private:
+    const NKikimrSchemeOp::EOperationType Type;
+};
+
 class TCoordinationNodeCreatedHandler: public ISchemeObjectEventHandler {
 public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
@@ -1293,6 +1502,20 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TSequenceCreatedHandler sequenceCreated;
     static const TSequenceAlteredHandler sequenceAltered;
     static const TSequenceDroppedHandler sequenceDropped;
+    static const TBlockStoreVolumeCreatedHandler blockStoreVolumeCreated;
+    static const TDropServiceObjectHandler blockStoreVolumeDropped(NKikimrSchemeOp::ESchemeOpDropBlockStoreVolume);
+    static const TBlockStoreVolumeAlteredHandler blockStoreVolumeAltered;
+    static const TBlockStoreVolumeAssignedHandler blockStoreVolumeAssigned;
+    static const TFileStoreCreatedHandler fileStoreCreated;
+    static const TDropServiceObjectHandler fileStoreDropped(NKikimrSchemeOp::ESchemeOpDropFileStore);
+    static const TFileStoreAlteredHandler fileStoreAltered;
+    static const TSolomonVolumeCreatedHandler solomonVolumeCreated;
+    static const TDropServiceObjectHandler solomonVolumeDropped(NKikimrSchemeOp::ESchemeOpDropSolomonVolume);
+    static const TSolomonVolumeAlteredHandler solomonVolumeAltered;
+    static const TBlobDepotCreatedHandler blobDepotCreated;
+    static const TRtmrVolumeCreatedHandler rtmrVolumeCreated;
+    static const TTestShardSetCreatedHandler testShardSetCreated;
+    static const TDropServiceObjectHandler testShardSetDropped(NKikimrSchemeOp::ESchemeOpDropTestShardSet);
     static const TCoordinationNodeCreatedHandler coordinationNodeCreated;
     static const TCoordinationNodeAlteredHandler coordinationNodeAltered;
     static const TCoordinationNodeDroppedHandler coordinationNodeDropped;
@@ -1389,6 +1612,34 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &sequenceAltered;
     case NKikimrSchemeObjectEvents::TEvent::kSequenceDropped:
         return &sequenceDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kBlockStoreVolumeCreated:
+        return &blockStoreVolumeCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kBlockStoreVolumeDropped:
+        return &blockStoreVolumeDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kBlockStoreVolumeAltered:
+        return &blockStoreVolumeAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kBlockStoreVolumeAssigned:
+        return &blockStoreVolumeAssigned;
+    case NKikimrSchemeObjectEvents::TEvent::kFileStoreCreated:
+        return &fileStoreCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kFileStoreDropped:
+        return &fileStoreDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kFileStoreAltered:
+        return &fileStoreAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kSolomonVolumeCreated:
+        return &solomonVolumeCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kSolomonVolumeDropped:
+        return &solomonVolumeDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kSolomonVolumeAltered:
+        return &solomonVolumeAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kBlobDepotCreated:
+        return &blobDepotCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kRtmrVolumeCreated:
+        return &rtmrVolumeCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kTestShardSetCreated:
+        return &testShardSetCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kTestShardSetDropped:
+        return &testShardSetDropped;
     case NKikimrSchemeObjectEvents::TEvent::kCoordinationNodeCreated:
         return &coordinationNodeCreated;
     case NKikimrSchemeObjectEvents::TEvent::kCoordinationNodeAltered:

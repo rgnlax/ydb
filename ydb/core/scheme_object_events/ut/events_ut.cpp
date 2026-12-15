@@ -171,6 +171,49 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(GetVersionAxis(event) == EVersionAxis::Existence);
     }
 
+    Y_UNIT_TEST(BlockStoreConfigExcludesLocalBindingsAndKeyMaterial) {
+        NKikimrBlockStore::TVolumeConfig config;
+        config.SetBlockSize(4096);
+        config.AddPartitions()->SetBlockCount(32768);
+        config.AddExplicitChannelProfiles()->SetPoolKind("ssd");
+        UNIT_ASSERT(IsPortableBlockStoreConfig(config));
+
+        config.SetStoragePoolName("");
+        config.SetChannelProfileId(0);
+        UNIT_ASSERT(IsPortableBlockStoreConfig(config));
+        config.SetStoragePoolName("source-local");
+        UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
+        config.ClearStoragePoolName();
+        config.SetChannelProfileId(42);
+        UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
+        config.ClearChannelProfileId();
+
+        config.SetBaseDiskTabletId(42);
+        UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
+        config.ClearBaseDiskTabletId();
+
+        config.MutableEncryptionDesc()->MutableEncryptedDataKey();
+        UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
+        config.ClearEncryptionDesc();
+
+        config.AddAgentIds("source-only");
+        UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
+    }
+
+    Y_UNIT_TEST(BlockStoreAssignmentCarriesNoMountToken) {
+        NKikimrSchemeObjectEvents::TBlockStoreVolumeAssigned change;
+        change.SetAssigned(true);
+        change.SetTokenVersion(7);
+        const auto event = MakeEvent(TPathKey{TPathId(1, 2), "/Root/src/disk"}, 7, change);
+
+        NKikimrSchemeObjectEvents::TEvent parsed;
+        UNIT_ASSERT(parsed.ParseFromString(event.SerializeAsString()));
+        UNIT_ASSERT(GetVersionAxis(parsed) == EVersionAxis::Security);
+        UNIT_ASSERT(parsed.GetBlockStoreVolumeAssigned().GetAssigned());
+        UNIT_ASSERT_VALUES_EQUAL(parsed.GetBlockStoreVolumeAssigned().GetTokenVersion(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(change.GetDescriptor()->field_count(), 2);
+    }
+
     Y_UNIT_TEST(EventsTopicPathIsUnderMetadata) {
         UNIT_ASSERT_VALUES_EQUAL(MakeEventsTopicPath("/Root/src"), "/Root/src/.metadata/scheme_object_events");
     }

@@ -3,6 +3,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/replication/controller/scheme_object_event_handlers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/tx/tx.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/public/lib/value/value.h>
 
@@ -619,6 +620,85 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT_VALUES_EQUAL(change.RemovedSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(change.GetRemoved(0), "AttrB");
         UNIT_ASSERT_VALUES_EQUAL(FormatAttributes(change.GetAttributes()), "AttrA=10,AttrC=3,AttrD=4");
+    }
+
+    Y_UNIT_TEST(BlockStoreDropPublishesOnlyAcceptedGenerationAfterReboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        TBlockEvents<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered> delivered(runtime);
+
+        // given
+        CreateEventsTopic(runtime, env, txId);
+        NKikimrSchemeOp::TBlockStoreVolumeDescription volume;
+        volume.SetName("Disk");
+        auto& config = *volume.MutableVolumeConfig();
+        config.SetBlockSize(4096);
+        config.AddPartitions()->SetBlockCount(16);
+        config.SetStoragePoolName("");
+        config.SetChannelProfileId(0);
+        config.SetFillGeneration(713);
+        for (ui32 i = 0; i < 4; ++i) {
+            config.AddExplicitChannelProfiles()->SetPoolKind("pool-kind-1");
+        }
+        TestCreateBlockStoreVolume(runtime, ++txId, "/MyRoot", volume.DebugString());
+        env.TestWaitNotification(runtime, txId);
+        const auto self = DescribeSelf(runtime, "/MyRoot/Disk");
+
+        // when
+        TestDropBlockStoreVolume(runtime, ++txId, "/MyRoot", "Disk", 712, {NKikimrScheme::StatusSuccess});
+        env.TestWaitNotification(runtime, txId);
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plan(runtime);
+        TestDropBlockStoreVolume(runtime, ++txId, "/MyRoot", "Disk", 714);
+        runtime.WaitFor("drop proposal", [&] { return !plan.empty(); });
+        plan.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2);
+        const auto& created = events.front().GetBlockStoreVolumeCreated().GetConfig();
+        UNIT_ASSERT_VALUES_EQUAL(created.GetFillGeneration(), 713);
+        UNIT_ASSERT(!created.HasStoragePoolName());
+        UNIT_ASSERT(!created.HasChannelProfileId());
+        CheckPathEntity(events.back(), self, "/MyRoot/Disk");
+        UNIT_ASSERT_VALUES_EQUAL(events.back().GetBlockStoreVolumeDropped().GetFillGeneration(), 714);
+    }
+
+    Y_UNIT_TEST(SolomonAdoptionPublishesBindingRequirementAfterReboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        TBlockEvents<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered> delivered(runtime);
+
+        // given
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateSolomon(runtime, ++txId, "/MyRoot", R"(Name: "Original" PartitionCount: 2)");
+        env.TestWaitNotification(runtime, txId);
+        const auto original = DescribePath(runtime, "/MyRoot/Original");
+        const auto volume = TakeTabletsFromAnotherSolomonVol("Adopted", original.DebugString());
+
+        // when
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plan(runtime);
+        TestCreateSolomon(runtime, ++txId, "/MyRoot", volume.DebugString());
+        runtime.WaitFor("adoption proposal", [&] { return !plan.empty(); });
+        plan.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2);
+        const auto& created = events.front().GetSolomonVolumeCreated();
+        UNIT_ASSERT(created.HasUsesAdoptedPartitions());
+        UNIT_ASSERT(!created.GetUsesAdoptedPartitions());
+        const auto& adopted = events.back().GetSolomonVolumeCreated();
+        UNIT_ASSERT_VALUES_EQUAL(adopted.GetPartitionCount(), 2);
+        UNIT_ASSERT(adopted.GetUsesAdoptedPartitions());
+        UNIT_ASSERT(!adopted.HasStorageConfig());
     }
 
     Y_UNIT_TEST(DirectoryLifecyclePublishesCreatedAndDropped) {

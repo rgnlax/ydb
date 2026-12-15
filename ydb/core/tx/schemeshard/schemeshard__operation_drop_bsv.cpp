@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/subdomain.h>
@@ -45,6 +46,9 @@ public:
         NIceDb::TNiceDb db(context.GetDB());
 
         Y_ABORT_UNLESS(!path->Dropped());
+        NKikimrSchemeObjectEvents::TBlockStoreVolumeDropped change;
+        Y_ABORT_UNLESS(change.ParseFromString(txState->PendingServiceChange));
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step), std::move(change));
         path->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
         auto domainInfo = context.SS->ResolveDomainInfo(pathId);
@@ -234,6 +238,9 @@ public:
         }
 
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxDropBlockStoreVolume, path.Base()->PathId);
+        NKikimrSchemeObjectEvents::TBlockStoreVolumeDropped change;
+        change.SetFillGeneration(Transaction.GetDropBlockStoreVolume().GetFillGeneration());
+        Y_ABORT_UNLESS(change.SerializeToString(&txState.PendingServiceChange));
         // Dirty hack: drop step must not be zero because 0 is treated as "hasn't been dropped"
         txState.MinStep = TStepId(1);
         txState.State = TTxState::DeleteParts;

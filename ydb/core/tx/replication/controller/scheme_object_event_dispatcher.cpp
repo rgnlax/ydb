@@ -13,6 +13,7 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/subdomains.pb.h>
+#include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -291,6 +292,12 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrSchemeOp::ESchemeOpCreateSequence:
         case NKikimrSchemeOp::ESchemeOpCreateSecret:
         case NKikimrSchemeOp::ESchemeOpCreateStreamingQuery:
+        case NKikimrSchemeOp::ESchemeOpCreateBlockStoreVolume:
+        case NKikimrSchemeOp::ESchemeOpCreateFileStore:
+        case NKikimrSchemeOp::ESchemeOpCreateSolomonVolume:
+        case NKikimrSchemeOp::ESchemeOpCreateBlobDepot:
+        case NKikimrSchemeOp::ESchemeOpCreateRtmrVolume:
+        case NKikimrSchemeOp::ESchemeOpCreateTestShardSet:
         case NKikimrSchemeOp::ESchemeOpCreateKesus:
         case NKikimrSchemeOp::ESchemeOpCreateBackupCollection:
         case NKikimrSchemeOp::ESchemeOpCreateResourcePool:
@@ -323,6 +330,10 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrSchemeOp::ESchemeOpDropExternalDataSource:
         case NKikimrSchemeOp::ESchemeOpDropExternalTable:
         case NKikimrSchemeOp::ESchemeOpDropStreamingQuery:
+        case NKikimrSchemeOp::ESchemeOpDropBlockStoreVolume:
+        case NKikimrSchemeOp::ESchemeOpDropFileStore:
+        case NKikimrSchemeOp::ESchemeOpDropSolomonVolume:
+        case NKikimrSchemeOp::ESchemeOpDropTestShardSet:
         case NKikimrSchemeOp::ESchemeOpDropKesus:
         case NKikimrSchemeOp::ESchemeOpDropBackupCollection:
         case NKikimrSchemeOp::ESchemeOpDropResourcePool:
@@ -334,6 +345,10 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             [[fallthrough]];
         case NKikimrSchemeOp::ESchemeOpAlterColumnTable:
         case NKikimrSchemeOp::ESchemeOpAlterColumnStore:
+        case NKikimrSchemeOp::ESchemeOpAlterBlockStoreVolume:
+        case NKikimrSchemeOp::ESchemeOpAlterFileStore:
+        case NKikimrSchemeOp::ESchemeOpAlterSolomonVolume:
+        case NKikimrSchemeOp::ESchemeOpAssignBlockStoreVolume:
         case NKikimrSchemeOp::ESchemeOpAlterTransfer:
         case NKikimrSchemeOp::ESchemeOpAlterReplication:
         case NKikimrSchemeOp::ESchemeOpAlterCdcStream:
@@ -352,11 +367,23 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         if (CreatingPath || ChangedPathId.has_value() || tx.GetReplaceIfExists()
             || OperationType == NKikimrSchemeOp::ESchemeOpAlterColumnTable
             || OperationType == NKikimrSchemeOp::ESchemeOpAlterColumnStore
+            || Event.HasBlockStoreVolumeAltered() || Event.HasBlockStoreVolumeAssigned()
+            || Event.HasFileStoreAltered() || Event.HasSolomonVolumeAltered()
             || OperationType == NKikimrSchemeOp::ESchemeOpAlterCdcStream)
         {
             const auto& id = Event.GetEntity().GetPath().GetPathId();
             if (!Event.GetProducerId() || !id.GetLocalId() || id.GetOwnerId() != Event.GetProducerId()) {
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Invalid source object identity");
+            }
+        }
+        if (Event.HasBlockStoreVolumeAssigned()) {
+            const auto& volume = dst.GetBlockStoreVolumeDescription();
+            const auto version = Event.GetBlockStoreVolumeAssigned().GetTokenVersion();
+            if (volume.GetTokenVersion() == version && volume.GetMountToken().empty()) {
+                return Reply(NKikimrScheme::StatusSuccess);
+            }
+            if (volume.GetTokenVersion() + 1 != version) {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, "BlockStore mount token version mismatch");
             }
         }
         Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), OperationShard, true));
@@ -380,6 +407,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return;
         }
 
+        if (Event.HasBlockStoreVolumeDropped() && record.GetStatus() == NKikimrScheme::StatusSuccess) {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, "Destination BlockStore volume rejected the fill generation condition");
+        }
         if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
             if (CreatingPath && !Event.GetColumnTableCreated().GetSchema().IndexesSize()) {
                 if (!record.GetPathId()) {
@@ -823,6 +853,61 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
             && !RemapColumnTableTiers(replication, *event.MutableColumnTableAltered()->MutableAlterTtlSettings())))
     {
         return {.Action = EAction::Fail, .Error = "Column table tier is outside the replication mapping"};
+    }
+
+    if (event.HasBlockStoreVolumeCreated() || event.HasBlockStoreVolumeAltered()) {
+        const auto& config = event.HasBlockStoreVolumeCreated()
+            ? event.GetBlockStoreVolumeCreated().GetConfig()
+            : event.GetBlockStoreVolumeAltered().GetConfig();
+        if (!config.HasBlockSize() || !config.PartitionsSize() || !NSchemeObjectEvents::IsPortableBlockStoreConfig(config)) {
+            return {.Action = EAction::Fail, .Error = "Unsupported BlockStore volume configuration"};
+        }
+    }
+    if (event.HasBlockStoreVolumeDropped() && !event.GetBlockStoreVolumeDropped().HasFillGeneration()) {
+        return {.Action = EAction::Fail, .Error = "Missing BlockStore drop fill generation"};
+    }
+    if (event.HasBlockStoreVolumeAssigned()) {
+        const auto& change = event.GetBlockStoreVolumeAssigned();
+        if (!change.HasAssigned() || !change.GetTokenVersion()) {
+            return {.Action = EAction::Fail, .Error = "Invalid BlockStore assignment"};
+        }
+        if (change.GetAssigned()) {
+            return {.Action = EAction::Fail, .Error = "BlockStore assignment requires a secure mount token on the destination"};
+        }
+    }
+    if ((event.HasFileStoreCreated() && !event.GetFileStoreCreated().GetConfig().HasBlockSize())
+        || (event.HasFileStoreAltered() && !event.GetFileStoreAltered().GetConfig().HasBlockSize()))
+    {
+        return {.Action = EAction::Fail, .Error = "Missing FileStore configuration"};
+    }
+    if (event.HasSolomonVolumeCreated()) {
+        const auto& change = event.GetSolomonVolumeCreated();
+        if (change.GetUsesAdoptedPartitions()
+            || (!change.HasUsesAdoptedPartitions() && change.GetPartitionCount() && !change.GetStorageConfig().ChannelSize()))
+        {
+            return {.Action = EAction::Fail, .Error = "Adopted Solomon partitions require a destination-local mapping"};
+        }
+    }
+    if (event.HasTestShardSetCreated()) {
+        const auto& change = event.GetTestShardSetCreated();
+        if (change.GetRequiresStorageServer() || !change.HasCmdInitialize() || change.GetCmdInitialize().HasStorageServerHost()
+            || change.GetCmdInitialize().HasStorageServerPort())
+        {
+            return {.Action = EAction::Fail, .Error = "TestShardSet requires a destination-local storage server"};
+        }
+    }
+    if (event.HasBlobDepotCreated()) {
+        const auto& change = event.GetBlobDepotCreated();
+        if (change.GetUnsupportedConfig()) {
+            return {.Action = EAction::Fail, .Error = "BlobDepot configuration requires local storage or credentials"};
+        }
+        ui64 channels = 0;
+        for (const auto& profile : change.GetChannels()) {
+            channels += profile.GetCount();
+        }
+        if (channels < 3 || channels >= 256) {
+            return {.Action = EAction::Fail, .Error = "Invalid BlobDepot channel count"};
+        }
     }
 
     if (event.HasChangefeedCreated()

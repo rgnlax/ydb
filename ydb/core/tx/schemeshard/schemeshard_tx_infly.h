@@ -90,6 +90,7 @@ struct TTxState {
     TMaybe<NKikimrSchemeOp::EPathState> TargetPathTargetState;
     // Persisted in TxInFlightV2::ExtraBytes for DROP replay.
     NKikimrReplication::ESourceCleanupPolicy ReplicationSourceCleanup = NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP;
+    TString PendingServiceChange;
 
     // persist - TxShards:
     TVector<TShardOperation> Shards; // shards + operations on them
