@@ -154,9 +154,10 @@ struct TControllerSchema: NIceDb::Schema {
         struct WriteTxId: Column<3, NScheme::NTypeIds::Uint64> {};
         struct FromVersionStep: Column<4, NScheme::NTypeIds::Uint64> {};
         struct FromVersionTxId: Column<5, NScheme::NTypeIds::Uint64> {};
+        struct CommitProposed: Column<6, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<VersionStep, VersionTxId>;
-        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId, FromVersionStep, FromVersionTxId>;
+        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId, FromVersionStep, FromVersionTxId, CommitProposed>;
     };
 
     struct Workers: Table<6> {

@@ -439,6 +439,49 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         }
     }
 
+    Y_UNIT_TEST(GlobalCatalogReplicatesNonEmptyLateTableAndLaterTransactions) {
+        TSchemeObjectEventsEnv env(MakeCatalogFlags(), true);
+        env.WaitForCatalog();
+        env.CreateSourceDir();
+        WaitUntil([&] { return env.Exists("/Root/dst/dir"); }, "directory");
+        env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+        WaitUntil([&] { return env.DescribeReplication().GetState().HasPaused(); }, "paused");
+
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/src/dir/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/dir/late` (key, value) VALUES (10u, "old"u);)");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/dir/late` TO `marker@as`;");
+        env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+        WaitUntil([&] { return env.CountRows("/Root/dst/dir/late") == 1u; }, "late initial scan");
+        WaitUntil([&] { return env.HasAce("/Root/dst/dir/late", "marker@as"); }, "grant after table join");
+
+        env.RebootController();
+        env.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "anchor"u);
+            UPSERT INTO `/Root/src/dir/late` (key, value) VALUES (20u, "new"u);
+        )");
+        WaitUntil([&] {
+            const auto result = env.ExecuteDataQuery(R"(
+                SELECT key, value FROM `/Root/dst/dir/late` ORDER BY key;
+                SELECT key FROM `/Root/dst/table`;
+            )");
+            const auto count = result.GetResultSet(0).RowsCount();
+            UNIT_ASSERT_VALUES_EQUAL(count, result.GetResultSet(1).RowsCount() + 1);
+            if (count != 2) {
+                return false;
+            }
+            NYdb::TResultSetParser rows(result.GetResultSet(0));
+            UNIT_ASSERT(rows.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("value").GetOptionalUtf8().value(), "old");
+            UNIT_ASSERT(rows.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("value").GetOptionalUtf8().value(), "new");
+            return true;
+        }, "atomic write to the original and new table");
+        const auto report = env.DescribeReplication();
+        UNIT_ASSERT_VALUES_EQUAL_C(report.TargetsSize(), 3, report.ShortDebugString());
+        UNIT_ASSERT(report.GetState().HasStandBy());
+        UNIT_ASSERT(report.GetConsistencySettings().HasGlobal());
+    }
+
     Y_UNIT_TEST(InitialChangefeedScanOnOwnedTable) {
         // given
         TSchemeObjectEventsEnv env(MakeCatalogFlags());

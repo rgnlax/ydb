@@ -45,6 +45,17 @@ THolder<TEvTxUserProxy::TEvProposeTransaction> MakeCommitProposal(ui64 writeTxId
     return ev;
 }
 
+THolder<TEvTxUserProxy::TEvProposeTransaction> TController::PrepareGlobalCommit(
+        NIceDb::TNiceDb& db, const TReplication& replication, const TAssignedWriteTx& tx)
+{
+    CommittingTxId = tx.WriteTxId;
+    if (IsSchemaSync(replication.GetConfig())) {
+        // Deleted together with the assignment once CommitWrites succeeds.
+        db.Table<Schema::TxIds>().Key(tx.Version.Step, tx.Version.TxId).Update<Schema::TxIds::CommitProposed>(true);
+    }
+    return MakeCommitProposal(tx.WriteTxId, GetCommitTablePaths(tx.Version));
+}
+
 bool TController::IsHeartbeatParticipant(const TWorkerId& id) const {
     const auto* target = FindTarget(id);
     return target && target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild()
@@ -191,8 +202,8 @@ public:
             return true; // no quorum
         }
 
-        if (Self->CommittingTxId) {
-            return true; // another commit in progress
+        if (Self->CommittingTxId || Self->DeferredSchemaRound) {
+            return true; // finish the current commit and apply the pending catalog walk first
         }
 
         Self->AdvanceVerifyingSchemaBarriers(db);
@@ -221,8 +232,7 @@ public:
             return true;
         }
 
-        Self->CommittingTxId = nextWriteTx->WriteTxId;
-        CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
+        CommitProposal = Self->PrepareGlobalCommit(db, *replication, *nextWriteTx);
 
         return true;
     }
@@ -348,7 +358,7 @@ public:
 
         Self->AdvanceVerifyingSchemaBarriers(db);
 
-        if (!nextWriteTx || Self->WorkersByHeartbeat.empty()
+        if (Self->DeferredSchemaRound || !nextWriteTx || Self->WorkersByHeartbeat.empty()
             || Self->CountHeartbeatParticipants() != Self->WorkersWithHeartbeat.size())
         {
             return true;
@@ -372,8 +382,7 @@ public:
             return true;
         }
 
-        Self->CommittingTxId = nextWriteTx->WriteTxId;
-        CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
+        CommitProposal = Self->PrepareGlobalCommit(db, *replication, *nextWriteTx);
 
         return true;
     }
@@ -393,6 +402,12 @@ public:
             YDB_LOG_NOTICE_CTX(ctx, "Propose commit",
                 {"writeTxId", Self->CommittingTxId});
             ctx.Send(MakeTxProxyID(), std::move(ev), 0, Self->CommittingTxId);
+        }
+
+        if (!Self->CommittingTxId && Self->DeferredSchemaRound) {
+            auto round = std::move(Self->DeferredSchemaRound);
+            Self->RunTxSchemaSyncRoundResult(round, ctx);
+            Self->RunTxHeartbeat(ctx);
         }
 
         Self->RunTxIndexBuild(ctx);

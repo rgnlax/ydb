@@ -316,6 +316,10 @@ class TController::TTxInit: public TTxBase {
                 rowset.GetValueOrDefault<Schema::TxIds::FromVersionTxId>(version.TxId)
             );
 
+            if (rowset.GetValueOrDefault<Schema::TxIds::CommitProposed>(false)) {
+                Y_ABORT_UNLESS(!Self->CommittingTxId);
+                Self->CommittingTxId = txId;
+            }
             auto res = assignedTxIds.emplace(TWriteTxRange{.From = from, .To = version}, txId);
             Y_VERIFY_S(res.second, "Duplicate version: " << version);
 

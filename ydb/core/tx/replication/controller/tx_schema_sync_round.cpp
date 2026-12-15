@@ -47,6 +47,14 @@ public:
             return true;
         }
 
+        // A successful walk can add or remove a table and its index targets. Keep the
+        // poller outstanding until CommitWrites (including retries) finishes with the old set.
+        if (result.Success && result.Walked && Self->CommittingTxId) {
+            Self->DeferredSchemaRound = std::move(Ev);
+            Replication.Reset();
+            return true;
+        }
+
         const auto now = ctx.Now();
         Now = now;
         Replication->FinishSchemaRound(now, result.Success);

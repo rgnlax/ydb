@@ -718,7 +718,13 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         UNIT_ASSERT(create("Scan", SchemaSyncScheme("Scan", "Bootstrap: BOOTSTRAP_MODE_SCAN")));
         UNIT_ASSERT(create("ScanRow", SchemaSyncScheme("ScanRow", "InitialScan: true ConsistencySettings { Row {} }")));
 
+        flags.SetEnableSchemeObjectEvents(false);
         UNIT_ASSERT(!create("Global", SchemaSyncScheme("Global", "ConsistencySettings { Global {} } " + forced)));
+        flags.SetEnableSchemeObjectEvents(true);
+        flags.SetEnableTopicReplication(true);
+        UNIT_ASSERT(create("GlobalEvents", SchemaSyncScheme("GlobalEvents", "ConsistencySettings { Global {} }")));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/GlobalEvents"));
+        flags.SetEnableTopicReplication(false);
         UNIT_ASSERT(!create("NoScan", SchemaSyncScheme("NoScan", "InitialScan: false " + forced)));
         UNIT_ASSERT(!create("Import", SchemaSyncScheme("Import", "Bootstrap: BOOTSTRAP_MODE_IMPORT " + forced)));
         {
@@ -754,6 +760,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Qualified"));
         UNIT_ASSERT(!IsSchemaSyncStored(runtime, "/MyRoot/Global"));
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/GlobalEvents"));
     }
 
     Y_UNIT_TEST(SchemaSyncFollowTopicsAtCreate) {

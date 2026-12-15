@@ -195,7 +195,12 @@ void TController::SwitchToWork(const TActorContext& ctx) {
 
     ProgressChecksumsAndAlters(ctx);
     RunTxIndexBuild(ctx);
-    if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
+    if (CommittingTxId && ReplicationsWithSourceOffsetMismatch.empty()) {
+        // The catalog must stay on the old set of tables until this proposal is acknowledged.
+        const auto tx = GlobalWriteTxs.FindWriteTx(CommittingTxId);
+        Y_ABORT_UNLESS(tx);
+        ctx.Send(MakeTxProxyID(), MakeCommitProposal(CommittingTxId, GetCommitTablePaths(tx->Version)), 0, CommittingTxId);
+    } else if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
         RunTxHeartbeat(ctx);
     }
 }
@@ -212,6 +217,8 @@ void TController::Reset() {
     UpdateLagCounters();
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
+    CommittingTxId = 0;
+    DeferredSchemaRound.Reset();
     Workers.clear();
     SplitMergeTransitions.Clear();
     LagExpiryQueue.Clear();
