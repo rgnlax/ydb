@@ -926,6 +926,11 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Invalid source object identity");
             }
         }
+        if (Event.HasFileStoreAltered()
+            && Event.GetFileStoreAltered().GetConfig().GetBlockSize() != dst.GetFileStoreDescription().GetConfig().GetBlockSize())
+        {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, "FileStore block size does not match the destination");
+        }
         if (Event.HasBlockStoreVolumeAssigned()) {
             const auto& volume = dst.GetBlockStoreVolumeDescription();
             const auto version = Event.GetBlockStoreVolumeAssigned().GetTokenVersion();
@@ -1602,10 +1607,10 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
             return {.Action = EAction::Fail, .Error = "BlockStore assignment requires a secure mount token on the destination"};
         }
     }
-    if ((event.HasFileStoreCreated() && !event.GetFileStoreCreated().GetConfig().HasBlockSize())
-        || (event.HasFileStoreAltered() && !event.GetFileStoreAltered().GetConfig().HasBlockSize()))
+    if ((event.HasFileStoreCreated() && !event.GetFileStoreCreated().GetConfig().GetBlockSize())
+        || (event.HasFileStoreAltered() && !event.GetFileStoreAltered().GetConfig().GetBlockSize()))
     {
-        return {.Action = EAction::Fail, .Error = "Missing FileStore configuration"};
+        return {.Action = EAction::Fail, .Error = "Missing FileStore configuration or zero block size"};
     }
     if (event.HasSolomonVolumeCreated()) {
         const auto& change = event.GetSolomonVolumeCreated();
