@@ -354,6 +354,77 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
         UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(shared), "key = 1, value = local\nkey = 2, value = global");
     }
 
+    Y_UNIT_TEST(IndexBuildDoneKeepsCheckpointBeforeSkippedData) {
+        // given
+        TEnv env;
+        CreateConsistentTable(env);
+        NKikimrReplication::TLocalTableWriterSettings settings;
+        settings.SetIndexBuild(true);
+        settings.MutableIndexBuildProgress()->SetSwitchOffset(1);
+        settings.MutableIndexBuildProgress()->SetOffset(1);
+        const auto writer = StartIndexBuildWriter(env, settings);
+        env.Send<TEvService::TEvGetTxId>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"later"},"ts":[25,0]})"),
+            TRecord(2, R"({"key":[2],"update":{"value":"accepted"},"ts":[15,0]})"),
+            TRecord(3, R"({"resolved":[20,0]})"),
+        }));
+
+        // when
+        auto result = MakeTxIdResult({{TRowVersion(20, 0), 102}});
+        TRowVersion(10, 0).ToProto(result->Record.MutableVersionTxIds(0)->MutableBegin());
+        result->Record.SetDrainAtStep(20);
+        const auto checkpoint = env.Send<TEvService::TEvIndexBuildProgress>(writer, std::move(result));
+
+        // then
+        const auto& progress = checkpoint->Get()->Record.GetProgress();
+        UNIT_ASSERT_VALUES_EQUAL(progress.GetOffset(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(progress.GetHeartbeat()), TRowVersion(20, 0));
+        CommitWrites(env.GetRuntime(), {"/Root/Table"}, 102);
+        auto rows = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(rows), "key = 2, value = accepted");
+    }
+
+    Y_UNIT_TEST_TWIN(DoneDrainsMixedBatchInBothReplyOrders, DrainFirst) {
+        // given
+        TEnv env;
+        CreateConsistentTable(env);
+        const auto writer = env.GetRuntime().Register(CreateLocalTableWriter(
+            "/Root", env.GetPathId("/Root/Table"), EWriteMode::Consistent));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        env.Send<TEvService::TEvGetTxId>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1],"update":{"value":"first"},"ts":[5,1]})"),
+            TRecord(2, R"({"key":[2],"update":{"value":"excluded"},"ts":[20,0]})"),
+            TRecord(3, R"({"key":[3],"update":{"value":"second"},"ts":[15,1]})"),
+            TRecord(4, R"({"resolved":[20,0]})"),
+            TRecord(5, R"({"key":[4],"update":{"value":"later"},"ts":[25,0]})"),
+        }));
+        auto drain = MakeHolder<TEvService::TEvTxIdResult>();
+        drain->Record.SetDrainAtStep(20);
+        auto assignments = MakeTxIdResult({{TRowVersion(10, 0), 101}, {TRowVersion(20, 0), 102}});
+        TRowVersion(0, 0).ToProto(assignments->Record.MutableVersionTxIds(0)->MutableBegin());
+        TRowVersion(10, 0).ToProto(assignments->Record.MutableVersionTxIds(1)->MutableBegin());
+
+        // when
+        env.SendAsync(writer, DrainFirst ? std::move(drain) : std::move(assignments));
+        const auto heartbeat = env.Send<TEvService::TEvHeartbeat>(writer,
+            DrainFirst ? std::move(assignments) : std::move(drain));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(heartbeat->Get()->Record.GetVersion()), TRowVersion(20, 0));
+        const auto poll = env.GetRuntime().GrabEdgeEvent<TEvWorker::TEvPoll>(env.GetSender());
+        UNIT_ASSERT(poll->Get()->SkipCommit);
+        CommitWrites(env.GetRuntime(), {"/Root/Table"}, 101);
+        CommitWrites(env.GetRuntime(), {"/Root/Table"}, 102);
+        auto rows = ReadShardedTable(env.GetRuntime(), "/Root/Table");
+        UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(rows), "key = 1, value = first\nkey = 3, value = second");
+        const auto next = env.Send<TEvService::TEvHeartbeat>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(6, R"({"key":[5],"update":{"value":"later"},"ts":[35,0]})"),
+            TRecord(7, R"({"resolved":[30,0]})"),
+        }));
+        UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(next->Get()->Record.GetVersion()), TRowVersion(30, 0));
+        UNIT_ASSERT(env.GetRuntime().GrabEdgeEvent<TEvWorker::TEvPoll>(env.GetSender())->Get()->SkipCommit);
+    }
+
     Y_UNIT_TEST(ConsistentWrite) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_SERVICE, NLog::PRI_DEBUG);
