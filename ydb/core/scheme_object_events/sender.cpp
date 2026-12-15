@@ -36,9 +36,7 @@ public:
         , WaitForNode(waitForNode)
         , ExpectedTopic(expectedTopic)
     {
-        for (auto& record : records) {
-            Pending.emplace(record.SeqNo, std::move(record.Body));
-        }
+        Enqueue(records);
     }
 
     void Bootstrap() {
@@ -54,19 +52,29 @@ public:
             hFunc(TEvPartitionWriter::TEvInitResult, Handle);
             IgnoreFunc(TEvPartitionWriter::TEvWriteAccepted);
             hFunc(TEvPartitionWriter::TEvWriteResponse, Handle);
-            sFunc(TEvPartitionWriter::TEvDisconnected, Reconnect);
+            hFunc(TEvPartitionWriter::TEvDisconnected, Handle);
             sFunc(TEvents::TEvWakeup, Resolve);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
 
 private:
-    void Handle(TEvSchemeObjectEvents::TEvEnqueue::TPtr& ev) {
-        for (auto& record : ev->Get()->Records) {
-            if (record.SeqNo > MaxSeqNo) {
-                Pending.emplace(record.SeqNo, std::move(record.Body));
+    void Enqueue(TVector<TOutboxRecord>& records) {
+        for (auto& record : records) {
+            if (record.Rejected) {
+                continue;
             }
+            // The classifier publisher verifies the identity of its entire batch.
+            // Tablet outboxes instead store an independent destination on each row.
+            if (ExpectedTopic && record.Destination == TEventTopicIdentity{}) {
+                record.Destination = ExpectedTopic;
+            }
+            Pending.emplace(record.SeqNo, std::move(record));
         }
+    }
+
+    void Handle(TEvSchemeObjectEvents::TEvEnqueue::TPtr& ev) {
+        Enqueue(ev->Get()->Records);
 
         if (WriterReady && !Writing) {
             Write();
@@ -91,15 +99,33 @@ private:
         Schedule(RetryInterval, new TEvents::TEvWakeup());
     }
 
+    void RejectPrefix() {
+        const auto destination = Pending.begin()->second.Destination;
+        TVector<ui64> rejected;
+        while (!Pending.empty() && Pending.begin()->second.Destination == destination) {
+            rejected.push_back(Pending.begin()->first);
+            Pending.erase(Pending.begin());
+        }
+        LOG_ERROR_S(*TlsActivationContext, NKikimrServices::CHANGE_EXCHANGE,
+            "Quarantined scheme object events of producer " << ProducerId
+            << " for unverified or replaced topic " << destination.Topic << " in " << destination.Domain
+            << ", first seqNo " << rejected.front() << ", last seqNo " << rejected.back());
+        Send(Owner, new TEvSchemeObjectEvents::TEvDelivered(std::move(rejected), true));
+    }
+
     void Resolve() {
         RetryScheduled = false;
-        if (Pending.empty() || Writer || Resolving) {
+        if (Writer || Resolving) {
             return;
         }
-
-        if (WaitForNode && !ExpectedTopic.Topic) {
-            return CheckDependency();
+        // A legacy row has no evidence of which incarnation it was meant for.
+        while (!Pending.empty() && !Pending.begin()->second.Destination) {
+            RejectPrefix();
         }
+        if (Pending.empty()) {
+            return;
+        }
+        WriterTopic = Pending.begin()->second.Destination;
 
         auto request = MakeHolder<TNavigate>();
         auto& entry = request->ResultSet.emplace_back();
@@ -126,16 +152,22 @@ private:
             return Retry(TStringBuilder() << "events topic is not available, status: " << static_cast<int>(entry.Status));
         }
 
-        if (ExpectedTopic.Topic) {
-            if (!entry.DomainInfo || !entry.DomainInfo->DomainKey || !entry.TableId.PathId) {
-                return Retry("events topic identity is not available");
-            }
-            if (ExpectedTopic != TEventTopicIdentity{entry.DomainInfo->DomainKey, entry.TableId.PathId}) {
+        if (!entry.DomainInfo || !entry.DomainInfo->DomainKey || !entry.TableId.PathId) {
+            return Retry("events topic identity is not available");
+        }
+        if (Pending.begin()->second.Destination != WriterTopic) {
+            return Resolve();
+        }
+        if (WriterTopic != TEventTopicIdentity{entry.DomainInfo->DomainKey, entry.TableId.PathId}
+            || (ExpectedTopic && ExpectedTopic != WriterTopic))
+        {
+            if (ExpectedTopic) {
                 Send(Owner, new TEvSchemeObjectEvents::TEvTopicReplaced());
                 return PassAway();
             }
+            RejectPrefix();
+            return Resolve();
         }
-
         if (WaitForNode) {
             return CheckDependency();
         }
@@ -157,16 +189,22 @@ private:
     }
 
     void Handle(TEvPartitionWriter::TEvInitResult::TPtr& ev) {
+        if (ev->Sender != Writer) {
+            return;
+        }
         const auto& result = *ev->Get();
         if (!result.IsSuccess()) {
             return Reconnect();
         }
 
-        MaxSeqNo = Max(MaxSeqNo, static_cast<ui64>(result.GetResult().SourceIdInfo.GetSeqNo()));
+        MaxSeqNo = result.GetResult().SourceIdInfo.GetSeqNo();
         WriterReady = true;
+        Write();
+    }
 
+    void Write() {
         TVector<ui64> alreadyWritten;
-        while (!Pending.empty() && Pending.begin()->first <= MaxSeqNo) {
+        while (!Pending.empty() && Pending.begin()->second.Destination == WriterTopic && Pending.begin()->first <= MaxSeqNo) {
             alreadyWritten.push_back(Pending.begin()->first);
             Pending.erase(Pending.begin());
         }
@@ -175,12 +213,12 @@ private:
             Send(Owner, new TEvSchemeObjectEvents::TEvDelivered(std::move(alreadyWritten)));
         }
 
-        Write();
-    }
-
-    void Write() {
         if (Pending.empty()) {
             return;
+        }
+        if (Pending.begin()->second.Destination != WriterTopic) {
+            CloseWriter();
+            return Resolve();
         }
 
         auto ev = MakeHolder<TEvPartitionWriter::TEvWriteRequest>();
@@ -190,9 +228,12 @@ private:
         InFlight.clear();
         const auto now = TInstant::Now().MilliSeconds();
         for (auto it = Pending.begin(); it != Pending.end() && InFlight.size() < MaxRecordsPerWrite; ++it) {
+            if (it->second.Destination != WriterTopic) {
+                break;
+            }
             NKikimrPQClient::TDataChunk data;
             data.SetCodec(0);
-            data.SetData(it->second);
+            data.SetData(it->second.Body);
 
             auto& cmd = *request.AddCmdWrite();
             cmd.SetSourceId(NSourceIdEncoding::EncodeSimple(SourceId));
@@ -209,6 +250,9 @@ private:
     }
 
     void Handle(TEvPartitionWriter::TEvWriteResponse::TPtr& ev) {
+        if (ev->Sender != Writer || !Writing) {
+            return;
+        }
         Writing = false;
 
         const auto& result = *ev->Get();
@@ -236,6 +280,12 @@ private:
         InFlight.clear();
 
         Write();
+    }
+
+    void Handle(TEvPartitionWriter::TEvDisconnected::TPtr& ev) {
+        if (ev->Sender == Writer) {
+            Reconnect();
+        }
     }
 
     void Reconnect() {
@@ -275,8 +325,9 @@ private:
     const TString TopicPath;
     TPathId WaitForNode;
     const TEventTopicIdentity ExpectedTopic;
+    TEventTopicIdentity WriterTopic;
 
-    TMap<ui64, TString> Pending;
+    TMap<ui64, TOutboxRecord> Pending;
     TVector<ui64> InFlight;
     ui64 MaxSeqNo = 0;
     ui64 Cookie = 0;

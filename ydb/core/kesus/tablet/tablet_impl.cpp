@@ -32,6 +32,7 @@ TKesusTablet::~TKesusTablet()
 void TKesusTablet::ResetState() {
     KesusPath.clear();
     EventTopic.clear();
+    EventDestination = {};
     SchemeShardId = 0;
     NodePathId = 0;
     ConfigVersion = 0;
@@ -66,15 +67,22 @@ void TKesusTablet::ResetCounters() {
 
 struct TKesusTablet::TTxRemoveDelivered : public TTxBase {
     TVector<ui64> SeqNos;
+    const bool Rejected;
 
-    TTxRemoveDelivered(TSelf* self, TVector<ui64>&& seqNos)
+    TTxRemoveDelivered(TSelf* self, TVector<ui64>&& seqNos, bool rejected)
         : TTxBase(self)
         , SeqNos(std::move(seqNos))
+        , Rejected(rejected)
     {}
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
-        NSchemeObjectEvents::TOutboxDb<Schema>(db).RemoveRecords(SeqNos);
+        NSchemeObjectEvents::TOutboxDb<Schema> outbox(db);
+        if (Rejected) {
+            outbox.RejectRecords(SeqNos);
+        } else {
+            outbox.RemoveRecords(SeqNos);
+        }
         return true;
     }
 
@@ -84,7 +92,7 @@ struct TKesusTablet::TTxRemoveDelivered : public TTxBase {
 
 void TKesusTablet::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered::TPtr& ev) {
     if (ev->Sender == EventSender) {
-        Execute(new TTxRemoveDelivered(this, std::move(ev->Get()->SeqNos)), TActivationContext::AsActorContext());
+        Execute(new TTxRemoveDelivered(this, std::move(ev->Get()->SeqNos), ev->Get()->Rejected), TActivationContext::AsActorContext());
     }
 }
 

@@ -3,6 +3,7 @@
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/auth.h>
+#include <ydb/core/scheme_object_events/database.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -56,6 +57,11 @@ public:
                 result->SetError(checks.GetStatus(), checks.GetError());
                 return result;
             }
+        }
+
+        if (!context.SS->CheckDatabaseReplicationOwner(Transaction, path)) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed");
+            return result;
         }
 
         TString errStr;
@@ -132,6 +138,15 @@ public:
 
                 auto pathEl = context.SS->PathsById.at(pathId);
 
+                if (pathEl->IsDomainRoot() && (!pathEl->IsRoot() || !context.SS->IsDomainSchemeShard) && pathEl->Owner != owner) {
+                    auto& domain = *context.SS->SubDomains.at(pathId);
+                    domain.ConfirmedDatabaseOwner = NSchemeObjectEvents::GetDatabaseReplicationGuard(Transaction) ? owner : TString();
+                    if (auto alter = domain.GetAlter()) {
+                        alter->ConfirmedDatabaseOwner = domain.ConfirmedDatabaseOwner;
+                    }
+                    db.Table<Schema::SubDomains>().Key(pathId.LocalPathId).Update(
+                        NIceDb::TUpdate<Schema::SubDomains::ConfirmedDatabaseOwner>(domain.ConfirmedDatabaseOwner));
+                }
                 pathEl->Owner = owner;
                 context.SS->PersistOwner(db, pathEl);
 

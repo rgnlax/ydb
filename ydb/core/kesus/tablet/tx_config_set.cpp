@@ -86,7 +86,23 @@ struct TKesusTablet::TTxConfigSet : public TTxBase {
             Self->QuoterResources.EnableDetailedCountersMode(Self->RateLimiterCountersMode == Ydb::Coordination::RATE_LIMITER_COUNTERS_MODE_DETAILED);
         }
 
-        Self->EventTopic = Record.GetSchemeObjectEventsTopic();
+        // Resource events depend on the coordination node CREATE. An ALTER
+        // cannot move that CREATE to another topic or bind a legacy node.
+        const NSchemeObjectEvents::TEventTopicIdentity destination{
+            TPathId::FromProto(Record.GetSchemeObjectEventsDomainId()),
+            TPathId::FromProto(Record.GetSchemeObjectEventsTopicId()),
+        };
+        if (!Self->ConfigVersion && destination) {
+            using TState = Schema::SchemeObjectEventsOutboxState;
+            db.Table<TState>().Key(NSchemeObjectEvents::TOutboxDb<Schema>::StateRowId).Update(
+                NIceDb::TUpdate<TState::DomainOwnerId>(destination.Domain.OwnerId),
+                NIceDb::TUpdate<TState::DomainLocalId>(destination.Domain.LocalPathId),
+                NIceDb::TUpdate<TState::TopicOwnerId>(destination.Topic.OwnerId),
+                NIceDb::TUpdate<TState::TopicLocalId>(destination.Topic.LocalPathId));
+            Self->EventDestination = destination;
+        }
+        Self->EventTopic = destination && destination == Self->EventDestination
+            ? Record.GetSchemeObjectEventsTopic() : TString();
         Self->SchemeShardId = Record.GetSchemeShardId();
         Self->NodePathId = Record.GetNodePathId();
         Self->PersistSysParam(db, Schema::SysParam_EventTopic, Self->EventTopic);

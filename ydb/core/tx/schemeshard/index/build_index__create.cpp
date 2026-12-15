@@ -2,6 +2,7 @@
 #include <ydb/core/tx/schemeshard/index/build_index_helpers.h>
 #include <ydb/core/tx/schemeshard/index/build_index_tx_base.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
+#include <ydb/core/tx/schemeshard/schemeshard__table_events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_xxport__helpers.h>
@@ -324,6 +325,11 @@ public:
             }
             if (!Self->EnableAddColumsWithDefaults && !allFromSequence) {
                 return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Adding columns with defaults is disabled");
+            }
+
+            if (!ResolveColumnConstraintTopic(*Self, tablePath, buildInfo->SchemeObjectEventTopic)) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
+                    "Cannot alter column defaults or NOT NULL on replicated table");
             }
 
             buildInfo->TargetName = tablePath.PathString();

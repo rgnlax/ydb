@@ -4,6 +4,7 @@
 #include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
+#include "index/index_build_info.h"
 #include "index/index_utils.h"
 
 #include <ydb/core/base/auth.h>
@@ -435,12 +436,14 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     return alterData;
 }
 
-void PrepareChanges(TOperationId opId, TPathElement::TPtr path, TTableInfo::TPtr table, const TBindingsRoomsChanges& bindingChanges, TOperationContext& context) {
+void PrepareChanges(TOperationId opId, TPathElement::TPtr path, TTableInfo::TPtr table, const TBindingsRoomsChanges& bindingChanges,
+        const NSchemeObjectEvents::TEventTopicIdentity& eventTopic, TOperationContext& context) {
 
     path->LastTxId = opId.GetTxId();
     path->PathState = TPathElement::EPathState::EPathStateAlter;
 
     TTxState& txState = context.SS->CreateTx(opId, TTxState::TxAlterTable, path->PathId);
+    txState.SchemeObjectEventTopic = eventTopic;
     txState.State = TTxState::CreateParts;
 
     NIceDb::TNiceDb db(context.GetDB());
@@ -643,7 +646,7 @@ public:
             }
         }
         const auto tablePath = TPath::Init(pathId, context.SS);
-        PublishColumnConstraintsChange(context, db, pathId, step, OperationId.GetTxId(), false);
+        PublishColumnConstraintsChange(context, db, *txState, step, OperationId.GetTxId(), false);
         if (!table->IsBackup && !table->IsRestore && !table->IsTemporary && !table->IsAsyncReplica()
             && IsUserTablePath(tablePath) && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
         {
@@ -1001,8 +1004,9 @@ public:
             }
         }
 
-        const bool pendingValidation = Transaction.GetInternal()
-            && context.SS->TxIdToSetColumnConstraintOperations.contains(OperationId.GetTxId())
+        const auto* validationId = context.SS->TxIdToSetColumnConstraintOperations.FindPtr(OperationId.GetTxId());
+        const bool pendingValidation = Transaction.GetInternal() && validationId
+            && context.SS->SetColumnConstraintOperations.at(*validationId)->TablePathId == path.Base()->PathId
             && AllOf(alter.GetColumns(), [](const auto& column) {
                 return column.HasSetNotNullInProgress()
                     && CheckAllowedFields(column, {"Name", "SetNotNullInProgress", "NotNull"});
@@ -1091,12 +1095,14 @@ public:
 
         // CDC schema records contain the resulting column name/type/key
         // snapshot, but cannot reproduce defaults or NOT NULL transitions.
+        NSchemeObjectEvents::TEventTopicIdentity eventTopic;
         if (hasSchemaReplicationStream) {
             if (alterData->KeyColumnIds.size() > table->KeyColumnIds.size()) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
                     "Cannot change the primary key of a replicated table");
                 return result;
             }
+            bool needsConstraintBarrier = false;
             for (const auto& column : alter.GetColumns()) {
                 const bool altersExistingColumn = table->GetColumnIdByNameSlow(column.GetName())
                     != TTableInfo::InvalidColumnId;
@@ -1108,12 +1114,33 @@ public:
                 const bool changedConstraints = column.HasDefaultFromLiteral() || column.HasDefaultFromSequence()
                     || column.HasEmptyDefault() || column.GetSetNotNullInProgress()
                     || (column.HasNotNull() && (column.GetNotNull() || altersExistingColumn));
+                needsConstraintBarrier |= changedConstraints;
                 if (column.HasDefaultFromExpression()
                     || (changedConstraints && (hasLegacyReplicationStream || !supportsColumnConstraints || !IsUserTablePath(path)
-                        || (!pendingValidation && (!AppData()->FeatureFlags.GetEnableAsyncReplicationColumnConstraints()
-                            || !context.SS->AreSchemeObjectEventsEnabledFor(path)))
                         || (column.GetIsBuildInProgress() && column.HasDefaultFromSequence()))))
                 {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Cannot alter column defaults or NOT NULL on replicated table");
+                    return result;
+                }
+            }
+            if (needsConstraintBarrier) {
+                const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(OperationId.GetTxId());
+                if (pendingValidation) {
+                    eventTopic = context.SS->SetColumnConstraintOperations.at(*validationId)->SchemeObjectEventTopic;
+                } else if (Transaction.GetInternal() && buildId && AllOf(alter.GetColumns(), [](const auto& column) {
+                    return column.GetIsBuildInProgress();
+                })) {
+                    const auto& build = *context.SS->IndexBuilds.at(*buildId);
+                    if (build.IsBuildColumns() && build.AlterMainTableTxId == OperationId.GetTxId()
+                        && build.TablePathId == path.Base()->PathId)
+                    {
+                        eventTopic = build.SchemeObjectEventTopic;
+                    }
+                } else if (AppData()->FeatureFlags.GetEnableAsyncReplicationColumnConstraints()) {
+                    eventTopic = context.SS->GetSchemeObjectEventTopic(path);
+                }
+                if (!pendingValidation && !eventTopic) {
                     result->SetError(NKikimrScheme::StatusPreconditionFailed,
                         "Cannot alter column defaults or NOT NULL on replicated table");
                     return result;
@@ -1132,7 +1159,7 @@ public:
 
         *alterData->TableDescriptionFull->MutableActivateCdcStreams() = alter.GetActivateCdcStreams();
         table->PrepareAlter(alterData);
-        PrepareChanges(OperationId, path.Base(), table, bindingChanges, context);
+        PrepareChanges(OperationId, path.Base(), table, bindingChanges, eventTopic, context);
 
         SetState(NextState());
         return result;

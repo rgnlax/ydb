@@ -295,6 +295,7 @@ private:
 private:
     TString KesusPath;
     TString EventTopic;
+    NSchemeObjectEvents::TEventTopicIdentity EventDestination;
     ui64 SchemeShardId = 0;
     ui64 NodePathId = 0;
     TActorId EventSender;
@@ -306,12 +307,12 @@ private:
 
     template <class TChange>
     NSchemeObjectEvents::TOutboxRecord PublishResource(NIceDb::TNiceDb& db, TChange change) {
-        if (!EventSender || !EventTopic || !SchemeShardId || !NodePathId) {
+        if (!EventSender || !EventTopic || !EventDestination || !SchemeShardId || !NodePathId) {
             return {};
         }
         return EventOutbox.Publish<Schema>(db,
             NSchemeObjectEvents::TPathKey{TPathId(SchemeShardId, NodePathId), KesusPath},
-            EventOutbox.GetNextSeqNo(), std::move(change));
+            EventOutbox.GetNextSeqNo(), std::move(change), EventDestination);
     }
     void EnqueueResource(const TActorContext& ctx, NSchemeObjectEvents::TOutboxRecord record);
     ui64 ConfigVersion;

@@ -5689,6 +5689,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     operationInfo->ReplicationOwner = TPathId(
                         rowset.GetValueOrDefault<Schema::SetColumnConstraint::ReplicationOwnerId>(InvalidOwnerId),
                         rowset.GetValueOrDefault<Schema::SetColumnConstraint::ReplicationLocalId>(InvalidLocalPathId));
+                    operationInfo->LoadEventTopic<Schema::SetColumnConstraint>(rowset);
                     TString serializedColumns = rowset.GetValue<Schema::SetColumnConstraint::SerializedColumnNames>();
                     operationInfo->SetNotNullColumns = DeserializeSetColumnConstraintColumnNames(serializedColumns);
 
