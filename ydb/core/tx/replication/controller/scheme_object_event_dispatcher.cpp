@@ -19,6 +19,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
 
+#include <util/digest/city.h>
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 
@@ -85,6 +86,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         }
         if (Event.HasResourcePoolDropped()) {
             return DstPath + "/.metadata/workload_manager/pools/" + Event.GetResourcePoolDropped().GetName();
+        }
+        if (Event.HasResourcePoolAltered()) {
+            return DstPath + "/.metadata/workload_manager/pools/" + Event.GetResourcePoolAltered().GetName();
         }
         if (Event.HasBackupCollectionDropped()) {
             return DstPath + "/.backups/collections/" + Event.GetBackupCollectionDropped().GetName();
@@ -228,6 +232,12 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             OperationShard = domain.GetSchemeShard();
         }
         auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, OperationShard);
+        auto& eventId = *ev->Record.MutableSchemeObjectEvent();
+        ReplicationPathId.ToProto(eventId.MutableReplicationPathId());
+        eventId.SetTargetId(TargetId);
+        eventId.SetProducerId(Event.GetProducerId());
+        eventId.SetSeqNo(Event.GetSeqNo());
+        eventId.SetFingerprint(Fingerprint);
         auto& tx = *ev->Record.AddTransaction();
         tx = std::move(std::get<NKikimrSchemeOp::TModifyScheme>(operation));
         tx.SetInternal(true);
@@ -281,7 +291,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 tx.AddApplyIf()->SetPathId(ExpectedPathId);
                 break;
             }
-            tx.SetFailOnExist(OperationType != NKikimrSchemeOp::ESchemeOpMkDir);
+            tx.SetFailOnExist(true);
             CreatingPath = true;
             break;
         case NKikimrSchemeOp::ESchemeOpDropTransfer:
@@ -308,6 +318,11 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrSchemeOp::ESchemeOpAlterTransfer:
         case NKikimrSchemeOp::ESchemeOpAlterReplication:
         case NKikimrSchemeOp::ESchemeOpAlterCdcStream:
+        case NKikimrSchemeOp::ESchemeOpAlterSequence:
+        case NKikimrSchemeOp::ESchemeOpAlterKesus:
+        case NKikimrSchemeOp::ESchemeOpAlterResourcePool:
+        case NKikimrSchemeOp::ESchemeOpAlterSecret:
+        case NKikimrSchemeOp::ESchemeOpAlterStreamingQuery:
             if (!ExpectedPathId || dst.GetSelf().GetPathId() != ExpectedPathId
                 || dst.GetSelf().GetSchemeshardId() != SchemeShardId)
             {
@@ -320,15 +335,14 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             break;
         }
 
-        if (CreatingPath || ChangedPathId.has_value() || tx.GetReplaceIfExists()
-            || OperationType == NKikimrSchemeOp::ESchemeOpAlterCdcStream)
-        {
+        if (CreatingPath || ChangedPathId.has_value() || tx.GetReplaceIfExists() || ExpectedPathId) {
             const auto& id = Event.GetEntity().GetPath().GetPathId();
             if (!Event.GetProducerId() || !id.GetLocalId() || id.GetOwnerId() != Event.GetProducerId()) {
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Invalid source object identity");
             }
         }
         Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), OperationShard, true));
+        Schedule(ReplyTimeout, new TEvents::TEvWakeup(++ReplyTimer));
         Become(&TThis::StateExecute);
     }
 
@@ -338,33 +352,50 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvSchemeShard::TEvModifySchemeTransactionResult, Handle);
             hFunc(TEvSchemeShard::TEvNotifyTxCompletionResult, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
     }
 
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag == ReplyTimer) {
+            Resume();
+        }
+    }
+
     void Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
         const auto& record = ev->Get()->Record;
-        if (record.GetTxId() != TxId) {
+        if (record.GetTxId() != TxId || Accepted) {
             return;
         }
 
-        if (CreatingPath && record.GetStatus() == NKikimrScheme::StatusAccepted) {
+        if (record.GetStatus() != NKikimrScheme::StatusAccepted && record.GetStatus() != NKikimrScheme::StatusSuccess) {
+            return Fail(record.GetStatus(), record.GetReason());
+        }
+        if (!record.GetReason().empty()) {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, record.GetReason());
+        }
+        if (CreatingPath) {
             if (!record.GetPathId()) {
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Create did not return a path id");
             }
             ChangedPathId = record.GetPathId();
         }
         if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
+            if (record.HasOriginalTxId()) {
+                TxId = record.GetOriginalTxId();
+            }
             Accepted = true;
             return AwaitCompletion();
         }
 
-        Finish(record.GetStatus(), record.GetReason());
+        Reply(NKikimrScheme::StatusSuccess);
     }
 
     void AwaitCompletion() {
         Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(TxId), OperationShard, true));
+        Schedule(ReplyTimeout, new TEvents::TEvWakeup(++ReplyTimer));
         Become(&TThis::StateExecute);
     }
 
@@ -376,7 +407,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
-        if (ev->Get()->Record.GetTxId() == TxId) {
+        if (Accepted && ev->Get()->Record.GetTxId() == TxId) {
             Reply(NKikimrScheme::StatusSuccess);
         }
     }
@@ -396,21 +427,6 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         default:
             return false;
         }
-    }
-
-    static bool IsAlreadyApplied(NKikimrSchemeOp::EOperationType type, NKikimrScheme::EStatus status) {
-        if (type == NKikimrSchemeOp::ESchemeOpMkDir) {
-            return status == NKikimrScheme::StatusAlreadyExists;
-        }
-        return type == NKikimrSchemeOp::ESchemeOpRmDir && status == NKikimrScheme::StatusPathDoesNotExist;
-    }
-
-    void Finish(NKikimrScheme::EStatus status, const TString& reason) {
-        if (status == NKikimrScheme::StatusSuccess || IsAlreadyApplied(OperationType, status)) {
-            return Reply(NKikimrScheme::StatusSuccess);
-        }
-
-        Fail(status, reason);
     }
 
     void Fail(NKikimrScheme::EStatus status, const TString& reason) {
@@ -441,13 +457,13 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
 
     void Retry() {
         YDB_LOG_DEBUG("Retry");
-        Schedule(RetryInterval, new TEvents::TEvWakeup);
+        Schedule(RetryInterval, new TEvents::TEvWakeup(++ReplyTimer));
         Become(&TThis::StateRetry);
     }
 
     STATEFN(StateRetry) {
         switch (ev->GetTypeRewrite()) {
-            sFunc(TEvents::TEvWakeup, Resume);
+            hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
@@ -476,7 +492,7 @@ public:
 
     explicit TSchemeObjectEventApplier(const TActorId& parent, ui64 schemeShardId, ui64 rid, ui64 tid,
             NKikimrSchemeObjectEvents::TEvent&& event, const TDecision& decision,
-            ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId)
+            ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId, ui64 fingerprint)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
@@ -488,6 +504,7 @@ public:
         , ExpectedPathId(expectedPathId)
         , ReplicationPathId(replicationPathId)
         , ExpectedNodeId(expectedNodeId)
+        , Fingerprint(fingerprint)
         , LogPrefix(CreateActorLogPrefix("SchemeObjectEventApplier", ReplicationId, TargetId))
     {
     }
@@ -519,18 +536,21 @@ private:
     const ui64 ExpectedPathId;
     const TPathId ReplicationPathId;
     const ui64 ExpectedNodeId;
+    const ui64 Fingerprint;
     bool CreatingPath = false;
     bool Accepted = false;
     std::optional<ui64> ChangedPathId;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     ui64 TxId = 0;
+    ui64 ReplyTimer = 0;
     TActorId PipeCache;
     NKikimrSchemeOp::EOperationType OperationType = NKikimrSchemeOp::ESchemeOpModifyACL;
     ui32 MissingPathRetries = 0;
     ui32 CatalogRetries = 0;
     static constexpr ui32 MaxMissingPathRetries = 15;
     static constexpr auto RetryInterval = TDuration::Seconds(1);
+    static constexpr auto ReplyTimeout = TDuration::Seconds(10);
 
 }; // TSchemeObjectEventApplier
 
@@ -827,7 +847,7 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
 }
 
 void TSchemeObjectEventDispatcher::Begin(const TWorkerId& worker, ui64 offset,
-        const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath)
+        const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath, TStringBuf encodedEvent)
 {
     InFlight.emplace(std::make_pair(worker.ReplicationId(), worker.TargetId()), TInFlight{
         .Worker = worker,
@@ -836,6 +856,7 @@ void TSchemeObjectEventDispatcher::Begin(const TWorkerId& worker, ui64 offset,
         .SeqNo = event.GetSeqNo(),
         .SrcPathId = ResourceId(event) ? ResourceId(event) : event.GetEntity().GetPath().GetPathId().GetLocalId(),
         .DstPath = dstPath,
+        .Fingerprint = CityHash64WithSeed(encodedEvent, CityHash64(dstPath)),
     });
 }
 
@@ -868,7 +889,7 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
     }
     it->second.Applier = ctx.Register(new TSchemeObjectEventApplier(ctx.SelfID, replication.GetSchemeShardId(),
         replication.GetId(), targetId, std::move(event), decision, expected ? *expected : 0,
-        replication.GetPathId(), expectedNodeId));
+        replication.GetPathId(), expectedNodeId, it->second.Fingerprint));
 }
 
 std::optional<TSchemeObjectEventDispatcher::TInFlight> TSchemeObjectEventDispatcher::Finish(

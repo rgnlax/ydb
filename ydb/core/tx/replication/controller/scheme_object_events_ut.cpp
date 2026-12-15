@@ -1,4 +1,5 @@
 #include "public_events.h"
+#include "scheme_object_event_handlers.h"
 
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tablet.h>
@@ -18,6 +19,7 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/digest/city.h>
 #include <util/generic/algorithm.h>
 #include <util/string/printf.h>
 
@@ -53,6 +55,25 @@ NTestHelpers::TFeatureFlags MakeCatalogFlags() {
     flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
     flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(true);
     return flags;
+}
+
+NKikimrSchemeObjectEvents::TEvent MakeSequenceEvent(ui64 seqNo, bool create) {
+    auto event = MakeEvent(seqNo, "/Root/src/seq");
+    const auto setOptions = [](auto& change) {
+        change.SetMinValue(1);
+        change.SetMaxValue(10000);
+        change.SetStartValue(1);
+        change.SetIncrement(1);
+        change.SetCache(10);
+        change.SetDataType("Int64");
+    };
+    if (create) {
+        setOptions(*event.MutableSequenceCreated());
+    } else {
+        setOptions(*event.MutableSequenceAltered());
+        event.MutableSequenceAltered()->SetNextValue(101);
+    }
+    return event;
 }
 
 NKikimrSchemeObjectEvents::TEvent MakeGrantsAltered(ui64 seqNo, const TString& path, const TString& sid) {
@@ -241,10 +262,70 @@ public:
             NYdb::NTopic::ECodec::RAW));
     }
 
+    enum class EOrigin { Replication, Local, Forged };
+
+    NKikimrScheme::TEvModifySchemeTransactionResult ProposeWithoutController(
+        const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath, EOrigin origin = EOrigin::Replication)
+    {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        const auto owner = Env.GetPathId("/Root/replication");
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(++NextTxId, owner.OwnerId);
+        const auto* handler = FindSchemeObjectEventHandler(event.GetChangeCase());
+        UNIT_ASSERT(handler);
+        auto& tx = *request->Record.AddTransaction();
+        tx = std::get<NKikimrSchemeOp::TModifyScheme>(handler->BuildOperation(event, dstPath, {}));
+        tx.SetFailOnExist(event.HasSequenceCreated() || event.HasDirectoryCreated());
+        if (origin != EOrigin::Local) {
+            const auto report = DescribeReplication();
+            const auto& targets = report.GetTargets();
+            const auto target = FindIf(targets, [](const auto& candidate) {
+                return candidate.GetSrcPath() == EventsTopicPath;
+            });
+            UNIT_ASSERT(target != targets.end());
+            auto& key = *request->Record.MutableSchemeObjectEvent();
+            owner.ToProto(key.MutableReplicationPathId());
+            key.SetTargetId(target->GetId());
+            key.SetProducerId(event.GetProducerId());
+            key.SetSeqNo(event.GetSeqNo());
+            key.SetFingerprint(CityHash64WithSeed(event.SerializeAsString(), CityHash64(dstPath)));
+            tx.SetInternal(origin == EOrigin::Replication);
+        }
+        const auto result = Env.Send<TEvSchemeShard::TEvModifySchemeTransactionResult>(owner.OwnerId, std::move(request));
+        const auto& record = result->Get()->Record;
+        if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
+            const auto txId = record.HasOriginalTxId() ? record.GetOriginalTxId() : record.GetTxId();
+            Env.Send<TEvSchemeShard::TEvNotifyTxCompletionResult>(owner.OwnerId, new TEvSchemeShard::TEvNotifyTxCompletion(txId));
+        }
+        return record;
+    }
+
+    void RestartSchemeShardAndController() {
+        const auto replication = Env.GetDescription("/Root/replication").GetPathDescription();
+        auto& runtime = Env.GetRuntime();
+        const auto edge = runtime.AllocateEdgeActor();
+        for (const auto tablet : {replication.GetSelf().GetSchemeshardId(), replication.GetReplicationDescription().GetControllerId()}) {
+            const auto generation = [&]() -> ui32 {
+                runtime.Send(new IEventHandle(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvLookup(tablet, 0)));
+                const auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge);
+                return info && info->Get()->Status == NKikimrProto::OK ? info->Get()->CurrentGeneration : 0;
+            };
+            const auto before = generation();
+            UNIT_ASSERT_GT(before, 0);
+            ForwardToTablet(runtime, tablet, Env.GetSender(), new TEvents::TEvPoisonPill());
+            WaitUntil([&] { return generation() > before; }, "tablet reboot");
+            InvalidateTabletResolverCache(runtime, tablet);
+        }
+    }
+
+    ui64 SequenceVersion() {
+        return Env.GetDescription("/Root/dst/seq").GetPathDescription().GetSequenceDescription().GetVersion();
+    }
+
 private:
     NTestHelpers::TEnv<> Env;
     NYdb::NTable::TTableClient TableClient;
     NYdb::NTopic::TTopicClient TopicClient;
+    ui64 NextTxId = 281474976716000;
 };
 
 } // anonymous namespace
@@ -523,6 +604,120 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "alive"u);)");
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "row after event error");
         UNIT_ASSERT(!env.HasAce("/Root/dst", "marker@as"));
+    }
+
+    Y_UNIT_TEST_TWIN(RecoverCreateAfterLostResult, Sequence) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
+        const TString path = Sequence ? "/Root/dst/seq" : "/Root/dst/dir";
+        auto create = Sequence ? MakeSequenceEvent(1, true) : MakeEvent(1, "/Root/src/dir");
+        if (!Sequence) {
+            create.MutableDirectoryCreated();
+        }
+        const auto first = env.ProposeWithoutController(create, path);
+        UNIT_ASSERT_VALUES_EQUAL_C(first.GetStatus(), NKikimrScheme::StatusAccepted, first.ShortDebugString());
+        UNIT_ASSERT_GT(first.GetPathId(), 0);
+
+        // when
+        env.RestartSchemeShardAndController();
+        env.WriteEvent(create);
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "after_create@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "after_create@as"); }, "recovered CREATE");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf(path).GetPathId(), first.GetPathId());
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf(path).GetCreateTxId(), first.GetTxId());
+        auto drop = MakeEvent(3, create.GetEntity().GetPath().GetPath());
+        if (Sequence) {
+            drop.MutableSequenceDropped();
+        } else {
+            drop.MutableDirectoryDropped();
+        }
+        env.WriteEvent(drop);
+        WaitUntil([&] { return !env.Exists(path); }, "DROP using recovered path id");
+    }
+
+    Y_UNIT_TEST(RecoverSequenceRestartAndRejectReplacedPath) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
+        const TString path = "/Root/dst/seq";
+        auto create = MakeSequenceEvent(1, true);
+        env.WriteEvent(create);
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "created@as"));
+        WaitUntil([&] { return env.HasAce("/Root/dst", "created@as"); }, "created sequence");
+        const auto alter = MakeSequenceEvent(3, false);
+        const auto first = env.ProposeWithoutController(alter, path);
+        UNIT_ASSERT_VALUES_EQUAL_C(first.GetStatus(), NKikimrScheme::StatusAccepted, first.ShortDebugString());
+        const auto version = env.SequenceVersion();
+        UNIT_ASSERT_GT(version, 1);
+
+        // when
+        env.WriteEvent(alter);
+        env.WriteEvent(MakeGrantsAltered(4, "/Root/src", "altered@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "altered@as"); }, "recovered ALTER");
+        UNIT_ASSERT_VALUES_EQUAL(env.SequenceVersion(), version);
+
+        // when
+        auto drop = MakeEvent(5, "/Root/src/seq");
+        drop.MutableSequenceDropped();
+        const auto local = TSchemeObjectEventsEnv::EOrigin::Local;
+        UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(drop, path, local).GetStatus(), NKikimrScheme::StatusAccepted);
+        UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(create, path, local).GetStatus(), NKikimrScheme::StatusAccepted);
+        const auto replacementVersion = env.SequenceVersion();
+        env.WriteEvent(MakeSequenceEvent(5, false));
+
+        // then
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return AnyOf(report.GetTargets(), [](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                    && TStringBuf(target.GetIssues(0).message()).Contains("unowned destination path");
+            });
+        }, "replaced sequence rejected");
+        UNIT_ASSERT_VALUES_EQUAL(env.SequenceVersion(), replacementVersion);
+    }
+
+    Y_UNIT_TEST(RecordOnlyAcceptedInternalEvents) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
+        auto create = MakeEvent(1, "/Root/src/dir");
+        create.MutableDirectoryCreated();
+        const TString path = "/Root/dst/dir";
+
+        // when
+        const auto forged = env.ProposeWithoutController(create, path, TSchemeObjectEventsEnv::EOrigin::Forged);
+        UNIT_ASSERT_VALUES_EQUAL(forged.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
+        const auto conflict = env.ProposeWithoutController(create, "/Root/dst/table");
+        UNIT_ASSERT_UNEQUAL(conflict.GetStatus(), NKikimrScheme::StatusAccepted);
+        const auto accepted = env.ProposeWithoutController(create, path);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL_C(accepted.GetStatus(), NKikimrScheme::StatusAccepted, accepted.ShortDebugString());
+        UNIT_ASSERT(!accepted.HasOriginalTxId());
+        const auto duplicate = env.ProposeWithoutController(create, path);
+        UNIT_ASSERT_VALUES_EQUAL(duplicate.GetOriginalTxId(), accepted.GetTxId());
+        UNIT_ASSERT_VALUES_EQUAL(duplicate.GetPathId(), accepted.GetPathId());
+        const auto mismatch = env.ProposeWithoutController(create, "/Root/dst/other");
+        UNIT_ASSERT_VALUES_EQUAL(mismatch.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
+        UNIT_ASSERT(!env.Exists("/Root/dst/other"));
+
+        // when
+        const auto local = TSchemeObjectEventsEnv::EOrigin::Local;
+        auto drop = MakeEvent(2, "/Root/src/dir");
+        drop.MutableDirectoryDropped();
+        UNIT_ASSERT_VALUES_EQUAL(env.ProposeWithoutController(drop, path, local).GetStatus(), NKikimrScheme::StatusAccepted);
+        const auto replacement = env.ProposeWithoutController(create, path, local);
+        UNIT_ASSERT_VALUES_EQUAL(replacement.GetStatus(), NKikimrScheme::StatusAccepted);
+        const auto stale = env.ProposeWithoutController(create, path);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(stale.GetStatus(), NKikimrScheme::StatusPreconditionFailed);
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf(path).GetPathId(), replacement.GetPathId());
     }
 
     Y_UNIT_TEST(UnmatchedDropCannotRemoveLocalDirectory) {

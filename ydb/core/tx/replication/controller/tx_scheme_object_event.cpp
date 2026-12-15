@@ -69,7 +69,7 @@ public:
                 Event.GetProducerId(), Event.GetSeqNo());
             break;
         case EAction::Apply:
-            Self->SchemeObjectEventDispatcher.Begin(id, record.GetOffset(), Event, Decision->DstPath);
+            Self->SchemeObjectEventDispatcher.Begin(id, record.GetOffset(), Event, Decision->DstPath, record.GetEvent());
             break;
         case EAction::Fail:
             Self->FailSchemeObjectEventsTarget(db, id.ReplicationId(), *target, Decision->Error);

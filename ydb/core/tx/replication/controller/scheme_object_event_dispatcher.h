@@ -48,6 +48,7 @@ public:
         ui64 SeqNo = 0;
         ui64 SrcPathId = 0;
         TString DstPath;
+        ui64 Fingerprint = 0;
         TActorId Applier;
     };
 
@@ -56,7 +57,8 @@ public:
     void Shutdown(const TActorContext& ctx);
 
     TDecision Decide(TReplication& replication, ui64 targetId, const NKikimrSchemeObjectEvents::TEvent& event) const;
-    void Begin(const TWorkerId& worker, ui64 offset, const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath);
+    void Begin(const TWorkerId& worker, ui64 offset, const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, TStringBuf encodedEvent);
     void Start(const TReplication& replication, ui64 targetId, NKikimrSchemeObjectEvents::TEvent event,
         const TDecision& decision, const TActorContext& ctx);
     std::optional<TInFlight> Finish(ui64 replicationId, ui64 targetId, const TActorId& applier);
