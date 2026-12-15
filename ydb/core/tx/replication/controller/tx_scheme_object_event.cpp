@@ -501,7 +501,7 @@ public:
                     } else {
                         events->SetColumnReplica(std::move(*InFlight->ColumnTable));
                     }
-                    events->ProgressColumnReplicas(ctx);
+                    events->Progress(ctx);
                 }
             }
             return Self->SendSchemeObjectEventResult(InFlight->Worker, InFlight->Offset, ctx);
@@ -513,6 +513,64 @@ public:
     }
 
 }; // TTxSchemeObjectEventApplied
+
+class TController::TTxColumnSession: public TTxBase {
+    using ESessionAction = TEvPrivate::TEvColumnSession::EAction;
+
+    TEvPrivate::TEvColumnSession::TPtr Ev;
+    TReplication::TPtr Replication;
+    bool Accepted = false;
+
+public:
+    TTxColumnSession(TController* self, TEvPrivate::TEvColumnSession::TPtr& ev)
+        : TTxBase("TxColumnSession", self)
+        , Ev(ev)
+    {}
+
+    TTxType GetTxType() const override {
+        return TXTYPE_SCHEME_OBJECT_EVENT_APPLIED;
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        const auto& update = *Ev->Get();
+        Replication = Self->Find(update.ReplicationId);
+        auto* target = Replication ? dynamic_cast<TTargetSchemeObjectEvents*>(Replication->FindTarget(update.TargetId)) : nullptr;
+        if (!target) {
+            return true;
+        }
+
+        using TPaths = Schema::SchemeObjectEventPaths;
+        NIceDb::TNiceDb db(txc.DB);
+        auto key = db.Table<TPaths>().Key(update.ReplicationId, update.TargetId, update.Source.OwnerId, update.Source.LocalPathId);
+        auto path = key.Select<TPaths::ColumnCreateTxId>();
+        if (!path.IsReady()) {
+            return false;
+        }
+        if (path.EndOfSet() || !path.HaveValue<TPaths::ColumnCreateTxId>()) {
+            return true;
+        }
+        Accepted = target->UpdateColumnSession(update, Ev->Sender);
+        if (Accepted && update.Action != ESessionAction::Restart) {
+            key.Update<TPaths::ColumnSessionId>(update.Action == ESessionAction::Attach ? update.SessionId : TString());
+        }
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        if (!Accepted) {
+            return;
+        }
+        if (Ev->Get()->Action == ESessionAction::Attach) {
+            ctx.Send(Ev->Sender, new TEvPrivate::TEvColumnSessionSaved(), 0, Ev->Cookie);
+        } else if (auto* target = Replication->FindTarget(Ev->Get()->TargetId)) {
+            target->Progress(ctx);
+        }
+    }
+};
+
+void TController::Handle(TEvPrivate::TEvColumnSession::TPtr& ev, const TActorContext& ctx) {
+    Execute(new TTxColumnSession(this, ev), ctx);
+}
 
 void TController::Handle(TEvService::TEvSchemeObjectEventReport::TPtr& ev, const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "Handle",
