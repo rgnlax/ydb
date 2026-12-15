@@ -1,7 +1,14 @@
+#include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/protos/kqp_physical.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme_object_events/sender.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/query_actor/query_actor.h>
+#include <ydb/public/api/grpc/ydb_scripting_v1.grpc.pb.h>
+#include <ydb/services/workload_manager/metadata_subscription/manager.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/scheme_events.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
 
@@ -20,6 +27,7 @@ public:
         SeedOlderOwner,
         SeedMixedQueue,
         CheckMixedQueue,
+        ExpireDropAttempt,
     };
 
     static void Run(IYdbSetup& setup, EAction action) {
@@ -54,30 +62,37 @@ private:
 
     void SeedMixedQueue() {
         NYdb::TParamsBuilder params;
-        for (ui64 seqNo = 1; seqNo <= 4; ++seqNo) {
+        TStringBuilder sql;
+        for (ui64 seqNo = 1; seqNo <= 8; ++seqNo) {
+            sql << "DECLARE $body" << seqNo << " AS String; ";
+        }
+        sql << "UPSERT INTO `" << GetClassifierOutboxPath() << "` (database, seq_no, producer, last_seq_no, body) VALUES ";
+        for (ui64 seqNo = 1; seqNo <= 8; ++seqNo) {
             NKikimrSchemeObjectEvents::TClassifierPublication publication;
             Identity.Topic.ToProto(publication.MutableTopic());
             auto& event = *publication.MutableEvent();
             auto& path = *event.MutableEntity()->MutablePath();
             path.SetPath("/Root");
             (seqNo == 1 ? TPathId(17, 18) : Identity.Domain).ToProto(path.MutablePathId());
-            if (seqNo == 3) {
+            if (seqNo == 2 || seqNo == 6) {
                 TPathId(17, 20).ToProto(publication.MutablePool());
                 auto& created = *event.MutableResourcePoolClassifierCreated();
-                created.SetName("reports");
-                created.MutableSettings()->SetResourcePool("removed");
+                created.SetName(seqNo == 2 ? "old" : "reports");
+                created.MutableSettings()->SetResourcePool(seqNo == 2 ? "reporting" : "removed");
                 created.MutableSettings()->SetRank(92);
+            } else if (seqNo == 3 || seqNo == 5 || seqNo == 7) {
+                auto& altered = *event.MutableResourcePoolClassifierAltered();
+                altered.SetName(seqNo == 3 ? "switched" : seqNo == 5 ? "old" : "reports");
+                altered.MutableSettings()->SetResourcePool("default");
+                altered.MutableSettings()->SetRank(93);
             } else {
-                event.MutableResourcePoolClassifierDropped()->SetName("old");
+                event.MutableResourcePoolClassifierDropped()->SetName(seqNo == 4 ? "detached" : "independent");
             }
             params.AddParam(TStringBuilder() << "$body" << seqNo)
-                .String(seqNo <= 2 ? event.SerializeAsString() : publication.SerializeAsString()).Build();
+                .String(seqNo <= 4 ? event.SerializeAsString() : publication.SerializeAsString()).Build();
+            sql << (seqNo == 1 ? "" : ", ") << "('/Root'u, " << seqNo << "ul, 300ul, " << seqNo << "ul, $body" << seqNo << ")";
         }
-        RunDataQuery(TStringBuilder()
-            << "DECLARE $body1 AS String; DECLARE $body2 AS String; DECLARE $body3 AS String; DECLARE $body4 AS String;"
-            << " UPSERT INTO `" << GetClassifierOutboxPath() << "` (database, seq_no, producer, last_seq_no, body) VALUES"
-            << " ('/Root'u, 1ul, 300ul, 1ul, $body1), ('/Root'u, 2ul, 300ul, 2ul, $body2),"
-            << " ('/Root'u, 3ul, 300ul, 3ul, $body3), ('/Root'u, 4ul, 300ul, 4ul, $body4);", &params);
+        RunDataQuery(sql, &params);
     }
 
     void OnRunQuery() override {
@@ -87,6 +102,10 @@ private:
                 << " VALUES ('/Root'u, 'replicated'u, 19ul, 24ul, 17ul, "
                 << (Action == EAction::SeedLegacyOwner ? 5 : 2) << "ul);");
         }
+        if (Action == EAction::ExpireDropAttempt) {
+            return RunDataQuery(TStringBuilder() << "UPDATE `" << GetClassifierPoolDropsPath()
+                << "` SET deadline = CurrentUtcTimestamp() - Interval('PT1M') WHERE token = 42ul;");
+        }
         if (Action == EAction::SeedMixedQueue) {
             return SeedMixedQueue();
         }
@@ -94,8 +113,9 @@ private:
             return RunDataQuery(TStringBuilder()
                 << "SELECT seq_no FROM `" << GetClassifierOutboxPath() << "` WHERE database = '/Root'u AND seq_no > 0ul;"
                 << "SELECT seq_no FROM `" << GetClassifierRejectedPath() << "` WHERE database = '/Root'u AND"
-                << " ((seq_no = 1ul AND reason = 'Classifier database identity changed'u) OR"
-                << " (seq_no = 3ul AND reason = 'Classifier resource pool no longer exists'u));"
+                << " ((seq_no IN (1ul, 2ul, 3ul, 4ul) AND reason = 'Legacy classifier event has no verifiable topic or pool identity'u) OR"
+                << " (seq_no IN (5ul, 7ul) AND reason = 'Classifier has unverified earlier events'u) OR"
+                << " (seq_no = 6ul AND reason = 'Classifier resource pool no longer exists'u));"
                 << "SELECT seq_no FROM `" << GetClassifierRejectedPath() << "` WHERE database = '/Root'u;");
         }
         if (Action == EAction::CheckPublication) {
@@ -128,9 +148,9 @@ private:
 
     void OnQueryResult() override {
         if (Action == EAction::CheckMixedQueue && (ResultSets.size() != 3 || ResultSets[0].RowsCount()
-            || ResultSets[1].RowsCount() != 2 || ResultSets[2].RowsCount() != 2))
+            || ResultSets[1].RowsCount() != 7 || ResultSets[2].RowsCount() != 7))
         {
-            return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Expected only wrong-domain and missing-pool events to be rejected");
+            return Finish(Ydb::StatusIds::INTERNAL_ERROR, "Only the independent classifier event may leave the mixed queue");
         }
         if (Action == EAction::CheckPublication && (ResultSets.size() != 3 || ResultSets[0].RowsCount() != BlockedDatabases
             || ResultSets[1].RowsCount() || ResultSets[2].RowsCount() != 1))
@@ -199,6 +219,13 @@ TIntrusivePtr<IYdbSetup> CreateSetup() {
         settings.AppConfig->MutableFeatureFlags()->SetEnableSchemeObjectEvents(true);
         settings.FeatureFlags.SetEnableSchemeObjectEvents(true);
     });
+}
+
+TPoolDrainResult DrainPool(IYdbSetup& setup, ui64 token) {
+    auto acquired = NThreading::NewPromise<TPoolDrainResult>();
+    setup.GetRuntime()->Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", token,
+        [acquired](TPoolDrainResult result) mutable { acquired.SetValue(std::move(result)); }));
+    return acquired.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
 }
 
 TRequest CreateRequest() {
@@ -353,11 +380,13 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifierReplication) {
         }
     }
 
-    Y_UNIT_TEST(MigratesLegacyQueueAndRejectsChangedDependencies) {
+    Y_UNIT_TEST(QuarantinesUnboundLegacyAndDependentChangesBeforeDroppingPool) {
         auto setup = CreateSetup();
         UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, CreateRequest()), "");
+        setup->ExecuteSchemeQuery("CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);");
         TSampleQueries::CheckSuccess(setup->ExecuteQuery("CREATE TOPIC `.metadata/scheme_object_events`;"));
         TPublisherTestQuery::Run(*setup, TPublisherTestQuery::EAction::SeedMixedQueue);
+        UNIT_ASSERT_STRING_CONTAINS(DrainPool(*setup, 42).Error, "Unverified classifier detachment");
         TPublisherTestQuery::Run(*setup, TPublisherTestQuery::EAction::CheckMixedQueue);
     }
 
@@ -365,20 +394,191 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifierReplication) {
         auto setup = CreateSetup();
         UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, CreateRequest()), "");
         setup->ExecuteSchemeQuery("CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);");
-        auto acquired = NThreading::NewPromise<TString>();
-        setup->GetRuntime()->Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", 42,
-            [acquired](const TString& error) mutable { acquired.SetValue(error); }));
-        UNIT_ASSERT_VALUES_EQUAL(acquired.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT), "");
+        UNIT_ASSERT_VALUES_EQUAL(DrainPool(*setup, 42).Error, "");
+        auto incoming = CreateRequest();
+        auto& created = *incoming.MutableEvent()->MutableResourcePoolClassifierCreated();
+        created.SetName("external_reports");
+        created.MutableSettings()->SetResourcePool("reporting");
+        created.MutableSettings()->SetRank(96);
+        UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, incoming), "unexpected retry");
+        TPublisherTestQuery::Run(*setup, TPublisherTestQuery::EAction::ExpireDropAttempt);
+        UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, incoming), UnconfirmedPoolDrop);
+        UNIT_ASSERT_VALUES_EQUAL(DrainPool(*setup, 43).Error, "");
+        auto retryFinished = NThreading::NewPromise<void>();
+        setup->GetRuntime()->Register(CreateReleasePoolDrop("/Root", "reporting", 43, [retryFinished]() mutable { retryFinished.SetValue(); }));
+        retryFinished.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
         const TString create = R"(CREATE RESOURCE POOL CLASSIFIER reports WITH (RESOURCE_POOL = "reporting", RANK = 90);)";
         for (const auto& statement : {create, TString(R"(ALTER RESOURCE POOL CLASSIFIER replicated SET (RESOURCE_POOL = "reporting");)")}) {
             const auto result = setup->ExecuteQuery(statement, TQueryRunnerSettings().PoolId(NResourcePool::DEFAULT_POOL_ID));
             UNIT_ASSERT_VALUES_UNEQUAL(result.GetStatus(), NYdb::EStatus::SUCCESS);
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToOneLineString(), "resource pool drop is in progress");
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToOneLineString(), TString{UnconfirmedPoolDrop});
         }
         auto released = NThreading::NewPromise<void>();
         setup->GetRuntime()->Register(CreateReleasePoolDrop("/Root", "reporting", 42, [released]() mutable { released.SetValue(); }));
         released.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
         setup->ExecuteSchemeQuery(create);
+        UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, incoming), "");
+    }
+
+    Y_UNIT_TEST(LatePoolDrainResultIsReleasedAfterTimeoutEvenIfFirstDeleteFails) {
+        TPortManager ports;
+        Tests::TServerSettings settings(ports.GetPort());
+        settings.SetDomainName("Root").SetUseRealThreads(false).SetEnableMetadataProvider(true);
+        settings.FeatureFlags.SetEnableResourcePools(true);
+        settings.FeatureFlags.SetEnableSchemeObjectEvents(true);
+        *settings.AppConfig->MutableFeatureFlags() = settings.FeatureFlags;
+        Tests::TServer::TPtr server = new Tests::TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        NKqp::InitRoot(server, runtime.AllocateEdgeActor());
+        auto ddl = [&](const TString& sql) {
+            using TScript = NGRpcService::TGrpcRequestOperationCall<Ydb::Scripting::ExecuteYqlRequest, Ydb::Scripting::ExecuteYqlResponse>;
+            Ydb::Scripting::ExecuteYqlRequest request;
+            request.set_script(sql);
+            const auto response = runtime.WaitFuture(
+                NRpcService::DoLocalRpc<TScript>(std::move(request), "/Root", Nothing(), runtime.GetActorSystem(0)), FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.operation().DebugString());
+        };
+        ddl("CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);");
+        ddl(R"(CREATE RESOURCE POOL CLASSIFIER seed WITH (RESOURCE_POOL = "default", RANK = 99);)");
+
+        TVector<TPoolDrainResult> results;
+        const auto barrier = runtime.Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", 42,
+            [&](TPoolDrainResult result) { results.push_back(std::move(result)); }));
+        runtime.EnableScheduleForActor(barrier);
+        IEventHandle::TPtr delayed;
+        auto holdResult = runtime.AddObserver([&](auto& ev) {
+            if (ev->Recipient == barrier && ev->GetTypeRewrite() >= EventSpaceBegin(TEvents::ES_PRIVATE)
+                && ev->GetTypeRewrite() < EventSpaceEnd(TEvents::ES_PRIVATE))
+            {
+                delayed = std::move(ev);
+            }
+        });
+        runtime.WaitFor("committed pool drop token", [&] { return bool(delayed); }, FUTURE_WAIT_TIMEOUT);
+        holdResult.Remove();
+        runtime.WaitFor("pool drop timeout", [&] { return !results.empty(); }, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT_STRING_CONTAINS(results.front().Error, "Timed out");
+
+        ui64 expectedToken = 42;
+        bool failedFirstDelete = false;
+        TActorId deleteRequester;
+        bool deleted = false;
+        auto failDelete = runtime.AddObserver<NKqp::TEvKqp::TEvQueryRequest>([&](auto& ev) {
+            const auto& query = ev->Get()->GetQuery();
+            if (!query.Contains("DELETE FROM") || !query.Contains("resource_pool_classifiers_pool_drops")) {
+                return;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->GetYdbParameters().at("$token").value().uint64_value(), expectedToken);
+            if (!failedFirstDelete) {
+                failedFirstDelete = true;
+                auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
+                response->Record.SetYdbStatus(Ydb::StatusIds::ABORTED);
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                ev.Reset();
+            } else if (!deleteRequester) {
+                deleteRequester = ev->Sender;
+            }
+        });
+        auto observeDelete = runtime.AddObserver<NKqp::TEvKqp::TEvQueryResponse>([&](auto& ev) {
+            if (deleteRequester && ev->Recipient == deleteRequester && ev->Get()->Record.GetYdbStatus() == Ydb::StatusIds::SUCCESS) {
+                deleted = true;
+            }
+        });
+        runtime.Send(delayed.Release(), 0, true);
+        runtime.WaitFor("retried pool drop token cleanup", [&] { return deleted; }, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(failedFirstDelete);
+
+        expectedToken = 43;
+        failedFirstDelete = false;
+        deleteRequester = {};
+        deleted = false;
+        auto acquired = NThreading::NewPromise<TPoolDrainResult>();
+        const auto retryBarrier = runtime.Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", expectedToken,
+            [acquired](TPoolDrainResult result) mutable { acquired.SetValue(std::move(result)); }));
+        runtime.EnableScheduleForActor(retryBarrier);
+        const auto ready = runtime.WaitFuture(acquired.GetFuture(), FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(ready.Error, "");
+        UNIT_ASSERT(ready.PathId);
+        ui32 callbacks = 0;
+        const auto release = runtime.Register(CreateReleasePoolDrop("/Root", "reporting", expectedToken, [&] {
+            UNIT_ASSERT(deleted);
+            ++callbacks;
+        }));
+        runtime.EnableScheduleForActor(release);
+        runtime.WaitFor("confirmed drop cleanup", [&] { return callbacks != 0; }, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(failedFirstDelete);
+        ddl(R"(CREATE RESOURCE POOL CLASSIFIER reports WITH (RESOURCE_POOL = "reporting", RANK = 90);)");
+        UNIT_ASSERT_VALUES_EQUAL(callbacks, 1);
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
+    }
+
+    Y_UNIT_TEST(DelayedDropDoesNotDeleteRecreatedPool) {
+        auto setup = CreateSetup();
+        UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, CreateRequest()), "");
+        const TString create = "CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);";
+        setup->ExecuteSchemeQuery(create);
+        const auto first = DrainPool(*setup, 42);
+        UNIT_ASSERT_VALUES_EQUAL(first.Error, "");
+        UNIT_ASSERT(first.PathId);
+
+        auto delayed = std::make_unique<TEvTxUserProxy::TEvProposeTransaction>();
+        delayed->Record.SetDatabaseName("/Root");
+        auto& request = *delayed->Record.MutableTransaction()->MutableModifyScheme();
+        request.SetWorkingDir("/Root/.metadata/workload_manager/pools");
+        request.SetOperationType(NKikimrSchemeOp::ESchemeOpDropResourcePool);
+        request.MutableDrop()->SetName("reporting");
+        UNIT_ASSERT(first.BindDrop(request));
+        UNIT_ASSERT_VALUES_EQUAL(request.GetDrop().GetId(), first.PathId.LocalPathId);
+        UNIT_ASSERT_VALUES_EQUAL(request.GetApplyIf(0).GetPathOwnerId(), first.PathId.OwnerId);
+        UNIT_ASSERT_VALUES_EQUAL(request.GetApplyIf(0).GetPathId(), first.PathId.LocalPathId);
+
+        TPublisherTestQuery::Run(*setup, TPublisherTestQuery::EAction::ExpireDropAttempt);
+        setup->ExecuteSchemeQuery("DROP RESOURCE POOL reporting;");
+        setup->ExecuteSchemeQuery(create);
+        setup->ExecuteSchemeQuery(R"(CREATE RESOURCE POOL CLASSIFIER reports WITH (RESOURCE_POOL = "reporting", RANK = 90);)");
+        auto* runtime = setup->GetRuntime();
+        const auto edge = runtime->AllocateEdgeActor();
+        runtime->Send(new IEventHandle(MakeTxProxyID(), edge, delayed.release()));
+        const auto reply = runtime->GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransactionStatus>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_UNEQUAL(reply->Get()->Record.GetStatus(), TEvTxUserProxy::TResultStatus::ExecInProgress);
+        UNIT_ASSERT_VALUES_UNEQUAL(reply->Get()->Record.GetStatus(), TEvTxUserProxy::TResultStatus::ExecComplete);
+        const auto current = setup->Navigate(".metadata/workload_manager/pools/reporting");
+        const auto& pool = current->ResultSet.at(0).ResourcePoolInfo;
+        UNIT_ASSERT(pool);
+        UNIT_ASSERT(TPathId::FromProto(pool->Description.GetPathId()) != first.PathId);
+    }
+
+    Y_UNIT_TEST(MissingPoolDoesNotProduceAnUnguardedDrop) {
+        auto setup = CreateSetup();
+        const auto missing = DrainPool(*setup, 42);
+        UNIT_ASSERT(missing.Missing);
+        UNIT_ASSERT_STRING_CONTAINS(missing.Error, "does not exist");
+        NKikimrSchemeOp::TModifyScheme request;
+        request.MutableDrop()->SetName("reporting");
+        UNIT_ASSERT(!missing.BindDrop(request));
+        setup->ExecuteSchemeQuery("DROP RESOURCE POOL reporting;", NYdb::EStatus::SCHEME_ERROR, "does not exist");
+
+        auto* runtime = setup->GetRuntime();
+        TResourcePoolManager::TExternalModificationContext context;
+        context.SetDatabase("/Root");
+        context.SetDatabaseId("/Root");
+        context.SetActorSystem(runtime->GetAnyNodeActorSystem());
+        NKqpProto::TKqpSchemeOperation operation;
+        auto& drop = *operation.MutableDropResourcePool();
+        drop.SetOperationType(NKikimrSchemeOp::ESchemeOpDropResourcePool);
+        drop.SetWorkingDir("/Root/.metadata/workload_manager/pools");
+        drop.MutableDrop()->SetName("reporting");
+        drop.SetSuccessOnNotExist(true);
+        TResourcePoolManager manager;
+        const auto result = manager.ExecutePrepared(operation, runtime->GetNodeId(), nullptr, context);
+        UNIT_ASSERT_C(result.GetValue(FUTURE_WAIT_TIMEOUT).IsSuccess(), result.GetValue().GetErrorMessage());
+    }
+
+    Y_UNIT_TEST(PoolDropWithoutSchemeObjectEvents) {
+        auto setup = TYdbSetupSettings().Create();
+        setup->ExecuteSchemeQuery("CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);");
+        setup->ExecuteSchemeQuery("DROP RESOURCE POOL reporting;");
+        setup->ExecuteSchemeQuery("DROP RESOURCE POOL reporting;", NYdb::EStatus::SCHEME_ERROR, "does not exist");
     }
 
     Y_UNIT_TEST(ChecksTopicIdentityBeforeWaitingForOldPool) {
