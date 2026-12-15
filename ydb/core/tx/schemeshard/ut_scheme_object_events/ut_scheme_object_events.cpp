@@ -120,6 +120,48 @@ void RunPublishingOperations(TTestActorRuntime& runtime, TTestEnv& env, ui64& tx
 
 Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
 
+    Y_UNIT_TEST(SecretEventPreservesLocalValue) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue blockedEnqueue(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret27" Value: "test-initial")");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret27" Value: "test-source")");
+        env.TestWaitNotification(runtime, txId);
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2);
+        UNIT_ASSERT(events.front().HasSecretCreated());
+        UNIT_ASSERT(events.back().HasSecretAltered());
+        for (const auto& event : events) {
+            const TString body = event.SerializeAsString();
+            UNIT_ASSERT(!body.Contains("test-initial") && !body.Contains("test-source"));
+        }
+        TestAlterSecret(runtime, ++txId, "/MyRoot", R"(Name: "secret27" Value: "test-local")");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        const auto* handler = NReplication::NController::FindSchemeObjectEventHandler(events.back().GetChangeCase());
+        UNIT_ASSERT(handler);
+        auto request = MakeHolder<TEvTx>(++txId, TTestTxConfig::SchemeShard);
+        auto& tx = *request->Record.AddTransaction();
+        tx = handler->BuildOperation(events.back(), "/MyRoot/secret27", {});
+        tx.SetInternal(true);
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, request.Release());
+        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusAccepted}});
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        NKikimrSchemeOp::TDescribeOptions options;
+        options.SetReturnSecretValue(true);
+        const auto result = DescribePath(runtime, "/MyRoot/secret27", options);
+        const auto& secret = result.GetPathDescription().GetSecretDescription();
+        UNIT_ASSERT_VALUES_EQUAL(secret.GetVersion(), 3);
+        UNIT_ASSERT(secret.GetValue() == "test-local");
+    }
+
     Y_UNIT_TEST(ReplaySystemViewLifecycleThroughSchemeShard) {
         // given
         TTestBasicRuntime runtime;

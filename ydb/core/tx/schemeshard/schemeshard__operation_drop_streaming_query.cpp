@@ -1,4 +1,5 @@
 #include "schemeshard__operation_common.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/library/actors/core/log.h>
@@ -47,6 +48,8 @@ public:
         Y_ABORT_UNLESS(!pathPtr->Dropped());
         pathPtr->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step),
+            NKikimrSchemeObjectEvents::TStreamingQueryDropped());
         context.SS->PersistRemoveStreamingQuery(db, pathId);
 
         context.SS->ResolveDomainInfo(pathId)->DecPathsInside(context.SS);

@@ -1,6 +1,7 @@
 import "ydb/core/protos/compaction.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/protos/follower_group.proto";
+import "ydb/core/protos/pqconfig.proto";
 import "ydb/core/protos/table_metrics_settings.proto";
 import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/library/aclib/protos/acl/acl.proto";
@@ -246,12 +247,77 @@ message TChangefeedDropped {
     optional string Name = 1;
 }
 
+message TTopicSettings {
+    optional uint32 Partitions = 1;
+    optional uint32 PartitionsPerTablet = 2;
+    optional NKikimrPQ.TPQTabletConfig.TPartitionStrategy Strategy = 3;
+    optional NKikimrPQ.TPQTabletConfig.TCodecs Codecs = 4;
+    repeated NKikimrPQ.TPQTabletConfig.TConsumer Consumers = 5;
+    optional int32 MaxCountInPartition = 6;
+    optional int64 MaxSizeInPartition = 7;
+    optional int32 LifetimeSeconds = 8;
+    optional uint64 StorageLimitBytes = 9;
+    optional uint32 SourceIdLifetimeSeconds = 10;
+    optional uint64 SourceIdMaxCounts = 11;
+    optional uint64 WriteSpeedInBytesPerSecond = 12;
+    optional uint64 BurstSize = 13;
+    optional uint64 WriteSpeedInMessagesPerSecond = 14;
+    optional uint64 BurstSizeInMessages = 15;
+    optional bool RequireAuthRead = 16;
+    optional bool RequireAuthWrite = 17;
+    optional uint64 FormatVersion = 18;
+    optional NKikimrPQ.TPQTabletConfig.EMeteringMode MeteringMode = 19;
+    optional bool ContentBasedDeduplication = 20;
+    optional uint32 MetricsLevel = 21;
+    optional bool LocalDC = 22;
+}
+
+message TTopicCreated {
+    optional TTopicSettings Settings = 1;
+}
+
+message TTopicAltered {
+    optional TTopicSettings Settings = 1;
+}
+
+message TTopicDropped {
+}
+
+message TSecretCreated {
+}
+
+message TSecretAltered {
+}
+
+message TSecretDropped {
+}
+
+message TStreamingQueryCreated {
+    optional string QueryText = 1;
+}
+
+message TStreamingQueryAltered {
+    optional string QueryText = 1;
+}
+
+message TStreamingQueryDropped {
+}
+
 message TEvent {
     optional uint64 ProducerId = 1;
     optional uint64 SeqNo = 2;
     optional TEntity Entity = 3;
     optional uint64 Version = 4;
     oneof Change {
+        TStreamingQueryCreated StreamingQueryCreated = 146;
+        TStreamingQueryAltered StreamingQueryAltered = 147;
+        TStreamingQueryDropped StreamingQueryDropped = 148;
+        TSecretCreated SecretCreated = 143;
+        TSecretAltered SecretAltered = 144;
+        TSecretDropped SecretDropped = 145;
+        TTopicCreated TopicCreated = 140;
+        TTopicAltered TopicAltered = 141;
+        TTopicDropped TopicDropped = 142;
         TChangefeedCreated ChangefeedCreated = 137;
         TChangefeedAltered ChangefeedAltered = 138;
         TChangefeedDropped ChangefeedDropped = 139;

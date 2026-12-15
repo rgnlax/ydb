@@ -1,4 +1,5 @@
 #include "schemeshard__op_traits.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard_impl.h"
 
@@ -46,6 +47,17 @@ public:
 
         path->StepCreated = step;
         context.SS->PersistCreateStep(db, pathId, step);
+        if (context.SS->AreSchemeObjectEventsEnabledFor(path)) {
+            const auto& query = *context.SS->StreamingQueries.at(pathId);
+            const auto& properties = query.Properties.GetProperties();
+            const auto run = properties.find("run");
+            const auto text = properties.find("query_text");
+            if (run != properties.end() && run->second == "false" && text != properties.end()) {
+                NKikimrSchemeObjectEvents::TStreamingQueryCreated change;
+                change.SetQueryText(text->second);
+                PublishSchemeObjectEvent(context, db, path, query.AlterVersion, std::move(change));
+            }
+        }
         IncParentDirAlterVersionWithRepublish(OperationId, path, context);
 
         context.SS->ChangeTxState(db, OperationId, TTxState::Done);

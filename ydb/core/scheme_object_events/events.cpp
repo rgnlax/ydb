@@ -96,6 +96,24 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TChangefeedAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kChangefeedDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TChangefeedDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kTopicCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TTopicCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kTopicAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TTopicAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kTopicDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TTopicDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kSecretCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TSecretCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kSecretAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TSecretAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kSecretDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TSecretDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kStreamingQueryCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TStreamingQueryCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kStreamingQueryAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TStreamingQueryAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kStreamingQueryDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TStreamingQueryDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::CHANGE_NOT_SET:
         return std::nullopt;
     }
