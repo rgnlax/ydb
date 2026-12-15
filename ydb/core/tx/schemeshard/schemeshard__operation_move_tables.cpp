@@ -1,4 +1,5 @@
 #include "schemeshard__operation_common.h"
+#include "schemeshard__operation_drop_cdc_stream.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
@@ -8,9 +9,31 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/library/naming_conventions/scheme_object_names.h>
+
+#include <util/generic/algorithm.h>
 
 namespace NKikimr {
 namespace NSchemeShard {
+
+namespace {
+
+bool CanRecreateReplicationStream(TOperationContext& context, const TPath& stream, const TPath& src, const TPath& dst) {
+    const auto& attrs = stream->AsyncReplication;
+    const auto& root = attrs["table_move_root"].GetString();
+    if (!root || !src->IsTable() || !src.PathString().StartsWith(root + "/") || !dst.PathString().StartsWith(root + "/")
+        || stream.IsUnderOperation() || !context.SS->CdcStreams.contains(stream->PathId)
+        || context.SS->CdcStreams.at(stream->PathId)->State != NKikimrSchemeOp::ECdcStreamStateReady)
+    {
+        return false;
+    }
+    const auto topic = stream.Child("streamImpl");
+    return topic.IsResolved() && !topic.IsDeleted() && !topic.IsUnderOperation()
+        && context.SS->Topics.contains(topic->PathId) && !context.SS->Topics.at(topic->PathId)->AlterData
+        && !AnyOf(SplitPath(dst.PathString()), [](const auto& name) { return NNaming::IsInternalName(name); });
+}
+
+}
 
 TVector<ISubOperation::TPtr> CreateConsistentMoveTable(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context) {
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpMoveTable);
@@ -74,6 +97,7 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveTable(TOperationId nextId, cons
 
     result.push_back(CreateMoveTable(NextPartId(nextId, result), MoveTableTask(srcPath, dstPath)));
 
+    TVector<TPath> replicationStreams;
     for (auto& child: srcPath.Base()->GetChildren()) {
         auto name = child.first;
 
@@ -83,7 +107,11 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveTable(TOperationId nextId, cons
         }
 
         if (srcChildPath.IsCdcStream()) {
-            return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot move table with cdc streams")};
+            if (!CanRecreateReplicationStream(context, srcChildPath, srcPath, dstPath)) {
+                return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, "Cannot move table with cdc streams")};
+            }
+            replicationStreams.push_back(srcChildPath);
+            continue;
         }
 
         if (srcChildPath.IsSequence()) {
@@ -127,6 +155,9 @@ TVector<ISubOperation::TPtr> CreateConsistentMoveTable(TOperationId nextId, cons
     }
 
     AddMoveSequences(nextId, result, srcPath, dstPath.PathString(), sequences);
+    if (replicationStreams) {
+        NCdc::DropStreamPaths(result, nextId, srcPath, replicationStreams, context);
+    }
 
     return result;
 }

@@ -25,7 +25,9 @@ void PublishIndexCreated(TOperationContext& context, NIceDb::TNiceDb& db, const 
 void PublishIndexDropped(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId);
 void PublishIndexRenamed(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& from, const TPath& to, TStepId step);
 
-void PublishTableCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table);
+bool HasReplicationStream(TOperationContext& context, const TPath& path, bool requireSchemaChanges = false);
+void PublishTableCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table,
+    const NSchemeObjectEvents::TEventTopicIdentity& acceptedTopic = {});
 void PublishTableAltered(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, const TTableInfo& table,
     const NKikimrSchemeOp::TTableDescription& previous, NKikimrSchemeObjectEvents::TTableAltered change);
 

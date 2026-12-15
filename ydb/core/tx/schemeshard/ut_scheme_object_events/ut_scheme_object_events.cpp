@@ -1026,6 +1026,141 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         CheckTruncateAfterAcceptance(ETruncateInterruption::ReplaceTopic);
     }
 
+    Y_UNIT_TEST(ConditionalChangefeedDropChecksTheGenerationAtPropose) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "feed"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                UserAttributes { Key: "label" Value: "current" }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        for (const auto* condition : {
+            R"(expected_create_tx_id: 99)",
+            R"(expected_table_create_tx_id: 99)",
+            R"(expected_attributes { key: "label" value: "former" })",
+        }) {
+            TestDropCdcStream(runtime, ++txId, "/MyRoot",
+                TStringBuilder() << R"(TableName: "Table" DropIf { name: "feed" )" << condition << " }",
+                {NKikimrScheme::StatusSuccess});
+            TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/feed"), {NLs::PathExist});
+        }
+
+        TestDropCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            DropIf { name: "feed" expected_table_create_tx_id: 101 expected_create_tx_id: 102
+                expected_attributes { key: "label" value: "current" } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/feed"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(MoveTableRetiresReplicationFeedAndPublishesBothGenerationsAfterReboot) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        TBlockEvents<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered> delivered(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        CreateRootDir(runtime, env, txId, "dst");
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+                Name: "replication"
+                Mode: ECdcStreamModeUpdate
+                Format: ECdcStreamFormatJson
+                UserAttributes {
+                    Key: "__async_replication"
+                    Value: "{\"id\":\"1\",\"path\":\"/Dst/Table\",\"table_move_root\":\"/MyRoot\"}"
+                }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestUserAttrs(runtime, ++txId, "/MyRoot", "Table", AlterUserAttrs({{"AttrA", "1"}}));
+        env.TestWaitNotification(runtime, txId);
+        TestModifyACL(runtime, ++txId, "/MyRoot", "Table", MakeGrant("user1@builtin").SerializeAsString(), "user1@builtin");
+        const auto src = DescribeSelf(runtime, "/MyRoot/Table");
+        const auto before = ReadEventsOutbox(runtime).size();
+        UNIT_ASSERT(!enqueue.empty());
+        const auto destination = enqueue.front()->Get()->Records.front().Destination;
+        UNIT_ASSERT(destination);
+
+        // when
+        TBlockEvents<TEvDataShard::TEvProposeTransactionResult> block(runtime);
+        TestMoveTable(runtime, ++txId, "/MyRoot/Table", "/MyRoot/dst/Moved");
+        runtime.WaitFor("move waiting for DataShard", [&] { return !block.empty(); });
+        const auto checkPending = [&] {
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {
+                NLs::UserAttrsHas({{NSchemeObjectEvents::TableMoveAttribute, ToString(txId)}}),
+            });
+            UNIT_ASSERT_VALUES_EQUAL(ReadEventsOutbox(runtime).size(), before);
+        };
+        checkPending();
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeObjectEvents(false);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        checkPending();
+        block.Stop().Unblock();
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathNotExist});
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/dst/Moved/replication"), {NLs::PathNotExist});
+        const auto dst = DescribeSelf(runtime, "/MyRoot/dst/Moved");
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT(events.size() >= before + 5);
+        UNIT_ASSERT(events[before].HasTableDropped());
+        CheckPathEntity(events[before], src, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(events[before].GetEntity().GetPath().GetCreateTxId(), src.GetCreateTxId());
+        UNIT_ASSERT(events[before + 1].HasTableCreated());
+        CheckPathEntity(events[before + 1], dst, "/MyRoot/dst/Moved");
+        UNIT_ASSERT_VALUES_EQUAL(events[before + 1].GetEntity().GetPath().GetCreateTxId(), txId);
+        UNIT_ASSERT_UNEQUAL(src.GetPathId(), dst.GetPathId());
+        CheckPathEntity(events[before + 2], dst, "/MyRoot/dst/Moved");
+        CheckGrantsAltered(events[before + 2], dst, {});
+        CheckPathEntity(events[before + 3], dst, "/MyRoot/dst/Moved");
+        CheckOwnerAltered(events[before + 3], dst);
+        CheckPathEntity(events[before + 4], dst, "/MyRoot/dst/Moved");
+        UNIT_ASSERT(events[before + 4].HasUserAttributesAltered());
+        UNIT_ASSERT_VALUES_EQUAL(FormatAttributes(events[before + 4].GetUserAttributesAltered().GetAttributes()), "AttrA=1");
+
+        const auto result = LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"(
+            (
+                (let range '('('SeqNo (Null) (Void))))
+                (let fields '('SeqNo 'DomainOwnerId 'DomainLocalId 'TopicOwnerId 'TopicLocalId))
+                (return (AsList
+                    (SetResult 'Result (SelectRange 'SchemeObjectEventsOutbox range fields '()))
+                ))
+            )
+        )");
+        const auto rows = NClient::TValue::Create(result)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(rows.Size(), events.size());
+        for (size_t i = before; i < events.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[i]["DomainOwnerId"]), destination.Domain.OwnerId);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[i]["DomainLocalId"]), destination.Domain.LocalPathId);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[i]["TopicOwnerId"]), destination.Topic.OwnerId);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(rows[i]["TopicLocalId"]), destination.Topic.LocalPathId);
+        }
+    }
+
     Y_UNIT_TEST(CoordinationNodeCreatedBeforeTopicDoesNotStartPublishingOnAlter) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
