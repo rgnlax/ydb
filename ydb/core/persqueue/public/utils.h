@@ -37,6 +37,7 @@ bool SplitMergeEnabled(const NKikimrPQ::TPQTabletConfig& config);
 class TReplicatedConfigVersion {
 public:
     explicit TReplicatedConfigVersion(const NKikimrPQ::TPQTabletConfig& destination);
+    bool MatchesSource(const NKikimrProto::TPathID& source) const;
     bool NeedsUpdate(const NKikimrPQ::TPQTabletConfig& source) const;
 
 private:

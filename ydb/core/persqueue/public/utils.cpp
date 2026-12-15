@@ -63,8 +63,12 @@ TReplicatedConfigVersion::TReplicatedConfigVersion(const NKikimrPQ::TPQTabletCon
     }
 }
 
+bool TReplicatedConfigVersion::MatchesSource(const NKikimrProto::TPathID& source) const {
+    return MatchesReplicationSource(SourcePathId, source);
+}
+
 bool TReplicatedConfigVersion::NeedsUpdate(const NKikimrPQ::TPQTabletConfig& source) const {
-    if (!MatchesReplicationSource(SourcePathId, source.GetTopicPathId())) {
+    if (!MatchesSource(source.GetTopicPathId())) {
         return false;
     }
     if (!Version) {

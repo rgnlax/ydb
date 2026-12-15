@@ -821,21 +821,25 @@ void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceive
         if (NYdb::NTopic::IsReplicationServiceMessage(offset, msg.GetMessageMeta()->Fields)) {
             NKikimrPQ::TReplicationDataPayload replicationData;
             if (replicationData.ParseFromString(msg.GetData())) {
+                const auto& config = replicationData.GetConfig();
+                if (replicationData.HasConfig()) {
+                    SessionSourcePathId = config.GetTopicPathId();
+                }
+                if (!AppliedConfig.MatchesSource(SessionSourcePathId)
+                    || (NewTabletConfig && !MatchesReplicationSource(NewTabletConfig->GetTopicPathId(), SessionSourcePathId))) {
+                    continue;
+                }
                 LastReplicationDataTimestamp = TActivationContext::Now();
                 LOG_D("Received replication data", {"replicationData", replicationData.DebugString()});
 
                 for (const auto& [consumer, offset] : replicationData.GetOffsetsByConsumers()) {
                     OffsetsByConsumers[consumer] = offset;
                 }
-                const auto& config = replicationData.GetConfig();
                 if (!replicationData.HasConfig() || !AppliedConfig.NeedsUpdate(config)) {
                     continue;
                 }
                 if (NewTabletConfig) {
                     const auto& pending = NewTabletConfig->GetTopicPathId();
-                    if (!MatchesReplicationSource(pending, config.GetTopicPathId())) {
-                        continue;
-                    }
                     const bool addsPathId = !HasTopicPathId(pending) && HasTopicPathId(config.GetTopicPathId());
                     if (!addsPathId && config.GetVersion() <= NewTabletConfig->GetVersion()) {
                         continue;
@@ -966,6 +970,7 @@ void TMirrorer::DoProcessNextReaderEvent(const TActorContext& ctx, bool wakeup) 
         }
 
         PartitionStream = createStream->GetPartitionSession();
+        SessionSourcePathId.Clear();
         if (Partition != PartitionStream->GetPartitionId()) {
             ProcessError(ctx, TStringBuilder() << " got stream for incorrect partition, stream: topic=" << PartitionStream->GetTopicPath()
                 << " partition=" << PartitionStream->GetPartitionId());
