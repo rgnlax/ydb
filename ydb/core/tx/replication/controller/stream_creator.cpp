@@ -1,5 +1,6 @@
 #include "logging.h"
 #include "private_events.h"
+#include "schema_sync.h"
 #include "stream_creator.h"
 #include "target_with_stream.h"
 #include "util.h"
