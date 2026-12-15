@@ -574,6 +574,33 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifierReplication) {
         UNIT_ASSERT_C(result.GetValue(FUTURE_WAIT_TIMEOUT).IsSuccess(), result.GetValue().GetErrorMessage());
     }
 
+    Y_UNIT_TEST(DropsPoolBeforeFirstClassifier) {
+        auto setup = CreateSetup();
+        setup->ExecuteSchemeQuery("CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);");
+        setup->ExecuteSchemeQuery("ALTER RESOURCE POOL reporting SET (CONCURRENT_QUERY_LIMIT = 6);");
+        setup->ExecuteSchemeQuery("DROP RESOURCE POOL reporting;");
+        setup->ExecuteSchemeQuery("DROP RESOURCE POOL reporting;", NYdb::EStatus::SCHEME_ERROR, "does not exist");
+    }
+
+    Y_UNIT_TEST(RejectsFirstClassifierDuringPoolDrop) {
+        auto setup = CreateSetup();
+        setup->ExecuteSchemeQuery("CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);");
+        const auto drain = DrainPool(*setup, 42);
+        UNIT_ASSERT_VALUES_EQUAL(drain.Error, "");
+        UNIT_ASSERT(drain.PathId);
+
+        const TString create = R"(CREATE RESOURCE POOL CLASSIFIER reports WITH (RESOURCE_POOL = "reporting", RANK = 90);)";
+        const auto result = setup->ExecuteQuery(create, TQueryRunnerSettings().PoolId(NResourcePool::DEFAULT_POOL_ID));
+        UNIT_ASSERT_VALUES_UNEQUAL(result.GetStatus(), NYdb::EStatus::SUCCESS);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToOneLineString(), "Cannot attach classifier while resource pool drop is in progress");
+
+        auto released = NThreading::NewPromise<void>();
+        setup->GetRuntime()->Register(CreateReleasePoolDrop("/Root", "reporting", 42, [released]() mutable { released.SetValue(); }));
+        released.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
+        setup->ExecuteSchemeQuery(create);
+        UNIT_ASSERT_STRING_CONTAINS(DrainPool(*setup, 43).Error, "A classifier still references the resource pool");
+    }
+
     Y_UNIT_TEST(PoolDropWithoutSchemeObjectEvents) {
         auto setup = TYdbSetupSettings().Create();
         setup->ExecuteSchemeQuery("CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);");
