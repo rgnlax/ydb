@@ -185,11 +185,11 @@ std::optional<bool> TTargetBase::GetStreamSchemaChanges() const {
     return StreamSchemaChanges;
 }
 
-TRowVersion TTargetBase::GetStreamCreatedAt() const {
+std::optional<TRowVersion> TTargetBase::GetStreamCreatedAt() const {
     return StreamCreatedAt;
 }
 
-void TTargetBase::SetStreamMetadata(bool schemaChanges, TRowVersion createdAt) {
+void TTargetBase::SetStreamMetadata(bool schemaChanges, std::optional<TRowVersion> createdAt) {
     StreamSchemaChanges = schemaChanges;
     StreamCreatedAt = createdAt;
 }

@@ -88,10 +88,10 @@ public:
             return true;
         }
 
-        const bool discoveringCapability = target->GetStreamState() == TReplication::EStreamState::Ready
+        const bool discoveringMetadata = target->GetStreamState() == TReplication::EStreamState::Ready
             && target->GetKind() == TReplication::ETargetKind::Table
-            && !target->GetStreamSchemaChanges().has_value();
-        if (target->GetStreamState() != TReplication::EStreamState::Creating && !discoveringCapability) {
+            && !target->GetStreamCreatedAt();
+        if (target->GetStreamState() != TReplication::EStreamState::Creating && !discoveringMetadata) {
             YDB_LOG_WARN_CTX(ctx, "Stream state mismatch",
                 {"rid", rid},
                 {"tid", tid},
@@ -101,8 +101,7 @@ public:
 
         if (Ev->Get()->IsSuccess()) {
             target->SetStreamState(TReplication::EStreamState::Ready);
-            target->SetStreamMetadata(Ev->Get()->SchemaChanges,
-                discoveringCapability ? target->GetStreamCreatedAt() : Ev->Get()->CreatedAt);
+            target->SetStreamMetadata(Ev->Get()->SchemaChanges, Ev->Get()->CreatedAt);
 
             YDB_LOG_NOTICE_CTX(ctx, "Stream ready",
                 {"rid", rid},
@@ -143,11 +142,12 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        const auto createdAt = target->GetStreamCreatedAt().value_or(TRowVersion::Min());
         db.Table<Schema::SrcStreams>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()),
             NIceDb::TUpdate<Schema::SrcStreams::SchemaChanges>(target->GetStreamSchemaChanges().value_or(false)),
-            NIceDb::TUpdate<Schema::SrcStreams::CreateStep>(target->GetStreamCreatedAt().Step),
-            NIceDb::TUpdate<Schema::SrcStreams::CreateTxId>(target->GetStreamCreatedAt().TxId)
+            NIceDb::TUpdate<Schema::SrcStreams::CreateStep>(createdAt.Step),
+            NIceDb::TUpdate<Schema::SrcStreams::CreateTxId>(createdAt.TxId)
         );
         db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::Issue>(target->GetIssue());
         db.Table<Schema::Replications>().Key(rid).Update(

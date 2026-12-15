@@ -7306,6 +7306,156 @@ Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
         return info;
     }
 
+    Y_UNIT_TEST(LegacyStreamKeepsColumnRoutingAndMatchesIndexBarrierAfterRestart) {
+        // given
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableSchemeObjectEvents(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        flags.FeatureFlags.SetEnableAsyncIndexReplication(true);
+        TTestEnv env(flags, true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        UNIT_ASSERT_VALUES_EQUAL(env.RunCall([&] { return env.MkDir("/Root", ".metadata"); }), NMsgBusProxy::MSTATUS_OK);
+        UNIT_ASSERT_VALUES_EQUAL(env.RunCall([&] {
+            return env.CreateTopic("/Root/.metadata", *MakeTopicDescription(
+                TTestTopicDescription{.Name = "scheme_object_events"}));
+        }), NMsgBusProxy::MSTATUS_OK);
+        const auto info = StartSchemaSyncReplication(env);
+        const auto first = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto second = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const bool eventsFirst = first->Get()->Record.GetCommand().HasSchemeObjectEventsWriter();
+        const auto events = TWorkerId::Parse((eventsFirst ? first : second)->Get()->Record.GetWorker());
+        const auto table = TWorkerId::Parse((eventsFirst ? second : first)->Get()->Record.GetWorker());
+        UNIT_ASSERT(ReadStreamSchemaChanges(env, info.ControllerId, table) == true);
+        ReadControllerQuery(runtime, info.ControllerId, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'SrcStreams key '('('CreateStep (Null))))))
+        ))", table.ReplicationId(), table.TargetId()));
+
+        TAutoPtr<IEventHandle> pending;
+        bool hold = true;
+        bool metadataDelivered = false;
+        bool waitingForIndex = false;
+        auto observer = runtime.AddObserver([&](IEventHandle::TPtr& ev) {
+            if (!ev->HasEvent()) {
+                return;
+            }
+            if (auto* result = dynamic_cast<TEvPrivate::TEvCreateStreamResult*>(ev->GetBase())) {
+                if (result->TargetId == table.TargetId()) {
+                    UNIT_ASSERT(result->IsSuccess() && result->SchemaChanges);
+                    result->CreatedAt = TRowVersion::Min();
+                    if (hold) {
+                        pending = std::move(ev);
+                    } else {
+                        metadataDelivered = true;
+                    }
+                }
+            } else if (auto* result = dynamic_cast<TEvPrivate::TEvSchemaChangeDstAlterResult*>(ev->GetBase())) {
+                waitingForIndex |= result->WaitingForIndexEvent;
+            }
+        });
+        ui64 acknowledged = 0;
+        auto acknowledgements = runtime.AddObserver<TEvService::TEvSchemeObjectEventResult>([&](auto& ev) {
+            acknowledged = ev->Get()->Record.GetOffset();
+            ev.Reset();
+        });
+        const auto source = env.GetDescription("/Root/src/t").GetPathDescription().GetSelf();
+        NKikimrSchemeObjectEvents::TEvent event;
+        event.SetProducerId(source.GetSchemeshardId());
+        auto& path = *event.MutableEntity()->MutablePath();
+        path.SetPath("/Root/src/t");
+        path.SetPathType(NKikimrSchemeOp::EPathTypeTable);
+        path.SetCreateTxId(source.GetCreateTxId());
+        path.MutablePathId()->SetOwnerId(event.GetProducerId());
+        path.MutablePathId()->SetLocalId(source.GetPathId());
+        const auto report = [&](ui64 offset) {
+            auto message = MakeHolder<TEvService::TEvSchemeObjectEventReport>();
+            events.Serialize(*message->Record.MutableWorker());
+            message->Record.SetOffset(offset);
+            message->Record.SetEvent(event.SerializeAsString());
+            env.SendAsync(info.ControllerId, message.Release());
+        };
+
+        // when
+        RestartController(env, info.ControllerId);
+        AttachWorkers(env, info.ControllerId, {events, table});
+        runtime.WaitFor("delayed stream metadata", [&] { return bool(pending); });
+        event.SetSeqNo(1);
+        auto& column = *event.MutableTableAltered()->AddAdded();
+        column.SetName("extra");
+        column.SetType("Uint64");
+        report(1);
+        runtime.WaitFor("column event left to CDC", [&] { return acknowledged == 1; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/dst/t").GetPathDescription().GetTable().ColumnsSize(), 2);
+
+        hold = false;
+        runtime.Send(pending.Release());
+        auto schema = MakeSyncIndexSchemaChange();
+        schema.MutableIndexes()->MutableItems(0)->SetType("GlobalAsync");
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(table, schema));
+        runtime.WaitFor("CDC awaiting index event", [&] { return waitingForIndex; }, TDuration::Seconds(30));
+        event.SetSeqNo(2);
+        event.SetVersion(schema.GetVersion().GetStep());
+        auto& created = *event.MutableIndexCreated();
+        created.SetBarrierTxId(schema.GetVersion().GetTxId());
+        auto& index = *created.MutableDefinition();
+        index.SetName("by_value");
+        index.SetType(NKikimrSchemeOp::EIndexTypeGlobalAsync);
+        index.AddKeyColumnNames("value");
+        report(2);
+
+        // then
+        runtime.WaitFor("index applied at matching barrier", [&] { return acknowledged == 2; }, TDuration::Seconds(60));
+        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        CompleteSchemaChange(env, info.ControllerId, table, schema);
+        const auto dst = env.GetDescription("/Root/dst/t").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(dst.TableIndexesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(dst.GetTableIndexes(0).GetName(), "by_value");
+        metadataDelivered = false;
+        RestartController(env, info.ControllerId);
+        AttachWorkers(env, info.ControllerId, {events, table});
+        report(3);
+        runtime.WaitFor("duplicate acknowledged", [&] { return acknowledged == 3; }, TDuration::Seconds(30));
+        runtime.WaitFor("source timestamp unavailable", [&] { return metadataDelivered; });
+        event.SetSeqNo(3);
+        report(4);
+        runtime.WaitFor("applied barrier acknowledged", [&] { return acknowledged == 4; }, TDuration::Seconds(30));
+
+        // when
+        auto dropSchema = MakeSchemaChange(schema.GetVersion().GetStep(), schema.GetVersion().GetTxId() + 1, 3, false);
+        dropSchema.MutableIndexes();
+        event.SetSeqNo(4);
+        auto& dropped = *event.MutableIndexDropped();
+        dropped.SetName("by_value");
+        dropped.SetType(NKikimrSchemeOp::EIndexTypeGlobalAsync);
+        dropped.SetBarrierTxId(dropSchema.GetVersion().GetTxId());
+        metadataDelivered = false;
+        report(5);
+        runtime.WaitFor("retry stream description before CDC arrives", [&] { return metadataDelivered; });
+        const auto description = DescribeReplication(env, info);
+        UNIT_ASSERT(description->Get()->Record.GetState().HasStandBy());
+        UNIT_ASSERT(AnyOf(description->Get()->Record.GetTargets(), [&](const auto& target) {
+            return target.GetId() == events.TargetId() && target.IssuesSize()
+                && target.GetIssues(0).severity() == static_cast<ui32>(NYdb::NIssue::ESeverity::Warning)
+                && TStringBuf(target.GetIssues(0).message()).Contains("Waiting for index CDC barrier");
+        }));
+        UNIT_ASSERT_VALUES_EQUAL(acknowledged, 4);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/dst/t").GetPathDescription().GetTable().TableIndexesSize(), 1);
+
+        waitingForIndex = false;
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(table, dropSchema));
+        runtime.WaitFor("delayed DROP barrier", [&] { return waitingForIndex; }, TDuration::Seconds(30));
+        report(5);
+
+        // then
+        runtime.WaitFor("DROP applied after retry", [&] { return acknowledged == 5; }, TDuration::Seconds(60));
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/dst/t").GetPathDescription().GetTable().TableIndexesSize(), 0);
+        const auto recovered = DescribeReplication(env, info);
+        UNIT_ASSERT(AnyOf(recovered->Get()->Record.GetTargets(), [&](const auto& target) {
+            return target.GetId() == events.TargetId() && !target.IssuesSize();
+        }));
+    }
+
     // A config-only connection change while a state alter is deferred must not stall rounds.
     Y_UNIT_TEST(ConnectionChangeDuringDeferredAlterKeepsRounds) {
         NTestHelpers::TFeatureFlags flags;

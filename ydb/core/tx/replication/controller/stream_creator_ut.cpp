@@ -754,6 +754,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             if (transfer) {
                 config = std::make_shared<TTargetTransfer::TTransferConfig>("/Root/Topic", "/Root/Replica",
                     NKikimrReplication::TReplicationConfig{});
+            } else if (describeOnly) {
+                config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica");
             } else {
                 config = std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/Table/Index", "/Root/Replica", false);
             }
@@ -812,6 +814,34 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(), status);
         }
     };
+
+    Y_UNIT_TEST(DescribeStreamRecoversMissingTopicTimestampFromPath) {
+        // given
+        const TString path = "/Root/Table/Stream";
+        TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1), true, false, path);
+        setup.VerifyConsumer(false, TDuration::Days(1), path);
+
+        // when
+        const auto lookup = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(setup.Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(lookup->Get()->GetArgs()), path);
+        NYdb::NScheme::TSchemeEntry entry;
+        entry.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        entry.CreatedAt.PlanStep = 101;
+        entry.CreatedAt.TxId = 42;
+        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), entry), 0, lookup->Cookie));
+        const auto describe = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(setup.Proxy);
+        Ydb::Table::DescribeTableResult table;
+        table.add_changefeeds()->set_name("Stream");
+        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
+            0, describe->Cookie));
+
+        // then
+        const auto result = setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(setup.Parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->CreatedAt, TRowVersion(101, 42));
+    }
 
     Y_UNIT_TEST(ExplicitStreamPathUsedForIndexTable) {
         const TString streamPath = "/Root/ResolvedStream";

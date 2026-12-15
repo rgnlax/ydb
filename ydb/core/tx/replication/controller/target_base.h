@@ -77,8 +77,8 @@ public:
     void SetStreamState(EStreamState value) override;
 
     std::optional<bool> GetStreamSchemaChanges() const override;
-    TRowVersion GetStreamCreatedAt() const override;
-    void SetStreamMetadata(bool schemaChanges, TRowVersion createdAt) override;
+    std::optional<TRowVersion> GetStreamCreatedAt() const override;
+    void SetStreamMetadata(bool schemaChanges, std::optional<TRowVersion> createdAt) override;
 
     const TString& GetIssue() const override;
     void SetIssue(const TString& value) override;
@@ -109,7 +109,7 @@ private:
     TString StreamConsumerName;
     EStreamState StreamState = EStreamState::Ready;
     std::optional<bool> StreamSchemaChanges;
-    TRowVersion StreamCreatedAt = TRowVersion::Min();
+    std::optional<TRowVersion> StreamCreatedAt;
     TString Issue;
     bool IndexBuild = false;
 
