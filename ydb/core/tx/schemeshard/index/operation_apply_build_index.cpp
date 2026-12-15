@@ -3,7 +3,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_element.h>
-#include <ydb/core/tx/schemeshard/index/index_build_info.h>
+#include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
@@ -14,6 +14,30 @@
 namespace NKikimr {
 namespace NSchemeShard {
 namespace {
+
+ISubOperation::TPtr CheckReplicaIndex(TOperationId id, const TTxTransaction& tx, TOperationContext& context,
+    const TPath& table, const TString& name)
+{
+    if (!tx.GetInternal() || !table.IsAsyncReplicaTable()) {
+        return CreateReject(id, NKikimrScheme::StatusInvalidParameter, "Expected an internal operation on a replica");
+    }
+    if (tx.HasExpectedReplicationOwnerPathId()) {
+        const auto checks = table.Check();
+        checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(tx), false);
+        if (!checks) {
+            return CreateReject(id, checks.GetStatus(), checks.GetError());
+        }
+    }
+    TString error;
+    if (!context.SS->CheckApplyIf(tx, error)) {
+        return CreateReject(id, NKikimrScheme::StatusPreconditionFailed, error);
+    }
+    const auto index = table.Child(name);
+    if (!index.IsResolved() || index.IsDeleted() || !index.Base()->IsTableIndex()) {
+        return CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Replica index no longer exists");
+    }
+    return nullptr;
+}
 
 ISubOperation::TPtr FinalizeIndexImplTable(TOperationContext& context, const TPath& index, const TOperationId& partId, const TString& name, const TPathId& pathId, const NKikimrSchemeOp::TLockGuard& lockGuard, bool internal) {
     TPath implTable = index.Child(name);
@@ -116,9 +140,10 @@ TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId nextId, const TTxTrans
         }
     }
 
-    if (config.GetForReplication() && (!tx.GetInternal() || !table.IsAsyncReplicaTable())) {
-        return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter,
-            "Replication index finalization requires an internal operation on a replica")};
+    if (config.GetForReplication()) {
+        if (auto reject = CheckReplicaIndex(nextId, tx, context, table, indexName)) {
+            return {reject};
+        }
     }
 
     TVector<ISubOperation::TPtr> result;
@@ -236,9 +261,10 @@ TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId nextId, const TTxTran
         }
     }
 
-    if (config.GetForReplication() && (!tx.GetInternal() || !table.IsAsyncReplicaTable())) {
-        return {CreateReject(nextId, NKikimrScheme::StatusInvalidParameter,
-            "Replication index cancellation requires an internal operation on a replica")};
+    if (config.GetForReplication()) {
+        if (auto reject = CheckReplicaIndex(nextId, tx, context, table, indexName)) {
+            return {reject};
+        }
     }
 
     TVector<ISubOperation::TPtr> result;

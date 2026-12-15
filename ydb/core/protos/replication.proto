@@ -456,6 +456,7 @@ message TIndexBuildState {
     repeated TAssignment Assignments = 3;
     optional uint64 ReadyTxId = 4;
     optional uint64 SnapshotTxId = 5;
+    optional uint64 DstIndexPathId = 6;
 }
 
 message TEvIndexBuildProgress {

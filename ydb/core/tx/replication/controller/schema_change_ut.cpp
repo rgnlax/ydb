@@ -832,6 +832,15 @@ struct TSchemaAltererTestEnv {
 
     TSchemaAltererTestEnv(const NKikimrReplication::TSchemaChange& schema, ui64 dstAlterTxId,
             bool stopBeforeTableChange = false, bool globalConsistency = false)
+        : TSchemaAltererTestEnv(schema, TSchemaChangeDstAlterSettings{
+            .TxId = dstAlterTxId,
+            .StopBeforeTableChange = stopBeforeTableChange,
+            .GlobalConsistency = globalConsistency,
+        })
+    {
+    }
+
+    TSchemaAltererTestEnv(const NKikimrReplication::TSchemaChange& schema, const TSchemaChangeDstAlterSettings& settings)
         : Schema(schema)
     {
         Runtime.Initialize(TAppPrepare().Unwrap());
@@ -840,11 +849,6 @@ struct TSchemaAltererTestEnv {
         PipeCache = Runtime.AllocateEdgeActor();
         Runtime.RegisterService(MakeTxProxyID(), Allocator);
 
-        const TSchemaChangeDstAlterSettings settings{
-            .TxId = dstAlterTxId,
-            .StopBeforeTableChange = stopBeforeTableChange,
-            .GlobalConsistency = globalConsistency,
-        };
         Alterer = Runtime.Register(CreateSchemaChangeDstAlterer(Parent, DstPathId.OwnerId,
             1, 1, TReplication::ETargetKind::Table, DstPathId, Schema, settings));
 
@@ -852,11 +856,11 @@ struct TSchemaAltererTestEnv {
         NTxProxy::TTxProxyServices services;
         services.LeaderPipeCache = PipeCache;
         Runtime.Send(Alterer, Allocator,
-            new TEvTxUserProxy::TEvAllocateTxIdResult(dstAlterTxId + 1, services, {}));
+            new TEvTxUserProxy::TEvAllocateTxIdResult(settings.TxId + 1, services, {}));
     }
 
     void ReplyMatchingDescription(bool withExtraFamily = false, bool withIndex = false,
-            bool withoutExtraColumn = false)
+            bool withoutExtraColumn = false, TPathId owner = {})
     {
         const auto request = Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(PipeCache);
         UNIT_ASSERT_VALUES_EQUAL(request->Get()->Ev->Type(),
@@ -866,6 +870,11 @@ struct TSchemaAltererTestEnv {
         description->Record.SetStatus(NKikimrScheme::StatusSuccess);
         description->Record.SetPath("/Root/replica1");
         auto* table = description->Record.MutablePathDescription()->MutableTable();
+        if (owner) {
+            auto& config = *table->MutableReplicationConfig();
+            config.SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+            owner.ToProto(config.MutableOwnerPathId());
+        }
         for (const auto& column : Schema.GetColumns()) {
             if (withoutExtraColumn && column.GetName() == "extra") {
                 continue;
@@ -3463,6 +3472,72 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT(!result->Get()->StoppedBeforeTableChange);
         env.ExpectUnlink();
+    }
+
+    Y_UNIT_TEST(SchemaBarrierHoldsIndexUntilObjectEvent) {
+        TSchemaAltererTestEnv env(MakeSyncIndexSchemaChange(), TSchemaChangeDstAlterSettings{
+            .GlobalConsistency = true,
+            .RequireIndexEvent = true,
+        });
+        env.ReplyMatchingDescription();
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
+        UNIT_ASSERT(result->Get()->WaitingForIndexEvent);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstAlterTxId, 0);
+        env.ExpectUnlink();
+    }
+
+    Y_UNIT_TEST(IndexBarrierValidatesEventBeforeDdl) {
+        auto event = std::make_shared<NKikimrSchemeObjectEvents::TEvent>();
+        event->SetVersion(100);
+        auto& created = *event->MutableIndexCreated();
+        created.SetBarrierTxId(10);
+        auto& index = *created.MutableDefinition();
+        index.SetName("by_value");
+        index.SetType(NKikimrSchemeOp::EIndexTypeGlobal);
+        index.AddKeyColumnNames("value");
+        const TPathId owner(1, 25);
+        const auto settings = TSchemaChangeDstAlterSettings{
+            .TxId = 100,
+            .GlobalConsistency = true,
+            .RequireIndexEvent = true,
+            .IndexEvent = event,
+            .ReplicationPathId = owner,
+        };
+        {
+            TSchemaAltererTestEnv env(MakeSyncIndexSchemaChange(), settings);
+            env.ReplyMatchingDescription(false, false, false, TPathId(1, 26));
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT(!result->Get()->IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "replica owner changed");
+            env.ExpectUnlink();
+        }
+        {
+            index.ClearKeyColumnNames();
+            index.AddKeyColumnNames("key");
+            TSchemaAltererTestEnv env(MakeSyncIndexSchemaChange(), settings);
+            env.ReplyMatchingDescription(false, false, false, owner);
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT(!result->Get()->IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "does not match the CDC schema");
+            env.ExpectUnlink();
+        }
+        {
+            index.ClearKeyColumnNames();
+            index.AddKeyColumnNames("value");
+            TSchemaAltererTestEnv env(MakeSyncIndexSchemaChange(), settings);
+            env.ReplyMatchingDescription(false, false, false, owner);
+            const auto transaction = env.GrabAlter();
+            UNIT_ASSERT(transaction.GetInternal());
+            UNIT_ASSERT(TPathId::FromProto(transaction.GetExpectedReplicationOwnerPathId()) == owner);
+            UNIT_ASSERT(transaction.GetInitiateIndexBuild().GetForReplication());
+            UNIT_ASSERT_VALUES_EQUAL(transaction.GetInitiateIndexBuild().GetIndex().SerializeAsString(), index.SerializeAsString());
+            env.CompleteAlter(100);
+            env.ReplyMatchingDescription(false, true, false, owner);
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT(result->Get()->IsSuccess());
+            env.ExpectUnlink();
+        }
     }
 
     Y_UNIT_TEST(DropIndexUsesInternalDdlAndReconcilesAfterCompletion) {
