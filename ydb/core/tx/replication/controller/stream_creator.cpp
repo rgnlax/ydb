@@ -279,6 +279,8 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             return Reply(NYdb::TStatus(result.GetStatus(), std::move(issues)));
         }
 
+        const auto& created = result.GetTopicDescription().GetCreationTimestamp();
+        StreamCreatedAt = TRowVersion(created.PlanStep, created.TxId);
         const auto& consumers = result.GetTopicDescription().GetConsumers();
         const auto consumer = FindIf(consumers, [&](const auto& consumer) {
             return consumer.GetConsumerName() == SrcConsumerName;
@@ -389,6 +391,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     void Finish(NYdb::TStatus&& status, bool schemaChanges = false) {
         auto result = MakeHolder<TEvPrivate::TEvCreateStreamResult>(ReplicationId, TargetId, std::move(status));
         result->SchemaChanges = schemaChanges;
+        result->CreatedAt = StreamCreatedAt;
         Send(Parent, result.Release());
         PassAway();
     }
@@ -494,6 +497,7 @@ private:
     const bool ConsumerImportant;
     ETopicOperation TopicOperation = ETopicOperation::CreateConsumer;
     bool VerifyConsumerSettings = false;
+    TRowVersion StreamCreatedAt = TRowVersion::Min();
     const bool NeedCreate;
     const bool DescribeOnly;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;

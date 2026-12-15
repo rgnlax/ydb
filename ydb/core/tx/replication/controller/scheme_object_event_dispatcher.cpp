@@ -325,6 +325,12 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         const auto type = Event.HasIndexDropped() ? Event.GetIndexDropped().GetType()
             : Event.HasIndexRenamed() ? Event.GetIndexRenamed().GetType() : Event.GetIndexAltered().GetType();
         const auto* index = findIndex(name);
+        if (!index && type == NKikimrSchemeOp::EIndexTypeGlobalAsync
+            && !AppData()->FeatureFlags.GetEnableAsyncIndexReplication())
+        {
+            Reply(NKikimrScheme::StatusSuccess);
+            return false;
+        }
         if (!index && Event.HasIndexDropped()) {
             Reply(NKikimrScheme::StatusSuccess);
             return false;
@@ -1056,6 +1062,11 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
             || (event.HasIndexAltered() && !validName(event.GetIndexAltered().GetName())))
         {
             return {.Action = EAction::Fail, .Error = "Invalid logical index name"};
+        }
+        if (event.HasIndexCreated() && event.GetIndexCreated().GetDefinition().GetType() == NKikimrSchemeOp::EIndexTypeGlobalAsync
+            && !AppData()->FeatureFlags.GetEnableAsyncIndexReplication())
+        {
+            return {.Action = EAction::Skip};
         }
     }
 
