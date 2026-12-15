@@ -88,6 +88,9 @@ private:
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
+        std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> IndexEvent;
+        std::optional<std::pair<TWorkerId, ui64>> IndexReporter;
+        bool WaitingForIndexEvent = false;
         TVector<ui64> WriteTxIdsBeforeSchemaChange;
 
         const TVector<ui64>& FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds);
@@ -239,7 +242,7 @@ private:
     void SendSchemeObjectEventResult(const TWorkerId& id, ui64 offset, const TActorContext& ctx);
     void FailSchemeObjectEventsTarget(NIceDb::TNiceDb& db, ui64 replicationId, TReplication::ITarget& target,
         const TString& error);
-    void StopTargetWorkers(ui64 replicationId, const TReplication::ITarget& target);
+    void StopFailedEventsTarget(ui64 replicationId, const TReplication::ITarget& target, const TActorContext& ctx);
     void StopWorker(ui32 nodeId, const TWorkerId& id);
     void RemoveWorker(const TWorkerId& id, const TActorContext& ctx);
     bool MaybeRemoveWorker(const TWorkerId& id, const TActorContext& ctx);

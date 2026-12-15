@@ -1,14 +1,20 @@
 #include "controller_impl.h"
 #include "dst_schema_changer.h"
+#include "target_discoverer.h"
 #include "target_table.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
+
+#include <util/generic/algorithm.h>
+
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -309,6 +315,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     bool RecheckHeartbeats = false;
     bool ProgressReplication = false;
     bool ProgressRemovedIndexes = false;
+    TVector<TActorId> StoppedIndexActors;
 
     void ReplyToReporter(const NKikimrReplication::TEvSchemaChangeReport& record) {
         if (record.GetCompleted()) {
@@ -398,6 +405,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString()),
+                NIceDb::TUpdate<Schema::Targets::IndexEvent>(TString()),
                 NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString())
             );
@@ -631,6 +639,11 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             // The source DROP has already removed the index stream.
             target->SetDstState(TReplication::EDstState::Removing);
             target->SetStreamState(TReplication::EStreamState::Removed);
+            const auto actor = Self->IndexReadyActors.find(std::make_pair(key.first, target->GetId()));
+            if (actor != Self->IndexReadyActors.end()) {
+                StoppedIndexActors.push_back(actor->second);
+                Self->IndexReadyActors.erase(actor);
+            }
             db.Table<Schema::Targets>().Key(key.first, target->GetId()).Update(
                 NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState())
             );
@@ -882,6 +895,9 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
+        for (const auto& actor : StoppedIndexActors) {
+            ctx.Send(actor, new TEvents::TEvPoison());
+        }
         if (ProgressReplication) {
             const auto id = TWorkerId::Parse(Event->Get()->Record.GetWorker());
             if (auto replication = Self->Find(id.ReplicationId())) {
@@ -932,7 +948,7 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
     auto* target = FindTarget(id);
     auto replication = Find(key.first);
     auto it = SchemaBarriers.find(key);
-    if (!target || !replication || it == SchemaBarriers.end()) {
+    if (!target || !replication || it == SchemaBarriers.end() || it->second.WaitingForIndexEvent) {
         return;
     }
 
@@ -950,6 +966,18 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         return;
     }
 
+    bool requireEvent = false;
+    TString eventIssue;
+    for (const auto* candidate : replication->GetTargets()) {
+        if (candidate->GetKind() == TReplication::ETargetKind::SchemeObjectEvents) {
+            requireEvent = true;
+            if (candidate->GetDstState() == TReplication::EDstState::Error) {
+                eventIssue = TStringBuilder() << "Cannot receive the required schema event: " << candidate->GetIssue();
+            }
+            break;
+        }
+    }
+
     const bool global = IsGlobalConsistency(*replication);
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
@@ -957,6 +985,11 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
             && !GlobalWriteTxs.GetAssignedTxIds().empty()
             && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
+        .RequireIndexEvent = requireEvent,
+        .IndexEventIssue = std::move(eventIssue),
+        .IndexEvent = it->second.IndexEvent,
+        .ReplicationPathId = replication->GetPathId(),
+        .Database = replication->GetDatabase(),
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
         key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));
@@ -1121,6 +1154,7 @@ void TController::TSchemaBarrierRelease::Send(TController& controller, const TAc
 class TController::TTxSchemaChangeDstAlterResult : public TTxBase {
     TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr Event;
     TSchemaBarrierRelease Release;
+    std::optional<std::pair<TWorkerId, ui64>> IndexReporter;
     bool RestartAlter = false;
     bool Failed = false;
 
@@ -1154,6 +1188,12 @@ public:
         }
 
         if (it->second.Phase != ESchemaBarrierPhase::Altering || it->second.DstAlterTxId != Event->Get()->DstAlterTxId) {
+            return true;
+        }
+
+        if (Event->Get()->WaitingForIndexEvent) {
+            it->second.WaitingForIndexEvent = !it->second.IndexEvent;
+            RestartAlter = !it->second.WaitingForIndexEvent;
             return true;
         }
 
@@ -1222,39 +1262,44 @@ public:
             }
         }
 
-        if (replication && it->second.Schema.HasIndexes()) {
+        if (replication && it->second.Schema.HasIndexes() && it->second.DstAlterTxId && Event->Get()->DstIndexPathId) {
             auto* base = replication->FindTarget(key.second);
             if (base && base->GetKind() == TReplication::ETargetKind::Table) {
                 for (const auto& index : it->second.Schema.GetIndexes().GetItems()) {
-                    if (index.GetType() != "GlobalSync") {
+                    auto type = NKikimrSchemeOp::EIndexTypeGlobal;
+                    if (const auto& change = it->second.IndexEvent) {
+                        if (!change->HasIndexCreated() || change->GetIndexCreated().GetDefinition().GetName() != index.GetName()) {
+                            continue;
+                        }
+                        type = change->GetIndexCreated().GetDefinition().GetType();
+                        if (!NTableIndex::HasReplicatedImplTables(type)) {
+                            continue;
+                        }
+                    } else if (index.GetType() != "GlobalSync") {
                         continue;
                     }
-
                     const auto src = CanonizePath(ChildPath(SplitPath(base->GetSrcPath()), index.GetName()));
-                    bool exists = false;
-                    for (const auto* target : replication->GetTargets()) {
-                        exists |= target->GetKind() == TReplication::ETargetKind::IndexTable
+                    if (AnyOf(replication->GetTargets(), [&](const auto* target) {
+                        return target->GetKind() == TReplication::ETargetKind::IndexTable
                             && target->GetDstState() != TReplication::EDstState::Removing
                             && target->GetSrcIndexPath() == src;
-                    }
-                    if (exists) {
+                    })) {
                         continue;
                     }
 
-                    const auto dst = CanonizePath(ChildPath(SplitPath(base->GetDstPath()),
-                        {index.GetName(), "indexImplTable"}));
-                    auto config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(src, dst, false);
-                    const auto tid = replication->AddTarget(TReplication::ETargetKind::IndexTable, config);
-                    replication->FindTarget(tid)->SetIndexBuild(true);
-                    auto& build = Self->IndexBuilds[{key.first, tid}];
-                    build.SetPhase(NKikimrReplication::TIndexBuildState::FILLING);
-                    build.SetSnapshotTxId(it->second.DstAlterTxId);
-                    db.Table<Schema::Targets>().Key(key.first, tid).Update(
-                        NIceDb::TUpdate<Schema::Targets::Kind>(TReplication::ETargetKind::IndexTable),
-                        NIceDb::TUpdate<Schema::Targets::SrcPath>(src),
-                        NIceDb::TUpdate<Schema::Targets::DstPath>(dst),
-                        NIceDb::TUpdate<Schema::Targets::IndexBuild>(build.SerializeAsString())
-                    );
+                    const auto dst = CanonizePath(ChildPath(SplitPath(base->GetDstPath()), index.GetName()));
+                    const TVector<TString> columns(index.GetIndexColumns().begin(), index.GetIndexColumns().end());
+                    TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> targets;
+                    AppendIndexTargets(targets, src, dst, type, columns);
+                    for (const auto& entry : targets) {
+                        const auto tid = Self->PersistNewTarget(db, *replication, entry);
+                        replication->FindTarget(tid)->SetIndexBuild(true);
+                        auto& build = Self->IndexBuilds[{key.first, tid}];
+                        build.SetPhase(NKikimrReplication::TIndexBuildState::FILLING);
+                        build.SetSnapshotTxId(it->second.DstAlterTxId);
+                        build.SetDstIndexPathId(Event->Get()->DstIndexPathId);
+                        Self->SaveIndexBuild(db, {key.first, tid}, build);
+                    }
                 }
                 db.Table<Schema::Replications>().Key(key.first).Update(
                     NIceDb::TUpdate<Schema::Replications::NextTargetId>(replication->GetNextTargetId())
@@ -1262,6 +1307,13 @@ public:
             }
         }
 
+        auto& barrier = it->second;
+        if (barrier.IndexEvent && barrier.IndexReporter) {
+            IndexReporter = std::exchange(barrier.IndexReporter, std::nullopt);
+            const auto& worker = IndexReporter->first;
+            Self->SchemeObjectEventDispatcher.PersistApplied(db, worker.ReplicationId(), worker.TargetId(),
+                barrier.IndexEvent->GetProducerId(), barrier.IndexEvent->GetSeqNo());
+        }
         const bool awaitPostSchemaHeartbeats = replication && IsGlobalConsistency(*replication);
         Release.Prepare(key, it->second, awaitPostSchemaHeartbeats ? ESchemaBarrierPhase::Verifying : ESchemaBarrierPhase::Applied, db);
 
@@ -1298,6 +1350,10 @@ public:
             return;
         }
 
+        if (Event->Get()->WaitingForIndexEvent) {
+            return;
+        }
+
         if (Failed) {
             if (auto replication = Self->Find(Event->Get()->ReplicationId)) {
                 replication->Progress(ctx);
@@ -1309,6 +1365,9 @@ public:
         }
 
         Release.Send(*Self, ctx);
+        if (IndexReporter) {
+            Self->SendSchemeObjectEventResult(IndexReporter->first, IndexReporter->second, ctx);
+        }
 
         Self->ProgressChecksumsAndAlters(ctx);
         Self->RunTxIndexBuild(ctx);

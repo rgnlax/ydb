@@ -3,6 +3,7 @@
 #include "sys_params.h"
 
 #include <ydb/core/base/defs.h>
+#include <ydb/core/base/row_version.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/datetime/base.h>
@@ -116,7 +117,8 @@ public:
         virtual bool IsExpectedStreamCreator(const TActorId& actorId) const = 0;
 
         virtual std::optional<bool> GetStreamSchemaChanges() const = 0;
-        virtual void SetStreamSchemaChanges(bool value) = 0;
+        virtual std::optional<TRowVersion> GetStreamCreatedAt() const = 0;
+        virtual void SetStreamMetadata(bool schemaChanges, std::optional<TRowVersion> createdAt) = 0;
 
         virtual const TString& GetIssue() const = 0;
         virtual void SetIssue(const TString& value) = 0;

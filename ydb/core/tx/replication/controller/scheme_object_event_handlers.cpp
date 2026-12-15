@@ -1,6 +1,7 @@
 #include "scheme_object_event_handlers.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/subdomains.pb.h>
@@ -1319,21 +1320,75 @@ public:
     }
 };
 
+class TIndexCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        const auto& definition = event.GetIndexCreated().GetDefinition();
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTable, dstPath);
+        auto& table = *tx.MutableAlterTable();
+        table.SetName(TString(ExtractBase(dstPath)));
+        auto& index = *table.AddTableIndexes();
+        index.SetName(definition.GetName());
+        index.SetType(NKikimrSchemeOp::EIndexTypeLocalBloomFilter);
+        index.SetState(NKikimrSchemeOp::EIndexStateReady);
+        *index.MutableKeyColumnNames() = definition.GetKeyColumnNames();
+        *index.MutableBloomFilterDescription() = definition.GetBloomFilterDescription();
+        auto& prefix = *table.MutablePartitionConfig()->AddByKeyFilterPrefixes();
+        prefix.SetPrefixLength(definition.KeyColumnNamesSize());
+        prefix.SetFalsePositiveProbability(definition.GetBloomFilterDescription().GetFalsePositiveProbability());
+        return tx;
+    }
+};
+
+class TIndexDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropIndex, dstPath);
+        auto& drop = *tx.MutableDropIndex();
+        drop.SetTableName(TString(ExtractBase(dstPath)));
+        drop.SetIndexName(event.GetIndexDropped().GetName());
+        return tx;
+    }
+};
+
+class TIndexRenamedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpMoveIndex, dstPath);
+        auto& move = *tx.MutableMoveIndex();
+        move.SetTablePath(dstPath);
+        move.SetSrcPath(event.GetIndexRenamed().GetName());
+        move.SetDstPath(event.GetIndexRenamed().GetNewName());
+        move.SetAllowOverwrite(false);
+        return tx;
+    }
+};
+
 class TIndexAlteredHandler: public ISchemeObjectEventHandler {
 public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
-        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterTable, dstPath);
-        auto& table = *tx.MutableAlterTable();
-        table.SetName(TString(ExtractBase(dstPath)));
         const auto& change = event.GetIndexAltered();
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetWorkingDir(dstPath + "/" + change.GetName());
+        auto& table = *tx.MutableAlterTable();
+        table.SetName(TString(NTableIndex::ImplTable));
         auto& config = *table.MutablePartitionConfig();
         if (change.HasPartitioningPolicy()) {
             config.MutablePartitioningPolicy()->CopyFrom(change.GetPartitioningPolicy());
         }
         if (change.FollowerGroupsSize()) {
             config.MutableFollowerGroups()->CopyFrom(change.GetFollowerGroups());
+        } else if (change.HasCrossDataCenterFollowerCount()) {
+            config.SetCrossDataCenterFollowerCount(change.GetCrossDataCenterFollowerCount());
         } else if (change.HasFollowerCount()) {
             config.SetFollowerCount(change.GetFollowerCount());
         }
@@ -1584,6 +1639,9 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
 
     static const TGroupRenamedHandler groupRenamed;
 
+    static const TIndexCreatedHandler indexCreated;
+    static const TIndexDroppedHandler indexDropped;
+    static const TIndexRenamedHandler indexRenamed;
     static const TIndexAlteredHandler indexAltered;
     static const TDatabaseAlteredHandler databaseAltered;
 
@@ -1743,6 +1801,12 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &streamingQueryDropped;
     case NKikimrSchemeObjectEvents::TEvent::kGroupRenamed:
         return &groupRenamed;
+    case NKikimrSchemeObjectEvents::TEvent::kIndexCreated:
+        return &indexCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kIndexDropped:
+        return &indexDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kIndexRenamed:
+        return &indexRenamed;
     case NKikimrSchemeObjectEvents::TEvent::kIndexAltered:
         return &indexAltered;
     case NKikimrSchemeObjectEvents::TEvent::kDatabaseAltered:

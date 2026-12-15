@@ -24,6 +24,7 @@
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 
+#include <algorithm>
 #include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -51,6 +52,10 @@ ui64 ResourceId(const NKikimrSchemeObjectEvents::TEvent& event) {
     default:
         return 0;
     }
+}
+
+bool IsIndexEvent(const NKikimrSchemeObjectEvents::TEvent& event) {
+    return event.HasIndexCreated() || event.HasIndexDropped() || event.HasIndexRenamed() || event.HasIndexAltered();
 }
 
 class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApplier> {
@@ -267,6 +272,92 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         Reply(NKikimrScheme::StatusSuccess);
     }
 
+    bool PrepareIndexOperation(const NKikimrSchemeOp::TPathDescription& dst, NKikimrSchemeOp::TModifyScheme& tx) {
+        const auto& config = dst.GetTable().GetReplicationConfig();
+        if (!dst.HasTable() || !ExpectedPathId || dst.GetSelf().GetPathId() != ExpectedPathId
+            || dst.GetSelf().GetSchemeshardId() != SchemeShardId || !config.HasOwnerPathId()
+            || TPathId::FromProto(config.GetOwnerPathId()) != ReplicationPathId
+            || config.GetMode() != NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY)
+        {
+            Fail(NKikimrScheme::StatusPreconditionFailed, "Expected an owned replica table for an index change");
+            return false;
+        }
+        tx.AddApplyIf()->SetPathId(ExpectedPathId);
+
+        const auto findIndex = [&](const TString& name) -> const NKikimrSchemeOp::TIndexDescription* {
+            for (const auto& index : dst.GetTable().GetTableIndexes()) {
+                if (index.GetName() == name) {
+                    return &index;
+                }
+            }
+            return nullptr;
+        };
+        if (Event.HasIndexCreated()) {
+            const auto& definition = Event.GetIndexCreated().GetDefinition();
+            const auto* index = findIndex(definition.GetName());
+            if (index) {
+                if (index->GetType() == definition.GetType() && index->GetState() == NKikimrSchemeOp::EIndexStateReady
+                    && std::equal(index->GetKeyColumnNames().begin(), index->GetKeyColumnNames().end(),
+                        definition.GetKeyColumnNames().begin(), definition.GetKeyColumnNames().end())
+                    && std::equal(index->GetDataColumnNames().begin(), index->GetDataColumnNames().end(),
+                        definition.GetDataColumnNames().begin(), definition.GetDataColumnNames().end())
+                    && index->GetBloomFilterDescription().GetFalsePositiveProbability()
+                        == definition.GetBloomFilterDescription().GetFalsePositiveProbability())
+                {
+                    Reply(NKikimrScheme::StatusSuccess);
+                } else {
+                    Fail(NKikimrScheme::StatusPreconditionFailed, "Destination index conflicts with the source definition");
+                }
+                return false;
+            }
+            if (definition.GetType() != NKikimrSchemeOp::EIndexTypeLocalBloomFilter
+                || !definition.KeyColumnNamesSize() || !definition.HasBloomFilterDescription())
+            {
+                Fail(NKikimrScheme::StatusPreconditionFailed, "Creating a global index requires a matching CDC barrier");
+                return false;
+            }
+            ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
+            return true;
+        }
+
+        const auto& name = Event.HasIndexDropped() ? Event.GetIndexDropped().GetName()
+            : Event.HasIndexRenamed() ? Event.GetIndexRenamed().GetName() : Event.GetIndexAltered().GetName();
+        const auto type = Event.HasIndexDropped() ? Event.GetIndexDropped().GetType()
+            : Event.HasIndexRenamed() ? Event.GetIndexRenamed().GetType() : Event.GetIndexAltered().GetType();
+        const auto* index = findIndex(name);
+        if (!index && type == NKikimrSchemeOp::EIndexTypeGlobalAsync
+            && !AppData()->FeatureFlags.GetEnableAsyncIndexReplication())
+        {
+            Reply(NKikimrScheme::StatusSuccess);
+            return false;
+        }
+        if (!index && Event.HasIndexDropped()) {
+            Reply(NKikimrScheme::StatusSuccess);
+            return false;
+        }
+        if (!index && Event.HasIndexRenamed()) {
+            const auto* renamed = findIndex(Event.GetIndexRenamed().GetNewName());
+            if (renamed && renamed->GetType() == type && renamed->GetState() == NKikimrSchemeOp::EIndexStateReady) {
+                Reply(NKikimrScheme::StatusSuccess);
+                return false;
+            }
+        }
+        if (!index || index->GetType() != type || !index->GetLocalPathId() || index->GetPathOwnerId() != SchemeShardId
+            || (Event.HasIndexDropped() && type != NKikimrSchemeOp::EIndexTypeLocalBloomFilter))
+        {
+            Fail(NKikimrScheme::StatusPreconditionFailed, "Destination index does not match the requested change");
+            return false;
+        }
+        if (index->GetState() != NKikimrSchemeOp::EIndexStateReady) {
+            Retry();
+            return false;
+        }
+
+        tx.AddApplyIf()->SetPathId(index->GetLocalPathId());
+        ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
+        return true;
+    }
+
     void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
         auto operation = Handler.BuildOperation(Event, DstPath, dst);
         if (auto* classifier = std::get_if<NKikimrSchemeObjectEvents::TApplyClassifier>(&operation)) {
@@ -309,6 +400,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 TPathId(SchemeShardId, ExpectedPathId).ToProto(tx.MutableCreateColumnTable()->MutableColumnStorePathId());
                 tx.AddApplyIf()->SetPathId(ExpectedPathId);
             }
+        }
+        if (IsIndexEvent(Event) && !PrepareIndexOperation(dst, tx)) {
+            return;
         }
         switch (OperationType) {
         case NKikimrSchemeOp::ESchemeOpAlterExtSubDomain:
@@ -789,6 +883,8 @@ TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObject
                 decision.ChangedPathId = target->GetDstPathId().LocalPathId;
             } else if (event.HasTopicAltered() && AppData()->FeatureFlags.GetEnableTopicSchemaReplication()) {
                 decision.Action = EAction::Skip;
+            } else if (event.HasTableAltered() && !target->GetStreamSchemaChanges().has_value()) {
+                decision.Action = EAction::Wait;
             } else if (event.HasTableAltered() && !event.GetTableAltered().HasSettings()
                 && target->GetStreamSchemaChanges().value_or(false))
             {
@@ -957,6 +1053,25 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         }
     }
 
+    if (IsIndexEvent(event)) {
+        const auto validName = [](const TString& name) {
+            return name && name != "." && name != ".." && !name.Contains('/') && !NNaming::IsInternalName(name);
+        };
+        if ((event.HasIndexCreated() && !validName(event.GetIndexCreated().GetDefinition().GetName()))
+            || (event.HasIndexDropped() && !validName(event.GetIndexDropped().GetName()))
+            || (event.HasIndexRenamed() && (!validName(event.GetIndexRenamed().GetName())
+                || !validName(event.GetIndexRenamed().GetNewName())))
+            || (event.HasIndexAltered() && !validName(event.GetIndexAltered().GetName())))
+        {
+            return {.Action = EAction::Fail, .Error = "Invalid logical index name"};
+        }
+        if (event.HasIndexCreated() && event.GetIndexCreated().GetDefinition().GetType() == NKikimrSchemeOp::EIndexTypeGlobalAsync
+            && !AppData()->FeatureFlags.GetEnableAsyncIndexReplication())
+        {
+            return {.Action = EAction::Skip};
+        }
+    }
+
     if (event.HasChangefeedCreated()
         && event.GetChangefeedCreated().GetPartitioningMode() != NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
     {
@@ -1059,6 +1174,17 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
     }
     const auto key = std::make_tuple(replication.GetId(), targetId, it->second.ProducerId, lookupId);
     const auto* expected = CreatedPaths.FindPtr(key);
+    if (IsIndexEvent(event)) {
+        expected = nullptr;
+        for (const auto* target : replication.GetTargets()) {
+            if (target->GetKind() == TReplication::ETargetKind::Table
+                && target->GetDstState() == TReplication::EDstState::Ready && target->GetDstPath() == it->second.DstPath)
+            {
+                expected = &target->GetDstPathId().LocalPathId;
+                break;
+            }
+        }
+    }
     ui64 expectedNodeId = 0;
     if (ResourceId(event)) {
         const auto& node = event.GetEntity().GetPath().GetPathId();

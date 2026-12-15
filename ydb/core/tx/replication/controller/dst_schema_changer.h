@@ -2,6 +2,8 @@
 
 #include "replication.h"
 
+#include <ydb/core/scheme_object_events/protos/events.pb.h>
+
 namespace NKikimrReplication {
     class TSchemaChange;
 }
@@ -15,6 +17,12 @@ struct TSchemaChangeDstAlterSettings {
     TString IndexName;
     ui64 SnapshotTxId = 0;
     bool CancelIndex = false;
+    ui64 IndexPathId = 0;
+    bool RequireIndexEvent = false;
+    TString IndexEventIssue;
+    std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> IndexEvent;
+    TPathId ReplicationPathId;
+    TString Database;
 };
 
 // Reconciles an OLTP replica table with a complete source schema snapshot.

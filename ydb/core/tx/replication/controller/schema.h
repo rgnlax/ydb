@@ -104,6 +104,7 @@ struct TControllerSchema: NIceDb::Schema {
         struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
         // Set while a schema-sync round has to decide on this worker error.
         struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
+        struct IndexEvent: Column<23, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -128,7 +129,8 @@ struct TControllerSchema: NIceDb::Schema {
             PendingDstPathLocalId,
             IndexBuild,
             SrcIsImpl,
-            HeldError
+            HeldError,
+            IndexEvent
         >;
     };
 
@@ -139,9 +141,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct State: Column<4, NScheme::NTypeIds::Uint8> { using Type = TReplication::EStreamState; };
         struct ConsumerName: Column<5, NScheme::NTypeIds::Utf8> {};
         struct SchemaChanges: Column<6, NScheme::NTypeIds::Bool> {};
+        struct CreateStep: Column<7, NScheme::NTypeIds::Uint64> {};
+        struct CreateTxId: Column<8, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<ReplicationId, TargetId>;
-        using TColumns = TableColumns<ReplicationId, TargetId, Name, State, ConsumerName, SchemaChanges>;
+        using TColumns = TableColumns<ReplicationId, TargetId, Name, State, ConsumerName, SchemaChanges, CreateStep, CreateTxId>;
     };
 
     struct TxIds: Table<5> {

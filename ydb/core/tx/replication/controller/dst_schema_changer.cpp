@@ -5,10 +5,12 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
+#include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -355,72 +357,160 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         return true;
     }
 
+    static TString IndexTypeName(NKikimrSchemeOp::EIndexType type) {
+        if (type == NKikimrSchemeOp::EIndexTypeGlobal) {
+            return "GlobalSync";
+        }
+        const TString name = NKikimrSchemeOp::EIndexType_Name(type);
+        return name.substr(TStringBuf("EIndexType").size());
+    }
+
+    template <class TDefinition>
+    static bool MatchesIndex(const NKikimrReplication::TSchemaChange::TIndex& expected, const TDefinition& index) {
+        return expected.GetType() == IndexTypeName(index.GetType())
+            && std::equal(expected.GetIndexColumns().begin(), expected.GetIndexColumns().end(),
+                index.GetKeyColumnNames().begin(), index.GetKeyColumnNames().end())
+            && std::equal(expected.GetDataColumns().begin(), expected.GetDataColumns().end(),
+                index.GetDataColumnNames().begin(), index.GetDataColumnNames().end());
+    }
+
+    bool IsAsyncBuild() const {
+        return IndexEvent && IndexEvent->HasIndexCreated()
+            && IndexEvent->GetIndexCreated().GetDefinition().GetType() == NKikimrSchemeOp::EIndexTypeGlobalAsync;
+    }
+
     bool CheckAndBuildIndexes(const NKikimrSchemeOp::TTableDescription& current,
             const TString& path, TString& error)
     {
         NotReplicatedIndexes.clear();
+        AsyncTablePath.clear();
+        DstIndexPathId = 0;
+        WaitingForRename = false;
         THashMap<TString, const NKikimrReplication::TSchemaChange::TIndex*> desired;
         for (const auto& index : DesiredSchema.GetIndexes().GetItems()) {
-            if (!desired.emplace(index.GetName(), &index).second) {
+            if (index.GetType() != "LocalBloomFilter" && !desired.emplace(index.GetName(), &index).second) {
                 error = "schema change contains duplicate indexes";
                 return false;
             }
         }
 
-        TString dropped;
+        const auto* definition = IndexEvent && IndexEvent->HasIndexCreated()
+            ? &IndexEvent->GetIndexCreated().GetDefinition() : nullptr;
+        if (IndexEvent) {
+            const auto txId = definition ? IndexEvent->GetIndexCreated().GetBarrierTxId()
+                : IndexEvent->GetIndexDropped().GetBarrierTxId();
+            if (!txId || DesiredSchema.GetVersion().GetStep() != IndexEvent->GetVersion()
+                || DesiredSchema.GetVersion().GetTxId() != txId)
+            {
+                error = "index event belongs to a different CDC barrier";
+                return false;
+            }
+            const auto& config = current.GetReplicationConfig();
+            if (!ReplicationPathId || !config.HasOwnerPathId()
+                || TPathId::FromProto(config.GetOwnerPathId()) != ReplicationPathId
+                || config.GetMode() != NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY)
+            {
+                error = "replica owner changed before the index operation";
+                return false;
+            }
+            if (definition) {
+                const auto it = desired.find(definition->GetName());
+                if (it == desired.end() || definition->GetType() == NKikimrSchemeOp::EIndexTypeInvalid
+                    || !MatchesIndex(*it->second, *definition) || definition->IndexImplTableDescriptionsSize()
+                    || definition->HasState() || definition->GetHnswIndexDescription().HasTablePath()
+                    || definition->GetHnswIndexDescription().HasIndexPath()
+                    || definition->GetHnswIndexDescription().HasEmbeddingColumnId())
+                {
+                    error = "index creation event does not match the CDC schema";
+                    return false;
+                }
+            } else if (!IndexEvent->HasIndexDropped() || desired.contains(IndexEvent->GetIndexDropped().GetName())) {
+                error = "index drop event does not match the CDC schema";
+                return false;
+            }
+        }
+
+        const NKikimrSchemeOp::TIndexDescription* dropped = nullptr;
         for (const auto& index : current.GetTableIndexes()) {
+            if (index.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+                continue;
+            }
             const auto it = desired.find(index.GetName());
             if (it == desired.end()) {
                 if (dropped) {
                     error = "dropping multiple indexes in one schema change is not supported";
                     return false;
                 }
-
-                dropped = index.GetName();
+                dropped = &index;
                 continue;
             }
-
-            const auto& expected = *it->second;
-            const TString typeName = NKikimrSchemeOp::EIndexType_Name(index.GetType());
-            const TString type = index.GetType() == NKikimrSchemeOp::EIndexTypeGlobal
-                ? TString("GlobalSync") : typeName.substr(TStringBuf("EIndexType").size());
-            const bool sameKeys = std::equal(expected.GetIndexColumns().begin(), expected.GetIndexColumns().end(),
-                index.GetKeyColumnNames().begin(), index.GetKeyColumnNames().end());
-            const bool sameData = std::equal(expected.GetDataColumns().begin(), expected.GetDataColumns().end(),
-                index.GetDataColumnNames().begin(), index.GetDataColumnNames().end());
-            if (expected.GetType() != type || !sameKeys || !sameData) {
+            if (!MatchesIndex(*it->second, index)) {
                 error = TStringBuilder() << "destination index differs from source schema: " << index.GetName();
                 return false;
             }
-
+            if (definition && definition->GetName() == index.GetName()) {
+                DstIndexPathId = index.GetLocalPathId();
+                if (IsAsyncBuild() && AlterCompletionConfirmed && index.GetState() != NKikimrSchemeOp::EIndexStateReady) {
+                    error = "destination asynchronous index did not reach Ready";
+                    return false;
+                }
+            } else if (!IndexEvent && index.GetType() == NKikimrSchemeOp::EIndexTypeGlobal
+                && index.GetState() == NKikimrSchemeOp::EIndexStateWriteOnly)
+            {
+                DstIndexPathId = index.GetLocalPathId();
+            }
             desired.erase(it);
+        }
+
+        if (RequireIndexEvent && !IndexEvent && dropped && dropped->GetType() == NKikimrSchemeOp::EIndexTypeGlobalAsync
+            && desired.size() == 1 && MatchesIndex(*desired.begin()->second, *dropped))
+        {
+            WaitingForRename = true;
+            return true;
         }
 
         const NKikimrReplication::TSchemaChange::TIndex* added = nullptr;
         for (const auto& [name, index] : desired) {
-            if (index->GetType() == "GlobalSync") {
+            if (index->GetType() == "GlobalSync" || (definition && definition->GetName() == name)) {
                 if (added || dropped || HasTableChanges()) {
                     error = "combined ADD INDEX and other schema changes are not supported";
                     return false;
                 }
-
                 added = index;
                 continue;
             }
-
+            if (RequireIndexEvent && !IndexEvent
+                && (index->GetType() != "GlobalAsync" || AppData()->FeatureFlags.GetEnableAsyncIndexReplication()))
+            {
+                WaitingForIndexEvent = true;
+                return true;
+            }
             const auto& type = index->GetType();
-            // Keep the same filtering as initial destination creation. An
-            // index excluded there does not become an ADD on a later snapshot.
-            const bool asyncReplication = AppData()->FeatureFlags.GetEnableAsyncIndexReplication();
-            if (type == "GlobalUnique" || (type == "GlobalAsync" && asyncReplication)) {
+            if (type == "GlobalUnique" || (type == "GlobalAsync" && AppData()->FeatureFlags.GetEnableAsyncIndexReplication())) {
                 error = TStringBuilder() << "ADD INDEX replication is not supported: " << name;
                 return false;
             }
-
             NotReplicatedIndexes.push_back(name);
         }
 
+        if ((added || dropped) && RequireIndexEvent && !IndexEvent) {
+            WaitingForIndexEvent = true;
+            return true;
+        }
+
         if (added) {
+            if (IndexEvent && (!definition || definition->GetName() != added->GetName())) {
+                error = "unexpected additional index in the CDC schema";
+                return false;
+            }
+            if (IsAsyncBuild()) {
+                if (!AppData()->FeatureFlags.GetEnableAsyncIndexReplication()) {
+                    error = "asynchronous index replication is disabled";
+                    return false;
+                }
+                AsyncTablePath = path;
+                return true;
+            }
             if (!GlobalConsistency) {
                 error = "ADD SYNC INDEX replication requires global consistency";
                 return false;
@@ -432,18 +522,28 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             auto& build = *Alter.MutableInitiateIndexBuild();
             build.SetTable(path);
             build.SetForReplication(true);
-            auto& index = *build.MutableIndex();
-            index.SetName(added->GetName());
-            index.SetType(NKikimrSchemeOp::EIndexTypeGlobal);
-            *index.MutableKeyColumnNames() = added->GetIndexColumns();
-            *index.MutableDataColumnNames() = added->GetDataColumns();
+            if (definition) {
+                ReplicationPathId.ToProto(Alter.MutableExpectedReplicationOwnerPathId());
+                *build.MutableIndex() = *definition;
+            } else {
+                auto& index = *build.MutableIndex();
+                index.SetName(added->GetName());
+                index.SetType(NKikimrSchemeOp::EIndexTypeGlobal);
+                *index.MutableKeyColumnNames() = added->GetIndexColumns();
+                *index.MutableDataColumnNames() = added->GetDataColumns();
+            }
             return true;
         }
 
         if (!dropped) {
             return true;
         }
-
+        if (IndexEvent && (IndexEvent->GetIndexDropped().GetName() != dropped->GetName()
+            || IndexEvent->GetIndexDropped().GetType() != dropped->GetType()))
+        {
+            error = "unexpected index to drop at the destination";
+            return false;
+        }
         if (HasTableChanges()) {
             error = "combined DROP INDEX and table alteration is not supported";
             return false;
@@ -460,7 +560,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         Alter.SetInternal(true);
         Alter.SetWorkingDir(TString(ExtractParent(path)));
         Alter.MutableDropIndex()->SetTableName(parts.back());
-        Alter.MutableDropIndex()->SetIndexName(dropped);
+        Alter.MutableDropIndex()->SetIndexName(dropped->GetName());
+        if (IndexEvent) {
+            ReplicationPathId.ToProto(Alter.MutableExpectedReplicationOwnerPathId());
+        }
+        Alter.AddApplyIf()->SetPathId(dropped->GetLocalPathId());
         return true;
     }
 
@@ -473,6 +577,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
     bool HasChanges() const {
         return HasTableChanges()
+            || !AsyncTablePath.empty()
             || Alter.HasDropIndex()
             || Alter.HasInitiateIndexBuild()
             || Alter.HasApplyIndexBuild()
@@ -494,13 +599,22 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             found = true;
             const auto state = index.GetState();
             const bool validState = state == NKikimrSchemeOp::EIndexStateWriteOnly
-                || state == NKikimrSchemeOp::EIndexStateReady;
-            if (index.GetType() != NKikimrSchemeOp::EIndexTypeGlobal || !validState) {
+                || state == NKikimrSchemeOp::EIndexStateReady || state == NKikimrSchemeOp::EIndexStateNotReady;
+            if (!NTableIndex::HasReplicatedImplTables(index.GetType()) || !validState
+                || (IndexPathId && index.GetLocalPathId() != IndexPathId)) {
                 error = "Unexpected replica index type or state";
                 return NKikimrScheme::StatusPreconditionFailed;
             }
 
-            if (index.GetState() == NKikimrSchemeOp::EIndexStateWriteOnly) {
+            if (index.GetState() != NKikimrSchemeOp::EIndexStateReady) {
+                if (IndexPathId) {
+                    Alter.AddApplyIf()->SetPathId(IndexPathId);
+                }
+                if (ReplicationPathId && (current.GetReplicationConfig().HasOwnerPathId()
+                    || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership()))
+                {
+                    ReplicationPathId.ToProto(Alter.MutableExpectedReplicationOwnerPathId());
+                }
                 Alter.SetOperationType(CancelIndex ? NKikimrSchemeOp::ESchemeOpCancelIndexBuild
                     : NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
                 Alter.SetInternal(true);
@@ -552,7 +666,24 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return Error(NKikimrScheme::StatusPreconditionFailed, error);
         }
 
+        if ((WaitingForRename || WaitingForIndexEvent) && IndexEventIssue) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, IndexEventIssue);
+        }
+        if (WaitingForRename) {
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            return;
+        }
+        if (WaitingForIndexEvent) {
+            auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
+            result->WaitingForIndexEvent = true;
+            Send(Parent, result.Release());
+            return PassAway();
+        }
+
         if (!HasChanges()) {
+            if (IsAsyncBuild() && !AlterCompletionConfirmed && TxId) {
+                return PollAsyncIndex();
+            }
             // SchemeShard publishes the new description at planning time,
             // before all destination shards finish ProposedWaitParts. The
             // persisted TxId may still own an in-flight DDL after recovery.
@@ -569,7 +700,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 TStringBuilder() << "destination schema differs after the DDL transaction completed: " << error);
         }
 
-        if (StopBeforeTableChange && HasTableChanges()) {
+        if (StopBeforeTableChange && (HasTableChanges() || IsAsyncBuild())) {
             auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
             result->StoppedBeforeTableChange = true;
             Send(Parent, result.Release());
@@ -588,7 +719,94 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         ProposeAlter();
     }
 
+    void CreateAsyncIndex() {
+        const auto& definition = IndexEvent->GetIndexCreated().GetDefinition();
+        NKikimrIndexBuilder::TIndexBuildSettings settings;
+        settings.set_source_path(AsyncTablePath);
+        auto& index = *settings.mutable_index();
+        index.set_name(definition.GetName());
+        index.mutable_global_async_index();
+        index.mutable_index_columns()->Assign(definition.GetKeyColumnNames().begin(), definition.GetKeyColumnNames().end());
+        index.mutable_data_columns()->Assign(definition.GetDataColumnNames().begin(), definition.GetDataColumnNames().end());
+
+        auto request = MakeHolder<TEvIndexBuilder::TEvCreateRequest>(TxId, Database, std::move(settings));
+        request->Record.SetInternal(true);
+        ReplicationPathId.ToProto(request->Record.MutableExpectedReplicationOwnerPathId());
+        DstPathId.ToProto(request->Record.MutableExpectedTablePathId());
+        Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), SchemeShardId, true));
+        Become(&TThis::StateAsyncIndex);
+    }
+
+    void PollAsyncIndex() {
+        Send(PipeCache, new TEvPipeCache::TEvForward(
+            new TEvIndexBuilder::TEvGetRequest(Database, TxId), SchemeShardId, true));
+        Become(&TThis::StateAsyncIndex);
+    }
+
+    STATEFN(StateAsyncIndex) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvIndexBuilder::TEvCreateResponse, Handle);
+            hFunc(TEvIndexBuilder::TEvGetResponse, Handle);
+            sFunc(TEvents::TEvWakeup, PollAsyncIndex);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void Handle(TEvIndexBuilder::TEvCreateResponse::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        if (record.GetTxId() != TxId) {
+            return;
+        }
+        switch (record.GetStatus()) {
+        case Ydb::StatusIds::SUCCESS:
+        case Ydb::StatusIds::ALREADY_EXISTS:
+            return PollAsyncIndex();
+        case Ydb::StatusIds::OVERLOADED:
+        case Ydb::StatusIds::UNAVAILABLE:
+            return RetryAllocate();
+        default: {
+            TStringBuilder reason;
+            reason << "replica asynchronous index creation failed with " << Ydb::StatusIds::StatusCode_Name(record.GetStatus());
+            if (record.IssuesSize()) {
+                reason << ": " << record.GetIssues(0).message();
+            }
+            return Error(NKikimrScheme::StatusPreconditionFailed, reason);
+        }
+        }
+    }
+
+    void Handle(TEvIndexBuilder::TEvGetResponse::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        if (record.GetStatus() == Ydb::StatusIds::OVERLOADED || record.GetStatus() == Ydb::StatusIds::UNAVAILABLE) {
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            return;
+        }
+        const auto& build = record.GetIndexBuild();
+        if (record.GetStatus() != Ydb::StatusIds::SUCCESS || build.GetId() != TxId
+            || !build.GetSettings().index().has_global_async_index()
+            || build.GetSettings().index().name() != IndexEvent->GetIndexCreated().GetDefinition().GetName())
+        {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Lost replica asynchronous index build");
+        }
+        switch (build.GetState()) {
+        case Ydb::Table::IndexBuildState::STATE_DONE:
+            AlterCompletionConfirmed = true;
+            return DescribeDst();
+        case Ydb::Table::IndexBuildState::STATE_PREPARING:
+        case Ydb::Table::IndexBuildState::STATE_TRANSFERING_DATA:
+        case Ydb::Table::IndexBuildState::STATE_APPLYING:
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            return;
+        default:
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Replica asynchronous index build did not finish");
+        }
+    }
+
     void ProposeAlter() {
+        if (IsAsyncBuild()) {
+            return CreateAsyncIndex();
+        }
         auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
         *ev->Record.AddTransaction() = Alter;
         MayHaveProposedTxId = true;
@@ -675,11 +893,13 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     }
 
     void RetryAllocate() {
+        Become(&TThis::StateProposeAlter);
         Schedule(RetryInterval, new TEvents::TEvWakeup);
     }
 
     void Success() {
         auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
+        result->DstIndexPathId = DstIndexPathId;
         result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
         Sort(result->NotReplicatedIndexes);
         Send(Parent, result.Release());
@@ -731,6 +951,12 @@ public:
         , ReadyIndex(settings.IndexName)
         , SnapshotTxId(settings.SnapshotTxId)
         , CancelIndex(settings.CancelIndex)
+        , IndexPathId(settings.IndexPathId)
+        , RequireIndexEvent(settings.RequireIndexEvent)
+        , IndexEventIssue(settings.IndexEventIssue)
+        , IndexEvent(settings.IndexEvent)
+        , ReplicationPathId(settings.ReplicationPathId)
+        , Database(settings.Database)
         , StartedWithTxId(settings.TxId != 0)
     {
     }
@@ -767,6 +993,16 @@ private:
     const TString ReadyIndex;
     const ui64 SnapshotTxId;
     const bool CancelIndex;
+    const ui64 IndexPathId;
+    const bool RequireIndexEvent;
+    const TString IndexEventIssue;
+    const std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> IndexEvent;
+    const TPathId ReplicationPathId;
+    const TString Database;
+    TString AsyncTablePath;
+    bool WaitingForIndexEvent = false;
+    bool WaitingForRename = false;
+    ui64 DstIndexPathId = 0;
     const bool StartedWithTxId;
     bool MayHaveProposedTxId = false;
     bool AlterCompletionConfirmed = false;

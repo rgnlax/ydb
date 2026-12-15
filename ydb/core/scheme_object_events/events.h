@@ -535,6 +535,33 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TGroupRenamed> {
 };
 
 template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TIndexCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TIndexCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableIndexCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TIndexDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TIndexDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableIndexDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TIndexRenamed> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TIndexRenamed& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableIndexRenamed();
+    }
+};
+
+template <>
 struct TEventTraits<NKikimrSchemeObjectEvents::TIndexAltered> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Settings;

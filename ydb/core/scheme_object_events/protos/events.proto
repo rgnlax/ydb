@@ -352,10 +352,30 @@ message TGroupRenamed {
     optional string NewName = 2;
 }
 
+message TIndexCreated {
+    optional NKikimrSchemeOp.TIndexCreationConfig Definition = 1;
+    optional uint64 BarrierTxId = 2;
+}
+
+message TIndexDropped {
+    optional string Name = 1;
+    optional NKikimrSchemeOp.EIndexType Type = 2;
+    optional uint64 BarrierTxId = 3;
+}
+
+message TIndexRenamed {
+    optional string Name = 1;
+    optional string NewName = 2;
+    optional NKikimrSchemeOp.EIndexType Type = 3;
+}
+
 message TIndexAltered {
+    optional string Name = 4;
+    optional NKikimrSchemeOp.EIndexType Type = 5;
     optional NKikimrSchemeOp.TPartitioningPolicy PartitioningPolicy = 1;
     repeated NKikimrHive.TFollowerGroup FollowerGroups = 2;
     optional uint64 FollowerCount = 3;
+    optional uint32 CrossDataCenterFollowerCount = 6;
 }
 
 message TDatabaseAltered {
@@ -561,6 +581,9 @@ message TEvent {
         TAsyncReplicationCreated AsyncReplicationCreated = 155;
         TAsyncReplicationAltered AsyncReplicationAltered = 156;
         TAsyncReplicationDropped AsyncReplicationDropped = 157;
+        TIndexCreated IndexCreated = 161;
+        TIndexDropped IndexDropped = 162;
+        TIndexRenamed IndexRenamed = 163;
         TIndexAltered IndexAltered = 150;
         TDatabaseAltered DatabaseAltered = 151;
         TGroupRenamed GroupRenamed = 149;

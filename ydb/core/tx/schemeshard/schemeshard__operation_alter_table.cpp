@@ -1,7 +1,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard__table_events.h"
-#include <ydb/core/base/table_index.h>
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
 #include "index/index_utils.h"
@@ -9,6 +9,7 @@
 #include <ydb/core/base/auth.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/subdomain.h>
+#include <ydb/core/base/table_index.h>
 
 #include <util/generic/algorithm.h>
 
@@ -666,6 +667,7 @@ public:
                 change.MutablePartitioningPolicy()->CopyFrom(current.GetPartitioningPolicy());
             }
             if (previous.GetFollowerCount() != current.GetFollowerCount()
+                || previous.GetCrossDataCenterFollowerCount() != current.GetCrossDataCenterFollowerCount()
                 || previous.FollowerGroupsSize() != current.FollowerGroupsSize()
                 || !std::equal(previous.GetFollowerGroups().begin(), previous.GetFollowerGroups().end(),
                     current.GetFollowerGroups().begin(), [](const auto& lhs, const auto& rhs) {
@@ -674,12 +676,18 @@ public:
             {
                 if (current.FollowerGroupsSize()) {
                     change.MutableFollowerGroups()->CopyFrom(current.GetFollowerGroups());
+                } else if (current.HasCrossDataCenterFollowerCount()) {
+                    change.SetCrossDataCenterFollowerCount(current.GetCrossDataCenterFollowerCount());
                 } else {
                     change.SetFollowerCount(current.GetFollowerCount());
                 }
             }
-            if (change.ByteSizeLong()) {
-                PublishSchemeObjectEvent(context, db, tablePath, table->AlterVersion, std::move(change));
+            const auto indexPath = tablePath.Parent();
+            const auto basePath = indexPath.Parent();
+            if (change.ByteSizeLong() && !context.SS->Tables.at(basePath.Base()->PathId)->IsAsyncReplica()) {
+                change.SetName(indexPath.LeafName());
+                change.SetType(parentIndex->second->Type);
+                PublishSchemeObjectEvent(context, db, basePath, table->AlterVersion, std::move(change), indexPath.Base()->PathId);
             }
         } else {
             table->FinishAlter();
@@ -1580,6 +1588,16 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
         return {CreateAlterTable(id, tx)};
     }
 
+    const bool indexChange = !alter.HasReplicationConfig() && (alter.TableIndexesSize() || path.IsInsideTableIndexPath());
+    if (tx.HasExpectedReplicationOwnerPathId() && indexChange) {
+        const auto base = path.IsInsideTableIndexPath() ? path.Parent().Parent() : path;
+        const auto checks = base.Check();
+        checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(tx), false);
+        if (!checks || !base.IsAsyncReplicaTable()) {
+            return {CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Replica index owner changed")};
+        }
+    }
+
     // Fence cleanup before creating sub-operations for an index table.
     if (tx.HasExpectedReplicationOwnerPathId()) {
         const auto checks = path.Check().NotUnderOperation();
@@ -1594,6 +1612,9 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
             const auto& config = table->second->ReplicationConfig();
             if (config.HasOwnerPathId()
                 && TPathId::FromProto(config.GetOwnerPathId()) != TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId())) {
+                if (indexChange) {
+                    return {CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Replica index owner changed")};
+                }
                 return {CreateReject(id, NKikimrScheme::StatusSuccess,
                     "Table is owned by another replication; cleanup skipped")};
             }
@@ -1640,7 +1661,7 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
         && (!CheckAllowedFields(alter, {"Name", "PathId", "PartitionConfig", "ReplicationConfig", "IncrementalBackupConfig"})
             || (alter.HasPartitionConfig()
                 && !CheckAllowedFields(alter.GetPartitionConfig(), tx.GetInternal()
-                    ? THashSet<TString>{"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies", "CompactionPolicy"}
+                    ? THashSet<TString>{"PartitioningPolicy", "FollowerCount", "CrossDataCenterFollowerCount", "FollowerGroups", "ColumnFamilies", "CompactionPolicy"}
                     : THashSet<TString>{"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies"})
             )
             || !CheckDefaultColumnFamilies(alter.GetPartitionConfig())
