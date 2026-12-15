@@ -82,7 +82,8 @@ namespace NKikimr {
         bool ApplyStorageSettings(
                 const Ydb::Table::StorageSettings& settings,
                 Ydb::StatusIds::StatusCode* code,
-                TString* error)
+                TString* error,
+                bool isAlter = false)
         {
             if (settings.has_tablet_commit_log0()) {
                 auto* dst = MutableDefaultFamily()->MutableStorageConfig()->MutableSysLog();
@@ -119,7 +120,9 @@ namespace NKikimr {
                 }
                 case Ydb::FeatureFlag::DISABLED: {
                     auto* dst = MutableDefaultFamily()->MutableStorageConfig();
-                    if (dst->HasExternalThreshold()) {
+                    if (isAlter) {
+                        dst->SetExternalThreshold(0);
+                    } else {
                         dst->ClearExternalThreshold();
                     }
                     break;

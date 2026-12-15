@@ -53,6 +53,9 @@
 #include <fmt/format.h>
 #include <google/protobuf/text_format.h>
 
+#include <initializer_list>
+#include <string_view>
+
 namespace NKikimr {
 namespace NKqp {
 
@@ -4444,6 +4447,103 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         UNIT_ASSERT_C(describeResult.IsSuccess(), describeResult.GetIssues().ToString());
         UNIT_ASSERT(describeResult.GetTableDescription().GetStorageSettings().GetStoreExternalBlobs().value_or(false));
         UNIT_ASSERT_VALUES_EQUAL(describeResult.GetTableDescription().GetStorageSettings().GetExternalDataChannelsCount().value(), 7);
+    }
+
+    Y_UNIT_TEST(AlterTableStoreExternalBlobs) {
+        // given
+        NKikimrConfig::TFeatureFlags flags;
+        flags.SetEnablePublicApiExternalBlobs(true);
+        TKikimrRunner kikimr(flags);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const auto create = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/orders` (id Uint64, payload String, PRIMARY KEY (id))
+            WITH (EXTERNAL_DATA_CHANNELS_COUNT = 7);
+        )").ExtractValueSync();
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        const auto checkStorage = [&](bool enabled) {
+            const auto result = session.DescribeTable("/Root/orders").ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            const auto storage = result.GetTableDescription().GetStorageSettings();
+            UNIT_ASSERT_VALUES_EQUAL(storage.GetStoreExternalBlobs().value(), enabled);
+            UNIT_ASSERT_VALUES_EQUAL(storage.GetExternalDataChannelsCount().value(), 7);
+        };
+        const auto write = [&](ui64 id, const std::string& payload) {
+            const auto params = db.GetParamsBuilder()
+                .AddParam("$id").Uint64(id).Build()
+                .AddParam("$payload").String(payload).Build()
+                .Build();
+            const auto result = session.ExecuteDataQuery(R"(
+                DECLARE $id AS Uint64;
+                DECLARE $payload AS String;
+                UPSERT INTO `/Root/orders` (id, payload) VALUES ($id, $payload);
+            )", TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        const auto read = [&](std::initializer_list<std::string_view> expected) {
+            const auto result = session.ExecuteDataQuery("SELECT payload FROM `/Root/orders` ORDER BY id;",
+                TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            TResultSetParser rows(result.GetResultSet(0));
+            for (const auto payload : expected) {
+                UNIT_ASSERT(rows.TryNextRow());
+                UNIT_ASSERT(rows.ColumnParser(0).GetOptionalString().value() == payload);
+            }
+            UNIT_ASSERT(!rows.TryNextRow());
+        };
+        write(1, "before");
+
+        // when
+        const auto enable = session.ExecuteSchemeQuery(
+            "ALTER TABLE `/Root/orders` SET (STORE_EXTERNAL_BLOBS = ENABLED);").ExtractValueSync();
+        UNIT_ASSERT_C(enable.IsSuccess(), enable.GetIssues().ToString());
+        checkStorage(true);
+        const std::string large(600_KB, 'x');
+        write(2, large);
+        WaitForCompaction(&kikimr.GetTestServer(), "/Root/orders");
+        read({"before", large});
+
+        // then
+        const auto disable = session.ExecuteSchemeQuery(
+            "ALTER TABLE `/Root/orders` SET STORE_EXTERNAL_BLOBS DISABLED;").ExtractValueSync();
+        UNIT_ASSERT_C(disable.IsSuccess(), disable.GetIssues().ToString());
+        checkStorage(false);
+        write(3, "after");
+        read({"before", large, "after"});
+    }
+
+    Y_UNIT_TEST(AlterTableStoreExternalBlobsChecksFlagAndValue) {
+        // given
+        NKikimrConfig::TFeatureFlags flags;
+        flags.SetEnablePublicApiExternalBlobs(false);
+        TKikimrRunner kikimr(flags);
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const auto create = session.ExecuteSchemeQuery(
+            "CREATE TABLE `/Root/orders` (id Uint64, PRIMARY KEY (id)) WITH (STORE_EXTERNAL_BLOBS = DISABLED);").ExtractValueSync();
+        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+        const auto column = session.ExecuteSchemeQuery(
+            "CREATE TABLE `/Root/column_orders` (id Uint64 NOT NULL, PRIMARY KEY (id)) WITH (STORE = COLUMN);").ExtractValueSync();
+        UNIT_ASSERT_C(column.IsSuccess(), column.GetIssues().ToString());
+
+        // when
+        const auto denied = session.ExecuteSchemeQuery(
+            "ALTER TABLE `/Root/orders` SET STORE_EXTERNAL_BLOBS ENABLED;").ExtractValueSync();
+        const auto invalid = session.ExecuteSchemeQuery(
+            "ALTER TABLE `/Root/orders` SET (STORE_EXTERNAL_BLOBS = UNKNOWN_VALUE);").ExtractValueSync();
+        const auto unsupported = session.ExecuteSchemeQuery(
+            "ALTER TABLE `/Root/column_orders` SET (STORE_EXTERNAL_BLOBS = DISABLED);").ExtractValueSync();
+
+        // then
+        UNIT_ASSERT(!denied.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(denied.GetIssues().ToString(), "Setting store_external_blobs to ENABLED is not allowed");
+        UNIT_ASSERT(!invalid.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Unknown feature flag");
+        UNIT_ASSERT(!unsupported.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(unsupported.GetIssues().ToString(), "STORE_EXTERNAL_BLOBS is not supported for column tables");
+        const auto disable = session.ExecuteSchemeQuery(
+            "ALTER TABLE `/Root/orders` SET (STORE_EXTERNAL_BLOBS = DISABLED);").ExtractValueSync();
+        UNIT_ASSERT_C(disable.IsSuccess(), disable.GetIssues().ToString());
     }
 
     Y_UNIT_TEST(CreateAndAlterTableComplex) {

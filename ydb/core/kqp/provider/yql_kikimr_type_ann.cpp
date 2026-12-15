@@ -3094,6 +3094,11 @@ private:
                             "METRICS_LEVEL is not supported for column tables"));
                         return TStatus::Error;
                     }
+                    if (settingName == "storeExternalBlobs") {
+                        ctx.AddError(TIssue(ctx.GetPosition(setting.Name().Pos()),
+                            "STORE_EXTERNAL_BLOBS is not supported for column tables"));
+                        return TStatus::Error;
+                    }
                 }
             } else if (name != "setTableSettings"
                     && name != "addChangefeed"
