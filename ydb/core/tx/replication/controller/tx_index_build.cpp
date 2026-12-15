@@ -4,6 +4,7 @@
 #include <ydb/core/base/path.h>
 
 #include <algorithm>
+#include <tuple>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -12,6 +13,35 @@ namespace NKikimr::NReplication::NController {
 namespace {
 
 using TBuild = NKikimrReplication::TIndexBuildState;
+using TBuildTargetKey = TIndexBuilds::key_type;
+using TBuildGroupKey = std::tuple<ui64, ui64, TString>;
+
+TBuildGroupKey MakeBuildGroupKey(ui64 replicationId, const TBuild& build, const TReplication::ITarget& target) {
+    return {replicationId, build.GetSnapshotTxId(), target.GetSrcIndexPath()};
+}
+
+TVector<TBuildTargetKey> FindBuildTargets(const TIndexBuilds& builds, const TReplication& replication,
+        const TBuild& build, const TReplication::ITarget& target)
+{
+    const auto group = MakeBuildGroupKey(replication.GetId(), build, target);
+    TVector<TBuildTargetKey> targets;
+    for (const auto& [key, candidate] : builds) {
+        if (key.first != replication.GetId() || candidate.GetSnapshotTxId() != build.GetSnapshotTxId()) {
+            continue;
+        }
+        const auto* member = replication.FindTarget(key.second);
+        if (member && MakeBuildGroupKey(key.first, candidate, *member) == group) {
+            targets.push_back(key);
+        }
+    }
+    return targets;
+}
+
+struct TIndexJoin {
+    TVector<TBuildTargetKey> Targets;
+    TRowVersion Boundary = TRowVersion::Min();
+    bool Ready = true;
+};
 
 ui64 GetCommitInterval(const TReplication& replication) {
     return replication.GetConfig().GetConsistencySettings().GetGlobal().GetCommitIntervalMilliSeconds();
@@ -263,7 +293,56 @@ class TController::TTxIndexBuild: public TTxBase {
         }
     }
 
+    std::optional<TRowVersion> FindScanHeartbeat(const TBuildTargetKey& key, const TReplication::ITarget& target) const {
+        if (!Self->CompleteWorkerSets.contains(key)) {
+            return std::nullopt;
+        }
+        const auto workers = target.GetWorkers();
+        if (workers.empty()) {
+            return std::nullopt;
+        }
+
+        auto heartbeat = TRowVersion::Max();
+        for (const auto workerId : workers) {
+            const auto it = Self->IndexBuildProgress.find(TWorkerId(key.first, key.second, workerId));
+            if (it == Self->IndexBuildProgress.end() || !it->second.HasSwitchOffset() || !it->second.HasHeartbeat()) {
+                return std::nullopt;
+            }
+            heartbeat = Min(heartbeat, TRowVersion::FromProto(it->second.GetHeartbeat()));
+        }
+        return heartbeat;
+    }
+
+    void StartIndexJoins(NIceDb::TNiceDb& db, const TMap<TBuildGroupKey, TIndexJoin>& joins) {
+        for (const auto& [group, pending] : joins) {
+            if (!pending.Ready) {
+                continue;
+            }
+
+            const auto replicationId = std::get<0>(group);
+            const auto interval = GetCommitInterval(*Self->Find(replicationId));
+            // Every already issued interval ends before or at C. Taking
+            // the next boundary after the last global interval also
+            // excludes an already proposed commit, including after reboot.
+            auto join = Max(pending.Boundary, IntervalEnd(Self->CommittedVersions[replicationId], interval));
+            if (const auto& assignedTxIds = Self->GlobalWriteTxs.GetAssignedTxIds(); !assignedTxIds.empty()) {
+                join = Max(join, IntervalEnd(assignedTxIds.rbegin()->first.To, interval));
+            }
+
+            if (Self->GlobalWriteTxs.StartIndexJoin(join)) { // Force the first joint commit even with no further data.
+                for (const auto& key : pending.Targets) {
+                    auto& build = Self->IndexBuilds.at(key);
+                    join.ToProto(build.MutableJoinVersion());
+                    build.SetPhase(TBuild::JOINING);
+                    Self->SaveIndexBuild(db, key, build);
+                }
+                Self->SaveGlobalWriteTxs(db);
+            }
+        }
+    }
+
     void Progress(NIceDb::TNiceDb& db) {
+        TMap<TBuildGroupKey, TIndexJoin> joins;
         for (auto& [key, build] : Self->IndexBuilds) {
             auto replication = Self->Find(key.first);
             auto* target = replication ? replication->FindTarget(key.second) : nullptr;
@@ -299,72 +378,41 @@ class TController::TTxIndexBuild: public TTxBase {
                     ++it;
                 }
             }
-            if (!Self->CompleteWorkerSets.contains(key)) {
+            if (build.GetPhase() != TBuild::FILLING && assignments.empty()) {
                 continue;
             }
-
-            const auto workers = target->GetWorkers();
-            if (workers.empty()) {
-                continue;
-            }
-
-            auto heartbeat = TRowVersion::Max();
-            auto maxVersion = TRowVersion::Min();
-            // Retired partitions may have applied scan rows newer than the
-            // current heartbeat. Their persisted maximum still bounds C.
-            for (const auto& [id, progress] : Self->IndexBuildProgress) {
-                if (id.ReplicationId() == key.first && id.TargetId() == key.second) {
-                    maxVersion = Max(maxVersion, TRowVersion::FromProto(progress.GetMaxVersion()));
+            const auto heartbeat = FindScanHeartbeat(key, *target);
+            if (build.GetPhase() == TBuild::FILLING) {
+                auto& join = joins[MakeBuildGroupKey(key.first, build, *target)];
+                join.Targets.push_back(key);
+                auto maxVersion = TRowVersion::Min();
+                // Retired partitions may have applied scan rows newer than the
+                // current heartbeat. Their persisted maximum still bounds C.
+                for (const auto& [id, progress] : Self->IndexBuildProgress) {
+                    if (id.ReplicationId() == key.first && id.TargetId() == key.second) {
+                        maxVersion = Max(maxVersion, TRowVersion::FromProto(progress.GetMaxVersion()));
+                    }
+                }
+                if (!heartbeat || *heartbeat <= maxVersion) {
+                    join.Ready = false;
+                } else {
+                    join.Boundary = Max(join.Boundary, IntervalEnd(*heartbeat, GetCommitInterval(*replication)));
+                    for (const auto& assigned : build.GetAssignments()) {
+                        join.Boundary = Max(join.Boundary, TRowVersion::FromProto(assigned.GetVersion()));
+                    }
                 }
             }
 
-            bool complete = true;
-            for (const auto wid : workers) {
-                const auto it = Self->IndexBuildProgress.find(TWorkerId(key.first, key.second, wid));
-                if (it == Self->IndexBuildProgress.end() || !it->second.HasSwitchOffset() || !it->second.HasHeartbeat()) {
-                    complete = false;
-                    break;
-                }
-
-                heartbeat = Min(heartbeat, TRowVersion::FromProto(it->second.GetHeartbeat()));
-                maxVersion = Max(maxVersion, TRowVersion::FromProto(it->second.GetMaxVersion()));
-            }
-
-            if (!complete) {
-                continue;
-            }
-
-            if (build.GetPhase() == TBuild::FILLING && heartbeat > maxVersion && Self->AllocatedTxIds->Count() > 0) {
-                const auto interval = GetCommitInterval(*replication);
-                // Every already issued interval ends before or at C. Taking
-                // the next boundary after the last global interval also
-                // excludes an already proposed commit, including after reboot.
-                auto join = Max(IntervalEnd(heartbeat, interval),
-                    IntervalEnd(Self->CommittedVersions[key.first], interval));
-                if (const auto& assignedTxIds = Self->GlobalWriteTxs.GetAssignedTxIds(); !assignedTxIds.empty()) {
-                    join = Max(join, IntervalEnd(assignedTxIds.rbegin()->first.To, interval));
-                }
-
-                for (const auto& assigned : build.GetAssignments()) {
-                    join = Max(join, TRowVersion::FromProto(assigned.GetVersion()));
-                }
-                if (Self->GlobalWriteTxs.StartIndexJoin(join)) { // Force the first joint commit even with no further data.
-                    join.ToProto(build.MutableJoinVersion());
-                    build.SetPhase(TBuild::JOINING);
-                    Self->SaveGlobalWriteTxs(db);
-                    Self->SaveIndexBuild(db, key, build);
-                }
-            }
-
-            if (build.AssignmentsSize()) {
+            if (heartbeat && build.AssignmentsSize()) {
                 const auto& assigned = build.GetAssignments(0);
                 const auto version = TRowVersion::FromProto(assigned.GetVersion());
-                if (heartbeat >= version && !Self->IndexCommits.contains(assigned.GetWriteTxId())) {
+                if (*heartbeat >= version && !Self->IndexCommits.contains(assigned.GetWriteTxId())) {
                     Self->IndexCommits.emplace(assigned.GetWriteTxId(), key);
                     Commits.emplace_back(assigned.GetWriteTxId(), TVector<TString>{target->GetDstPath()});
                 }
             }
         }
+        StartIndexJoins(db, joins);
     }
 
 public:
@@ -464,13 +512,24 @@ void TController::StartIndexReady(const std::pair<ui64, ui64>& key, const TActor
         return;
     }
 
-    const bool paused = target->GetDstState() == TReplication::EDstState::Paused;
-    if (cancelling) {
-        if (!paused || !target->GetWorkers().empty()) {
+    const auto members = FindBuildTargets(IndexBuilds, *replication, build, *target);
+    if (members.empty() || members.front() != key) {
+        return;
+    }
+
+    for (const auto& memberKey : members) {
+        if (IndexBuilds.at(memberKey).GetPhase() != build.GetPhase()) {
             return;
         }
-    } else if (target->GetDstState() != TReplication::EDstState::Ready && !(finishing && paused)) {
-        return;
+        const auto* member = replication->FindTarget(memberKey.second);
+        const bool paused = member->GetDstState() == TReplication::EDstState::Paused;
+        if (cancelling) {
+            if (!paused || !member->GetWorkers().empty()) {
+                return;
+            }
+        } else if (member->GetDstState() != TReplication::EDstState::Ready && !(finishing && paused)) {
+            return;
+        }
     }
 
     const TSchemaChangeDstAlterSettings settings{
@@ -479,6 +538,8 @@ void TController::StartIndexReady(const std::pair<ui64, ui64>& key, const TActor
         .IndexName = SplitPath(target->GetSrcIndexPath()).back(),
         .SnapshotTxId = build.GetSnapshotTxId(),
         .CancelIndex = cancelling,
+        .IndexPathId = build.GetDstIndexPathId(),
+        .ReplicationPathId = replication->GetPathId(),
     };
     IndexReadyActors[key] = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID,
         replication->GetSchemeShardId(), key.first, key.second, TReplication::ETargetKind::Table,
@@ -491,6 +552,27 @@ class TController::TTxIndexReady: public TTxBase {
     ui64 SavedTxId = 0;
     bool Finished = false;
     TReplication::TPtr Replication;
+
+    void CancelIndexTarget(NIceDb::TNiceDb& db, const TBuildTargetKey& key, TBuild& build) {
+        build.SetPhase(TBuild::CANCELLED);
+        build.ClearAssignments();
+        // The implementation table was removed by CancelIndexBuild.
+        // The deferred DONE alter must not try to detach it.
+        Replication->FindTarget(key.second)->SetDstPathId({});
+        db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+            NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(InvalidOwnerId),
+            NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(InvalidLocalPathId)
+        );
+        for (auto progress = Self->IndexBuildProgress.begin(); progress != Self->IndexBuildProgress.end();) {
+            const auto& id = progress->first;
+            if (id.ReplicationId() == key.first && id.TargetId() == key.second) {
+                db.Table<Schema::IndexBuildWorkers>().Key(key.first, key.second, id.WorkerId()).Delete();
+                Self->IndexBuildProgress.erase(progress++);
+            } else {
+                ++progress;
+            }
+        }
+    }
 
 public:
     TTxIndexReady(TController* self, TEvPrivate::TEvSchemaChangeDstAlterTxId::TPtr& ev)
@@ -524,63 +606,56 @@ public:
             return true;
         }
 
-        auto& build = it->second;
+        const auto& build = it->second;
         if (build.GetPhase() != TBuild::MAKING_READY && build.GetPhase() != TBuild::CANCELLING) {
             return true;
         }
 
-        NIceDb::TNiceDb db(txc.DB);
-        if (TxIdEvent) {
-            if (!build.GetReadyTxId()) {
-                build.SetReadyTxId(TxIdEvent->Get()->TxId);
-            }
-
-            SavedTxId = build.GetReadyTxId();
-        } else {
-            if (ResultEvent->Get()->DstAlterTxId != build.GetReadyTxId()) {
+        const auto members = FindBuildTargets(Self->IndexBuilds, *Replication, build, *target);
+        for (const auto& memberKey : members) {
+            const auto& memberBuild = Self->IndexBuilds.at(memberKey);
+            if (memberBuild.GetPhase() != build.GetPhase() || memberBuild.GetReadyTxId() != build.GetReadyTxId()
+                || Replication->FindTarget(memberKey.second)->GetDstState() == TReplication::EDstState::Removing)
+            {
                 return true;
-            }
-
-            Finished = true;
-            if (ResultEvent->Get()->IsSuccess()) {
-                if (build.GetPhase() == TBuild::CANCELLING) {
-                    build.SetPhase(TBuild::CANCELLED);
-                    build.ClearAssignments();
-                    // The implementation table was removed by CancelIndexBuild.
-                    // The deferred DONE alter must not try to detach it.
-                    target->SetDstPathId({});
-                    db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-                        NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(InvalidOwnerId),
-                        NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(InvalidLocalPathId)
-                    );
-                    for (auto progress = Self->IndexBuildProgress.begin(); progress != Self->IndexBuildProgress.end();) {
-                        const auto& id = progress->first;
-                        if (id.ReplicationId() == key.first && id.TargetId() == key.second) {
-                            db.Table<Schema::IndexBuildWorkers>().Key(key.first, key.second, id.WorkerId()).Delete();
-                            Self->IndexBuildProgress.erase(progress++);
-                        } else {
-                            ++progress;
-                        }
-                    }
-                } else {
-                    build.SetPhase(TBuild::READY);
-                }
-            } else {
-                target->SetDstState(TReplication::EDstState::Error);
-                target->SetIssue(ResultEvent->Get()->Error);
-                Replication->SetState(TReplication::EState::Error, ResultEvent->Get()->Error);
-                db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-                    NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
-                    NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
-                );
-                db.Table<Schema::Replications>().Key(key.first).Update(
-                    NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
-                    NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
-                );
             }
         }
 
-        Self->SaveIndexBuild(db, key, build);
+        NIceDb::TNiceDb db(txc.DB);
+        if (TxIdEvent) {
+            SavedTxId = build.GetReadyTxId() ? build.GetReadyTxId() : TxIdEvent->Get()->TxId;
+        } else if (ResultEvent->Get()->DstAlterTxId != build.GetReadyTxId()) {
+            return true;
+        } else {
+            Finished = true;
+        }
+
+        if (Finished && !ResultEvent->Get()->IsSuccess()) {
+            target->SetDstState(TReplication::EDstState::Error);
+            target->SetIssue(ResultEvent->Get()->Error);
+            Replication->SetState(TReplication::EState::Error, ResultEvent->Get()->Error);
+            db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+                NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+                NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
+            );
+            db.Table<Schema::Replications>().Key(key.first).Update(
+                NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+                NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())
+            );
+            return true;
+        }
+
+        for (const auto& memberKey : members) {
+            auto& memberBuild = Self->IndexBuilds.at(memberKey);
+            if (TxIdEvent) {
+                memberBuild.SetReadyTxId(SavedTxId);
+            } else if (memberBuild.GetPhase() == TBuild::CANCELLING) {
+                CancelIndexTarget(db, memberKey, memberBuild);
+            } else {
+                memberBuild.SetPhase(TBuild::READY);
+            }
+            Self->SaveIndexBuild(db, memberKey, memberBuild);
+        }
         return true;
     }
 

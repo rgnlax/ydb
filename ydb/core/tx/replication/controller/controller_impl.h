@@ -242,7 +242,7 @@ private:
     void SendSchemeObjectEventResult(const TWorkerId& id, ui64 offset, const TActorContext& ctx);
     void FailSchemeObjectEventsTarget(NIceDb::TNiceDb& db, ui64 replicationId, TReplication::ITarget& target,
         const TString& error);
-    void StopTargetWorkers(ui64 replicationId, const TReplication::ITarget& target);
+    void StopFailedEventsTarget(ui64 replicationId, const TReplication::ITarget& target, const TActorContext& ctx);
     void StopWorker(ui32 nodeId, const TWorkerId& id);
     void RemoveWorker(const TWorkerId& id, const TActorContext& ctx);
     bool MaybeRemoveWorker(const TWorkerId& id, const TActorContext& ctx);

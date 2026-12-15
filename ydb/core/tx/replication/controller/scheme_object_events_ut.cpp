@@ -561,6 +561,48 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplication().TargetsSize(), 2);
     }
 
+    Y_UNIT_TEST(IndexEventBeforeTableStreamDoesNotBlockLaterGrantAfterReboot) {
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer().has_value(); }, "replica and consumer");
+        env.RebootController();
+
+        auto event = MakeEvent(1, "/Root/src/table");
+        event.SetVersion(1);
+        auto& created = *event.MutableIndexCreated();
+        created.SetBarrierTxId(1);
+        auto& index = *created.MutableDefinition();
+        index.SetName("historical");
+        index.SetType(NKikimrSchemeOp::EIndexTypeGlobal);
+        index.AddKeyColumnNames("value");
+        env.WriteEvent(event);
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src", "marker@as"));
+
+        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "grant after pre-bootstrap event");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplicaTable().TableIndexesSize(), 0);
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST(DisabledAsyncIndexDoesNotBlockEventsOrTableRows) {
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableAsyncIndexReplication(false);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer().has_value(); }, "replica and consumer");
+
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ADD INDEX by_value GLOBAL ASYNC ON (value);)");
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` RENAME INDEX by_value TO by_alias;)");
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ALTER INDEX by_alias SET (AUTO_PARTITIONING_BY_LOAD=ENABLED);)");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "alive"u);)");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src` TO `marker@as`;");
+
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "row after excluded async index");
+        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "grant after excluded async index");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplicaTable().TableIndexesSize(), 0);
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
     Y_UNIT_TEST(UniqueIndexJoinsGlobalCommit) {
         auto flags = MakeFeatureFlags(true);
         flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);

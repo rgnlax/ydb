@@ -19,6 +19,7 @@ struct TSchemaChangeDstAlterSettings {
     bool CancelIndex = false;
     ui64 IndexPathId = 0;
     bool RequireIndexEvent = false;
+    TString IndexEventIssue;
     std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> IndexEvent;
     TPathId ReplicationPathId;
     TString Database;

@@ -101,7 +101,8 @@ public:
 
         if (Ev->Get()->IsSuccess()) {
             target->SetStreamState(TReplication::EStreamState::Ready);
-            target->SetStreamSchemaChanges(Ev->Get()->SchemaChanges);
+            target->SetStreamMetadata(Ev->Get()->SchemaChanges,
+                discoveringCapability ? target->GetStreamCreatedAt() : Ev->Get()->CreatedAt);
 
             YDB_LOG_NOTICE_CTX(ctx, "Stream ready",
                 {"rid", rid},
@@ -144,7 +145,9 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::SrcStreams>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()),
-            NIceDb::TUpdate<Schema::SrcStreams::SchemaChanges>(target->GetStreamSchemaChanges().value_or(false))
+            NIceDb::TUpdate<Schema::SrcStreams::SchemaChanges>(target->GetStreamSchemaChanges().value_or(false)),
+            NIceDb::TUpdate<Schema::SrcStreams::CreateStep>(target->GetStreamCreatedAt().Step),
+            NIceDb::TUpdate<Schema::SrcStreams::CreateTxId>(target->GetStreamCreatedAt().TxId)
         );
         db.Table<Schema::Targets>().Key(rid, tid).Update<Schema::Targets::Issue>(target->GetIssue());
         db.Table<Schema::Replications>().Key(rid).Update(
@@ -161,6 +164,12 @@ public:
         YDB_LOG_DEBUG_CTX(ctx, "Complete");
 
         if (Replication) {
+            const auto* target = Replication->FindTarget(Ev->Get()->TargetId);
+            if (target && target->GetKind() == TReplication::ETargetKind::SchemeObjectEvents
+                && target->GetDstState() == TReplication::EDstState::Error)
+            {
+                Self->StopFailedEventsTarget(Replication->GetId(), *target, ctx);
+            }
             Replication->Progress(ctx);
         }
         Self->MaybeResumeDeferredAlter(Ev->Get()->ReplicationId, ctx);

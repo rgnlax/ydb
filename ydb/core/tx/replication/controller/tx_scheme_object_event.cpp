@@ -17,7 +17,7 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
     void MatchIndexBarrier(NIceDb::TNiceDb& db) {
         const auto txId = Event.HasIndexCreated() ? Event.GetIndexCreated().GetBarrierTxId()
             : Event.GetIndexDropped().GetBarrierTxId();
-        if (!txId || Decision->Action != EAction::Apply) {
+        if (Decision->Action != EAction::Apply) {
             return;
         }
 
@@ -26,10 +26,21 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 continue;
             }
 
-            Decision->Action = EAction::Wait;
             if (table->GetDstState() != TReplication::EDstState::Ready || !table->GetStreamSchemaChanges().has_value()) {
+                Decision->Action = EAction::Wait;
                 return;
             }
+
+            const auto createdAt = table->GetStreamCreatedAt();
+            const TRowVersion expected(Event.GetVersion(), txId);
+            if (createdAt.Step && expected.Step && (expected.Step < createdAt.Step || (txId && expected <= createdAt))) {
+                Decision->Action = EAction::Skip;
+                return;
+            }
+            if (!txId) {
+                return;
+            }
+            Decision->Action = EAction::Wait;
             if (!table->GetStreamSchemaChanges().value()) {
                 Decision->Action = EAction::Fail;
                 Decision->Error = "Index changes require schema records in the table changefeed";
@@ -44,7 +55,6 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
 
             auto& barrier = found->second;
             const auto actual = TRowVersion::FromProto(barrier.Schema.GetVersion());
-            const TRowVersion expected(Event.GetVersion(), txId);
             if (actual > expected || (actual == expected && barrier.IsDestinationSchemaReady())) {
                 Decision->Action = EAction::Skip;
             } else if (actual == expected) {
@@ -170,7 +180,7 @@ public:
                 {id, Ev->Sender.NodeId(), Self->TabletID(), Self->Executor()->Generation()}, ctx);
         case EAction::Fail:
             if (const auto* target = Replication->FindTarget(id.TargetId())) {
-                Self->StopTargetWorkers(id.ReplicationId(), *target);
+                Self->StopFailedEventsTarget(id.ReplicationId(), *target, ctx);
             }
             return;
         }
@@ -243,7 +253,7 @@ public:
         }
 
         if (const auto* target = Replication->FindTarget(Ev->Get()->TargetId)) {
-            Self->StopTargetWorkers(Ev->Get()->ReplicationId, *target);
+            Self->StopFailedEventsTarget(Ev->Get()->ReplicationId, *target, ctx);
         }
     }
 
@@ -304,7 +314,7 @@ void TController::FailSchemeObjectEventsTarget(NIceDb::TNiceDb& db, ui64 replica
         NIceDb::TUpdate<Schema::Targets::Issue>(target.GetIssue()));
 }
 
-void TController::StopTargetWorkers(ui64 replicationId, const TReplication::ITarget& target) {
+void TController::StopFailedEventsTarget(ui64 replicationId, const TReplication::ITarget& target, const TActorContext& ctx) {
     for (const auto wid : target.GetWorkers()) {
         const TWorkerId id(replicationId, target.GetId(), wid);
         BootQueue.erase(id);
@@ -314,6 +324,17 @@ void TController::StopTargetWorkers(ui64 replicationId, const TReplication::ITar
     }
 
     ScheduleProcessQueues();
+
+    for (auto& [key, barrier] : SchemaBarriers) {
+        if (key.first != replicationId || barrier.Phase != ESchemaBarrierPhase::Altering
+            || barrier.IndexEvent || barrier.DstAlterTxId || barrier.Schema.HasChecksumCheckpoint())
+        {
+            continue;
+        }
+        barrier.WaitingForIndexEvent = false;
+        StopSchemaChangeDstAlter(key, ctx);
+        StartSchemaChangeDstAlter(key, ctx);
+    }
 }
 
 void TController::RunTxSchemeObjectEventReport(TEvService::TEvSchemeObjectEventReport::TPtr& ev, const TActorContext& ctx) {
