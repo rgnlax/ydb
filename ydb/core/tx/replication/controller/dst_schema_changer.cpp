@@ -666,6 +666,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return Error(NKikimrScheme::StatusPreconditionFailed, error);
         }
 
+        if ((WaitingForRename || WaitingForIndexEvent) && IndexEventIssue) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, IndexEventIssue);
+        }
         if (WaitingForRename) {
             Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
             return;
@@ -950,6 +953,7 @@ public:
         , CancelIndex(settings.CancelIndex)
         , IndexPathId(settings.IndexPathId)
         , RequireIndexEvent(settings.RequireIndexEvent)
+        , IndexEventIssue(settings.IndexEventIssue)
         , IndexEvent(settings.IndexEvent)
         , ReplicationPathId(settings.ReplicationPathId)
         , Database(settings.Database)
@@ -991,6 +995,7 @@ private:
     const bool CancelIndex;
     const ui64 IndexPathId;
     const bool RequireIndexEvent;
+    const TString IndexEventIssue;
     const std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> IndexEvent;
     const TPathId ReplicationPathId;
     const TString Database;

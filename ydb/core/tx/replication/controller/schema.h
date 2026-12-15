@@ -141,9 +141,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct State: Column<4, NScheme::NTypeIds::Uint8> { using Type = TReplication::EStreamState; };
         struct ConsumerName: Column<5, NScheme::NTypeIds::Utf8> {};
         struct SchemaChanges: Column<6, NScheme::NTypeIds::Bool> {};
+        struct CreateStep: Column<7, NScheme::NTypeIds::Uint64> {};
+        struct CreateTxId: Column<8, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<ReplicationId, TargetId>;
-        using TColumns = TableColumns<ReplicationId, TargetId, Name, State, ConsumerName, SchemaChanges>;
+        using TColumns = TableColumns<ReplicationId, TargetId, Name, State, ConsumerName, SchemaChanges, CreateStep, CreateTxId>;
     };
 
     struct TxIds: Table<5> {

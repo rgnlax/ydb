@@ -128,6 +128,7 @@ struct TEvPrivate {
     struct TEvCreateStreamResult: public TGenericYdbProxyResult<TEvCreateStreamResult, EvCreateStreamResult> {
         using TBase::TBase;
         bool SchemaChanges = false;
+        TRowVersion CreatedAt = TRowVersion::Min();
     };
 
     struct TEvDropStreamResult: public TGenericYdbProxyResult<TEvDropStreamResult, EvDropStreamResult> {

@@ -280,7 +280,9 @@ class TController::TTxInit: public TTxBase {
             target->SetStreamState(state);
             target->SetStreamConsumerName(consumerName);
             if (rowset.HaveValue<Schema::SrcStreams::SchemaChanges>()) {
-                target->SetStreamSchemaChanges(rowset.GetValue<Schema::SrcStreams::SchemaChanges>());
+                target->SetStreamMetadata(rowset.GetValue<Schema::SrcStreams::SchemaChanges>(),
+                    TRowVersion(rowset.GetValueOrDefault<Schema::SrcStreams::CreateStep>(0),
+                        rowset.GetValueOrDefault<Schema::SrcStreams::CreateTxId>(0)));
             }
 
             if (!rowset.Next()) {

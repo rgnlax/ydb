@@ -639,7 +639,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             // The source DROP has already removed the index stream.
             target->SetDstState(TReplication::EDstState::Removing);
             target->SetStreamState(TReplication::EStreamState::Removed);
-            const auto actor = Self->IndexReadyActors.find({key.first, target->GetId()});
+            const auto actor = Self->IndexReadyActors.find(std::make_pair(key.first, target->GetId()));
             if (actor != Self->IndexReadyActors.end()) {
                 StoppedIndexActors.push_back(actor->second);
                 Self->IndexReadyActors.erase(actor);
@@ -966,6 +966,18 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         return;
     }
 
+    bool requireEvent = false;
+    TString eventIssue;
+    for (const auto* candidate : replication->GetTargets()) {
+        if (candidate->GetKind() == TReplication::ETargetKind::SchemeObjectEvents) {
+            requireEvent = true;
+            if (candidate->GetDstState() == TReplication::EDstState::Error) {
+                eventIssue = TStringBuilder() << "Cannot receive the required schema event: " << candidate->GetIssue();
+            }
+            break;
+        }
+    }
+
     const bool global = IsGlobalConsistency(*replication);
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
@@ -973,9 +985,8 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
             && !GlobalWriteTxs.GetAssignedTxIds().empty()
             && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
-        .RequireIndexEvent = AnyOf(replication->GetTargets(), [](const auto* candidate) {
-            return candidate->GetKind() == TReplication::ETargetKind::SchemeObjectEvents;
-        }),
+        .RequireIndexEvent = requireEvent,
+        .IndexEventIssue = std::move(eventIssue),
         .IndexEvent = it->second.IndexEvent,
         .ReplicationPathId = replication->GetPathId(),
         .Database = replication->GetDatabase(),
