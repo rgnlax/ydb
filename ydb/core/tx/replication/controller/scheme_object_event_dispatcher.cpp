@@ -626,7 +626,7 @@ TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObject
     const bool dropping = event.HasTableDropped() || event.HasTopicDropped();
     if (!object || object->SrcIdentity != identity || object->Kind != kind) {
         if (sameProbe) {
-            if (probe->Unsupported) {
+            if (probe->Unsupported && !probe->Gone) {
                 return {.Action = EAction::Fail, .Error = TStringBuilder() << "Catalog cannot follow " << srcPath};
             }
             if (probe->Gone) {

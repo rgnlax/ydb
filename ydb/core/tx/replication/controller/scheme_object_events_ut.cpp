@@ -351,6 +351,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/late` (key,value) VALUES (10u, "alive"u);)");
         env.ExecuteSchemeQuery("CREATE TABLE `/Root/src/transient` (key Uint32, PRIMARY KEY (key));");
         env.ExecuteSchemeQuery("DROP TABLE `/Root/src/transient`;");
+        env.ExecuteSchemeQuery("CREATE VIEW `/Root/src/transient` WITH (security_invoker=TRUE) AS SELECT 1u AS key;");
         env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/late` TO `marker@as`;");
         env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
 
@@ -361,7 +362,8 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         NYdb::TResultSetParser parser(rows.GetResultSet(0));
         UNIT_ASSERT(parser.TryNextRow());
         UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("value").GetOptionalUtf8().value(), "alive");
-        UNIT_ASSERT(!env.Exists("/Root/dst/transient"));
+        const auto replacement = env.DescribeSelf("/Root/dst/transient");
+        UNIT_ASSERT_VALUES_EQUAL(replacement.GetPathType(), NKikimrSchemeOp::EPathTypeView);
     }
 
     Y_UNIT_TEST(BlockedCatalogObjectNeverGetsSourceAcl) {
