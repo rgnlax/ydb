@@ -29,6 +29,7 @@ TString BuildPQConfigCommonPart(
     const TTopicInfo& pqGroup,
     const TString& topicName,
     const TString& topicPath,
+    const TPathId& topicPathId,
     const TString& cloudId,
     const TString& folderId,
     const TString& databaseId,
@@ -242,6 +243,7 @@ static TRoundStat DoRound(
             topic,
             topicName,
             topicPath,
+            TPathId(OWNER_ID, 2),
             "bench-cloud", "bench-folder", "bench-database", "/Root", ""));
 
         TRcBuf bootstrapPart;

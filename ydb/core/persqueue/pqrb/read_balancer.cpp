@@ -11,6 +11,7 @@
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/counters_pq.pb.h>
 #include <ydb/core/tablet/tablet_exception.h>
 
@@ -1130,13 +1131,12 @@ void TPersQueueReadBalancer::Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, 
     }
 
     const auto& sourceConfig = record.GetTabletConfig();
-    if (TabletConfig.HasReplicatedConfigVersion()
-        && sourceConfig.GetVersion() <= TabletConfig.GetReplicatedConfigVersion()) {
+    if (!NeedsReplicationConfigUpdate(TabletConfig, sourceConfig)) {
         return;
     }
 
     auto [it, inserted] = ReplicationSchemaChangedQueue.try_emplace(sourceConfig.GetVersion());
-    if (inserted) {
+    if (inserted || (!HasTopicPathId(it->second.GetTopicPathId()) && HasTopicPathId(sourceConfig.GetTopicPathId()))) {
         it->second.Swap(ev->Get()->Record.MutableTabletConfig());
     }
     TryApplyReplicationConfig(ctx);
@@ -1200,9 +1200,8 @@ void TPersQueueReadBalancer::TryApplyReplicationConfig(const TActorContext& ctx)
         return;
     }
 
-    const ui64 appliedVersion = TabletConfig.GetReplicatedConfigVersion();
-    while (TabletConfig.HasReplicatedConfigVersion() && !ReplicationSchemaChangedQueue.empty()
-        && ReplicationSchemaChangedQueue.begin()->first <= appliedVersion) {
+    while (!ReplicationSchemaChangedQueue.empty()
+        && !NeedsReplicationConfigUpdate(TabletConfig, ReplicationSchemaChangedQueue.begin()->second)) {
         ReplicationSchemaChangedQueue.erase(ReplicationSchemaChangedQueue.begin());
     }
     if (ReplicationSchemaChangedQueue.empty()) {
@@ -1245,6 +1244,9 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
     // Rebuild this message to discard stale values and any source's own restoration metadata.
     auto* afterReplication = config.MutableAfterReplicationConfig();
     afterReplication->Clear();
+    if (HasTopicPathId(sourceConfig.GetTopicPathId())) {
+        afterReplication->MutableSourcePathId()->CopyFrom(sourceConfig.GetTopicPathId());
+    }
     const auto& sourceStrategy = sourceConfig.GetPartitionStrategy();
     if (sourceStrategy.HasMinPartitionCount()) {
         afterReplication->SetMinPartitionCount(sourceStrategy.GetMinPartitionCount());
@@ -1268,6 +1270,7 @@ NKikimrPQ::TPQTabletConfig TPersQueueReadBalancer::PrepareReplicationConfig(cons
 
     preserveLocalFields(config, localConfig, {
         TConfig::kIdFieldNumber,
+        TConfig::kTopicPathIdFieldNumber,
         TConfig::kReplicationSourceConsumerFieldNumber,
         TConfig::kVersionFieldNumber,
         TConfig::kWriteModeFieldNumber,

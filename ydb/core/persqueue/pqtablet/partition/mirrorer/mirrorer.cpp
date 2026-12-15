@@ -3,6 +3,7 @@
 #include <ydb/core/persqueue/common/percentiles.h>
 #include <ydb/core/persqueue/common/proxy/actor_persqueue_client_iface.h>
 #include <ydb/core/persqueue/common/proxy/mirror_credentials.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
@@ -448,8 +449,7 @@ void TMirrorer::Handle(TEvPQ::TEvUpdateCounters::TPtr& /*ev*/, const TActorConte
 
 void TMirrorer::HandleChangeConfig(TEvPQ::TEvChangePartitionConfig::TPtr& ev, const TActorContext& ctx) {
     const auto& tabletConfig = ev->Get()->Config;
-    if (NewTabletConfig && tabletConfig.HasReplicatedConfigVersion()
-        && NewTabletConfig->GetVersion() <= tabletConfig.GetReplicatedConfigVersion()) {
+    if (NewTabletConfig && !NeedsReplicationConfigUpdate(tabletConfig, *NewTabletConfig)) {
         NewTabletConfig = Nothing();
     }
     bool equalConfigs = google::protobuf::util::MessageDifferencer::Equals(
@@ -555,7 +555,8 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         LastSentConfigVersion = Nothing();
     }
     const bool sendConfig = schemaReplicationEnabled && NewTabletConfig
-        && (!LastSentConfigVersion || *LastSentConfigVersion != NewTabletConfig->GetVersion());
+        && (!LastSentConfigVersion || *LastSentConfigVersion != NewTabletConfig->GetVersion()
+            || (!LastSentConfigHasPathId && HasTopicPathId(NewTabletConfig->GetTopicPathId())));
     if (OffsetsByConsumers.empty() && !MirroredOffsetToSend && !sendConfig) {
         return;
     }
@@ -588,6 +589,7 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
     if (sendConfig) {
         event->TabletConfig = *NewTabletConfig;
         LastSentConfigVersion = NewTabletConfig->GetVersion();
+        LastSentConfigHasPathId = HasTopicPathId(NewTabletConfig->GetTopicPathId());
     }
 
     if (MirroredOffsetToSend) {
@@ -826,7 +828,10 @@ void TMirrorer::AddMessagesToQueue(std::vector<TPersQueueReadEvent::TDataReceive
                 for (const auto& [consumer, offset] : replicationData.GetOffsetsByConsumers()) {
                     OffsetsByConsumers[consumer] = offset;
                 }
-                if (replicationData.HasConfig()) {
+                if (replicationData.HasConfig() && (!NewTabletConfig
+                    || NewTabletConfig->GetVersion() != replicationData.GetConfig().GetVersion()
+                    || !HasTopicPathId(NewTabletConfig->GetTopicPathId())))
+                {
                     NewTabletConfig = std::move(*replicationData.MutableConfig());
                 }
             } else {

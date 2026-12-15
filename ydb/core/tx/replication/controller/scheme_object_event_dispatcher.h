@@ -1,6 +1,7 @@
 #pragma once
 
 #include "replication.h"
+#include "schema_sync.h"
 
 #include <ydb/core/scheme_object_events/protos/events.pb.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
@@ -30,6 +31,8 @@ public:
         TPathId PathId;
         TString MirrorConsumer;
         bool ColumnsFollowStream = false;
+        TActorId SourceProxy;
+        TString StaticTopicPath;
     };
 
     struct TDecision {
@@ -55,6 +58,7 @@ public:
         ui64 SeqNo = 0;
         ui64 SrcPathId = 0;
         TString DstPath;
+        std::optional<TSchemaSyncState::TEventProbe> TopicProbe;
         TActorId Applier;
     };
 
