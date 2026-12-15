@@ -1,5 +1,10 @@
+#include <ydb/core/cms/console/events/console.h>
+#include <ydb/core/kesus/tablet/events.h>
+#include <ydb/core/persqueue/writer/writer.h>
+#include <ydb/core/scheme_object_events/database.h>
 #include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/scheme_object_events/outbox.h>
+#include <ydb/core/scheme_object_events/sender.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/replication/controller/scheme_object_event_handlers.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -18,10 +23,7 @@ namespace {
 
 using TBlockEventEnqueue = TBlockEvents<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue>;
 
-void CreateEventsTopic(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId) {
-    TestMkDir(runtime, ++txId, "/MyRoot", ".metadata");
-    env.TestWaitNotification(runtime, txId);
-
+void CreateTopicInMetadata(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId) {
     TestCreatePQGroup(runtime, ++txId, "/MyRoot/.metadata", R"(
         Name: "scheme_object_events"
         TotalGroupCount: 1
@@ -29,6 +31,18 @@ void CreateEventsTopic(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId) {
         PQTabletConfig { PartitionConfig { LifetimeSeconds: 3600 } }
     )");
     env.TestWaitNotification(runtime, txId);
+}
+
+void CreateEventsTopic(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId) {
+    TestMkDir(runtime, ++txId, "/MyRoot", ".metadata");
+    env.TestWaitNotification(runtime, txId);
+    CreateTopicInMetadata(runtime, env, txId);
+}
+
+void ReplaceEventsTopic(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId) {
+    TestDropPQGroup(runtime, ++txId, "/MyRoot/.metadata", "scheme_object_events");
+    env.TestWaitNotification(runtime, txId);
+    CreateTopicInMetadata(runtime, env, txId);
 }
 
 void CreateRootDir(TTestActorRuntime& runtime, TTestEnv& env, ui64& txId, const TString& name) {
@@ -294,6 +308,88 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", false}});
     }
 
+    Y_UNIT_TEST(ManagedDatabaseSnapshotReplaysUnconfirmedSettingsAfterReboot) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true).EnableAlterDatabase(true));
+        runtime.GetAppData().ReplicationConfig.AddDatabaseMappings()->SetSourceDirectory("/MyRoot/dbsrc");
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TBlockEvents<NConsole::TEvConsole::TEvPublishDatabaseAlterRequest> blocked(runtime);
+        ui64 txId = 100;
+        const auto propose = [&](TEvTx* request, bool replica) {
+            if (replica) {
+                request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
+                request->Record.SetOwner("admin@builtin");
+                NSchemeObjectEvents::SetDatabaseReplicationOwner(*request->Record.MutableTransaction(0), "mirror:1");
+            }
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request);
+            TestModificationResult(runtime, txId, NKikimrScheme::StatusAccepted);
+            env.TestWaitNotification(runtime, txId);
+        };
+        for (const bool replica : {false, true}) {
+            const TString name = replica ? "dbdst" : "dbsrc";
+            CreateRootDir(runtime, env, txId, name);
+            const TString parent = "/MyRoot/" + name;
+            propose(CreateExtSubDomainRequest(++txId, parent, R"(Name: "tenant")"), replica);
+            propose(AlterExtSubDomainRequest(++txId, parent, R"(
+                Name: "tenant" PlanResolution: 50 Coordinators: 1 Mediators: 1
+                TimeCastBucketsPerMediator: 2 ExternalSchemeShard: true
+                StoragePools { Name: "pool:hdd" Kind: "hdd" }
+            )"), replica);
+        }
+        TestAlterExtSubDomain(runtime, ++txId, "/MyRoot/dbsrc", R"(
+            Name: "tenant" SchemeLimits { MaxPaths: 1234567 MaxChildrenInDir: 12345 }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto snapshot = [&]() -> const NKikimrConsole::TPublishDatabaseAlterRequest* {
+            for (const auto& ev : blocked) {
+                const auto& record = ev.Get()->Get()->Record;
+                NKikimrSchemeObjectEvents::TDatabaseAltered settings;
+                if (record.GetDatabase() == "/MyRoot/dbsrc/tenant" && record.HasChange()
+                    && settings.ParseFromString(record.GetChange()) && settings.GetMaxPaths() == 1234567)
+                {
+                    return &record;
+                }
+            }
+            return nullptr;
+        };
+        runtime.WaitFor("unacknowledged database settings", [&] { return snapshot() != nullptr; });
+        const auto before = *snapshot();
+
+        // when
+        blocked.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("database settings recovered from SchemeShard", [&] { return snapshot() != nullptr; });
+        const auto after = *snapshot();
+        UNIT_ASSERT_VALUES_EQUAL(after.GetVersion(), before.GetVersion());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetSettingsVersion(), before.GetSettingsVersion());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetChange(), before.GetChange());
+        UNIT_ASSERT_VALUES_EQUAL(TPathId::FromProto(after.GetDatabaseId()), TPathId::FromProto(before.GetDatabaseId()));
+        NKikimrSchemeObjectEvents::TDatabaseAltered settings;
+        UNIT_ASSERT(settings.ParseFromString(after.GetChange()));
+        UNIT_ASSERT(settings.HasMaxShards() && settings.HasMaxShardsInPath() && settings.HasTablesMetricsLevel());
+        const NSchemeObjectEvents::TPathKey key{TPathId::FromProto(after.GetDatabaseId()), after.GetDatabase(), 0,
+            NKikimrSchemeOp::EPathTypeExtSubDomain};
+        const auto event = NSchemeObjectEvents::MakeEvent(key, after.GetSettingsVersion(), settings);
+        const auto* handler = NReplication::NController::FindSchemeObjectEventHandler(event.GetChangeCase());
+        UNIT_ASSERT(handler);
+        const TString target = "/MyRoot/dbdst/tenant";
+        const auto dst = DescribePath(runtime, target);
+        auto request = MakeHolder<TEvTx>(++txId, TTestTxConfig::SchemeShard);
+        *request->Record.AddTransaction() = std::get<NKikimrSchemeOp::TModifyScheme>(
+            handler->BuildOperation(event, target, dst.GetPathDescription()));
+        propose(request.Release(), true);
+
+        // then
+        const auto applied = DescribePath(runtime, target);
+        const auto& limits = applied.GetPathDescription().GetDomainDescription().GetSchemeLimits();
+        UNIT_ASSERT_VALUES_EQUAL(limits.GetMaxPaths(), 1234567);
+        UNIT_ASSERT_VALUES_EQUAL(limits.GetMaxChildrenInDir(), 12345);
+        UNIT_ASSERT_VALUES_EQUAL(limits.GetMaxShards(), settings.GetMaxShards());
+        UNIT_ASSERT_VALUES_EQUAL(limits.GetMaxShardsInPath(), settings.GetMaxShardsInPath());
+    }
+
     Y_UNIT_TEST(SecretEventPreservesLocalValue) {
         // given
         TTestBasicRuntime runtime;
@@ -523,6 +619,140 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT(blockedEnqueue.empty());
     }
 
+    Y_UNIT_TEST(RestoredDropCannotCrossTopicGeneration) {
+        using TEvents = NSchemeObjectEvents::TEvSchemeObjectEvents;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> writes(runtime);
+        TBlockEvents<TEvents::TEvDelivered> rejected(runtime, [](const auto& ev) { return ev->Get()->Rejected; });
+
+        CreateRootDir(runtime, env, txId, "Old");
+        CreateEventsTopic(runtime, env, txId);
+        DropRootDir(runtime, env, txId, "Old");
+        ReplaceEventsTopic(runtime, env, txId);
+        CreateRootDir(runtime, env, txId, "New");
+        UNIT_ASSERT_VALUES_EQUAL(enqueue.size(), 2);
+        const auto old = enqueue.front()->Get()->Records.front().Destination;
+        const auto current = enqueue.back()->Get()->Records.front().Destination;
+        UNIT_ASSERT(old && current && old.Domain == current.Domain && old.Topic != current.Topic);
+
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("restore two topic generations", [&] { return !rejected.empty() && !writes.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(rejected.front()->Get()->SeqNos.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(rejected.front()->Get()->SeqNos.front(), 1);
+        const auto& write = writes.front()->Get()->Record.GetPartitionRequest();
+        UNIT_ASSERT_VALUES_EQUAL(write.CmdWriteSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(write.GetCmdWrite(0).GetSeqNo(), 2);
+
+        rejected.Unblock();
+        writes.Stop().Unblock();
+        env.SimulateSleep(runtime, TDuration::Seconds(2));
+        const auto rows = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+        UNIT_ASSERT(rows.front().HasDirectoryDropped());
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.SimulateSleep(runtime, TDuration::Seconds(2));
+        UNIT_ASSERT(rejected.empty());
+        UNIT_ASSERT_VALUES_EQUAL(ReadEventsOutbox(runtime).size(), 1);
+    }
+
+    Y_UNIT_TEST(ReplacementDoesNotReuseLiveWriter) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> writes(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        CreateRootDir(runtime, env, txId, "First");
+        runtime.WaitFor("initial topic writer", [&] { return !writes.empty(); });
+        const auto oldWriter = writes.front()->GetRecipientRewrite();
+        writes.Unblock();
+        env.SimulateSleep(runtime, TDuration::Seconds(2));
+        UNIT_ASSERT(ReadEventsOutbox(runtime).empty());
+
+        TBlockEvents<NPQ::TEvPartitionWriter::TEvDisconnected> disconnected(runtime,
+            [oldWriter](const auto& ev) { return ev->Sender == oldWriter; });
+        ReplaceEventsTopic(runtime, env, txId);
+        CreateRootDir(runtime, env, txId, "Second");
+        runtime.WaitFor("new topic writer", [&] { return !writes.empty(); });
+        UNIT_ASSERT(writes.front()->GetRecipientRewrite() != oldWriter);
+        UNIT_ASSERT_VALUES_EQUAL(writes.front()->Get()->Record.GetPartitionRequest().GetCmdWrite(0).GetSeqNo(), 2);
+        disconnected.Stop().Unblock();
+        writes.Stop().Unblock();
+        env.SimulateSleep(runtime, TDuration::Seconds(2));
+        UNIT_ASSERT(ReadEventsOutbox(runtime).empty());
+    }
+
+    Y_UNIT_TEST(UnknownOrForeignDestinationNeverReachesWriter) {
+        using TEvents = NSchemeObjectEvents::TEvSchemeObjectEvents;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        CreateEventsTopic(runtime, env, txId);
+        const TString path = "/MyRoot/.metadata/scheme_object_events";
+        const auto topic = DescribeSelf(runtime, path);
+        const auto owner = runtime.AllocateEdgeActor();
+        TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> writes(runtime);
+        const NSchemeObjectEvents::TEventTopicIdentity foreign{
+            TPathId(17, 18), TPathId(topic.GetSchemeshardId(), topic.GetPathId())};
+        runtime.Register(NSchemeObjectEvents::CreateEventSender(owner, 101, path, {
+            {1, "legacy"}, {2, "foreign", foreign},
+        }));
+        for (ui64 seqNo : {1ul, 2ul}) {
+            const auto response = runtime.GrabEdgeEventRethrow<TEvents::TEvDelivered>(owner);
+            UNIT_ASSERT(response->Get()->Rejected);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->SeqNos.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->SeqNos.front(), seqNo);
+        }
+        UNIT_ASSERT(writes.empty());
+    }
+
+    Y_UNIT_TEST(KesusRestartRejectsOldResourceDropBeforeWaitingForNode) {
+        using TEvents = NSchemeObjectEvents::TEvSchemeObjectEvents;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateKesus(runtime, ++txId, "/MyRoot", R"(Name: "Coord")");
+        env.TestWaitNotification(runtime, txId);
+        const auto tablet = DescribePath(runtime, "/MyRoot/Coord").GetPathDescription().GetKesus().GetKesusTabletId();
+        UNIT_ASSERT(tablet);
+        UNIT_ASSERT_VALUES_EQUAL(enqueue.size(), 1);
+        const auto destination = enqueue.front()->Get()->Records.front().Destination;
+        const auto edge = runtime.AllocateEdgeActor();
+        auto add = MakeHolder<NKesus::TEvKesus::TEvAddQuoterResource>();
+        add->Record.MutableResource()->SetResourcePath("limit");
+        add->Record.MutableResource()->MutableHierarchicalDRRResourceConfig()->SetMaxUnitsPerSecond(10);
+        runtime.SendToPipe(tablet, edge, add.Release(), 0, GetPipeConfigWithRetries());
+        const auto added = runtime.GrabEdgeEventRethrow<NKesus::TEvKesus::TEvAddQuoterResourceResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(added->Get()->Record.GetError().GetStatus(), Ydb::StatusIds::SUCCESS);
+        auto drop = MakeHolder<NKesus::TEvKesus::TEvDeleteQuoterResource>();
+        drop->Record.SetResourcePath("limit");
+        runtime.SendToPipe(tablet, edge, drop.Release(), 0, GetPipeConfigWithRetries());
+        const auto dropped = runtime.GrabEdgeEventRethrow<NKesus::TEvKesus::TEvDeleteQuoterResourceResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(dropped->Get()->Record.GetError().GetStatus(), Ydb::StatusIds::SUCCESS);
+        runtime.WaitFor("queued resource events", [&] { return enqueue.size() >= 3; });
+        const auto& record = enqueue.back()->Get()->Records.front();
+        UNIT_ASSERT(record.Destination == destination);
+        NKikimrSchemeObjectEvents::TEvent event;
+        UNIT_ASSERT(event.ParseFromString(record.Body));
+        UNIT_ASSERT(event.HasRateLimiterResourceDropped());
+        UNIT_ASSERT_VALUES_EQUAL(event.GetProducerId(), tablet);
+
+        ReplaceEventsTopic(runtime, env, txId);
+        TBlockEvents<TEvents::TEvDelivered> rejected(runtime, [](const auto& ev) { return ev->Get()->Rejected; });
+        TBlockEvents<NPQ::TEvPartitionWriter::TEvWriteRequest> writes(runtime);
+        RebootTablet(runtime, tablet, runtime.AllocateEdgeActor());
+        runtime.WaitFor("quarantine old resource events", [&] { return !rejected.empty(); });
+        const auto& seqNos = rejected.front()->Get()->SeqNos;
+        UNIT_ASSERT_VALUES_EQUAL(seqNos.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(seqNos.front(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(seqNos.back(), 2);
+        UNIT_ASSERT(writes.empty());
+    }
+
     Y_UNIT_TEST(NoEventsForSystemPaths) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
@@ -599,7 +829,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT(!check());
 
         delivered.Stop();
-        runtime.Send(new IEventHandle(enqueue.back()->Sender, runtime.AllocateEdgeActor(),
+        runtime.Send(new IEventHandle(enqueue.back()->Sender, enqueue.back()->GetRecipientRewrite(),
             new TEvents::TEvDelivered(TVector<ui64>{events.front().GetSeqNo()})));
         env.SimulateSleep(runtime, TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(ReadEventsOutbox(runtime).size(), 1);
@@ -614,6 +844,27 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
 
     Y_UNIT_TEST(ResourcePoolPublicationPrecedesClassifiersAfterReboot) {
         CheckPublicationAfterReboot(true);
+    }
+
+    Y_UNIT_TEST(CoordinationNodeDoesNotRebindOnAlterOrDrop) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TBlockEventEnqueue enqueue(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateKesus(runtime, ++txId, "/MyRoot", R"(Name: "Coord")");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(enqueue.size(), 1);
+        ReplaceEventsTopic(runtime, env, txId);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        TestAlterKesus(runtime, ++txId, "/MyRoot", R"(Name: "Coord" Config { session_grace_period_millis: 2300 })");
+        env.TestWaitNotification(runtime, txId);
+        TestDropKesus(runtime, ++txId, "/MyRoot", "Coord");
+        env.TestWaitNotification(runtime, txId);
+        UNIT_ASSERT_VALUES_EQUAL(enqueue.size(), 1);
+        const auto rows = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(rows.size(), 1);
+        UNIT_ASSERT(rows.front().HasCoordinationNodeCreated());
     }
 
     Y_UNIT_TEST(DeliveredRecordsLeaveOutbox) {
@@ -632,7 +883,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
 
         // when
         const TActorId schemeShard = blockedEnqueue.front()->Sender;
-        runtime.Send(new IEventHandle(schemeShard, runtime.AllocateEdgeActor(),
+        runtime.Send(new IEventHandle(schemeShard, blockedEnqueue.front()->GetRecipientRewrite(),
             new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered(TVector<ui64>{1})));
         env.SimulateSleep(runtime, TDuration::Seconds(1));
 

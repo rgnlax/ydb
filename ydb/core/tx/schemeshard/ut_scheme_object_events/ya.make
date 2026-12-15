@@ -6,6 +6,9 @@ SIZE(MEDIUM)
 
 PEERDIR(
     library/cpp/testing/unittest
+    ydb/core/cms/console/events
+    ydb/core/kesus/tablet
+    ydb/core/persqueue/writer
     ydb/core/scheme_object_events
     ydb/core/testlib/default
     ydb/core/tx
