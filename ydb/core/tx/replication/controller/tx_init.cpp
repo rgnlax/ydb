@@ -234,6 +234,11 @@ class TController::TTxInit: public TTxBase {
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);
+                if (const auto encoded = rowset.GetValueOrDefault<Schema::Targets::IndexEvent>(TString())) {
+                    auto event = std::make_shared<NKikimrSchemeObjectEvents::TEvent>();
+                    Y_ABORT_UNLESS(event->ParseFromString(encoded));
+                    barrier.IndexEvent = std::move(event);
+                }
                 NKikimrReplicationController::TSchemaBarrierFlushTxIds writeTxIdsBeforeSchemaChange;
                 Y_ABORT_UNLESS(writeTxIdsBeforeSchemaChange.ParseFromString(
                     rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierFlushTxIds>(TString())));

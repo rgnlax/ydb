@@ -3,6 +3,7 @@
 #include "private_events.h"
 
 #include <ydb/core/base/defs.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 
 namespace NKikimrReplication {
     class TReplicationConfig;
@@ -18,6 +19,9 @@ IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId&
     const NKikimrReplication::TReplicationConfig& config);
 IActor* CreateTargetDiscoverer(const TActorId& parent, ui64 rid, const TActorId& proxy,
     const NKikimrReplication::TReplicationConfig& config, const TString& eventsTopicPath);
+
+void AppendIndexTargets(TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry>& targets, const TString& srcIndexPath,
+    const TString& dstIndexPath, NKikimrSchemeOp::EIndexType type, const TVector<TString>& columns);
 
 // The table target and its index targets, as discovery adds them.
 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,
