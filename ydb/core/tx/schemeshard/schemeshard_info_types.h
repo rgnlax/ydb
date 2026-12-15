@@ -2457,6 +2457,8 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     void SetAlter(TPtr alterData) {
         Y_ENSURE(alterData);
         Y_ENSURE(GetVersion() < alterData->GetVersion());
+        alterData->DatabaseReplicationOwner = DatabaseReplicationOwner;
+        alterData->ConfirmedDatabaseOwner = ConfirmedDatabaseOwner;
         AlterData = alterData;
     }
 
@@ -3159,6 +3161,9 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         TablesMetricsLevel = level;
     }
 
+    TString DatabaseReplicationOwner;
+    TString ConfirmedDatabaseOwner;
+
 private:
     bool InitiatedAsGlobal = false;
     NKikimrSubDomains::TProcessingParams ProcessingParams;
@@ -3485,6 +3490,7 @@ struct TKesusInfo : public TSimpleRefCount<TKesusInfo> {
     Ydb::Coordination::Config Config;
     ui64 Version = 0;
     ui64 CreationEventSeqNo = 0;
+    TPathId CreationEventTopic;
     THolder<Ydb::Coordination::Config> AlterConfig;
     ui64 AlterVersion = 0;
 

@@ -2,11 +2,13 @@
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/subdomains.pb.h>
 #include <ydb/core/protos/yql_translation_settings.pb.h>
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/naming_conventions/scheme_object_names.h>
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
@@ -27,7 +29,8 @@ public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
-        const auto& acl = event.GetGrantsAltered().GetAcl();
+        const auto& change = event.HasDatabaseGrantsAltered() ? event.GetDatabaseGrantsAltered() : event.GetGrantsAltered();
+        const auto& acl = change.GetAcl();
         NACLib::TDiffACL diff;
         diff.SetInterruptInheritance(acl.GetInterruptInheritance());
         diff.ClearAccess();
@@ -51,7 +54,8 @@ public:
         auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpModifyACL, dstPath);
         auto& modify = *tx.MutableModifyACL();
         modify.SetName(TString(ExtractBase(dstPath)));
-        modify.SetNewOwner(event.GetOwnerAltered().GetOwner());
+        const auto& change = event.HasDatabaseOwnerAltered() ? event.GetDatabaseOwnerAltered() : event.GetOwnerAltered();
+        modify.SetNewOwner(change.GetOwner());
         return tx;
     }
 };
@@ -72,7 +76,9 @@ public:
         alter.SetPathName(TString(ExtractBase(dstPath)));
 
         THashSet<TString> keys;
-        for (const auto& attr : event.GetUserAttributesAltered().GetAttributes()) {
+        const auto& change = event.HasDatabaseUserAttributesAltered()
+            ? event.GetDatabaseUserAttributesAltered() : event.GetUserAttributesAltered();
+        for (const auto& attr : change.GetAttributes()) {
             if (IsSystemAttribute(attr.GetKey())) {
                 continue;
             }
@@ -1398,15 +1404,73 @@ public:
     }
 };
 
-class TDatabaseAlteredHandler: public TDatabaseEventHandler {
+class TDatabaseLifecycleHandler: public ISchemeObjectEventHandler {
 public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
-        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterExtSubDomain, dstPath);
+        if (event.HasDatabaseDropped()) {
+            Ydb::Cms::RemoveDatabaseRequest request;
+            request.set_path(dstPath);
+            return request;
+        }
+        Ydb::Cms::CreateDatabaseRequest request;
+        request.set_path(dstPath);
+        const auto& change = event.GetDatabaseCreated();
+        if (change.HasSharedDatabase()) {
+            request.mutable_serverless_resources()->set_shared_database_path(change.GetSharedDatabase());
+        } else if (change.GetShared()) {
+            request.mutable_shared_resources()->CopyFrom(change.GetResources());
+        } else {
+            request.mutable_resources()->CopyFrom(change.GetResources());
+        }
+        request.mutable_options()->CopyFrom(change.GetOptions());
+        if (change.HasSchemaOperationQuotas()) {
+            request.mutable_schema_operation_quotas()->CopyFrom(change.GetSchemaOperationQuotas());
+        }
+        if (change.HasDatabaseQuotas()) {
+            request.mutable_database_quotas()->CopyFrom(change.GetDatabaseQuotas());
+        }
+        if (change.HasScaleRecommenderPolicies()) {
+            request.mutable_scale_recommender_policies()->CopyFrom(change.GetScaleRecommenderPolicies());
+        }
+        for (const auto& attribute : change.GetAttributes()) {
+            if (!attribute.GetKey().StartsWith("__")) {
+                (*request.mutable_attributes())[attribute.GetKey()] = attribute.GetValue();
+            }
+        }
+        return request;
+    }
+};
+
+class TDatabaseAlteredHandler: public TDatabaseEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const override
+    {
+        const bool plain = dst.GetSelf().GetPathType() == NKikimrSchemeOp::EPathTypeSubDomain
+            && dst.GetSelf().GetSchemeshardId() == dst.GetDomainDescription().GetDomainKey().GetSchemeShard();
+        auto tx = MakeOperation(plain ? NKikimrSchemeOp::ESchemeOpAlterSubDomain : NKikimrSchemeOp::ESchemeOpAlterExtSubDomain, dstPath);
         auto& domain = *tx.MutableSubDomain();
         domain.SetName(TString(ExtractBase(dstPath)));
-        domain.SetTablesMetricsLevel(event.GetDatabaseAltered().GetTablesMetricsLevel());
+        const auto& change = event.GetDatabaseSettingsChanged();
+        if (change.HasTablesMetricsLevel() && (!change.HasMaxPaths() || !dst.HasDomainDescription()
+            || change.GetTablesMetricsLevel() != dst.GetDomainDescription().GetTablesMetricsLevel()))
+        {
+            domain.SetTablesMetricsLevel(change.GetTablesMetricsLevel());
+        }
+        if (change.HasMaxPaths()) {
+            domain.MutableSchemeLimits()->SetMaxPaths(change.GetMaxPaths());
+        }
+        if (change.HasMaxShards()) {
+            domain.MutableSchemeLimits()->SetMaxShards(change.GetMaxShards());
+        }
+        if (change.HasMaxShardsInPath()) {
+            domain.MutableSchemeLimits()->SetMaxShardsInPath(change.GetMaxShardsInPath());
+        }
+        if (change.HasMaxChildrenInDir()) {
+            domain.MutableSchemeLimits()->SetMaxChildrenInDir(change.GetMaxChildrenInDir());
+        }
         return tx;
     }
 };
@@ -1558,6 +1622,118 @@ public:
 
 } // anonymous namespace
 
+TString MapDatabaseResources(const NKikimrReplication::TReplicationDefaults& config, const TString& endpoint,
+        const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath, TObjectOperation& operation)
+{
+    const auto& entity = event.GetEntity().GetPath();
+    const auto& source = entity.GetPath();
+    const auto validPath = [](const TString& path) {
+        if (path.empty() || !path.StartsWith('/') || path != CanonizePath(path)) {
+            return false;
+        }
+        for (const auto& part : SplitPath(path)) {
+            if (part == "." || part == ".." || NNaming::IsInternalName(part)) {
+                return false;
+            }
+        }
+        return !ExtractBase(path).empty();
+    };
+    if (event.GetProducerId() != MakeConsoleID() || !entity.GetPathId().GetOwnerId() || !entity.GetPathId().GetLocalId()
+        || (entity.GetPathType() != NKikimrSchemeOp::EPathTypeExtSubDomain && entity.GetPathType() != NKikimrSchemeOp::EPathTypeSubDomain)
+        || endpoint.empty() || !validPath(source) || !validPath(dstPath) || ExtractBase(source) != ExtractBase(dstPath))
+    {
+        return "Invalid database event identity or path";
+    }
+
+    using TMapping = NKikimrReplication::TReplicationDefaults::TDatabaseMapping;
+    TVector<const TMapping*> mappings;
+    bool allowShared = true;
+    for (const auto& mapping : config.GetDatabaseMappings()) {
+        if (mapping.GetSourceEndpoint() == endpoint && mapping.GetSourceDirectory() == ExtractParent(source)
+            && mapping.GetDestinationDirectory() == ExtractParent(dstPath))
+        {
+            mappings.push_back(&mapping);
+            allowShared &= mapping.GetAllowSharedResources();
+        }
+    }
+    if (mappings.empty()) {
+        return "Database replication requires an explicit endpoint and directory mapping";
+    }
+    if (event.HasDatabaseDropped()) {
+        return {};
+    }
+
+    auto& request = std::get<Ydb::Cms::CreateDatabaseRequest>(operation);
+    if ((request.has_shared_resources() || request.has_serverless_resources()) && !allowShared) {
+        return "Shared database resources are disabled for this mapping";
+    }
+    const auto findStorageMapping = [&](const TString& kind) -> const TMapping* {
+        const TMapping* match = nullptr;
+        for (const auto* mapping : mappings) {
+            if (mapping->GetSourceStorageKind() == kind) {
+                if (match || kind.empty() || !mapping->GetDestinationStorageKind()) {
+                    return nullptr;
+                }
+                match = mapping;
+            }
+        }
+        return match;
+    };
+    if (request.has_database_quotas()) {
+        for (auto& quota : *request.mutable_database_quotas()->mutable_storage_quotas()) {
+            const auto* match = findStorageMapping(quota.unit_kind());
+            if (!match) {
+                return "Database quota requires a unique storage mapping";
+            }
+            quota.set_unit_kind(match->GetDestinationStorageKind());
+        }
+    }
+    if (request.has_serverless_resources()) {
+        const auto& shared = event.GetDatabaseCreated().GetSharedDatabase();
+        const auto& sharedId = event.GetDatabaseCreated().GetSharedDatabaseId();
+        if (!validPath(shared) || ExtractParent(shared) != ExtractParent(source) || shared == source
+            || !sharedId.GetOwnerId() || !sharedId.GetLocalId())
+        {
+            return "Shared database must belong to the same source directory and have a generation";
+        }
+        request.mutable_serverless_resources()->set_shared_database_path(
+            TString(ExtractParent(dstPath)) + "/" + TString(ExtractBase(shared)));
+        return {};
+    }
+
+    auto& resources = request.has_shared_resources() ? *request.mutable_shared_resources() : *request.mutable_resources();
+    THashSet<TString> storage;
+    THashSet<std::pair<TString, TString>> compute;
+    for (auto& unit : *resources.mutable_storage_units()) {
+        const auto* match = findStorageMapping(unit.unit_kind());
+        if (!match || !unit.count() || unit.count() > match->GetMaxStorageUnits()
+            || !storage.emplace(match->GetDestinationStorageKind()).second)
+        {
+            return "Unmapped, duplicate or excessive database storage allocation";
+        }
+        unit.set_unit_kind(match->GetDestinationStorageKind());
+    }
+    for (auto& unit : *resources.mutable_computational_units()) {
+        const TMapping* match = nullptr;
+        for (const auto* mapping : mappings) {
+            if (mapping->GetSourceComputeKind() == unit.unit_kind() && mapping->GetSourceZone() == unit.availability_zone()) {
+                if (match) {
+                    return "Ambiguous database compute mapping";
+                }
+                match = mapping;
+            }
+        }
+        if (!match || unit.unit_kind().empty() || !unit.count() || unit.count() > match->GetMaxComputeUnits()
+            || !match->GetDestinationComputeKind() || !compute.emplace(match->GetDestinationComputeKind(), match->GetDestinationZone()).second)
+        {
+            return "Unmapped, duplicate or excessive database compute allocation";
+        }
+        unit.set_unit_kind(match->GetDestinationComputeKind());
+        unit.set_availability_zone(match->GetDestinationZone());
+    }
+    return {};
+}
+
 const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::ChangeCase change) {
     static const TGrantsAlteredHandler grantsAltered;
     static const TOwnerAlteredHandler ownerAltered;
@@ -1646,6 +1822,7 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TIndexRenamedHandler indexRenamed;
     static const TIndexAlteredHandler indexAltered;
     static const TDatabaseAlteredHandler databaseAltered;
+    static const TDatabaseLifecycleHandler databaseLifecycle;
 
     static const TTransferCreatedHandler transferCreated;
     static const TTransferAlteredHandler transferAltered;
@@ -1660,10 +1837,13 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseGrantsAltered:
         return &grantsAltered;
     case NKikimrSchemeObjectEvents::TEvent::kOwnerAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseOwnerAltered:
         return &ownerAltered;
     case NKikimrSchemeObjectEvents::TEvent::kUserAttributesAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseUserAttributesAltered:
         return &userAttributesAltered;
     case NKikimrSchemeObjectEvents::TEvent::kDirectoryCreated:
         return &directoryCreated;
@@ -1811,8 +1991,11 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &indexRenamed;
     case NKikimrSchemeObjectEvents::TEvent::kIndexAltered:
         return &indexAltered;
-    case NKikimrSchemeObjectEvents::TEvent::kDatabaseAltered:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseSettingsChanged:
         return &databaseAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseCreated:
+    case NKikimrSchemeObjectEvents::TEvent::kDatabaseDropped:
+        return &databaseLifecycle;
     case NKikimrSchemeObjectEvents::TEvent::kTransferCreated:
         return &transferCreated;
     case NKikimrSchemeObjectEvents::TEvent::kTransferAltered:

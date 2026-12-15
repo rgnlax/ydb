@@ -6,6 +6,7 @@ option java_package = "ru.yandex.kikimr.proto";
 option cc_enable_arenas = true;
 
 import "ydb/library/actors/protos/actors.proto";
+import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/public/api/protos/ydb_coordination.proto";
 import "ydb/public/api/protos/ydb_status_codes.proto";
 import "ydb/public/api/protos/ydb_issue_message.proto";
@@ -31,6 +32,8 @@ message TEvSetConfig {
     string SchemeObjectEventsTopic = 5;
     uint64 SchemeShardId = 6;
     uint64 NodePathId = 7;
+    NKikimrProto.TPathID SchemeObjectEventsDomainId = 8;
+    NKikimrProto.TPathID SchemeObjectEventsTopicId = 9;
 }
 
 message TEvSetConfigResult {

@@ -4,8 +4,12 @@
 
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tablet.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/protos/subdomains.pb.h>
+#include <ydb/core/scheme_object_events/database.h>
+#include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/scheme_object_events/protos/events.pb.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tx_helpers.h>
@@ -641,6 +645,200 @@ private:
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
+    Y_UNIT_TEST(DatabaseLifecycleRequiresExplicitResourceMapping) {
+        // given
+        const TString endpoint = "localhost:2136";
+        const TString dst = "/Root/dbdst/tenant";
+        NKikimrReplication::TReplicationDefaults config;
+        auto event = MakeEvent(1, "/Root/dbsrc/tenant");
+        event.SetProducerId(MakeConsoleID());
+        event.MutableEntity()->MutablePath()->SetPathType(NKikimrSchemeOp::EPathTypeExtSubDomain);
+        auto& create = *event.MutableDatabaseCreated();
+        auto& attribute = *create.AddAttributes();
+        attribute.SetKey("marker");
+        attribute.SetValue("unique");
+        auto& storage = *create.MutableResources()->add_storage_units();
+        storage.set_unit_kind("ssd");
+        storage.set_count(1);
+        auto& quota = *create.MutableDatabaseQuotas()->add_storage_quotas();
+        quota.set_unit_kind("ssd");
+        quota.set_data_size_hard_quota(1024);
+        auto& compute = *create.MutableResources()->add_computational_units();
+        compute.set_unit_kind("small");
+        compute.set_availability_zone("iva");
+        compute.set_count(2);
+        const auto build = [&] {
+            return FindSchemeObjectEventHandler(event.GetChangeCase())->BuildOperation(event, dst, {});
+        };
+        auto operation = build();
+        UNIT_ASSERT(MapDatabaseResources(config, endpoint, event, dst, operation));
+
+        // when
+        auto& mapping = *config.AddDatabaseMappings();
+        mapping.SetSourceEndpoint(endpoint);
+        mapping.SetSourceDirectory("/Root/dbsrc");
+        mapping.SetDestinationDirectory("/Root/dbdst");
+        mapping.SetSourceStorageKind("ssd");
+        mapping.SetDestinationStorageKind("dst-ssd");
+        mapping.SetMaxStorageUnits(1);
+        mapping.SetSourceComputeKind("small");
+        mapping.SetDestinationComputeKind("dst-small");
+        mapping.SetSourceZone("iva");
+        mapping.SetDestinationZone("klg");
+        mapping.SetMaxComputeUnits(2);
+        UNIT_ASSERT(!MapDatabaseResources(config, endpoint, event, dst, operation));
+
+        // then
+        const auto& request = std::get<Ydb::Cms::CreateDatabaseRequest>(operation);
+        UNIT_ASSERT_VALUES_EQUAL(request.path(), dst);
+        UNIT_ASSERT_VALUES_EQUAL(request.attributes().at("marker"), "unique");
+        UNIT_ASSERT_VALUES_EQUAL(request.resources().storage_units(0).unit_kind(), "dst-ssd");
+        UNIT_ASSERT_VALUES_EQUAL(request.database_quotas().storage_quotas(0).unit_kind(), "dst-ssd");
+        UNIT_ASSERT_VALUES_EQUAL(request.database_quotas().storage_quotas(0).data_size_hard_quota(), 1024);
+        UNIT_ASSERT_VALUES_EQUAL(request.resources().computational_units(0).unit_kind(), "dst-small");
+        UNIT_ASSERT_VALUES_EQUAL(request.resources().computational_units(0).availability_zone(), "klg");
+        UNIT_ASSERT_VALUES_EQUAL(create.GetResources().storage_units(0).unit_kind(), "ssd");
+        storage.set_count(2);
+        operation = build();
+        UNIT_ASSERT(MapDatabaseResources(config, endpoint, event, dst, operation));
+        storage.set_count(1);
+        operation = build();
+        UNIT_ASSERT(MapDatabaseResources(config, "other:2136", event, dst, operation));
+        UNIT_ASSERT(MapDatabaseResources(config, endpoint, event, "/Root/other/tenant", operation));
+        UNIT_ASSERT(MapDatabaseResources(config, endpoint, event, "/Root/dbdst/another", operation));
+        event.MutableDatabaseDropped();
+        operation = build();
+        UNIT_ASSERT(!MapDatabaseResources(config, endpoint, event, dst, operation));
+        UNIT_ASSERT_VALUES_EQUAL(std::get<Ydb::Cms::RemoveDatabaseRequest>(operation).path(), dst);
+        event.MutableEntity()->MutablePath()->MutablePathId()->SetLocalId(0);
+        UNIT_ASSERT(MapDatabaseResources(config, endpoint, event, dst, operation));
+    }
+
+    Y_UNIT_TEST(ServerlessDatabaseRequiresAnExplicitSharedDatabaseGeneration) {
+        // given
+        const TString dst = "/Root/dbdst/serverless";
+        const TString endpoint = "localhost:2136";
+        NKikimrReplication::TReplicationDefaults config;
+        auto& mapping = *config.AddDatabaseMappings();
+        mapping.SetSourceEndpoint(endpoint);
+        mapping.SetSourceDirectory("/Root/dbsrc");
+        mapping.SetDestinationDirectory("/Root/dbdst");
+        auto event = MakeEvent(1, "/Root/dbsrc/serverless");
+        event.SetProducerId(MakeConsoleID());
+        event.MutableEntity()->MutablePath()->SetPathType(NKikimrSchemeOp::EPathTypeExtSubDomain);
+        auto& create = *event.MutableDatabaseCreated();
+        create.SetSharedDatabase("/Root/dbsrc/shared");
+        auto operation = FindSchemeObjectEventHandler(event.GetChangeCase())->BuildOperation(event, dst, {});
+
+        // when
+        UNIT_ASSERT(MapDatabaseResources(config, endpoint, event, dst, operation));
+        mapping.SetAllowSharedResources(true);
+        UNIT_ASSERT(MapDatabaseResources(config, endpoint, event, dst, operation));
+        create.MutableSharedDatabaseId()->SetOwnerId(ProducerId);
+        create.MutableSharedDatabaseId()->SetLocalId(15);
+
+        // then
+        UNIT_ASSERT(!MapDatabaseResources(config, endpoint, event, dst, operation));
+        UNIT_ASSERT_VALUES_EQUAL(std::get<Ydb::Cms::CreateDatabaseRequest>(operation).serverless_resources().shared_database_path(),
+            "/Root/dbdst/shared");
+        create.SetSharedDatabase("/Root/other/shared");
+        UNIT_ASSERT(MapDatabaseResources(config, endpoint, event, dst, operation));
+    }
+
+    Y_UNIT_TEST(DatabaseAlterKeepsPartialAndCombinedChanges) {
+        // given
+        auto event = MakeEvent(1, "/Root/src");
+        auto& change = *event.MutableDatabaseSettingsChanged();
+        const auto* handler = FindSchemeObjectEventHandler(event.GetChangeCase());
+        UNIT_ASSERT(handler->RequiresDatabaseRoot());
+        const auto build = [&] {
+            return std::get<NKikimrSchemeOp::TModifyScheme>(handler->BuildOperation(event, "/Root/dst", {}));
+        };
+
+        // when
+        change.SetMaxPaths(1234567);
+        const auto limitsOnly = build();
+        change.SetMaxShards(222);
+        change.SetMaxShardsInPath(99);
+        change.SetMaxChildrenInDir(77);
+        change.SetTablesMetricsLevel(NKikimrSchemeOp::TTableDetailedMetricsSettings::MetricsLevelPartition);
+        const auto combined = build();
+
+        // then
+        UNIT_ASSERT(!limitsOnly.GetSubDomain().HasTablesMetricsLevel());
+        UNIT_ASSERT(!limitsOnly.GetSubDomain().GetSchemeLimits().HasMaxShards());
+        UNIT_ASSERT_VALUES_EQUAL(limitsOnly.GetSubDomain().GetSchemeLimits().GetMaxPaths(), 1234567);
+        UNIT_ASSERT_VALUES_EQUAL(combined.GetWorkingDir(), "/Root");
+        const auto& domain = combined.GetSubDomain();
+        UNIT_ASSERT_VALUES_EQUAL(domain.GetName(), "dst");
+        UNIT_ASSERT_VALUES_EQUAL(domain.GetTablesMetricsLevel(), change.GetTablesMetricsLevel());
+        UNIT_ASSERT_VALUES_EQUAL(domain.GetSchemeLimits().GetMaxPaths(), 1234567);
+        UNIT_ASSERT_VALUES_EQUAL(domain.GetSchemeLimits().GetMaxShards(), 222);
+        UNIT_ASSERT_VALUES_EQUAL(domain.GetSchemeLimits().GetMaxShardsInPath(), 99);
+        UNIT_ASSERT_VALUES_EQUAL(domain.GetSchemeLimits().GetMaxChildrenInDir(), 77);
+    }
+
+    Y_UNIT_TEST(ExistingDatabaseMappingRequiresBothGenerationsAndOwner) {
+        // given
+        NKikimrReplication::TReplicationDefaults config;
+        const TPathId destination(101, 34);
+        const TPathId source(100, 33);
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterExtSubDomain);
+        auto& guard = NSchemeObjectEvents::SetDatabaseReplicationOwner(tx, {});
+        guard.SetSourceDatabase("/Root/src");
+        guard.SetSourceEndpoint("source:2136");
+        source.ToProto(guard.MutableSourceId());
+        const auto matches = [&] {
+            return NSchemeObjectEvents::FindExistingDatabaseMapping(config, guard, "/Root/dst", destination);
+        };
+        UNIT_ASSERT(!matches());
+
+        // when
+        auto& mapping = *config.AddExistingDatabaseMappings();
+        mapping.SetSourceEndpoint("source:2136");
+        mapping.SetSourceDatabase("/Root/src");
+        mapping.SetDestinationDatabase("/Root/dst");
+        source.ToProto(mapping.MutableSourceId());
+        destination.ToProto(mapping.MutableDestinationId());
+        UNIT_ASSERT(!matches());
+        mapping.SetDestinationOwner("admin@builtin");
+
+        // then
+        UNIT_ASSERT(matches());
+        mapping.MutableSourceId()->SetLocalId(99);
+        UNIT_ASSERT(!matches());
+        source.ToProto(mapping.MutableSourceId());
+        mapping.MutableDestinationId()->SetLocalId(99);
+        UNIT_ASSERT(!matches());
+        destination.ToProto(mapping.MutableDestinationId());
+        mapping.SetSourceEndpoint("another:2136");
+        UNIT_ASSERT(!matches());
+        UNIT_ASSERT(tx.GetApplyIf(0).HasPathId());
+        UNIT_ASSERT_VALUES_EQUAL(tx.GetApplyIf(0).GetPathId(), 0);
+    }
+
+    Y_UNIT_TEST(DatabaseChangesUseDedicatedWireTypes) {
+        // given
+        const NSchemeObjectEvents::TPathKey key{TPathId(100, 33), "/Root/src", 10, NKikimrSchemeOp::EPathTypeExtSubDomain};
+        NKikimrSchemeObjectEvents::TDatabaseAltered change;
+        change.SetMaxPaths(1234567);
+
+        // when
+        const auto settings = NSchemeObjectEvents::MakeEvent(key, 1, change);
+        const auto owner = NSchemeObjectEvents::MakeEvent(key, 2, NKikimrSchemeObjectEvents::TOwnerAltered{});
+        const auto grants = NSchemeObjectEvents::MakeEvent(key, 3, NKikimrSchemeObjectEvents::TGrantsAltered{});
+        const auto attributes = NSchemeObjectEvents::MakeEvent(key, 4, NKikimrSchemeObjectEvents::TUserAttributesAltered{});
+
+        // then
+        UNIT_ASSERT(settings.HasDatabaseSettingsChanged());
+        UNIT_ASSERT(!settings.HasDatabaseAltered());
+        UNIT_ASSERT(owner.HasDatabaseOwnerAltered());
+        UNIT_ASSERT(grants.HasDatabaseGrantsAltered());
+        UNIT_ASSERT(attributes.HasDatabaseUserAttributesAltered());
+        UNIT_ASSERT(!FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::kDatabaseAltered));
+    }
+
     Y_UNIT_TEST(TargetReadsEventsTopicWithImportantConsumer) {
         // given
         TSchemeObjectEventsEnv env(MakeFeatureFlags(true));

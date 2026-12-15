@@ -9,10 +9,19 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/protos/msgbus.pb.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/scheme_object_events/database.h>
+#include <ydb/core/scheme_object_events/events.h>
+#include <ydb/core/scheme_object_events/sender.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/util/pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/library/operation_id/operation_id.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
+
+#include <util/generic/algorithm.h>
+
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::CMS_TENANTS
 
@@ -38,7 +47,6 @@ private:
     TTenantsManager::TTenant::TPtr Tenant;
     TTenantsManager::TStoragePool::TPtr Pool;
     TActorId BSControllerPipe;
-    bool PoolStateAcquired;
     EAction Action;
     ui64 PoolId;
     TString LogPrefix;
@@ -56,7 +64,6 @@ public:
         , Domain(domain)
         , Tenant(tenant)
         , Pool(pool)
-        , PoolStateAcquired(false)
         , Action(action)
         , PoolId(0)
     {
@@ -82,15 +89,28 @@ public:
             BSControllerPipe = TActorId();
         }
 
+        // A lost write reply requires a fresh generation before retry.
+        // During verification only repeat the read, never the write.
+        if (CurrentStateFunc() != &TThis::StateCheck) {
+            Become(&TThis::StateRead);
+        }
         DoWork(ctx);
     }
 
     void DoWork(const TActorContext &ctx)
     {
+        if (Pool->Worker != ctx.SelfID) {
+            Die(ctx);
+            return;
+        }
+        if (Action == ALLOCATE && Tenant->IsRemoving()) {
+            ReplyAndDie(new TTenantsManager::TEvPrivate::TEvPoolFailed(Tenant, Pool, "Database removal in progress"), ctx);
+            return;
+        }
         if (!BSControllerPipe)
             OpenPipe(ctx);
 
-        if (!PoolStateAcquired)
+        if (CurrentStateFunc() == &TThis::StateRead || CurrentStateFunc() == &TThis::StateCheck)
             ReadPoolState(ctx);
         else if (Action == ALLOCATE)
             AllocatePool(ctx);
@@ -123,6 +143,15 @@ public:
         pool->CopyFrom(Pool->Config);
         if (!pool->GetKind()) {
             pool->SetKind(Pool->Kind);
+        }
+        if (Tenant->ReplicationOwner) {
+            if (!Tenant->DomainId) {
+                ReplyAndDie(new TTenantsManager::TEvPrivate::TEvPoolFailed(
+                    Tenant, Pool, "Missing database generation before storage allocation"), ctx);
+                return;
+            }
+            TTenantsManager::TStoragePool::SetScopeId(*pool, Tenant->DomainId.OwnerId, Tenant->DomainId.LocalPathId);
+            pool->SetStoragePoolId(PoolId);
         }
         if (PoolId) {
             // the mode of the existing pool is the one resolved at its creation, or set by BSC afterwards
@@ -214,13 +243,28 @@ public:
             return;
         }
 
-        PoolStateAcquired = true;
         if (rec.GetStatus(0).StoragePoolSize()) {
-            auto &pool = rec.GetStatus(0).GetStoragePool(0);
+            const auto& pool = rec.GetStatus(0).GetStoragePool(0);
+            const auto& scope = pool.GetScopeId();
+            if (Tenant->ReplicationOwner && (rec.GetStatus(0).StoragePoolSize() != 1
+                || !Tenant->DomainId || !pool.HasScopeId()
+                || TTenantsManager::TDomainId(scope.GetX1(), scope.GetX2()) != Tenant->DomainId))
+            {
+                if (Action == DEALLOCATE) {
+                    // This generation never owned the pool, including rollback
+                    // after an allocation rejected for this same reason.
+                    ReplyAndDie(new TTenantsManager::TEvPrivate::TEvPoolDeleted(Tenant, Pool), ctx);
+                } else {
+                    ReplyAndDie(new TTenantsManager::TEvPrivate::TEvPoolFailed(
+                        Tenant, Pool, "Storage pool belongs to a different database generation"), ctx);
+                }
+                return;
+            }
             Pool->Config.SetBoxId(pool.GetBoxId());
             Pool->Config.SetItemConfigGeneration(pool.GetItemConfigGeneration());
             PoolId = pool.GetStoragePoolId();
         } else {
+            PoolId = 0;
             Pool->Config.SetItemConfigGeneration(0);
         }
 
@@ -235,7 +279,7 @@ public:
 
     bool CheckReadStatus(const NKikimrBlobStorage::TConfigResponse &resp)
     {
-        if (!resp.GetSuccess() || !resp.GetStatus(0).GetSuccess()) {
+        if (!resp.GetSuccess() || resp.StatusSize() != 1 || !resp.GetStatus(0).GetSuccess()) {
             TString error = resp.GetErrorDescription();
             if (resp.StatusSize() && resp.GetStatus(0).GetErrorDescription())
                 error = resp.GetStatus(0).GetErrorDescription();
@@ -260,7 +304,7 @@ public:
             {"logPrefix", LogPrefix},
             {"ev", rec.ShortDebugString()});
 
-        if (!rec.GetSuccess() || !rec.GetStatus(0).GetSuccess()) {
+        if (!rec.GetSuccess() || rec.StatusSize() != 1 || !rec.GetStatus(0).GetSuccess()) {
             TString error = rec.GetErrorDescription();
             if (rec.StatusSize() && rec.GetStatus(0).GetErrorDescription())
                 error = rec.GetStatus(0).GetErrorDescription();
@@ -280,7 +324,7 @@ public:
         // and in this case pool cannot be considered as
         // created/updated. Check should be done only if
         // pool has scope id specified.
-        if (Pool->Config.HasScopeId()) {
+        if (Tenant->ReplicationOwner || Pool->Config.HasScopeId()) {
             Become(&TThis::StateCheck);
             ReadPoolState(ctx);
         } else {
@@ -331,7 +375,7 @@ public:
             {"logPrefix", LogPrefix},
             {"ev", rec.ShortDebugString()});
 
-        if (!rec.GetSuccess() || !rec.GetStatus(0).GetSuccess()) {
+        if (!rec.GetSuccess() || rec.StatusSize() != 1 || !rec.GetStatus(0).GetSuccess()) {
             TString error = rec.GetErrorDescription();
             if (rec.StatusSize() && rec.GetStatus(0).GetErrorDescription())
                 error = rec.GetStatus(0).GetErrorDescription();
@@ -412,6 +456,8 @@ public:
         CONFIGURE,
         CONFIGURE_ATTR,
         GET_KEY,
+        VERIFY_REPLAY,
+        SYNC_ATTRIBUTES,
         REMOVE
     };
 
@@ -428,6 +474,13 @@ private:
     ui64 TabletId;
     ui64 Version;
     TActorId Pipe;
+    enum class EPipeRequest { None, Describe, Notify };
+    EPipeRequest PipeRequest = EPipeRequest::None;
+    TString EventsTopicPath;
+    ui64 DescribeCookie = 0;
+    ui64 ReplayCookie = 0;
+    THolder<TEvConsole::TEvReplicateDatabaseResponse> ReplayResponse;
+    THolder<TTenantsManager::TEvPrivate::TEvDatabaseAttributesRead> AttributeRead;
     // For CREATE/GET_KEY action SchemeshardId and PathId will hold subdomain key.
     ui64 SchemeshardId;
     ui64 PathId;
@@ -441,7 +494,7 @@ public:
     }
 
     TSubDomainManip(TActorId ownerId, TTenantsManager::TTenant::TPtr tenant, EAction action,
-            TTenantsManager::TTenant::TPtr sharedTenant = nullptr)
+            TTenantsManager::TTenant::TPtr sharedTenant = nullptr, TString eventsTopicPath = {})
         : OwnerId(ownerId)
         , Tenant(tenant)
         , SharedTenant(sharedTenant)
@@ -449,6 +502,7 @@ public:
         , TxId(0)
         , TabletId(0)
         , Version(tenant->SubdomainVersion)
+        , EventsTopicPath(std::move(eventsTopicPath))
         , SchemeshardId(0)
         , PathId(0)
     {
@@ -480,6 +534,24 @@ public:
             for (auto &rec : opts.GetHints())
                 IssuesMap[rec.GetValue()] = TStringBuilder() << rec.GetName() << ": " << rec.GetMan();
         }
+    }
+
+    TSubDomainManip(TActorId recipient, TTenantsManager::TTenant::TPtr tenant, ui64 cookie,
+                   THolder<TEvConsole::TEvReplicateDatabaseResponse> response)
+        : TSubDomainManip(recipient, tenant, VERIFY_REPLAY)
+    {
+        ReplayCookie = cookie;
+        ReplayResponse = std::move(response);
+    }
+
+    TSubDomainManip(TActorId manager, TTenantsManager::TTenant::TPtr tenant,
+                    TEvConsole::TEvReplicateDatabaseRequest::TPtr request)
+        : TSubDomainManip(manager, tenant, SYNC_ATTRIBUTES)
+    {
+        AttributeRead = MakeHolder<TTenantsManager::TEvPrivate::TEvDatabaseAttributesRead>();
+        AttributeRead->Tenant = tenant;
+        AttributeRead->Generation = tenant->Generation;
+        AttributeRead->Request = std::move(request);
     }
 
     void FillSubdomainCreationInfo(NKikimrSubDomains::TSubDomainSettings &subdomain)
@@ -573,6 +645,18 @@ public:
         }
     }
 
+    void GuardReplication(NKikimrSchemeOp::TModifyScheme& tx) const {
+        if (!Tenant->ReplicationOwner) {
+            return;
+        }
+        if (Action != CREATE) {
+            auto& applyIf = *tx.AddApplyIf();
+            applyIf.SetPathId(Tenant->DomainId.LocalPathId);
+            applyIf.SetPathOwnerId(Tenant->DomainId.OwnerId);
+        }
+        NSchemeObjectEvents::SetDatabaseReplicationOwner(tx, Tenant->ReplicationOwner);
+    }
+
     THolder<TEvTxUserProxy::TEvProposeTransaction> MakeProposeTransaction() {
         auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
 
@@ -598,6 +682,7 @@ public:
 
         tx.MutableAlterUserAttributes()->CopyFrom(Tenant->Attributes);
         tx.MutableAlterUserAttributes()->SetPathName(Subdomain.second);
+        GuardReplication(tx);
 
         YDB_LOG_TRACE("TSubdomainManip send alter user attribute",
             {"tenantPath", Tenant->Path},
@@ -624,6 +709,7 @@ public:
             tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterSubDomain);
         }
 
+        GuardReplication(tx);
         YDB_LOG_TRACE("TSubdomainManip send alter subdomain",
             {"tenantPath", Tenant->Path},
             {"cmd", request->ToString()});
@@ -651,6 +737,7 @@ public:
         if (Tenant->Attributes.UserAttributesSize())
             tx.MutableAlterUserAttributes()->CopyFrom(Tenant->Attributes);
 
+        GuardReplication(tx);
         YDB_LOG_TRACE("TSubdomainManip send subdomain creation",
             {"tenantPath", Tenant->Path},
             {"cmd", request->ToString()});
@@ -679,6 +766,10 @@ public:
         }
         tx.SetWorkingDir(Subdomain.first);
         tx.MutableDrop()->SetName(Subdomain.second);
+        if (Tenant->ReplicationOwner) {
+            tx.MutableDrop()->SetId(Tenant->DomainId.LocalPathId);
+        }
+        GuardReplication(tx);
 
         YDB_LOG_TRACE("TSubdomainManip send subdomain drop",
             {"tenantPath", Tenant->Path},
@@ -719,10 +810,48 @@ public:
 
     void ActionFinished(const TActorContext &ctx)
     {
-        if (Action == CREATE)
+        if (Action == CREATE) {
             RequestSubdomainKey(ctx);
-        else
+        } else if (EventsTopicPath) {
+            using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+            auto request = MakeHolder<TNavigate>();
+            auto& entry = request->ResultSet.emplace_back();
+            entry.Path = SplitPath(EventsTopicPath);
+            entry.RequestType = TNavigate::TEntry::ERequestType::ByPath;
+            entry.Operation = TNavigate::OpTopic;
+            entry.ShowPrivatePath = true;
+            entry.SyncVersion = true;
+            ctx.Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()),
+                IEventHandle::FlagTrackDelivery);
+        } else {
             ReplyAndDie(ctx);
+        }
+    }
+
+    void TopicLookupFailed(const TActorContext& ctx) {
+        ReplyAndDie(new TTenantsManager::TEvPrivate::TEvSubdomainFailed(
+            Tenant, "Cannot resolve scheme object events topic"), ctx);
+    }
+
+    void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const TActorContext& ctx) {
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        const auto& result = ev->Get()->Request;
+        if (!result || result->ResultSet.size() != 1) {
+            return TopicLookupFailed(ctx);
+        }
+        const auto& entry = result->ResultSet.front();
+        if (entry.Status == TNavigate::EStatus::PathErrorUnknown) {
+            // A tenant without an event topic must never publish a later
+            // ALTER or DROP into a newly created topic with this name.
+            return ReplyAndDie(ctx);
+        }
+        if (entry.Status != TNavigate::EStatus::Ok || entry.Kind != TNavigate::KindTopic
+            || !entry.DomainInfo || !entry.DomainInfo->DomainKey || !entry.TableId.PathId)
+        {
+            return TopicLookupFailed(ctx);
+        }
+        ReplyAndDie(new TTenantsManager::TEvPrivate::TEvSubdomainReady(
+            Tenant, Version, {entry.DomainInfo->DomainKey, entry.TableId.PathId}), ctx);
     }
 
     void ReplyAndDie(const TActorContext &ctx)
@@ -783,7 +912,13 @@ public:
             Pipe = TActorId();
         }
 
-        SendNotifyRequest(ctx);
+        // A disconnect before the initial describe must not be interpreted
+        // as a successful notification for a transaction we never proposed.
+        if (PipeRequest == EPipeRequest::Describe) {
+            RequestSubdomainKey(ctx);
+        } else if (PipeRequest == EPipeRequest::Notify) {
+            SendNotifyRequest(ctx);
+        }
     }
 
     void OpenPipe(const TActorContext &ctx)
@@ -797,6 +932,7 @@ public:
 
     void SendNotifyRequest(const TActorContext &ctx)
     {
+        PipeRequest = EPipeRequest::Notify;
         if (!Pipe)
             OpenPipe(ctx);
 
@@ -812,12 +948,19 @@ public:
 
     void RequestSubdomainKey(const TActorContext &ctx)
     {
+        PipeRequest = EPipeRequest::Describe;
         Y_ABORT_UNLESS(TabletId);
         if (!Pipe)
             OpenPipe(ctx);
 
         auto request = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(Tenant->Path);
-        NTabletPipe::SendData(ctx, Pipe, request.Release());
+        if (Tenant->ReplicationOwner) {
+            request->Record.SetExpectedDatabaseReplicationOwner(Tenant->ReplicationOwner);
+        }
+        if (Tenant->ReplicationOwner) {
+            ++DescribeCookie;
+        }
+        NTabletPipe::SendData(ctx, Pipe, request.Release(), DescribeCookie);
     }
 
     void Bootstrap(const TActorContext &ctx) {
@@ -830,6 +973,10 @@ public:
         } else if (Action == CONFIGURE) {
             Become(&TThis::StateSubdomain);
             AlterSubdomain(ctx);
+        } else if (Action == VERIFY_REPLAY || Action == SYNC_ATTRIBUTES) {
+            Become(&TThis::GetSubdomainKey);
+            TabletId = Tenant->DomainId.OwnerId;
+            RequestSubdomainKey(ctx);
         } else if (Action == GET_KEY) {
             Become(&TThis::GetSubdomainKey);
             ReadSubdomainKey(ctx);
@@ -851,6 +998,10 @@ public:
             {"tenantPath", Tenant->Path},
             {"ev", ev->Get()->Record.ShortDebugString()});
 
+        if (PipeRequest != EPipeRequest::Notify || ev->Get()->Record.GetTxId() != TxId) {
+            return;
+        }
+        PipeRequest = EPipeRequest::None;
         if (Action == CONFIGURE && Tenant->Attributes.UserAttributesSize()) {
             AlterUserAttribute(ctx);
             Action = CONFIGURE_ATTR;
@@ -860,13 +1011,15 @@ public:
     }
 
     void Handle(TEvTabletPipe::TEvClientConnected::TPtr& ev, const TActorContext& ctx) {
-        if (ev->Get()->Status != NKikimrProto::OK) {
+        if (ev->Get()->ClientId == Pipe && ev->Get()->Status != NKikimrProto::OK) {
             OnPipeDestroyed(ctx);
         }
     }
 
-    void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& /*ev*/, const TActorContext& ctx) {
-        OnPipeDestroyed(ctx);
+    void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev, const TActorContext& ctx) {
+        if (ev->Get()->ClientId == Pipe) {
+            OnPipeDestroyed(ctx);
+        }
     }
 
     void HandleSubdomain(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx)
@@ -899,6 +1052,18 @@ public:
                 break;
             }
         case TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError:
+            if (Tenant->ReplicationOwner && Action == CREATE
+                && rec.GetSchemeShardStatus() == NKikimrScheme::StatusAlreadyExists)
+            {
+                ReadSubdomainKey(ctx);
+                return;
+            }
+            if (Tenant->ReplicationOwner && (Action == CREATE || Action == REMOVE)
+                && rec.GetSchemeShardStatus() == NKikimrScheme::StatusMultipleModifications)
+            {
+                ctx.Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+                return;
+            }
             if (Action == REMOVE) {
                 // Check if removal finished or in-progress.
                 if (rec.GetSchemeShardStatus() == NKikimrScheme::StatusPathDoesNotExist
@@ -913,7 +1078,9 @@ public:
         default:
             {
                 auto issue = BuildErrorMsg(rec);
-                ReplyAndDie(new TTenantsManager::TEvPrivate::TEvSubdomainFailed(Tenant, issue), ctx);
+                const auto code = rec.GetSchemeShardStatus() == NKikimrScheme::StatusPreconditionFailed
+                    ? Ydb::StatusIds::PRECONDITION_FAILED : Ydb::StatusIds::GENERIC_ERROR;
+                ReplyAndDie(new TTenantsManager::TEvPrivate::TEvSubdomainFailed(Tenant, issue, code), ctx);
             }
         }
     }
@@ -926,6 +1093,69 @@ public:
             {"tenantPath", Tenant->Path},
             {"ev", rec.ShortDebugString()});
 
+        if (PipeRequest != EPipeRequest::Describe || ev->Cookie != DescribeCookie) {
+            return;
+        }
+        PipeRequest = EPipeRequest::None;
+        const auto& key = rec.GetPathDescription().GetDomainDescription().GetDomainKey();
+        const bool sameGeneration = Tenant->DomainId && Tenant->DomainId.OwnerId == key.GetSchemeShard()
+            && Tenant->DomainId.LocalPathId == key.GetPathId();
+        if (Action == SYNC_ATTRIBUTES) {
+            if (rec.GetStatus() == NKikimrScheme::StatusSuccess && sameGeneration
+                && (!Tenant->ReplicationOwner || rec.GetDatabaseReplicationOwnerConfirmed()))
+            {
+                for (const auto& attr : rec.GetPathDescription().GetUserAttributes()) {
+                    if (attr.HasValue() && !attr.GetKey().StartsWith("__")) {
+                        *AttributeRead->Attributes.AddUserAttributes() = attr;
+                    }
+                }
+                AttributeRead->Confirmed = true;
+            }
+            ctx.Send(OwnerId, AttributeRead.Release());
+            Die(ctx);
+            return;
+        }
+        // An external database can change owner in its own SchemeShard.
+        // Confirm both roots before accepting a replay or proposing removal.
+        bool verified = rec.GetStatus() == NKikimrScheme::StatusSuccess
+            && rec.GetDatabaseReplicationOwnerConfirmed() && sameGeneration;
+        const bool verifyExternal = Tenant->IsExternalSubdomain && Tenant->ReplicationOwner
+            && (Action == VERIFY_REPLAY || Action == REMOVE);
+        const bool tenantReply = verifyExternal && TabletId != Tenant->DomainId.OwnerId;
+        if (tenantReply) {
+            NTabletPipe::CloseClient(ctx, Pipe);
+            Pipe = {};
+            TabletId = Tenant->DomainId.OwnerId;
+        } else if (verifyExternal && verified) {
+            const auto child = rec.GetPathDescription().GetDomainDescription().GetProcessingParams().GetSchemeShard();
+            if (child && child != TabletId) {
+                NTabletPipe::CloseClient(ctx, Pipe);
+                Pipe = {};
+                TabletId = child;
+                return RequestSubdomainKey(ctx);
+            }
+            // Rollback can precede the creation of the tenant SchemeShard.
+            verified = !Tenant->ConfirmedSubdomain;
+        }
+        if (Action == VERIFY_REPLAY) {
+            if (!verified || !Tenant->IsRunning()) {
+                auto& operation = *ReplayResponse->Record.MutableResponse()->mutable_operation();
+                operation.set_ready(true);
+                operation.set_status(Ydb::StatusIds::PRECONDITION_FAILED);
+                operation.add_issues()->set_message("Database replication owner or generation changed");
+            }
+            ctx.Send(OwnerId, ReplayResponse.Release(), 0, ReplayCookie);
+            Die(ctx);
+            return;
+        }
+        if ((tenantReply && !verified)
+            || (rec.GetStatus() == NKikimrScheme::StatusSuccess && Tenant->ReplicationOwner
+                && (!rec.GetDatabaseReplicationOwnerConfirmed() || (Action == REMOVE && !verified))))
+        {
+            ReplyAndDie(new TTenantsManager::TEvPrivate::TEvSubdomainFailed(
+                Tenant, "Database replication owner or generation changed", Ydb::StatusIds::PRECONDITION_FAILED), ctx);
+            return;
+        }
         if (Action == REMOVE) {
             switch (rec.GetStatus()) {
             case NKikimrScheme::EStatus::StatusPathDoesNotExist:
@@ -964,7 +1194,6 @@ public:
             return;
         }
 
-        const auto &key = rec.GetPathDescription().GetDomainDescription().GetDomainKey();
         SchemeshardId = key.GetSchemeShard();
         PathId = key.GetPathId();
 
@@ -990,6 +1219,9 @@ public:
             HFunc(TEvTabletPipe::TEvClientConnected, Handle);
             HFunc(TEvTabletPipe::TEvClientDestroyed, Handle);
             HFunc(TEvTxUserProxy::TEvProposeTransactionStatus, HandleSubdomain);
+            HFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
+            CFunc(TEvents::TSystem::Undelivered, TopicLookupFailed);
+            CFunc(TEvents::TSystem::Wakeup, Bootstrap);
 
         default:
             Y_ABORT("unexpected event type: %" PRIx32 " event: %s",
@@ -1791,6 +2023,12 @@ bool TTenantsManager::TTenant::IsConfiguring() const
     return IsConfiguringState(State);
 }
 
+bool TTenantsManager::TTenant::IsReplicationCreateFailed() const
+{
+    return ReplicationOwner && State == CONFIGURING_SUBDOMAIN && !ConfirmedSubdomain
+        && (ErrorCode == Ydb::StatusIds::PRECONDITION_FAILED || ErrorCode == Ydb::StatusIds::UNAUTHORIZED);
+}
+
 bool TTenantsManager::TTenant::IsCreating() const
 {
     return IsCreatingState(State);
@@ -1894,6 +2132,7 @@ void TTenantsManager::TTenant::RemoveComputationalUnits()
 
 void TTenantsManager::ClearState()
 {
+    PendingDatabaseEvents.clear();
     Tenants.clear();
     TenantIdToName.clear();
     RemovedTenants.clear();
@@ -1913,6 +2152,16 @@ void TTenantsManager::Bootstrap(const TActorContext &ctx)
 
 void TTenantsManager::Detach()
 {
+    // Invalidate workers sharing this mailbox before a new Console can
+    // restart allocation or rollback for the same database.
+    for (const auto& [_, tenant] : Tenants) {
+        for (const auto& [kind, pool] : tenant->StoragePools) {
+            pool->Worker = {};
+        }
+    }
+    if (DatabaseEventSender) {
+        Send(DatabaseEventSender, new TEvents::TEvPoison());
+    }
     PassAway();
 }
 
@@ -2039,7 +2288,8 @@ void TTenantsManager::ChangeTenantState(TTenant::TPtr tenant,
                                         const TActorContext &ctx)
 {
     if (TTenant::IsCreatingState(tenant->State)
-        && !TTenant::IsCreatingState(state)) {
+        && !TTenant::IsCreatingState(state)
+        && !(tenant->ReplicationOwner && state == TTenant::CONFIGURING_SUBDOMAIN)) {
         auto code = TTenant::IsRemovingState(state)
             ? (tenant->ErrorCode ? tenant->ErrorCode : Ydb::StatusIds::GENERIC_ERROR)
             : Ydb::StatusIds::SUCCESS;
@@ -2322,9 +2572,11 @@ void TTenantsManager::OnTenantSlotBrokerPipeDestroyed(const TActorContext &ctx)
 void TTenantsManager::AllocateTenantPools(TTenant::TPtr tenant, const TActorContext &ctx)
 {
     if (!tenant->HasPoolsToCreate()) {
-        if (tenant->State == TTenant::CREATING_POOLS)
-            TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::CREATING_SUBDOMAIN), ctx);
-        else if (tenant->State == TTenant::REMOVING_GROUPS) {
+        if (tenant->State == TTenant::CREATING_POOLS) {
+            const auto next = tenant->ReplicationOwner && tenant->DomainId
+                ? TTenant::CONFIGURING_SUBDOMAIN : TTenant::CREATING_SUBDOMAIN;
+            TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, next), ctx);
+        } else if (tenant->State == TTenant::REMOVING_GROUPS) {
             TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::RUNNING), ctx);
         }
         return;
@@ -2346,14 +2598,32 @@ void TTenantsManager::AllocateTenantPools(TTenant::TPtr tenant, const TActorCont
                 }
             } else {
                 pr.second->Worker = ctx.RegisterWithSameMailbox(new TPoolManip(SelfId(), Domain, tenant, pr.second, TPoolManip::ALLOCATE));
+                pr.second->Allocating = true;
             }
         }
     }
 }
 
+bool TTenantsManager::FinishAllocationDuringRemoval(TTenant::TPtr tenant, TStoragePool::TPtr pool, const TActorContext &ctx)
+{
+    if (!std::exchange(pool->Allocating, false) || !tenant->IsRemoving()) {
+        return false;
+    }
+    pool->Worker = {};
+    if (tenant->State == TTenant::REMOVING_POOLS) {
+        DeleteTenantPools(tenant, ctx);
+    }
+    return true;
+}
+
 void TTenantsManager::DeleteTenantPools(TTenant::TPtr tenant, const TActorContext &ctx)
 {
-    if (!tenant->HasPoolsToDelete()) {
+    // A concurrent DefineStoragePool may complete after a negative read
+    // from the cleanup worker. Wait for every allocator to finish first.
+    if (AnyOf(tenant->StoragePools, [](const auto& item) { return item.second->Allocating; })) {
+        return;
+    }
+    if (!tenant->HasPoolsToDelete() || (tenant->ReplicationOwner && !tenant->DomainId)) {
         TxProcessor->ProcessTx(CreateTxRemoveTenantDone(tenant), ctx);
         return;
     }
@@ -2585,7 +2855,12 @@ void TTenantsManager::ConfigureTenantSubDomain(TTenant::TPtr tenant, const TActo
     if (tenant->SubdomainVersion != tenant->ConfirmedSubdomain
         && !tenant->Worker) {
 
-        auto *actor = new TSubDomainManip(SelfId(), tenant, TSubDomainManip::CONFIGURE, GetTenant(tenant->SharedDomainId));
+        TString eventsTopicPath;
+        if (tenant->State == TTenant::CONFIGURING_SUBDOMAIN && CanPublishDatabaseEvent(*tenant)) {
+            eventsTopicPath = NSchemeObjectEvents::MakeEventsTopicPath("/" + Domain->Name);
+        }
+        auto *actor = new TSubDomainManip(SelfId(), tenant, TSubDomainManip::CONFIGURE,
+            GetTenant(tenant->SharedDomainId), std::move(eventsTopicPath));
         tenant->Worker = ctx.RegisterWithSameMailbox(actor);
     }
 }
@@ -2609,6 +2884,9 @@ void TTenantsManager::DeleteTenantSubDomain(TTenant::TPtr tenant, const TActorCo
 
 void TTenantsManager::ProcessTenantActions(TTenant::TPtr tenant, const TActorContext &ctx)
 {
+    if (tenant->IsReplicationCreateFailed()) {
+        return;
+    }
     if (tenant->State == TTenant::CREATING_POOLS) {
         AllocateTenantPools(tenant, ctx);
     } else if (tenant->State == TTenant::CREATING_SUBDOMAIN) {
@@ -2672,10 +2950,10 @@ TTenantsManager::TTenant::TPtr TTenantsManager::FillOperationStatus(const TStrin
     if (action == TTenant::CREATE) {
         tenant = GetTenant(path);
         if (tenant && tenant->TxId == txId) {
-            if (tenant->IsConfiguring() || tenant->IsRunning()) {
+            if ((tenant->IsConfiguring() && !tenant->ReplicationOwner) || tenant->IsRunning()) {
                 operation.set_ready(true);
                 operation.set_status(Ydb::StatusIds::SUCCESS);
-            } else if (tenant->IsRemoving()) {
+            } else if (tenant->IsRemoving() || tenant->IsReplicationCreateFailed()) {
                 operation.set_ready(true);
                 operation.set_status(tenant->ErrorCode
                                      ? tenant->ErrorCode
@@ -2703,7 +2981,7 @@ TTenantsManager::TTenant::TPtr TTenantsManager::FillOperationStatus(const TStrin
         }
     } else if (action == TTenant::REMOVE) {
         tenant = GetTenant(path);
-        if (tenant && tenant->TxId == txId) {
+        if (tenant && tenant->TxId == txId && tenant->IsRemoving()) {
             operation.set_ready(false);
         } else if (RemovedTenants.contains(path)
                    && RemovedTenants.at(path).TxId == txId) {
@@ -2906,7 +3184,8 @@ void TTenantsManager::DbAddTenant(TTenant::TPtr tenant,
                 NIceDb::TUpdate<Schema::Tenants::IsExternalSysViewProcessor>(tenant->IsExternalSysViewProcessor),
                 NIceDb::TUpdate<Schema::Tenants::IsExternalStatisticsAggregator>(tenant->IsExternalStatisticsAggregator),
                 NIceDb::TUpdate<Schema::Tenants::AreResourcesShared>(tenant->AreResourcesShared),
-                NIceDb::TUpdate<Schema::Tenants::CreateIdempotencyKey>(tenant->CreateIdempotencyKey));
+                NIceDb::TUpdate<Schema::Tenants::CreateIdempotencyKey>(tenant->CreateIdempotencyKey),
+                NIceDb::TUpdate<Schema::Tenants::ReplicationOwner>(tenant->ReplicationOwner));
 
     if (tenant->SharedDomainId) {
         db.Table<Schema::Tenants>().Key(tenant->Path)
@@ -2982,6 +3261,11 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
     YDB_LOG_DEBUG_CTX(ctx, "Loading tenants state");
 
     NIceDb::TNiceDb db(txc.DB);
+    ui64 nextSeqNo = 0;
+    if (!NSchemeObjectEvents::TOutboxDb<Schema>(db).Load(nextSeqNo, PendingDatabaseEvents)) {
+        return false;
+    }
+    DatabaseOutbox.Init(Self.TabletID(), nextSeqNo);
     auto tenantRowset = db.Table<Schema::Tenants>().Range().Select<Schema::Tenants::TColumns>();
     auto removedRowset = db.Table<Schema::RemovedTenants>().Range().Select<Schema::RemovedTenants::TColumns>();
     auto poolRowset = db.Table<Schema::TenantPools>().Range().Select<Schema::TenantPools::TColumns>();
@@ -3061,6 +3345,13 @@ bool TTenantsManager::DbLoadState(TTransactionContext &txc, const TActorContext 
         if (tenantRowset.HaveValue<Schema::Tenants::CreateIdempotencyKey>()) {
             tenant->CreateIdempotencyKey = tenantRowset.GetValue<Schema::Tenants::CreateIdempotencyKey>();
         }
+        tenant->ReplicationOwner = tenantRowset.GetValueOrDefault<Schema::Tenants::ReplicationOwner>(TString());
+        tenant->Published.Settings = tenantRowset.GetValueOrDefault<Schema::Tenants::PublishedSettingsVersion>(0);
+        tenant->Published.Grants = tenantRowset.GetValueOrDefault<Schema::Tenants::PublishedGrantsVersion>(0);
+        tenant->Published.Owner = tenantRowset.GetValueOrDefault<Schema::Tenants::PublishedOwnerVersion>(0);
+        tenant->Published.Attributes = tenantRowset.GetValueOrDefault<Schema::Tenants::PublishedAttributesVersion>(0);
+        tenant->EventTopic.Domain = LoadDomainId<Schema::Tenants::EventDomainOwnerId, Schema::Tenants::EventDomainLocalId>(tenantRowset);
+        tenant->EventTopic.Topic = LoadDomainId<Schema::Tenants::EventTopicOwnerId, Schema::Tenants::EventTopicLocalId>(tenantRowset);
 
         if (tenantRowset.HaveValue<Schema::Tenants::AlterIdempotencyKey>()) {
             tenant->AlterIdempotencyKey = tenantRowset.GetValue<Schema::Tenants::AlterIdempotencyKey>();
@@ -3605,6 +3896,147 @@ void TTenantsManager::Handle(TEvConsole::TEvCreateTenantRequest::TPtr &ev, const
     ProcessOrDelayTx(CreateTxCreateTenant(ev), ctx);
 }
 
+void TTenantsManager::VerifyReplicatedTenant(TTenant::TPtr tenant, const TActorId& recipient, ui64 cookie,
+        THolder<TEvConsole::TEvReplicateDatabaseResponse> response, const TActorContext& ctx)
+{
+    ctx.RegisterWithSameMailbox(new TSubDomainManip(recipient, tenant, cookie, std::move(response)));
+}
+
+static void ReplyDatabaseOperation(const TEvConsole::TEvReplicateDatabaseRequest::TPtr& request,
+        Ydb::StatusIds::StatusCode code, const TString& issue, const TActorContext& ctx)
+{
+    auto response = MakeHolder<TEvConsole::TEvReplicateDatabaseResponse>();
+    auto& operation = *response->Record.MutableResponse()->mutable_operation();
+    operation.set_ready(true);
+    operation.set_status(code);
+    if (issue) {
+        operation.add_issues()->set_message(issue);
+    }
+    ctx.Send(request->Sender, response.Release(), 0, request->Cookie);
+}
+
+class TTenantsManager::TTxSyncDatabaseAttributes : public TTransactionBase<TTenantsManager> {
+    TEvPrivate::TEvDatabaseAttributesRead::TPtr Event;
+    Ydb::StatusIds::StatusCode Code = Ydb::StatusIds::SUCCESS;
+    TString Issue;
+    bool Update = false;
+
+public:
+    TTxSyncDatabaseAttributes(TTenantsManager* self, TEvPrivate::TEvDatabaseAttributesRead::TPtr ev)
+        : TBase(self)
+        , Event(std::move(ev))
+    {}
+
+    bool Execute(TTransactionContext& txc, const TActorContext& executorCtx) override {
+        const auto ctx = executorCtx.MakeFor(Self->SelfId());
+        auto& read = *Event->Get();
+        const auto& tenant = read.Tenant;
+        const auto& rec = read.Request->Get()->Record;
+        if (!Self->CheckAccess(rec.GetUserToken(), Code, Issue, ctx)) {
+            return true;
+        }
+        if (!read.Confirmed || tenant != Self->GetTenant(tenant->Path)
+            || tenant->ReplicationOwner != rec.GetReplicationOwner()
+            || tenant->DomainId != TPathId::FromProto(rec.GetSyncAttributes().GetDestinationId()))
+        {
+            Code = Ydb::StatusIds::PRECONDITION_FAILED;
+            Issue = "Database replication owner or generation changed";
+            return true;
+        }
+        if (read.Generation != tenant->Generation || !tenant->IsRunning()
+            || tenant->ConfirmedSubdomain != tenant->SubdomainVersion)
+        {
+            Code = Ydb::StatusIds::UNAVAILABLE;
+            Issue = "Concurrent database configuration change";
+            return true;
+        }
+
+        // Refresh the CMS view from the destination SchemeShard. The caller
+        // supplies neither values nor credentials for a local DDL operation.
+        THashMap<TString, TString> before;
+        THashMap<TString, TString> after;
+        for (const auto& attr : read.Attributes.GetUserAttributes()) {
+            after.emplace(attr.GetKey(), attr.GetValue());
+        }
+        for (const auto& attr : tenant->Attributes.GetUserAttributes()) {
+            if (attr.GetKey().StartsWith("__")) {
+                *read.Attributes.AddUserAttributes() = attr;
+            } else if (attr.HasValue()) {
+                before.emplace(attr.GetKey(), attr.GetValue());
+            }
+        }
+        if (before != after) {
+            Self->DbUpdateTenantUserAttributes(tenant, read.Attributes, txc, ctx);
+            Self->DbUpdateTenantGeneration(tenant, tenant->Generation + 1, txc, ctx);
+            Update = true;
+        }
+        return true;
+    }
+
+    void Complete(const TActorContext& executorCtx) override {
+        const auto ctx = executorCtx.MakeFor(Self->SelfId());
+        auto& read = *Event->Get();
+        if (Update) {
+            read.Tenant->Attributes.Swap(&read.Attributes);
+            ++read.Tenant->Generation;
+        }
+        ReplyDatabaseOperation(read.Request, Code, Issue, ctx);
+        Self->TxProcessor->TxCompleted(this, ctx);
+    }
+};
+
+void TTenantsManager::Handle(TEvPrivate::TEvDatabaseAttributesRead::TPtr& ev, const TActorContext& ctx) {
+    TxProcessor->ProcessTx(new TTxSyncDatabaseAttributes(this, ev), ctx);
+}
+
+void TTenantsManager::Handle(TEvConsole::TEvReplicateDatabaseRequest::TPtr &ev, const TActorContext &ctx)
+{
+    const auto& record = ev->Get()->Record;
+    auto reply = [&](Ydb::StatusIds::StatusCode code, const TString& issue) {
+        ReplyDatabaseOperation(ev, code, issue, ctx);
+    };
+
+    NACLibProto::TUserToken token;
+    if (!token.ParseFromString(record.GetUserToken()) || token.GetUserSID().empty()) {
+        return reply(Ydb::StatusIds::UNAUTHORIZED, "A database replication request requires a local user");
+    }
+    // Only the local replication object's owner is authoritative. Never import
+    // groups or credentials supplied by the source database.
+    ev->Get()->Record.SetUserToken(NACLib::TUserToken(token.GetUserSID(), {}).SerializeAsString());
+    if (record.HasSyncAttributes()) {
+        Ydb::StatusIds::StatusCode code;
+        TString error;
+        if (!CheckAccess(record.GetUserToken(), code, error, ctx)) {
+            return reply(code, error);
+        }
+        const auto& sync = record.GetSyncAttributes();
+        const auto id = TPathId::FromProto(sync.GetDestinationId());
+        if (!sync.GetDatabase() || !id || id.OwnerId != Domain->SchemeRoot || !id.LocalPathId) {
+            return reply(Ydb::StatusIds::BAD_REQUEST, "Missing or invalid destination database identity");
+        }
+        const auto tenant = GetTenant(sync.GetDatabase());
+        if (!tenant && !record.GetReplicationOwner()) {
+            // A manually managed database need not exist in Console.
+            return reply(Ydb::StatusIds::SUCCESS, {});
+        }
+        if (!tenant || tenant->DomainId != id || tenant->ReplicationOwner != record.GetReplicationOwner()) {
+            return reply(Ydb::StatusIds::PRECONDITION_FAILED, "Database replication owner or generation changed");
+        }
+        ctx.RegisterWithSameMailbox(new TSubDomainManip(SelfId(), tenant, ev));
+        return;
+    }
+    if (!record.GetReplicationOwner() || (!record.HasCreate() && !record.HasRemove())) {
+        return reply(Ydb::StatusIds::BAD_REQUEST, "Missing database replication owner or operation");
+    }
+    if (record.HasCreate()) {
+        Counters.Inc(COUNTER_CREATE_REQUESTS);
+        ProcessOrDelayTx(CreateTxCreateTenant(ev), ctx);
+    } else {
+        Counters.Inc(COUNTER_REMOVE_REQUESTS);
+        TxProcessor->ProcessTx(CreateTxRemoveTenant(ev), ctx);
+    }
+}
+
 void TTenantsManager::Handle(TEvConsole::TEvDescribeTenantOptionsRequest::TPtr &ev, const TActorContext &ctx)
 {
     Ydb::Cms::DescribeDatabaseOptionsResult result;
@@ -3795,6 +4227,9 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolAllocated::TPtr &ev, const TActo
 {
     auto tenant = ev->Get()->Tenant;
     auto pool = ev->Get()->Pool;
+    if (pool->Worker != ev->Sender || FinishAllocationDuringRemoval(tenant, pool, ctx)) {
+        return;
+    }
     Y_ABORT_UNLESS(pool->State != TStoragePool::ALLOCATED);
 
     pool->GroupFitErrors = 0;
@@ -3837,6 +4272,9 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolFailed::TPtr &ev, const TActorCo
         return;
     }
 
+    if (FinishAllocationDuringRemoval(tenant, pool, ctx)) {
+        return;
+    }
     if (tenant->State == TTenant::REMOVING_POOLS) {
         YDB_LOG_CRIT_CTX(ctx, "Couldn't delete storage pool",
             {"poolName", pool->Config.GetName()},
@@ -3853,7 +4291,9 @@ void TTenantsManager::Handle(TEvPrivate::TEvPoolFailed::TPtr &ev, const TActorCo
         pool->Worker = TActorId();
         pool->GroupFitErrors = 0;
         tenant->Issue = issue;
-        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, TTenant::REMOVING_POOLS), ctx);
+        const auto rollback = tenant->ReplicationOwner && tenant->DomainId
+            ? TTenant::REMOVING_SUBDOMAIN : TTenant::REMOVING_POOLS;
+        TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, rollback), ctx);
     } else {
         YDB_LOG_CRIT_CTX(ctx, "Couldn't update storage pool",
             {"poolName", pool->Config.GetName()},
@@ -3904,8 +4344,217 @@ void TTenantsManager::Handle(TEvPrivate::TEvRetryAllocateResources::TPtr &ev, co
         ProcessTenantActions(tenant, ctx);
 }
 
+bool TTenantsManager::CanPublishDatabaseEvent(const TTenant& tenant) const {
+    if (!AppData()->FeatureFlags.GetEnableSchemeObjectEvents() || tenant.ReplicationOwner) {
+        return false;
+    }
+    const auto& mappings = AppData()->ReplicationConfig.GetDatabaseMappings();
+    return AnyOf(mappings, [&](const auto& mapping) {
+        return mapping.GetSourceDirectory() == ExtractParent(tenant.Path);
+    });
+}
+
+TVector<NSchemeObjectEvents::TOutboxRecord> TTenantsManager::PublishDatabaseEvent(
+        TTransactionContext& txc, TTenant::TPtr tenant, TTenant::EAction action)
+{
+    if (!DatabaseEventSender || !tenant->DomainId || !tenant->EventTopic || !CanPublishDatabaseEvent(*tenant)) {
+        return {};
+    }
+    NIceDb::TNiceDb db(txc.DB);
+    const NSchemeObjectEvents::TPathKey key{tenant->DomainId, tenant->Path, 0,
+        tenant->IsExternalSubdomain ? NKikimrSchemeOp::EPathTypeExtSubDomain : NKikimrSchemeOp::EPathTypeSubDomain};
+    if (action == TTenant::REMOVE) {
+        return {DatabaseOutbox.Publish<Schema>(db, key, tenant->TxId, NKikimrSchemeObjectEvents::TDatabaseDropped{}, tenant->EventTopic)};
+    }
+
+    db.Table<Schema::Tenants>().Key(tenant->Path).Update(
+        NIceDb::TUpdate<Schema::Tenants::EventDomainOwnerId>(tenant->EventTopic.Domain.OwnerId),
+        NIceDb::TUpdate<Schema::Tenants::EventDomainLocalId>(tenant->EventTopic.Domain.LocalPathId),
+        NIceDb::TUpdate<Schema::Tenants::EventTopicOwnerId>(tenant->EventTopic.Topic.OwnerId),
+        NIceDb::TUpdate<Schema::Tenants::EventTopicLocalId>(tenant->EventTopic.Topic.LocalPathId));
+    Ydb::Cms::GetDatabaseStatusResult status;
+    FillTenantStatus(tenant, status);
+    NKikimrSchemeObjectEvents::TDatabaseCreated change;
+    if (status.has_serverless_resources()) {
+        change.SetSharedDatabase(status.serverless_resources().shared_database_path());
+        tenant->SharedDomainId.ToProto(change.MutableSharedDatabaseId());
+    } else if (status.has_required_shared_resources()) {
+        change.SetShared(true);
+        change.MutableResources()->CopyFrom(status.required_shared_resources());
+    } else {
+        change.MutableResources()->CopyFrom(status.required_resources());
+    }
+    auto& options = *change.MutableOptions();
+    options.set_disable_external_subdomain(!tenant->IsExternalSubdomain);
+    options.set_disable_tx_service(!tenant->Coordinators && !tenant->Mediators);
+    options.set_coordinators(tenant->Coordinators);
+    options.set_mediators(tenant->Mediators);
+    options.set_plan_resolution(tenant->PlanResolution);
+    if (status.has_schema_operation_quotas()) {
+        change.MutableSchemaOperationQuotas()->CopyFrom(status.schema_operation_quotas());
+    }
+    if (status.has_database_quotas()) {
+        change.MutableDatabaseQuotas()->CopyFrom(status.database_quotas());
+    }
+    if (status.has_scale_recommender_policies()) {
+        change.MutableScaleRecommenderPolicies()->CopyFrom(status.scale_recommender_policies());
+    }
+    for (const auto& attribute : tenant->Attributes.GetUserAttributes()) {
+        if (attribute.HasValue() && !attribute.GetKey().StartsWith("__")) {
+            auto& out = *change.AddAttributes();
+            out.SetKey(attribute.GetKey());
+            out.SetValue(attribute.GetValue());
+        }
+    }
+    return {DatabaseOutbox.Publish<Schema>(db, key, tenant->TxId, std::move(change), tenant->EventTopic)};
+}
+
+void TTenantsManager::EnqueueDatabaseEvents(TVector<NSchemeObjectEvents::TOutboxRecord> records, const TActorContext& ctx) {
+    if (!records.empty()) {
+        ctx.Send(DatabaseEventSender, new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(std::move(records)));
+    }
+}
+
+class TTenantsManager::TTxPublishDatabaseAlter : public TTransactionBase<TTenantsManager> {
+    TEvConsole::TEvPublishDatabaseAlterRequest::TPtr Request;
+    TTenant::TPtr Tenant;
+    TTenant::TPublishedVersions Published;
+    TVector<NSchemeObjectEvents::TOutboxRecord> Events;
+    bool Accepted = false;
+
+public:
+    TTxPublishDatabaseAlter(TTenantsManager* self, TEvConsole::TEvPublishDatabaseAlterRequest::TPtr ev)
+        : TBase(self)
+        , Request(std::move(ev))
+    {}
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        const auto& rec = Request->Get()->Record;
+        const auto id = TPathId::FromProto(rec.GetDatabaseId());
+        Tenant = Self->GetTenant(rec.GetDatabase());
+        if (!Tenant || !Self->CanPublishDatabaseEvent(*Tenant) || (Tenant->DomainId && Tenant->DomainId != id)) {
+            // The producer may be retrying after DROP, path reuse or a mapping change.
+            Accepted = true;
+            return true;
+        }
+        if (!id || id.OwnerId != Self->Domain->SchemeRoot || !id.LocalPathId || !rec.GetVersion()) {
+            return true;
+        }
+        if (!Self->DatabaseEventSender || !Tenant->DomainId || !Tenant->ConfirmedSubdomain || Tenant->IsRemoving()) {
+            // Retry until CREATE is durable. A pending removal can still fail.
+            return true;
+        }
+
+        if (!Tenant->EventTopic) {
+            Accepted = true;
+            return true;
+        }
+
+        NKikimrSchemeObjectEvents::TDatabaseAltered settings;
+        NKikimrSchemeObjectEvents::TGrantsAltered grants;
+        NKikimrSchemeObjectEvents::TOwnerAltered owner;
+        NKikimrSchemeObjectEvents::TUserAttributesAltered attributes;
+        if (rec.HasChange() != bool(rec.GetSettingsVersion())
+            || rec.HasGrants() != bool(rec.GetGrantsVersion())
+            || rec.HasOwner() != bool(rec.GetOwnerVersion())
+            || rec.HasAttributes() != bool(rec.GetAttributesVersion())
+            || !(rec.HasChange() || rec.HasGrants() || rec.HasOwner() || rec.HasAttributes())
+            || (rec.HasChange() && !settings.ParseFromString(rec.GetChange()))
+            || (rec.HasGrants() && !grants.ParseFromString(rec.GetGrants()))
+            || (rec.HasOwner() && (!owner.ParseFromString(rec.GetOwner()) || !owner.GetOwner()))
+            || (rec.HasAttributes() && !attributes.ParseFromString(rec.GetAttributes())))
+        {
+            return true;
+        }
+
+        // Settings, grants, ownership and attributes can come from different
+        // SchemeShards and have independent version counters.
+        NIceDb::TNiceDb db(txc.DB);
+        const NSchemeObjectEvents::TPathKey key{id, Tenant->Path, 0,
+            Tenant->IsExternalSubdomain ? NKikimrSchemeOp::EPathTypeExtSubDomain : NKikimrSchemeOp::EPathTypeSubDomain};
+        Published = Tenant->Published;
+        auto publish = [&](ui64 version, ui64& last, auto& change) {
+            if (version > last) {
+                Events.emplace_back(Self->DatabaseOutbox.Publish<Schema>(db, key, version, std::move(change), Tenant->EventTopic));
+                last = version;
+            }
+        };
+        publish(rec.GetSettingsVersion(), Published.Settings, settings);
+        publish(rec.GetGrantsVersion(), Published.Grants, grants);
+        publish(rec.GetAttributesVersion(), Published.Attributes, attributes);
+        publish(rec.GetOwnerVersion(), Published.Owner, owner);
+        if (!Events.empty()) {
+            db.Table<Schema::Tenants>().Key(Tenant->Path).Update(
+                NIceDb::TUpdate<Schema::Tenants::PublishedSettingsVersion>(Published.Settings),
+                NIceDb::TUpdate<Schema::Tenants::PublishedGrantsVersion>(Published.Grants),
+                NIceDb::TUpdate<Schema::Tenants::PublishedOwnerVersion>(Published.Owner),
+                NIceDb::TUpdate<Schema::Tenants::PublishedAttributesVersion>(Published.Attributes));
+        }
+        Accepted = true;
+        return true;
+    }
+
+    void Complete(const TActorContext& executorCtx) override {
+        const auto ctx = executorCtx.MakeFor(Self->SelfId());
+        if (!Events.empty()) {
+            Tenant->Published = Published;
+            Self->EnqueueDatabaseEvents(std::move(Events), ctx);
+        }
+
+        const auto& rec = Request->Get()->Record;
+        auto response = MakeHolder<TEvConsole::TEvPublishDatabaseAlterResponse>();
+        *response->Record.MutableDatabaseId() = rec.GetDatabaseId();
+        response->Record.SetVersion(rec.GetVersion());
+        response->Record.SetAccepted(Accepted);
+        ctx.Send(Request->Sender, response.Release(), 0, Request->Cookie);
+        Self->TxProcessor->TxCompleted(this, ctx);
+    }
+};
+
+void TTenantsManager::Handle(TEvConsole::TEvPublishDatabaseAlterRequest::TPtr& ev, const TActorContext& ctx) {
+    TxProcessor->ProcessTx(new TTxPublishDatabaseAlter(this, ev), ctx);
+}
+
+class TTenantsManager::TTxRemoveDeliveredSchemeObjectEvents: public TTransactionBase<TTenantsManager> {
+    const TVector<ui64> SeqNos;
+    const bool Rejected;
+
+public:
+    TTxRemoveDeliveredSchemeObjectEvents(TTenantsManager* self, TVector<ui64> seqNos, bool rejected)
+        : TBase(self)
+        , SeqNos(std::move(seqNos))
+        , Rejected(rejected)
+    {}
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        NIceDb::TNiceDb db(txc.DB);
+        NSchemeObjectEvents::TOutboxDb<Schema> outbox(db);
+        if (Rejected) {
+            outbox.RejectRecords(SeqNos);
+        } else {
+            outbox.RemoveRecords(SeqNos);
+        }
+        return true;
+    }
+
+    void Complete(const TActorContext& executorCtx) override {
+        Self->TxProcessor->TxCompleted(this, executorCtx.MakeFor(Self->SelfId()));
+    }
+};
+
+void TTenantsManager::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Sender == DatabaseEventSender) {
+        TxProcessor->ProcessTx(new TTxRemoveDeliveredSchemeObjectEvents(
+            this, std::move(ev->Get()->SeqNos), ev->Get()->Rejected), ctx);
+    }
+}
+
 void TTenantsManager::Handle(TEvPrivate::TEvStateLoaded::TPtr &/*ev*/, const TActorContext &ctx)
 {
+    if (FeatureFlags.GetEnableSchemeObjectEvents() && AppData(ctx)->ReplicationConfig.DatabaseMappingsSize()) {
+        DatabaseEventSender = ctx.Register(NSchemeObjectEvents::CreateEventSender(SelfId(), Self.TabletID(),
+            NSchemeObjectEvents::MakeEventsTopicPath("/" + Domain->Name), std::move(PendingDatabaseEvents)));
+    }
     for (auto &pr : Tenants)
         ProcessTenantActions(pr.second, ctx);
 }
@@ -3964,6 +4613,12 @@ void TTenantsManager::Handle(TEvPrivate::TEvSubdomainFailed::TPtr &ev, const TAc
             {"code", code},
             {"issue", issue});
 
+        if (tenant->IsReplicationCreateFailed()) {
+            // Persist the failed precondition. Do not retry under a changed
+            // owner or report a partially configured database as running.
+            TxProcessor->ProcessTx(CreateTxUpdateTenantState(tenant, tenant->State, tenant->Worker), ctx);
+            return;
+        }
         tenant->Issue = issue;
         tenant->Worker = TActorId();
         ctx.Schedule(TDuration::Seconds(10),
@@ -4034,6 +4689,9 @@ void TTenantsManager::Handle(TEvPrivate::TEvSubdomainReady::TPtr &ev, const TAct
              || tenant->State == TTenant::RUNNING
              || tenant->State == TTenant::REMOVING_GROUPS);
 
+    if (tenant->State == TTenant::CONFIGURING_SUBDOMAIN) {
+        tenant->EventTopic = ev->Get()->EventTopic;
+    }
     TxProcessor->ProcessTx(CreateTxUpdateConfirmedSubdomain(tenant->Path,
                                                             ev->Get()->Version,
                                                             tenant->Worker),

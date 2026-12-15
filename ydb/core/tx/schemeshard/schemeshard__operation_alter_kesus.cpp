@@ -127,8 +127,12 @@ public:
             auto event = MakeHolder<NKesus::TEvKesus::TEvSetConfig>(ui64(OperationId.GetTxId()), *kesus->AlterConfig, kesus->AlterVersion);
             event->Record.MutableConfig()->set_path(kesusPath.PathString()); // TODO: remove legacy field eventually
             event->Record.SetPath(kesusPath.PathString());
-            if (kesus->CreationEventSeqNo && context.SS->AreSchemeObjectEventsEnabledFor(kesusPath)) {
+            if (const auto topic = context.SS->GetSchemeObjectEventTopic(kesusPath);
+                kesus->CreationEventSeqNo && topic && topic.Topic == kesus->CreationEventTopic)
+            {
                 event->Record.SetSchemeObjectEventsTopic(NSchemeObjectEvents::MakeEventsTopicPath(CanonizePath(context.SS->RootPathElements)));
+                topic.Domain.ToProto(event->Record.MutableSchemeObjectEventsDomainId());
+                topic.Topic.ToProto(event->Record.MutableSchemeObjectEventsTopicId());
                 event->Record.SetSchemeShardId(context.SS->TabletID());
                 event->Record.SetNodePathId(kesusPath.Base()->PathId.LocalPathId);
             }
@@ -176,7 +180,7 @@ public:
         TKesusInfo::TPtr kesus = context.SS->KesusInfos.at(pathId);
         kesus->FinishAlter();
         context.SS->PersistKesusInfo(db, pathId, kesus);
-        if (kesus->CreationEventSeqNo) {
+        if (kesus->CreationEventSeqNo && kesus->CreationEventTopic == context.SS->GetSchemeObjectEventTopic().Topic) {
             NKikimrSchemeObjectEvents::TCoordinationNodeAltered change;
             change.MutableConfig()->CopyFrom(kesus->Config);
             change.MutableConfig()->clear_path();

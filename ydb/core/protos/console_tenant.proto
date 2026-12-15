@@ -1,4 +1,5 @@
 import "ydb/core/protos/blobstorage_config.proto";
+import "ydb/core/scheme/protos/pathid.proto";
 
 import "ydb/public/api/protos/ydb_cms.proto";
 import "ydb/public/api/protos/ydb_operation.proto";
@@ -12,10 +13,56 @@ message TCreateTenantRequest {
     optional Ydb.Cms.CreateDatabaseRequest Request = 1;
     optional bytes UserToken = 2 [(Ydb.sensitive) = true];
     optional string PeerName = 3;
+    optional string ReplicationOwner = 4;
+    optional string ExpectedSharedReplicationOwner = 5;
 }
 
 message TCreateTenantResponse {
     optional Ydb.Cms.CreateDatabaseResponse Response = 1;
+}
+
+// Replicated operations use a distinct wire event. An old Console must not
+// interpret a guarded removal as an ordinary path-only removal.
+message TReplicateDatabaseRequest {
+    message TSyncAttributes {
+        optional string Database = 1;
+        optional NKikimrProto.TPathID DestinationId = 2;
+    }
+    oneof Operation {
+        Ydb.Cms.CreateDatabaseRequest Create = 1;
+        Ydb.Cms.RemoveDatabaseRequest Remove = 2;
+        TSyncAttributes SyncAttributes = 6;
+    }
+    optional string ReplicationOwner = 3;
+    optional string ExpectedSharedReplicationOwner = 4;
+    optional bytes UserToken = 5 [(Ydb.sensitive) = true];
+}
+
+message TReplicateDatabaseResponse {
+    optional Ydb.Operations.GetOperationResponse Response = 1;
+}
+
+// Full snapshots from the root SchemeShard. The component versions are
+// independent, Version correlates the acknowledgement with the request.
+// Keep the payloads opaque here to avoid depending on the event schema.
+message TPublishDatabaseAlterRequest {
+    optional string Database = 1;
+    optional NKikimrProto.TPathID DatabaseId = 2;
+    optional uint64 Version = 3;
+    optional bytes Change = 4; // TDatabaseAltered
+    optional uint64 SettingsVersion = 5;
+    optional bytes Grants = 6; // TGrantsAltered
+    optional uint64 GrantsVersion = 7;
+    optional bytes Owner = 8; // TOwnerAltered
+    optional uint64 OwnerVersion = 9;
+    optional bytes Attributes = 10; // TUserAttributesAltered
+    optional uint64 AttributesVersion = 11;
+}
+
+message TPublishDatabaseAlterResponse {
+    optional NKikimrProto.TPathID DatabaseId = 1;
+    optional uint64 Version = 2;
+    optional bool Accepted = 3;
 }
 
 message TGetTenantStatusRequest {
@@ -52,6 +99,7 @@ message TRemoveTenantRequest {
     optional Ydb.Cms.RemoveDatabaseRequest Request = 1;
     optional bytes UserToken = 2 [(Ydb.sensitive) = true];
     optional string PeerName = 3;
+    optional string ExpectedReplicationOwner = 4;
 }
 
 message TRemoveTenantResponse {

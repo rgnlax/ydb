@@ -66,17 +66,26 @@ struct TKesusSchema : NIceDb::Schema {
     struct SchemeObjectEventsOutbox : Table<6> {
         struct SeqNo : Column<1, NScheme::NTypeIds::Uint64> {};
         struct Body : Column<2, NScheme::NTypeIds::String> {};
+        struct DomainOwnerId : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct DomainLocalId : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct TopicOwnerId : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct TopicLocalId : Column<6, NScheme::NTypeIds::Uint64> {};
+        struct Rejected : Column<7, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<SeqNo>;
-        using TColumns = TableColumns<SeqNo, Body>;
+        using TColumns = TableColumns<SeqNo, Body, DomainOwnerId, DomainLocalId, TopicOwnerId, TopicLocalId, Rejected>;
     };
 
     struct SchemeObjectEventsOutboxState : Table<7> {
         struct Id : Column<1, NScheme::NTypeIds::Uint32> {};
         struct NextSeqNo : Column<2, NScheme::NTypeIds::Uint64> {};
+        struct DomainOwnerId : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct DomainLocalId : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct TopicOwnerId : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct TopicLocalId : Column<6, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<Id>;
-        using TColumns = TableColumns<Id, NextSeqNo>;
+        using TColumns = TableColumns<Id, NextSeqNo, DomainOwnerId, DomainLocalId, TopicOwnerId, TopicLocalId>;
     };
 
     using TTables = SchemaTables<SysParams, Sessions, Semaphores, SessionSemaphores, QuoterResources,

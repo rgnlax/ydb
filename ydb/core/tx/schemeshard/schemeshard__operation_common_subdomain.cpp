@@ -1,4 +1,5 @@
 #include "schemeshard__operation_common_subdomain.h"
+#include "schemeshard__scheme_object_events.h"
 
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
@@ -321,6 +322,7 @@ bool TPropose::HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationCon
     context.SS->UpdateDatabaseSpaceSubscriptions();
     context.SS->PersistSubDomain(db, pathId, *alter);
     context.SS->PersistSubDomainSchemeQuotas(db, pathId, *alter);
+    PublishDatabaseSnapshot(context.SS, context.OnComplete, TPath::Init(pathId, context.SS));
 
     if (txState->TxType == TTxState::TxCreateSubDomain || txState->TxType == TTxState::TxCreateExtSubDomain) {
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);

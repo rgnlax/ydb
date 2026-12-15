@@ -47,7 +47,8 @@ public:
         Y_ABORT_UNLESS(!path->Dropped());
         path->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
-        if (context.SS->KesusInfos.at(pathId)->CreationEventSeqNo) {
+        const auto& kesus = context.SS->KesusInfos.at(pathId);
+        if (kesus->CreationEventSeqNo && kesus->CreationEventTopic == context.SS->GetSchemeObjectEventTopic().Topic) {
             PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step),
                 NKikimrSchemeObjectEvents::TCoordinationNodeDropped());
         }
