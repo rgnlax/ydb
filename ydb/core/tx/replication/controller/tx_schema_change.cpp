@@ -28,6 +28,8 @@ bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
     if (schema.HasPreviousPrimaryKeySize() && (!schema.GetPreviousPrimaryKeySize()
         || schema.GetPreviousPrimaryKeySize() >= schema.PrimaryKeyColumnNamesSize()
         || !schema.GetVersion().GetStep() || !schema.GetVersion().GetTxId()
+        || schema.GetColumnConstraintsChanged() || schema.ChangefeedIdsSize() || schema.HasTruncatedTableId()
+        || schema.GetIndexes().ItemsSize()
         || schema.HasChecksumCheckpoint() || schema.HasChecksumResult()))
     {
         return false;
@@ -616,7 +618,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
     void RemoveDroppedIndexTargets(const std::pair<ui64, ui64>& key,
             const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db)
     {
-        if (!schema.HasIndexes() || schema.ChangefeedIdsSize() || schema.HasTruncatedTableId()) {
+        if (!schema.HasIndexes() || schema.ChangefeedIdsSize() || schema.HasTruncatedTableId() || schema.HasPreviousPrimaryKeySize()) {
             return;
         }
 
@@ -1301,7 +1303,8 @@ public:
         auto replication = Self->Find(key.first);
         if (replication && IsSchemaSync(replication->GetConfig())
             && it->second.Schema.HasIndexes() && !it->second.Schema.GetColumnConstraintsChanged()
-            && !it->second.Schema.ChangefeedIdsSize() && !it->second.Schema.HasTruncatedTableId())
+            && !it->second.Schema.ChangefeedIdsSize() && !it->second.Schema.HasTruncatedTableId()
+            && !it->second.Schema.HasPreviousPrimaryKeySize())
         {
             auto* base = replication->FindTarget(key.second);
             auto* object = base && base->GetKind() == TReplication::ETargetKind::Table
