@@ -1,5 +1,6 @@
 #include "initializer.h"
 #include "object.h"
+#include "scheme_events.h"
 
 namespace NKikimr::NWorkloadManager {
 
@@ -38,6 +39,31 @@ void TResourcePoolClassifierInitializer::DoPrepare(NMetadata::NInitializer::IIni
         TResourcePoolClassifierConfig::GetBehaviour()->GetStorageTablePath(), "acl"));
     result.emplace_back(NMetadata::NInitializer::TACLModifierConstructor::GetReadOnlyModifier(
         TResourcePoolClassifierConfig::GetBehaviour()->GetStorageHistoryTablePath(), "acl_history"));
+    if (AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
+        auto registerPrivateTable = [&](const Ydb::Table::CreateTableRequest& request, const TString& id) {
+            result.emplace_back(std::make_shared<NMetadata::NInitializer::TGenericTableModifier<NMetadata::NRequest::TDialogCreateTable>>(
+                request, id));
+            result.emplace_back(NMetadata::NInitializer::TACLModifierConstructor::GetNoAccessModifier(request.path(), id + "_acl"));
+        };
+        Ydb::Table::CreateTableRequest outbox;
+        outbox.set_path(GetClassifierOutboxPath());
+        AddColumn(outbox, "database", Ydb::Type::UTF8, true);
+        AddColumn(outbox, "seq_no", Ydb::Type::UINT64, true);
+        AddColumn(outbox, "producer", Ydb::Type::UINT64);
+        AddColumn(outbox, "last_seq_no", Ydb::Type::UINT64);
+        AddColumn(outbox, "body", Ydb::Type::STRING);
+        registerPrivateTable(outbox, "scheme_events");
+
+        Ydb::Table::CreateTableRequest owners;
+        owners.set_path(GetClassifierOwnersPath());
+        AddColumn(owners, "database", Ydb::Type::UTF8, true);
+        AddColumn(owners, "name", Ydb::Type::UTF8, true);
+        AddColumn(owners, "owner_id", Ydb::Type::UINT64);
+        AddColumn(owners, "local_id", Ydb::Type::UINT64);
+        AddColumn(owners, "producer", Ydb::Type::UINT64);
+        AddColumn(owners, "seq_no", Ydb::Type::UINT64);
+        registerPrivateTable(owners, "scheme_owners");
+    }
     controller->OnPreparationFinished(result);
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/resource_pools/resource_pool_classifier_settings.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 
 #include <ydb/services/metadata/abstract/decoder.h>
 #include <ydb/services/metadata/manager/object.h>
@@ -16,6 +17,7 @@ class TResourcePoolClassifierConfig: public NMetadata::NModifications::TObject<T
 
     YDB_ACCESSOR_DEF(TString, Database);
     YDB_ACCESSOR_DEF(TString, Name);
+    YDB_ACCESSOR_DEF(TPathId, EventDomain);
 
     NResourcePool::TClassifierSettings Settings;
 
