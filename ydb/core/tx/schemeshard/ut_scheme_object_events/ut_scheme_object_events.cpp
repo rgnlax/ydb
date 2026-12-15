@@ -1,5 +1,8 @@
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/kesus/tablet/events.h>
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/api/service.h>
+#endif
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/scheme_object_events/database.h>
 #include <ydb/core/scheme_object_events/events.h>
@@ -1811,6 +1814,154 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT_VALUES_EQUAL(change.RemovedSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(change.GetRemoved(0), "AttrB");
         UNIT_ASSERT_VALUES_EQUAL(FormatAttributes(change.GetAttributes()), "AttrA=10,AttrC=3,AttrD=4");
+    }
+
+    Y_UNIT_TEST(DirectPartitionResizeAndAssignmentRespectLocalState) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableSchemeObjectEvents(true));
+        ui64 txId = 100;
+        TestCreateReplication(runtime, ++txId, "/MyRoot", R"(
+            Name: "Owner"
+            Config { Specific { Targets { SrcPath: "/MyRoot1/Table" DstPath: "/MyRoot2/Table" } } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto owner = DescribeSelf(runtime, "/MyRoot/Owner");
+        TBlockEventEnqueue enqueue(runtime);
+        TBlockEvents<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered> delivered(runtime);
+        CreateEventsTopic(runtime, env, txId);
+        TestCreateBlockStoreVolume(runtime, ++txId, "/MyRoot", R"(
+            Name: "Volume"
+            VolumeConfig {
+                BlockSize: 4096 DiskId: "volume" StorageMediaKind: 1 TabletVersion: 3
+                StoragePoolName: "source-ddisk-pool" FolderId: "testFolderId"
+                Partitions { BlockCount: 32768 }
+                ExplicitChannelProfiles { PoolKind: "pool-kind-1" }
+                ExplicitChannelProfiles { PoolKind: "pool-kind-1" }
+                VolumeExplicitChannelProfiles { PoolKind: "pool-kind-1" }
+                VolumeExplicitChannelProfiles { PoolKind: "pool-kind-1" }
+                VolumeExplicitChannelProfiles { PoolKind: "pool-kind-1" }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterBlockStoreVolume(runtime, ++txId, "/MyRoot", R"(
+            Name: "Volume"
+            VolumeConfig { Version: 1 DiskId: "volume" Partitions { BlockCount: 65536 Type: Default } }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAlterBlockStoreVolume(runtime, ++txId, "/MyRoot", R"(
+            Name: "Volume"
+            VolumeConfig { Version: 2 FolderId: "moved" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        TestAssignBlockStoreVolume(runtime, ++txId, "/MyRoot", "Volume", "");
+        TestAssignBlockStoreVolume(runtime, ++txId, "/MyRoot", "Volume", "", 1);
+        TestAssignBlockStoreVolume(runtime, ++txId, "/MyRoot", "Volume", "", 2);
+        TestAssignBlockStoreVolume(runtime, ++txId, "/MyRoot", "Volume", "", 3);
+        TestDropBlockStoreVolume(runtime, ++txId, "/MyRoot", "Volume");
+        env.TestWaitNotification(runtime, txId);
+        const auto events = ReadEventsOutbox(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 8);
+        UNIT_ASSERT(events.front().GetBlockStoreVolumeCreated().HasConfig());
+        UNIT_ASSERT(events[1].GetBlockStoreVolumeAltered().HasConfig());
+        UNIT_ASSERT(events[2].GetBlockStoreVolumeAltered().HasConfig());
+        for (const auto& event : events) {
+            UNIT_ASSERT(!TStringBuf(event.SerializeAsString()).Contains("source-ddisk-pool"));
+        }
+
+        const TString target = "/MyRoot/Replica";
+        const auto describe = [&]() {
+            return DescribePath(runtime, target).GetPathDescription().GetBlockStoreVolumeDescription();
+        };
+        const auto apply = [&](const auto& event, NKikimrScheme::EStatus expected) {
+            const auto* handler = NReplication::NController::FindSchemeObjectEventHandler(event.GetChangeCase());
+            UNIT_ASSERT(handler);
+            NKikimrSchemeOp::TPathDescription dst;
+            if (!event.HasBlockStoreVolumeCreated()) {
+                dst = DescribePath(runtime, target).GetPathDescription();
+            }
+            auto request = MakeHolder<TEvTx>(++txId, TTestTxConfig::SchemeShard);
+            auto& tx = *request->Record.AddTransaction();
+            tx = std::get<NKikimrSchemeOp::TModifyScheme>(handler->BuildOperation(event, target, dst));
+            tx.SetInternal(true);
+            if (event.HasBlockStoreVolumeCreated()) {
+                tx.SetFailOnExist(true);
+            } else {
+                tx.AddApplyIf()->SetPathId(dst.GetSelf().GetPathId());
+            }
+            auto& receipt = *request->Record.MutableSchemeObjectEvent();
+            TPathId(owner.GetSchemeshardId(), owner.GetPathId()).ToProto(receipt.MutableReplicationPathId());
+            receipt.SetProducerId(event.GetProducerId());
+            receipt.SetTargetId(1);
+            receipt.SetSeqNo(event.GetSeqNo());
+            receipt.SetFingerprint(event.GetSeqNo());
+            AsyncSend(runtime, TTestTxConfig::SchemeShard, request.Release());
+            TestModificationResult(runtime, txId, expected);
+            if (expected == NKikimrScheme::StatusAccepted && !event.HasBlockStoreVolumeDropped()) {
+                env.TestWaitNotification(runtime, txId);
+            }
+        };
+
+        // when
+        apply(events[0], NKikimrScheme::StatusAccepted);
+        const auto before = describe();
+        apply(events[1], NKikimrScheme::StatusAccepted);
+        apply(events[2], NKikimrScheme::StatusAccepted);
+        apply(events[3], NKikimrScheme::StatusSuccess);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        apply(events[3], NKikimrScheme::StatusSuccess);
+
+        // then
+        const auto after = describe();
+        UNIT_ASSERT_VALUES_EQUAL(before.GetVolumeConfig().GetPartitions(0).GetBlockCount(), 32768);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetVolumeConfig().GetPartitions(0).GetBlockCount(), 65536);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetVolumeConfig().GetFolderId(), "moved");
+        UNIT_ASSERT(!after.GetVolumeConfig().HasStoragePoolName());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetVolumeTabletId(), before.GetVolumeTabletId());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPartitions(0).GetTabletId(), before.GetPartitions(0).GetTabletId());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetTokenVersion(), 1);
+
+        // when
+        TestAssignBlockStoreVolume(runtime, ++txId, "/MyRoot", "Replica", "", 1);
+        apply(events[4], NKikimrScheme::StatusPreconditionFailed);
+        TestAssignBlockStoreVolume(runtime, ++txId, "/MyRoot", "Replica", "local-assignment", 2);
+        apply(events[6], NKikimrScheme::StatusPreconditionFailed);
+        apply(events[7], NKikimrScheme::StatusPreconditionFailed);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(describe().GetTokenVersion(), 3);
+        UNIT_ASSERT(!describe().GetMountToken().empty());
+
+        // when
+        TestAssignBlockStoreVolume(runtime, ++txId, "/MyRoot", "Replica", "", 3);
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+        using TNbsService = NYdb::NBS::NBlockStore::TEvService;
+        TBlockEvents<TNbsService::TEvDeletePartitionRequest> cleanup(runtime);
+        apply(events[7], NKikimrScheme::StatusAccepted);
+        const auto reply = [&](ui32 error) {
+            UNIT_ASSERT_VALUES_EQUAL(cleanup.front()->Cookie, txId);
+            auto response = MakeHolder<TNbsService::TEvDeletePartitionResponse>();
+            response->Record.MutableError()->SetCode(error);
+            runtime.Send(new IEventHandle(cleanup.front()->Sender, cleanup.front()->GetRecipientRewrite(),
+                response.Release(), 0, cleanup.front()->Cookie));
+            cleanup.clear();
+        };
+        runtime.WaitFor("direct partition cleanup", [&] { return !cleanup.empty(); });
+        reply(1);
+        env.SimulateSleep(runtime, TDuration::Seconds(3));
+        UNIT_ASSERT(!cleanup.empty());
+        cleanup.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        // then
+        runtime.WaitFor("retry unconfirmed cleanup after restart", [&] { return !cleanup.empty(); });
+        reply(0);
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, target), {NLs::PathNotExist});
+#else
+        apply(events[7], NKikimrScheme::StatusPreconditionFailed);
+        UNIT_ASSERT_VALUES_EQUAL(describe().GetVolumeTabletId(), before.GetVolumeTabletId());
+#endif
     }
 
     Y_UNIT_TEST(BlockStoreDropPublishesOnlyAcceptedGenerationAfterReboot) {

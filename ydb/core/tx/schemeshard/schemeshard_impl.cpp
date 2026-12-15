@@ -22,6 +22,9 @@
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/api/service.h>
+#endif
 #include <ydb/core/protos/auth.pb.h>
 #include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
@@ -6374,6 +6377,28 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvCheckNodePublished, Handle);
 
         HFuncTraced(TEvBlockStore::TEvUpdateVolumeConfigResponse, Handle);
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+        case NYdb::NBS::NBlockStore::TEvService::EvDeletePartitionResponse: {
+            const auto operationId = TOperationId(TTxId(ev->Cookie), 0);
+            auto* state = FindTx(operationId);
+            if (!state || state->TxType != TTxState::TxDropBlockStoreVolume || state->State != TTxState::DropParts
+                || state->ShardsInProgress.size() != 1)
+            {
+                break;
+            }
+            const auto partition = *state->ShardsInProgress.begin();
+            state->ShardsInProgress.clear();
+            const auto error = ev->Get<NYdb::NBS::NBlockStore::TEvService::TEvDeletePartitionResponse>()->GetError().GetCode();
+            if (error) {
+                YDB_LOG_WARN("Retrying direct partition cleanup", {"operation", operationId}, {"error", error});
+                ActorContext().Schedule(TDuration::Seconds(2), new TEvPrivate::TEvProgressOperation(ev->Cookie, 0));
+            } else {
+                state->ShardStatuses[partition].Success = true;
+                ActorContext().Send(SelfId(), new TEvPrivate::TEvProgressOperation(ev->Cookie, 0));
+            }
+            break;
+        }
+#endif
         HFuncTraced(TEvFileStore::TEvUpdateConfigResponse, Handle);
         HFuncTraced(NKesus::TEvKesus::TEvSetConfigResult, Handle);
         HFuncTraced(TEvPersQueue::TEvDropTabletReply, Handle);

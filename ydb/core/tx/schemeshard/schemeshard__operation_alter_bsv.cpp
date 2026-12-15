@@ -444,6 +444,11 @@ public:
         TBlockStoreVolumeInfo::TPtr volume = context.SS->BlockStoreVolumes.at(path.Base()->PathId);
         Y_ABORT_UNLESS(volume);
 
+        if (context.IsSchemeObjectEvent && !volume->MountToken.empty()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot alter a locally assigned BlockStore volume");
+            return result;
+        }
+
         const auto* alterVolumeConfig = ParseParams(volume->VolumeConfig, alter, errStr);
         if (!alterVolumeConfig) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);

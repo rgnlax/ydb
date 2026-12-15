@@ -176,16 +176,11 @@ bool TPropose::HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationCon
     context.SS->PersistRemoveBlockStoreVolumeAlter(db, pathId);
 
     const auto publish = [&](auto change) {
-        if (NSchemeObjectEvents::IsPortableBlockStoreConfig(volume->VolumeConfig)) {
-            auto& config = *change.MutableConfig();
-            config.CopyFrom(volume->VolumeConfig);
-            config.ClearVersion();
-            config.ClearStoragePoolName();
-            config.ClearChannelProfileId();
+        if (auto config = NSchemeObjectEvents::MakePortableBlockStoreConfig(volume->VolumeConfig)) {
             if (poolKindChanged) {
-                config.SetPoolKindChangeAllowed(true);
+                config->SetPoolKindChangeAllowed(true);
             }
-            config.DiscardUnknownFields();
+            *change.MutableConfig() = std::move(*config);
         }
         PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step), std::move(change));
     };

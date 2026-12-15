@@ -40,6 +40,7 @@ class TAssignBlockStoreVolume: public TSubOperationBase {
                 .IsResolved()
                 .NotDeleted()
                 .IsBlockStoreVolume()
+                .NotUnderDeleting()
                 .IsCommonSensePath(); //forbid alter impl index tables
 
             if (!checks) {
@@ -56,6 +57,14 @@ class TAssignBlockStoreVolume: public TSubOperationBase {
         TBlockStoreVolumeInfo::TPtr volume = context.SS->BlockStoreVolumes.at(path.Base()->PathId);
         if (volume->AlterVersion == 0) {
             result->SetError(NKikimrScheme::StatusMultipleModifications, "Block store volume is not created yet");
+            return result;
+        }
+
+        if (context.IsSchemeObjectEvent && (!volume->MountToken.empty() || !mountToken.empty()
+            || !assignment.HasTokenVersion() || Transaction.GetApplyIf().size() != 1
+            || Transaction.GetApplyIf(0).GetPathId() != path.Base()->PathId.LocalPathId))
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot change a local BlockStore assignment through replication");
             return result;
         }
 
