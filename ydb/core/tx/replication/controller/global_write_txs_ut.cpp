@@ -76,6 +76,37 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT_VALUES_EQUAL(restored.GetWriteTxToCommit()->WriteTxId, suffix->WriteTxId);
     }
 
+    Y_UNIT_TEST(ExactIndexJoinWaitsForOpenAndPendingTableVersions) {
+        auto txs = MakeWriteTxs(5, {1, 2});
+        const TRowVersion end(100, 4);
+        const TRowVersion join(200, 0);
+        const auto pending = Pending({end});
+        UNIT_ASSERT(!txs.StartExactIndexJoin(join, 1, pending));
+        UNIT_ASSERT(txs.GetAssignedTxIds().empty());
+        const auto table = txs.AssignExactWriteTx(end, 0);
+        UNIT_ASSERT(table);
+        UNIT_ASSERT_VALUES_EQUAL(table->WriteTxId, 1u);
+        UNIT_ASSERT(!txs.StartExactIndexJoin(join, 1, {}));
+        UNIT_ASSERT_VALUES_EQUAL(txs.GetAssignedTxIds().size(), 1u);
+
+        txs.ConfirmWriteTxCommit(table->WriteTxId);
+        UNIT_ASSERT(txs.StartExactIndexJoin(join, 1, {}));
+        UNIT_ASSERT_VALUES_EQUAL(txs.GetWriteTxToCommit()->WriteTxId, 2u);
+        UNIT_ASSERT_VALUES_EQUAL(txs.GetWriteTxToCommit()->Version, join);
+    }
+
+    Y_UNIT_TEST(ExactLimitCountsOverlappingIndexAndTableEndsOnce) {
+        auto txs = MakeWriteTxs(5, {1});
+        const TRowVersion first(100, 4);
+        const auto second = first.Next();
+        UNIT_ASSERT(txs.AssignExactWriteTx(first, 0));
+        const auto pending = Pending({first, second});
+        UNIT_ASSERT(txs.CanReserveExactVersions(2, pending, {first, second}));
+        UNIT_ASSERT(!txs.CanReserveExactVersions(2, pending, {second, second.Next()}));
+        UNIT_ASSERT(!txs.CanReserveExactVersions(1, pending));
+        UNIT_ASSERT(txs.CanReserveExactVersions(1, Pending({first}), {first}));
+    }
+
     Y_UNIT_TEST(ShouldReturnAssignedWriteTxWhenVersionWasAssigned) {
         // given
         auto writeTxs = MakeWriteTxs(5, {1, 2});

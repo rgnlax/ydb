@@ -165,6 +165,7 @@ class TController::TTxIndexBuild: public TTxBase {
     TVector<std::pair<ui64, THolder<TEvService::TEvIndexBuildProgressResult>>> Checkpoints;
     TVector<std::tuple<ui64, ui64, THolder<TEvService::TEvTxIdResult>>> Assignments;
     TVector<std::pair<ui64, TVector<TString>>> Commits;
+    bool QueuedExactVersions = false;
 
     void Checkpoint(NIceDb::TNiceDb& db) {
         while (!Self->PendingIndexBuildProgress.empty()) {
@@ -219,32 +220,34 @@ class TController::TTxIndexBuild: public TTxBase {
             const auto interval = GetCommitInterval(*replication);
             auto reply = MakeHolder<TEvService::TEvTxIdResult>(Self->TabletID(), Self->Executor()->Generation());
             id.Serialize(*reply->Record.MutableWorker());
-            bool blocked = false;
-            for (const auto& v : (*it)->Get()->Record.GetVersions()) {
-                const auto version = TRowVersion::FromProto(v);
-                auto end = IntervalEnd(version, interval);
-                const auto join = TRowVersion::FromProto(build.GetJoinVersion());
+            const auto join = TRowVersion::FromProto(build.GetJoinVersion());
+            const bool exact = replication->HasExactSchemaVersions();
+            if (exact && build.GetPhase() != TBuild::FILLING) {
+                if (const auto error = Self->QueueExactWriteTxIds(*it, id, join)) {
+                    reply->Record.SetError(error);
+                    Assignments.emplace_back((*it)->Sender.NodeId(), (*it)->Cookie, std::move(reply));
+                    it = Self->PendingIndexTxIds.erase(it);
+                    continue;
+                }
+                QueuedExactVersions |= !Self->PendingTxId.empty();
+            }
+
+            auto& versions = *(*it)->Get()->Record.MutableVersions();
+            int waiting = 0;
+            for (int i = 0; i < versions.size(); ++i) {
+                const auto version = TRowVersion::FromProto(versions.Get(i));
                 const bool global = build.GetPhase() != TBuild::FILLING && version >= join;
+                if (global && replication->DrainsGlobalWrites() && version.Step >= replication->GetDoneDrainStep()) {
+                    reply->Record.SetDrainAtStep(Max(join.Step, replication->GetDoneDrainStep()));
+                    continue;
+                }
+                if (global && exact) {
+                    continue; // Assigned by TTxAssignTxId together with ordinary table writes.
+                }
+                auto end = IntervalEnd(version, interval);
                 ui64 txId = 0;
                 if (global) {
-                    if (replication->DrainsGlobalWrites() && version.Step >= replication->GetDoneDrainStep()) {
-                        reply->Record.SetDrainAtStep(Max(join.Step, replication->GetDoneDrainStep()));
-                        continue;
-                    }
-                    if (replication->HasExactSchemaVersions()) {
-                        end = version.Next();
-                        const auto& assigned = Self->GlobalWriteTxs.GetAssignedTxIds();
-                        if (version.IsMax() || (!assigned.contains(end)
-                            && assigned.size() >= AppData()->ReplicationConfig.GetMaxExactGlobalWriteVersions()))
-                        {
-                            reply->Record.SetError("Invalid source version or MaxExactGlobalWriteVersions exceeded during index join");
-                            blocked = false;
-                            break;
-                        }
-                    }
-                    const auto writeTx = replication->HasExactSchemaVersions()
-                        ? Self->GlobalWriteTxs.AssignExactWriteTx(end, Self->CommittingTxId)
-                        : Self->GlobalWriteTxs.AssignIndexWriteTx(end, join, Self->CommittingTxId);
+                    const auto writeTx = Self->GlobalWriteTxs.AssignIndexWriteTx(end, join, Self->CommittingTxId);
                     Self->SaveGlobalWriteTxs(db);
                     if (writeTx) {
                         txId = writeTx->WriteTxId;
@@ -288,22 +291,24 @@ class TController::TTxIndexBuild: public TTxBase {
                 }
 
                 if (!txId) {
-                    blocked = true;
+                    // Retain only unassigned versions for the next allocator refill.
+                    versions.SwapElements(waiting++, i);
                     continue;
                 }
 
                 auto& assigned = *reply->Record.AddVersionTxIds();
                 end.ToProto(assigned.MutableVersion());
                 assigned.SetTxId(txId);
-                const auto begin = global && replication->HasExactSchemaVersions() ? version : IntervalBegin(version, interval);
+                const auto begin = IntervalBegin(version, interval);
                 (global ? Max(begin, join) : begin).ToProto(assigned.MutableBegin());
             }
 
-            if (reply->Record.VersionTxIdsSize() || reply->Record.HasError() || reply->Record.HasDrainAtStep()) {
+            if (reply->Record.VersionTxIdsSize() || reply->Record.HasDrainAtStep()) {
                 Assignments.emplace_back((*it)->Sender.NodeId(), (*it)->Cookie, std::move(reply));
             }
 
-            if (blocked) {
+            if (waiting) {
+                versions.DeleteSubrange(waiting, versions.size() - waiting);
                 ++it;
             } else {
                 it = Self->PendingIndexTxIds.erase(it);
@@ -338,7 +343,8 @@ class TController::TTxIndexBuild: public TTxBase {
             }
 
             const auto replicationId = std::get<0>(group);
-            const auto interval = GetCommitInterval(*Self->Find(replicationId));
+            const auto replication = Self->Find(replicationId);
+            const auto interval = GetCommitInterval(*replication);
             // Every already issued interval ends before or at C. Taking
             // the next boundary after the last global interval also
             // excludes an already proposed commit, including after reboot.
@@ -347,7 +353,13 @@ class TController::TTxIndexBuild: public TTxBase {
                 join = Max(join, IntervalEnd(assignedTxIds.rbegin()->first.To, interval));
             }
 
-            if (Self->GlobalWriteTxs.StartIndexJoin(join)) { // Force the first joint commit even with no further data.
+            // The first joint commit consumes a version even with no data.
+            // If all slots are in use, commit completion retries the join.
+            const bool started = replication->HasExactSchemaVersions()
+                ? Self->GlobalWriteTxs.StartExactIndexJoin(join,
+                    AppData()->ReplicationConfig.GetMaxExactGlobalWriteVersions(), Self->PendingTxId)
+                : Self->GlobalWriteTxs.StartIndexJoin(join);
+            if (started) {
                 for (const auto& key : pending.Targets) {
                     auto& build = Self->IndexBuilds.at(key);
                     join.ToProto(build.MutableJoinVersion());
@@ -489,6 +501,9 @@ public:
             } else if (build.GetPhase() == TBuild::MAKING_READY) {
                 Self->StartIndexReady(key, ctx);
             }
+        }
+        if (QueuedExactVersions) {
+            Self->RunTxAssignTxId(ctx);
         }
         if (!Self->IndexBuilds.empty() || !Self->PendingIndexTxIds.empty()) {
             Self->AllocateTxIds(ctx);

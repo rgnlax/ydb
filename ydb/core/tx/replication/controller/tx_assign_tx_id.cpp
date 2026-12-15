@@ -8,6 +8,9 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
+constexpr const char* ExactVersionLimitError =
+    "Exact GLOBAL replication exceeded MaxExactGlobalWriteVersions before reaching a common resolved timestamp";
+
 void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& changes) {
     using Schema = TControllerSchema;
     for (const auto& version : changes.Deleted) {
@@ -46,6 +49,37 @@ bool TController::DiscardOrphanedWrites(NIceDb::TNiceDb& db, const TReplication&
     TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = 0;
     TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = 0;
     return true;
+}
+
+TString TController::QueueExactWriteTxIds(
+    const TEvService::TEvGetTxId::TPtr& request, const TWorkerId& worker, const TRowVersion& from)
+{
+    // Reserve the entire global part of a batch before opening its first
+    // transaction. The common queue retains unallocated ends across refills.
+    const auto replication = Find(worker.ReplicationId());
+    const bool draining = replication && replication->DrainsGlobalWrites();
+    TSet<TRowVersion> ends;
+    for (const auto& version : request->Get()->Record.GetVersions()) {
+        const auto source = TRowVersion::FromProto(version);
+        if (source < from || (draining && source.Step >= replication->GetDoneDrainStep())) {
+            continue;
+        }
+        if (source.IsMax()) {
+            return "Invalid maximum source version";
+        }
+        ends.insert(source.Next());
+    }
+
+    if (ends.empty()) {
+        return {};
+    }
+    if (!GlobalWriteTxs.CanReserveExactVersions(AppData()->ReplicationConfig.GetMaxExactGlobalWriteVersions(), PendingTxId, ends)) {
+        return ExactVersionLimitError;
+    }
+    for (const auto& end : ends) {
+        PendingTxId[end].emplace(request->Sender.NodeId(), request->Cookie, worker);
+    }
+    return {};
 }
 
 class TController::TTxAssignTxId: public TTxBase {
@@ -131,6 +165,22 @@ public:
         Exact = replication && replication->HasExactSchemaVersions();
         TWriteTxAssignment assignment;
         if (Exact) {
+            // The configured limit may have changed since admission.
+            const auto limit = AppData()->ReplicationConfig.GetMaxExactGlobalWriteVersions();
+            if (!Self->GlobalWriteTxs.CanReserveExactVersions(limit, Self->PendingTxId)) {
+                for (const auto& [_, requesters] : Self->PendingTxId) {
+                    for (const auto& requester : requesters) {
+                        auto& reply = Result[requester];
+                        if (!reply) {
+                            reply.Reset(new TEvService::TEvTxIdResult(Self->TabletID(), Self->Executor()->Generation()));
+                            std::get<2>(requester).Serialize(*reply->Record.MutableWorker());
+                            reply->Record.SetError(ExactVersionLimitError);
+                        }
+                    }
+                }
+                Self->PendingTxId.clear();
+                return true;
+            }
             for (const auto& [end, _] : Self->PendingTxId) {
                 const auto tx = Self->GlobalWriteTxs.AssignExactWriteTx(end, Self->CommittingTxId);
                 if (!tx) {

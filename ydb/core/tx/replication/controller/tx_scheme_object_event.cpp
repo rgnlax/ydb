@@ -167,6 +167,32 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 return;
             }
 
+            if (Replication->HasExactSchemaVersions() && txId
+                && (actual < expected || (actual == expected && found != Self->SchemaBarriers.end()
+                    && found->second.IsPendingTableDdl())))
+            {
+                // A single reader cannot pass this event until ACK, even
+                // when its own table marker has not arrived yet. Recheck on
+                // every retry, as the earlier index comparison may complete
+                // after this event was saved or after a controller restart.
+                const auto eventsId = TWorkerId::Parse(Ev->Get()->Record.GetWorker());
+                const auto* events = Replication->FindTarget(eventsId.TargetId());
+                if (events && events->GetWorkers().size() == 1
+                    && AnyOf(Self->SchemaBarriers, [&](const auto& item) {
+                        const auto& earlier = item.second;
+                        return item.first.first == key.first && earlier.NeedsMissingObjectEvent()
+                            && earlier.ExclusiveEnd() <= expected;
+                    }))
+                {
+                    Decision->Action = EAction::Fail;
+                    Decision->Error = "GLOBAL schema events arrived out of order before an earlier table barrier";
+                    if (actual == expected) {
+                        Self->FailSchemaBarrier(found->second, key, db, Decision->Error);
+                    }
+                    return;
+                }
+            }
+
             if (found == Self->SchemaBarriers.end() || actual < expected) {
                 if (constraints || truncate || keyExtended) {
                     for (const auto wid : table->GetWorkers()) {
@@ -184,24 +210,6 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
             }
 
             auto& barrier = found->second;
-            if (Replication->HasExactSchemaVersions() && actual == expected) {
-                // A single event reader cannot pass this record until ACK.
-                // If an earlier feed is missing its event, the two waits
-                // would be circular. Never ACK the later event out of order.
-                const auto eventsId = TWorkerId::Parse(Ev->Get()->Record.GetWorker());
-                const auto* events = Replication->FindTarget(eventsId.TargetId());
-                if (events && events->GetWorkers().size() == 1
-                    && AnyOf(Self->SchemaBarriers, [&](const auto& item) {
-                        const auto& earlier = item.second;
-                        return item.first.first == key.first && earlier.IsWaitingForChangefeed()
-                            && !earlier.ObjectEvent && earlier.ExclusiveEnd() < barrier.ExclusiveEnd();
-                    }))
-                {
-                    Decision->Action = EAction::Fail;
-                    Decision->Error = "GLOBAL schema events arrived out of order before an earlier changefeed barrier";
-                    return;
-                }
-            }
             if (feed) {
                 const auto& id = Event.GetEntity().GetPath().GetPathId();
                 if (actual > expected || barrier.IsDestinationSchemaReady()) {
@@ -559,8 +567,11 @@ void TController::FailSchemeObjectEventsTarget(NIceDb::TNiceDb& db, ui64 replica
     db.Table<Schema::Targets>().Key(replicationId, target.GetId()).Update(
         NIceDb::TUpdate<Schema::Targets::DstState>(target.GetDstState()),
         NIceDb::TUpdate<Schema::Targets::Issue>(target.GetIssue()));
+    const auto replication = Find(replicationId);
     for (auto& [key, barrier] : SchemaBarriers) {
-        if (key.first == replicationId && barrier.IsWaitingForChangefeed()) {
+        if (key.first == replicationId && (barrier.IsWaitingForChangefeed()
+            || (replication && replication->HasExactSchemaVersions() && barrier.NeedsMissingObjectEvent())))
+        {
             FailSchemaBarrier(barrier, key, db, error);
         }
     }
