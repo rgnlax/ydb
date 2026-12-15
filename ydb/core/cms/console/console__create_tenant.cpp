@@ -245,9 +245,16 @@ public:
                 auto &kind = unit.unit_kind();
                 auto size = unit.count();
 
-                if (Tenant->StoragePools.contains(kind)) {
-                    auto pool = Tenant->StoragePools.at(kind);
-                    pool->ChangeRequiredGroups(size);
+                // CMS accepts uint64 counts, while BSC stores uint32 NumGroups.
+                // Validate the sum before narrowing it and checking tenant quotas.
+                const auto existing = Tenant->StoragePools.find(kind);
+                const ui64 requested = existing == Tenant->StoragePools.end() ? 0 : existing->second->GetGroups();
+                if (size > Max<ui32>() - requested) {
+                    return Error(Ydb::StatusIds::BAD_REQUEST, "Too many storage units in one pool", ctx);
+                }
+
+                if (existing != Tenant->StoragePools.end()) {
+                    existing->second->ChangeRequiredGroups(size);
                 } else {
                     if (!Self->MakeBasicPoolCheck(kind, size, code, error))
                         return Error(code, error, ctx);
