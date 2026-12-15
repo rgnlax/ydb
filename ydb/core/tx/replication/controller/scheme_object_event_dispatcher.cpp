@@ -1375,6 +1375,11 @@ void TSchemeObjectEventDispatcher::PersistApplied(NIceDb::TNiceDb& db, ui64 repl
         NIceDb::TUpdate<TProducersTable::LastSeqNo>(seqNo));
 }
 
+ui64 TSchemeObjectEventDispatcher::FindPath(const TWorkerId& worker, ui64 producerId, ui64 srcPathId) const {
+    const auto key = std::make_tuple(worker.ReplicationId(), worker.TargetId(), producerId, srcPathId);
+    return CreatedPaths.Value(key, 0);
+}
+
 void TSchemeObjectEventDispatcher::SavePath(NIceDb::TNiceDb& db, const TWorkerId& worker, ui64 producerId,
         ui64 srcPathId, ui64 dstPathId)
 {

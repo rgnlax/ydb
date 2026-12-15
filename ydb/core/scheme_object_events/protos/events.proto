@@ -271,6 +271,10 @@ message TStatisticsDropped {
     optional string Name = 1;
 }
 
+message TChangefeedSubscribers {
+    repeated string StreamNames = 1;
+}
+
 message TChangefeedCreated {
     optional string Name = 1;
     optional NKikimrSchemeOp.ECdcStreamMode Mode = 2;
@@ -282,14 +286,20 @@ message TChangefeedCreated {
     optional bool TraceIds = 8;
     optional NKikimrSchemeOp.ECdcStreamPartitioningMode PartitioningMode = 9;
     optional bool InitialScan = 10;
+    optional uint64 BarrierTxId = 11;
+    optional TChangefeedSubscribers Subscribers = 12;
 }
 
 message TChangefeedAltered {
     optional string Name = 1;
+    optional uint64 BarrierTxId = 2;
+    optional TChangefeedSubscribers Subscribers = 3;
 }
 
 message TChangefeedDropped {
     optional string Name = 1;
+    optional uint64 BarrierTxId = 2;
+    optional TChangefeedSubscribers Subscribers = 3;
 }
 
 message TTopicSettings {

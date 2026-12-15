@@ -88,8 +88,10 @@ private:
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
-        std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> IndexEvent;
-        std::optional<std::pair<TWorkerId, ui64>> IndexReporter;
+        std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> ObjectEvent;
+        std::optional<std::pair<TWorkerId, ui64>> ObjectReporter;
+        ui32 AppliedChangefeeds = 0;
+        ui64 BootstrapTableId = 0;
         bool WaitingForIndexEvent = false;
         TVector<ui64> WriteTxIdsBeforeSchemaChange;
 
@@ -97,6 +99,10 @@ private:
 
         bool IsDestinationSchemaReady() const {
             return Phase == ESchemaBarrierPhase::Verifying || Phase == ESchemaBarrierPhase::Applied;
+        }
+
+        bool IsWaitingForChangefeed() const {
+            return Schema.ChangefeedIdsSize() && (Phase == ESchemaBarrierPhase::Collecting || Phase == ESchemaBarrierPhase::Altering);
         }
 
         bool AreAllWorkersCompleted() const {
@@ -242,6 +248,7 @@ private:
     void SendSchemeObjectEventResult(const TWorkerId& id, ui64 offset, const TActorContext& ctx);
     void FailSchemeObjectEventsTarget(NIceDb::TNiceDb& db, ui64 replicationId, TReplication::ITarget& target,
         const TString& error);
+    bool FailSchemaBarrier(TSchemaBarrier& barrier, const std::pair<ui64, ui64>& key, NIceDb::TNiceDb& db, TStringBuf error);
     void StopFailedEventsTarget(ui64 replicationId, const TReplication::ITarget& target, const TActorContext& ctx);
     void StopWorker(ui32 nodeId, const TWorkerId& id);
     void RemoveWorker(const TWorkerId& id, const TActorContext& ctx);
@@ -392,6 +399,9 @@ private:
     void MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx);
     bool HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const;
     bool HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& barrier) const;
+    bool AllWritersAtChangefeedBarrier(const TSchemaBarrier& barrier) const;
+    std::optional<TRowVersion> ChangefeedCommitBoundary(ui64 writeTxId) const;
+    bool CanCommitWriteTx(const TAssignedWriteTx& tx) const;
     bool BlocksGlobalCommit(const TSchemaBarrier& barrier) const;
     void AdvanceVerifyingSchemaBarriers(NIceDb::TNiceDb& db);
 

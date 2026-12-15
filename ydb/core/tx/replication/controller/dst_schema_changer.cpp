@@ -2,6 +2,7 @@
 
 #include "logging.h"
 #include "private_events.h"
+#include "scheme_object_event_handlers.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
@@ -703,6 +704,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
     bool HasChanges() const {
         return HasTableChanges()
+            || Alter.HasCreateCdcStream()
+            || Alter.HasAlterCdcStream()
+            || Alter.HasDropCdcStream()
             || !AsyncTablePath.empty()
             || Alter.HasDropIndex()
             || Alter.HasInitiateIndexBuild()
@@ -761,6 +765,123 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         return NKikimrScheme::StatusSuccess;
     }
 
+    bool CheckAndBuildChangefeed(const NKikimrSchemeOp::TPathDescription& dst, const TString& path, TString& error) {
+        if (StopBeforeTableChange) {
+            error = "Initial changefeed scan would cross an uncommitted GLOBAL interval shared by multiple targets";
+            return false;
+        }
+        const auto& owner = dst.GetTable().GetReplicationConfig();
+        if (!ReplicationPathId || !owner.HasOwnerPathId() || TPathId::FromProto(owner.GetOwnerPathId()) != ReplicationPathId
+            || owner.GetMode() != NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY)
+        {
+            error = "Changefeed requires a read-only table owned by this replication";
+            return false;
+        }
+        const auto& event = *ChangefeedEvent;
+        const auto& name = event.HasChangefeedCreated() ? event.GetChangefeedCreated().GetName()
+            : event.HasChangefeedAltered() ? event.GetChangefeedAltered().GetName() : event.GetChangefeedDropped().GetName();
+        const auto* handler = FindSchemeObjectEventHandler(event.GetChangeCase());
+        if (name.empty() || !handler || (!event.HasChangefeedCreated() && !ChangefeedPathId)) {
+            error = "Missing changefeed definition or destination identity";
+            return false;
+        }
+
+        Alter.Clear();
+        DstChangefeedPathId = 0;
+        for (const auto& stream : dst.GetTable().GetCdcStreams()) {
+            if (stream.GetName() != name) {
+                continue;
+            }
+            const auto id = TPathId::FromProto(stream.GetPathId());
+            if (id.OwnerId != SchemeShardId || !id.LocalPathId
+                || (event.HasChangefeedCreated() ? !TxId : id.LocalPathId != ChangefeedPathId))
+            {
+                error = "Destination changefeed does not belong to this operation";
+                return false;
+            }
+            DstChangefeedPathId = id.LocalPathId;
+            if (event.HasChangefeedCreated()
+                || (event.HasChangefeedAltered() && stream.GetState() == NKikimrSchemeOp::ECdcStreamStateDisabled))
+            {
+                return true;
+            }
+            break;
+        }
+        if (!DstChangefeedPathId && !event.HasChangefeedCreated()) {
+            if (event.HasChangefeedDropped() && TxId) {
+                return true;
+            }
+            error = "Destination changefeed is missing";
+            return false;
+        }
+
+        Alter = std::get<NKikimrSchemeOp::TModifyScheme>(handler->BuildOperation(event, path, dst));
+        Alter.SetInternal(true);
+        Alter.SetFailOnExist(true);
+        ReplicationPathId.ToProto(Alter.MutableExpectedReplicationOwnerPathId());
+        Alter.AddApplyIf()->SetPathId(DstPathId.LocalPathId);
+        if (DstChangefeedPathId) {
+            Alter.AddApplyIf()->SetPathId(DstChangefeedPathId);
+        }
+        return true;
+    }
+
+    void VerifyCreatedChangefeed() {
+        auto describe = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(TPathId(SchemeShardId, DstChangefeedPathId));
+        describe->Record.MutableOptions()->SetShowPrivateTable(true);
+        Send(PipeCache, new TEvPipeCache::TEvForward(describe.Release(), SchemeShardId));
+        Become(&TThis::StateVerifyCreatedChangefeed);
+    }
+
+    STATEFN(StateVerifyCreatedChangefeed) {
+        YDB_LOG_CREATE_CONTEXT(LogPrefix,
+            {"actorState", "StateVerifyCreatedChangefeed"});
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleCreatedChangefeed);
+            sFunc(TEvents::TEvWakeup, DescribeDst);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void HandleCreatedChangefeed(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        const auto& record = ev->Get()->GetRecord();
+        switch (record.GetStatus()) {
+        case NKikimrScheme::StatusSuccess:
+            break;
+        case NKikimrScheme::StatusPathDoesNotExist:
+        case NKikimrScheme::StatusSchemeError:
+        case NKikimrScheme::StatusAccessDenied:
+        case NKikimrScheme::StatusInvalidParameter:
+        case NKikimrScheme::StatusPreconditionFailed:
+            return Error(record.GetStatus(),
+                TStringBuilder() << "cannot describe destination changefeed: " << record.GetReason());
+        default:
+            return RetryDescribe();
+        }
+        const auto& path = record.GetPathDescription();
+        const auto& stream = path.GetCdcStreamDescription();
+        const auto& expected = ChangefeedEvent->GetChangefeedCreated();
+        if (path.GetSelf().GetCreateTxId() != TxId || stream.GetName() != expected.GetName()
+            || stream.GetMode() != expected.GetMode() || stream.GetFormat() != expected.GetFormat()
+            || stream.GetVirtualTimestamps() != expected.GetVirtualTimestamps()
+            || stream.GetResolvedTimestampsIntervalMs() != expected.GetResolvedTimestampsIntervalMs()
+            || stream.GetSchemaChanges() != expected.GetSchemaChanges()
+            || stream.GetUserSIDs() != expected.GetUserSIDs() || stream.GetTraceIds() != expected.GetTraceIds()
+            || stream.GetPartitioningMode() != expected.GetPartitioningMode())
+        {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Destination changefeed does not match the replicated DDL");
+        }
+        if (expected.GetInitialScan() && stream.GetState() == NKikimrSchemeOp::ECdcStreamStateScan) {
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            return;
+        }
+        if (stream.GetState() != NKikimrSchemeOp::ECdcStreamStateReady) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Destination changefeed did not reach Ready");
+        }
+        Success();
+    }
+
     void Handle(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
         const auto& record = ev->Get()->GetRecord();
         switch (record.GetStatus()) {
@@ -779,7 +900,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
         const auto& table = record.GetPathDescription().GetTable();
         TString error;
-        if (ReadyIndex) {
+        if (ChangefeedEvent) {
+            if (!CheckAndBuildChangefeed(record.GetPathDescription(), record.GetPath(), error)) {
+                return Error(NKikimrScheme::StatusPreconditionFailed, error);
+            }
+        } else if (ReadyIndex) {
             const auto status = CheckAndBuildIndexCompletion(table, record.GetPath(), error);
             if (status != NKikimrScheme::StatusSuccess) {
                 return Error(status, error);
@@ -792,7 +917,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             if (!CheckColumnConstraints(table, record.GetPath(), error)) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, error);
             }
-        } else if (DesiredSchema.HasIndexes() && !CheckAndBuildIndexes(table, record.GetPath(), error)) {
+        } else if (!ChangefeedEvent && DesiredSchema.HasIndexes() && !CheckAndBuildIndexes(table, record.GetPath(), error)) {
             return Error(NKikimrScheme::StatusPreconditionFailed, error);
         }
 
@@ -823,6 +948,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 return SubscribeTx(TxId);
             }
 
+            if (ChangefeedEvent && ChangefeedEvent->HasChangefeedCreated()) {
+                return VerifyCreatedChangefeed();
+            }
             return Success();
         }
 
@@ -1110,6 +1238,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     void Success() {
         auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
         result->DstIndexPathId = DstIndexPathId;
+        result->DstChangefeedPathId = DstChangefeedPathId;
         result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
         Sort(result->NotReplicatedIndexes);
         Send(Parent, result.Release());
@@ -1165,6 +1294,8 @@ public:
         , RequireIndexEvent(settings.RequireIndexEvent)
         , IndexEventIssue(settings.IndexEventIssue)
         , IndexEvent(settings.IndexEvent)
+        , ChangefeedEvent(settings.ChangefeedEvent)
+        , ChangefeedPathId(settings.ChangefeedPathId)
         , ReplicationPathId(settings.ReplicationPathId)
         , Database(settings.Database)
         , StartedWithTxId(settings.TxId != 0)
@@ -1207,6 +1338,9 @@ private:
     const bool RequireIndexEvent;
     const TString IndexEventIssue;
     const std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> IndexEvent;
+    const std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> ChangefeedEvent;
+    const ui64 ChangefeedPathId;
+    ui64 DstChangefeedPathId = 0;
     const TPathId ReplicationPathId;
     const TString Database;
     TString AsyncTablePath;

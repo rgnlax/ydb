@@ -84,7 +84,7 @@ size_t TController::CountHeartbeatParticipants() const {
 }
 
 bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
-    if (Workers.empty()) {
+    if (!CountHeartbeatParticipants()) {
         return false;
     }
 
@@ -99,6 +99,31 @@ bool TController::HasUncommittedWriteTxBeforeSchemaChange(const TSchemaBarrier& 
     return AnyOf(GlobalWriteTxs.GetAssignedTxIds(), [&barrier](const auto& assigned) {
         return ::Find(barrier.WriteTxIdsBeforeSchemaChange, assigned.second) != barrier.WriteTxIdsBeforeSchemaChange.end();
     });
+}
+
+bool TController::AllWritersAtChangefeedBarrier(const TSchemaBarrier& barrier) const {
+    return barrier.Phase == ESchemaBarrierPhase::Altering && barrier.Schema.ChangefeedIdsSize()
+        && barrier.ObjectEvent
+        && !barrier.ExpectedWorkers.empty() && barrier.ReportedWorkers.size() == barrier.ExpectedWorkers.size()
+        && IndexBuilds.empty() && CountHeartbeatParticipants() == barrier.ExpectedWorkers.size()
+        && AllOf(Workers, [&](const auto& worker) {
+            return !IsHeartbeatParticipant(worker.first) || barrier.ReportedWorkers.contains(worker.first);
+        });
+}
+
+std::optional<TRowVersion> TController::ChangefeedCommitBoundary(ui64 writeTxId) const {
+    for (const auto& [_, barrier] : SchemaBarriers) {
+        if (IsIn(barrier.WriteTxIdsBeforeSchemaChange, writeTxId) && AllWritersAtChangefeedBarrier(barrier)) {
+            return TRowVersion::FromProto(barrier.Schema.GetVersion());
+        }
+    }
+    return std::nullopt;
+}
+
+bool TController::CanCommitWriteTx(const TAssignedWriteTx& tx) const {
+    return (!WorkersByHeartbeat.empty() && CountHeartbeatParticipants() == WorkersWithHeartbeat.size()
+        && WorkersByHeartbeat.begin()->first >= tx.Version)
+        || ChangefeedCommitBoundary(tx.WriteTxId).has_value();
 }
 
 bool TController::BlocksGlobalCommit(const TSchemaBarrier& barrier) const {
@@ -212,11 +237,6 @@ public:
             Self->PendingHeartbeats.erase(it);
         }
 
-        const auto participants = Self->CountHeartbeatParticipants();
-        if (!participants || participants != Self->WorkersWithHeartbeat.size()) {
-            return true; // no quorum
-        }
-
         if (Self->CommittingTxId || replication->WaitsForCatalogWalk()) {
             return true; // finish the current commit and apply the pending catalog walk first
         }
@@ -234,9 +254,8 @@ public:
             return true; // nothing to commit
         }
 
-        Y_ABORT_UNLESS(!Self->WorkersByHeartbeat.empty());
-        if (Self->WorkersByHeartbeat.begin()->first < nextWriteTx->Version) {
-            return true; // version has not been changed
+        if (!Self->CanCommitWriteTx(*nextWriteTx)) {
+            return true;
         }
 
         if (!Self->CanCommitIndexBuilds(nextWriteTx->Version)) {
@@ -358,7 +377,8 @@ public:
             }
         }
         auto& frontier = Self->CommittedVersions[replication->GetId()];
-        frontier = Max(frontier, writeTxEnd);
+        const auto boundary = Self->ChangefeedCommitBoundary(Self->CommittingTxId);
+        frontier = Max(frontier, boundary ? Min(writeTxEnd, *boundary) : writeTxEnd);
         db.Table<Schema::Replications>().Key(replication->GetId()).Update(
             NIceDb::TUpdate<Schema::Replications::CommittedStep>(frontier.Step),
             NIceDb::TUpdate<Schema::Replications::CommittedTxId>(frontier.TxId)
@@ -374,19 +394,13 @@ public:
 
         Self->AdvanceVerifyingSchemaBarriers(db);
 
-        if (replication->WaitsForCatalogWalk() || !nextWriteTx || Self->WorkersByHeartbeat.empty()
-            || Self->CountHeartbeatParticipants() != Self->WorkersWithHeartbeat.size())
-        {
+        if (replication->WaitsForCatalogWalk() || !nextWriteTx || !Self->CanCommitWriteTx(*nextWriteTx)) {
             return true;
         }
 
         if (AnyOf(Self->SchemaBarriers, [this](const auto& item) {
             return Self->BlocksGlobalCommit(item.second);
         })) {
-            return true;
-        }
-
-        if (Self->WorkersByHeartbeat.begin()->first < nextWriteTx->Version) {
             return true;
         }
 
