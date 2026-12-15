@@ -1,6 +1,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard__scheme_object_events.h>
 
 #include <ydb/core/base/subdomain.h>
 
@@ -81,6 +82,8 @@ public:
         NIceDb::TNiceDb db(context.GetDB());
 
         Y_ABORT_UNLESS(!path->Dropped());
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step),
+            NKikimrSchemeObjectEvents::TColumnStoreDropped{});
         path->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
 

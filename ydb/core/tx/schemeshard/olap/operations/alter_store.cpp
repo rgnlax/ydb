@@ -1,6 +1,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard__scheme_object_events.h>
 #include <ydb/core/formats/arrow/accessor/common/const.h>
 
 #include "checks.h"
@@ -205,6 +206,13 @@ public:
         Y_ABORT_UNLESS(alterData);
 
         NIceDb::TNiceDb db(context.GetDB());
+
+        const auto storePath = TPath::Init(pathId, context.SS);
+        if (context.SS->AreSchemeObjectEventsEnabledFor(storePath)) {
+            NKikimrSchemeObjectEvents::TColumnStoreAltered change;
+            change.MutableAlterSchemaPresets()->CopyFrom(alterData->AlterBody->GetAlterSchemaPresets());
+            PublishSchemeObjectEvent(context, db, storePath, alterData->GetAlterVersion(), std::move(change));
+        }
 
         // TODO: make a new FinishPropose method or something like that
         alterData->AlterBody.Clear();

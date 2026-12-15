@@ -86,6 +86,18 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TExternalTableAltered>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kExternalTableDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TExternalTableDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnStoreCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TColumnStoreCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnStoreAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TColumnStoreAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnStoreDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TColumnStoreDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnTableCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TColumnTableCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnTableAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TColumnTableAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnTableDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TColumnTableDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kTableCreated:
         return TEventTraits<NKikimrSchemeObjectEvents::TTableCreated>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kTableAltered:

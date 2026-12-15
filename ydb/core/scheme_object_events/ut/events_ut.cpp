@@ -1,3 +1,4 @@
+#include <ydb/core/scheme_object_events/column_tables.h>
 #include <ydb/core/scheme_object_events/events.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -43,6 +44,111 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL(parsed.GetVersion(), 7);
         UNIT_ASSERT_VALUES_EQUAL(parsed.GetUserAttributesAltered().GetAttributes(0).GetValue(), "replication");
         UNIT_ASSERT_VALUES_EQUAL(parsed.GetUserAttributesAltered().GetRemoved(0), "old");
+    }
+
+    Y_UNIT_TEST(ColumnTableCreationUsesLogicalSchemaAndSharding) {
+        // given
+        NKikimrSchemeOp::TColumnTableDescription table;
+        table.SetColumnShardCount(2);
+        auto& schema = *table.MutableSchema();
+        auto& value = *schema.AddColumns();
+        value.SetId(2);
+        value.SetType("Utf8");
+        value.SetName("value");
+        value.SetTypeId(4608);
+        value.MutableCreatedDefaultValue();
+        auto& key = *schema.AddColumns();
+        key.SetId(1);
+        key.SetName("id");
+        key.SetType("Uint64");
+        key.SetNotNull(true);
+        schema.AddKeyColumnNames("id");
+        schema.SetVersion(19);
+        schema.SetNextColumnId(4);
+        auto& index = *schema.AddIndexes();
+        index.SetId(3);
+        index.SetName("by_value");
+        index.MutableBloomFilter()->AddColumnIds(2);
+        auto& sharding = *table.MutableSharding();
+        sharding.AddColumnShards(101);
+        sharding.AddShardsInfo();
+        auto& hash = *sharding.MutableHashSharding();
+        hash.AddColumns("id");
+        hash.AddTabletsForConsistency()->SetTabletId(101);
+        auto& ttl = *table.MutableTtlSettings();
+        ttl.SetVersion(8);
+        ttl.MutableEnabled()->AddTiers()->MutableEvictToExternalStorage()->SetStorage("/Root/src/tier");
+
+        // when
+        const auto created = MakeColumnTableCreated(table);
+
+        // then
+        const auto& result = created.GetSchema();
+        UNIT_ASSERT(!result.HasVersion());
+        UNIT_ASSERT(!result.HasNextColumnId());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetColumns(0).GetName(), "id");
+        UNIT_ASSERT(result.GetColumns(0).GetNotNull());
+        UNIT_ASSERT(!result.GetColumns(0).HasId());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetColumns(1).GetType(), "Utf8");
+        UNIT_ASSERT(!result.GetColumns(1).HasTypeId());
+        UNIT_ASSERT(!result.GetColumns(1).HasCreatedDefaultValue());
+        UNIT_ASSERT(!result.GetIndexes(0).HasId());
+        UNIT_ASSERT_VALUES_EQUAL(result.GetIndexes(0).GetBloomFilter().GetColumnIds(0), 2);
+        UNIT_ASSERT_VALUES_EQUAL(created.GetColumnShardCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(created.GetSharding().ColumnShardsSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(created.GetSharding().ShardsInfoSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(created.GetSharding().GetHashSharding().TabletsForConsistencySize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(created.GetSharding().GetHashSharding().GetColumns(0), "id");
+        UNIT_ASSERT(!created.GetTtlSettings().HasVersion());
+        UNIT_ASSERT_VALUES_EQUAL(created.GetTtlSettings().GetEnabled().GetTiers(0).GetEvictToExternalStorage().GetStorage(), "/Root/src/tier");
+    }
+
+    Y_UNIT_TEST(ColumnStoreAndTableUsePresetName) {
+        // given
+        NKikimrSchemeOp::TColumnStoreDescription store;
+        store.SetColumnShardCount(4);
+        auto& preset = *store.AddSchemaPresets();
+        preset.SetId(42);
+        preset.SetName("default");
+        preset.MutableSchema()->AddColumns()->SetTypeId(10);
+        NKikimrSchemeOp::TColumnStorageConfig storage;
+        storage.SetDataChannelCount(3);
+        NKikimrSchemeOp::TColumnTableDescription table;
+        table.SetSchemaPresetId(42);
+        table.SetSchemaPresetName("default");
+        table.MutableColumnStorePathId()->SetLocalId(7);
+
+        // when
+        const auto createdStore = MakeColumnStoreCreated(store, storage);
+        const auto created = MakeColumnTableCreated(table);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(createdStore.GetStorageConfig().GetDataChannelCount(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(createdStore.GetColumnShardCount(), 4);
+        UNIT_ASSERT(!createdStore.GetSchemaPresets(0).HasId());
+        UNIT_ASSERT(!createdStore.GetSchemaPresets(0).GetSchema().GetColumns(0).HasTypeId());
+        UNIT_ASSERT_VALUES_EQUAL(createdStore.GetSchemaPresets(0).GetName(), created.GetSchemaPresetName());
+        UNIT_ASSERT(!created.HasSchema());
+        UNIT_ASSERT(!created.HasTtlSettings());
+        UNIT_ASSERT_VALUES_EQUAL(created.GetSourceStoreId(), 7);
+    }
+
+    Y_UNIT_TEST(ColumnIndexChangePreservesParameters) {
+        // given
+        NKikimrSchemeOp::TAlterColumnTable alter;
+        auto& schema = *alter.MutableAlterSchema();
+        auto& index = *schema.AddUpsertIndexes();
+        index.SetName("grams");
+        index.MutableBloomNGrammFilter()->SetNGrammSize(4);
+        index.MutableBloomNGrammFilter()->SetCaseSensitive(true);
+        schema.AddDropIndexes("obsolete");
+
+        // when
+        const auto change = MakeColumnTableAltered(alter);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(change.GetAlterSchema().SerializeAsString(), schema.SerializeAsString());
+        UNIT_ASSERT(!change.HasAlterTtlSettings());
     }
 
     Y_UNIT_TEST(VersionAxisFollowsEventType) {
