@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -58,6 +59,8 @@ public:
         context.SS->Secrets.Set(secretPathId, alterData);
         context.SS->PersistSecretAlterRemove(db, secretPathId);
         context.SS->PersistSecret(db, secretPathId, *alterData);
+        PublishSchemeObjectEvent(context, db, TPath::Init(secretPathId, context.SS), alterData->AlterVersion,
+            NKikimrSchemeObjectEvents::TSecretAltered());
 
         context.SS->ClearDescribePathCaches(secretPath);
         context.OnComplete.PublishToSchemeBoard(OperationId, secretPathId);
@@ -194,7 +197,9 @@ public:
         }
 
         auto alterData = secretInfo->CreateNextVersion();
-        alterData->Description.SetValue(alterSecretProto.GetValue());
+        if (!Transaction.GetInternal() || alterSecretProto.HasValue()) {
+            alterData->Description.SetValue(alterSecretProto.GetValue());
+        }
         alterData->Description.SetVersion(secretInfo->AlterVersion);
 
         Y_ABORT_UNLESS(!context.SS->FindTx(OperationId));

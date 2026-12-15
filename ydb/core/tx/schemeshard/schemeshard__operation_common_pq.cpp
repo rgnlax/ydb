@@ -1,4 +1,5 @@
 #include "schemeshard__operation_common.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_private.h"
 
 #include <ydb/core/base/hive.h>
@@ -14,6 +15,79 @@
 namespace NKikimr::NSchemeShard::NPQState {
 
 namespace {
+
+NKikimrSchemeObjectEvents::TTopicSettings DescribeTopicSettings(const TTopicInfo& topic, const NKikimrPQ::TPQTabletConfig& config) {
+    NKikimrSchemeObjectEvents::TTopicSettings settings;
+    settings.SetPartitions(topic.TotalGroupCount);
+    settings.SetPartitionsPerTablet(topic.MaxPartsPerTablet);
+    if (config.HasPartitionStrategy()) {
+        settings.MutableStrategy()->CopyFrom(config.GetPartitionStrategy());
+    }
+    if (config.HasCodecs()) {
+        settings.MutableCodecs()->CopyFrom(config.GetCodecs());
+    }
+    for (const auto& consumer : config.GetConsumers()) {
+        if (consumer.GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_STREAMING) {
+            auto& target = *settings.AddConsumers();
+            target.CopyFrom(consumer);
+            target.ClearVersion();
+            target.ClearGeneration();
+        }
+    }
+    if (config.HasRequireAuthRead()) {
+        settings.SetRequireAuthRead(config.GetRequireAuthRead());
+    }
+    if (config.HasRequireAuthWrite()) {
+        settings.SetRequireAuthWrite(config.GetRequireAuthWrite());
+    }
+    if (config.HasFormatVersion()) {
+        settings.SetFormatVersion(config.GetFormatVersion());
+    }
+    if (config.HasMeteringMode()) {
+        settings.SetMeteringMode(config.GetMeteringMode());
+    }
+    if (config.HasContentBasedDeduplication()) {
+        settings.SetContentBasedDeduplication(config.GetContentBasedDeduplication());
+    }
+    if (config.HasMetricsLevel()) {
+        settings.SetMetricsLevel(config.GetMetricsLevel());
+    }
+    if (config.HasLocalDC()) {
+        settings.SetLocalDC(config.GetLocalDC());
+    }
+    const auto& partition = config.GetPartitionConfig();
+    if (partition.HasMaxCountInPartition()) {
+        settings.SetMaxCountInPartition(partition.GetMaxCountInPartition());
+    }
+    if (partition.HasMaxSizeInPartition()) {
+        settings.SetMaxSizeInPartition(partition.GetMaxSizeInPartition());
+    }
+    if (partition.HasLifetimeSeconds()) {
+        settings.SetLifetimeSeconds(partition.GetLifetimeSeconds());
+    }
+    if (partition.HasStorageLimitBytes()) {
+        settings.SetStorageLimitBytes(partition.GetStorageLimitBytes());
+    }
+    if (partition.HasSourceIdLifetimeSeconds()) {
+        settings.SetSourceIdLifetimeSeconds(partition.GetSourceIdLifetimeSeconds());
+    }
+    if (partition.HasSourceIdMaxCounts()) {
+        settings.SetSourceIdMaxCounts(partition.GetSourceIdMaxCounts());
+    }
+    if (partition.HasWriteSpeedInBytesPerSecond()) {
+        settings.SetWriteSpeedInBytesPerSecond(partition.GetWriteSpeedInBytesPerSecond());
+    }
+    if (partition.HasBurstSize()) {
+        settings.SetBurstSize(partition.GetBurstSize());
+    }
+    if (partition.HasWriteSpeedInMessagesPerSecond()) {
+        settings.SetWriteSpeedInMessagesPerSecond(partition.GetWriteSpeedInMessagesPerSecond());
+    }
+    if (partition.HasBurstSizeInMessages()) {
+        settings.SetBurstSizeInMessages(partition.GetBurstSizeInMessages());
+    }
+    return settings;
+}
 
 void ParsePQTabletConfig(NKikimrPQ::TPQTabletConfig& config,
                                 const TTopicInfo& pqGroup)
@@ -879,6 +953,21 @@ void TPropose::PersistState(const TTxState& txState,
     pqGroup->FinishAlter();
 
     context.SS->PersistPersQueueGroup(db, PathId, pqGroup);
+    const auto topicPath = TPath::Init(PathId, context.SS);
+    if (topicPath.Parent().Base()->IsLikeDirectory() && context.SS->AreSchemeObjectEventsEnabledFor(topicPath)
+        && !newTabletConfig.HasReplicationSourceConsumer() && !newTabletConfig.GetPartitionConfig().HasMirrorFrom())
+    {
+        auto settings = DescribeTopicSettings(*pqGroup, newTabletConfig);
+        if (txState.TxType == TTxState::TxCreatePQGroup) {
+            NKikimrSchemeObjectEvents::TTopicCreated change;
+            *change.MutableSettings() = std::move(settings);
+            PublishSchemeObjectEvent(context, db, topicPath, pqGroup->AlterVersion, std::move(change));
+        } else {
+            NKikimrSchemeObjectEvents::TTopicAltered change;
+            *change.MutableSettings() = std::move(settings);
+            PublishSchemeObjectEvent(context, db, topicPath, pqGroup->AlterVersion, std::move(change));
+        }
+    }
     context.SS->PersistRemovePersQueueGroupAlter(db, PathId);
 
     context.SS->ChangeTxState(db, OperationId, TTxState::Done);

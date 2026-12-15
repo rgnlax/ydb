@@ -732,6 +732,184 @@ public:
     }
 };
 
+void ApplyTopicSettings(NKikimrSchemeOp::TPersQueueGroupDescription& topic, const NKikimrSchemeObjectEvents::TTopicSettings& settings) {
+    topic.SetTotalGroupCount(settings.GetPartitions());
+    topic.SetPartitionPerTablet(settings.GetPartitionsPerTablet());
+    auto& config = *topic.MutablePQTabletConfig();
+    if (settings.HasStrategy()) {
+        config.MutablePartitionStrategy()->CopyFrom(settings.GetStrategy());
+    }
+    if (settings.HasCodecs()) {
+        config.MutableCodecs()->CopyFrom(settings.GetCodecs());
+    }
+    config.MutableConsumers()->CopyFrom(settings.GetConsumers());
+    if (settings.HasRequireAuthRead()) {
+        config.SetRequireAuthRead(settings.GetRequireAuthRead());
+    }
+    if (settings.HasRequireAuthWrite()) {
+        config.SetRequireAuthWrite(settings.GetRequireAuthWrite());
+    }
+    if (settings.HasFormatVersion()) {
+        config.SetFormatVersion(settings.GetFormatVersion());
+    }
+    if (settings.HasMeteringMode()) {
+        config.SetMeteringMode(settings.GetMeteringMode());
+    }
+    if (settings.HasContentBasedDeduplication()) {
+        config.SetContentBasedDeduplication(settings.GetContentBasedDeduplication());
+    }
+    if (settings.HasMetricsLevel()) {
+        config.SetMetricsLevel(settings.GetMetricsLevel());
+    }
+    if (settings.HasLocalDC()) {
+        config.SetLocalDC(settings.GetLocalDC());
+    }
+    auto& partition = *config.MutablePartitionConfig();
+    if (settings.HasMaxCountInPartition()) {
+        partition.SetMaxCountInPartition(settings.GetMaxCountInPartition());
+    }
+    if (settings.HasMaxSizeInPartition()) {
+        partition.SetMaxSizeInPartition(settings.GetMaxSizeInPartition());
+    }
+    if (settings.HasLifetimeSeconds()) {
+        partition.SetLifetimeSeconds(settings.GetLifetimeSeconds());
+    }
+    if (settings.HasStorageLimitBytes()) {
+        partition.SetStorageLimitBytes(settings.GetStorageLimitBytes());
+    }
+    if (settings.HasSourceIdLifetimeSeconds()) {
+        partition.SetSourceIdLifetimeSeconds(settings.GetSourceIdLifetimeSeconds());
+    }
+    if (settings.HasSourceIdMaxCounts()) {
+        partition.SetSourceIdMaxCounts(settings.GetSourceIdMaxCounts());
+    }
+    if (settings.HasWriteSpeedInBytesPerSecond()) {
+        partition.SetWriteSpeedInBytesPerSecond(settings.GetWriteSpeedInBytesPerSecond());
+    }
+    if (settings.HasBurstSize()) {
+        partition.SetBurstSize(settings.GetBurstSize());
+    }
+    if (settings.HasWriteSpeedInMessagesPerSecond()) {
+        partition.SetWriteSpeedInMessagesPerSecond(settings.GetWriteSpeedInMessagesPerSecond());
+    }
+    if (settings.HasBurstSizeInMessages()) {
+        partition.SetBurstSizeInMessages(settings.GetBurstSizeInMessages());
+    }
+}
+
+class TTopicCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup, dstPath);
+        auto& topic = *tx.MutableCreatePersQueueGroup();
+        topic.SetName(TString(ExtractBase(dstPath)));
+        ApplyTopicSettings(topic, event.GetTopicCreated().GetSettings());
+        return tx;
+    }
+};
+
+class TTopicAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup, dstPath);
+        auto& topic = *tx.MutableAlterPersQueueGroup();
+        topic.SetName(TString(ExtractBase(dstPath)));
+        ApplyTopicSettings(topic, event.GetTopicAltered().GetSettings());
+        return tx;
+    }
+};
+
+class TTopicDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropPersQueueGroup, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TSecretCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateSecret, dstPath);
+        tx.SetFailOnExist(true);
+        tx.MutableCreateSecret()->SetName(TString(ExtractBase(dstPath)));
+        tx.MutableCreateSecret()->SetInheritPermissions(false);
+        return tx;
+    }
+};
+
+class TSecretAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterSecret, dstPath);
+        tx.MutableAlterSecret()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TSecretDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropSecret, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TStreamingQueryCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateStreamingQuery, dstPath);
+        auto& query = *tx.MutableCreateStreamingQuery();
+        query.SetName(TString(ExtractBase(dstPath)));
+        auto& properties = *query.MutableProperties()->MutableProperties();
+        properties["run"] = "false";
+        properties["query_text"] = event.GetStreamingQueryCreated().GetQueryText();
+        return tx;
+    }
+};
+
+class TStreamingQueryAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterStreamingQuery, dstPath);
+        auto& query = *tx.MutableCreateStreamingQuery();
+        query.SetName(TString(ExtractBase(dstPath)));
+        auto& properties = *query.MutableProperties()->MutableProperties();
+        properties["run"] = "false";
+        properties["query_text"] = event.GetStreamingQueryAltered().GetQueryText();
+        return tx;
+    }
+};
+
+class TStreamingQueryDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropStreamingQuery, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
 } // anonymous namespace
 
 const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::ChangeCase change) {
@@ -781,6 +959,18 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TChangefeedCreatedHandler changefeedCreated;
     static const TChangefeedAlteredHandler changefeedAltered;
     static const TChangefeedDroppedHandler changefeedDropped;
+
+    static const TTopicCreatedHandler topicCreated;
+    static const TTopicAlteredHandler topicAltered;
+    static const TTopicDroppedHandler topicDropped;
+
+    static const TSecretCreatedHandler secretCreated;
+    static const TSecretAlteredHandler secretAltered;
+    static const TSecretDroppedHandler secretDropped;
+
+    static const TStreamingQueryCreatedHandler streamingQueryCreated;
+    static const TStreamingQueryAlteredHandler streamingQueryAltered;
+    static const TStreamingQueryDroppedHandler streamingQueryDropped;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -863,6 +1053,24 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &changefeedAltered;
     case NKikimrSchemeObjectEvents::TEvent::kChangefeedDropped:
         return &changefeedDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kTopicCreated:
+        return &topicCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kTopicAltered:
+        return &topicAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kTopicDropped:
+        return &topicDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kSecretCreated:
+        return &secretCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kSecretAltered:
+        return &secretAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kSecretDropped:
+        return &secretDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kStreamingQueryCreated:
+        return &streamingQueryCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kStreamingQueryAltered:
+        return &streamingQueryAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kStreamingQueryDropped:
+        return &streamingQueryDropped;
     default:
         return nullptr;
     }
