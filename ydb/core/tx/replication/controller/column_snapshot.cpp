@@ -387,6 +387,7 @@ class TColumnSnapshotWorker: public TActorBootstrapped<TColumnSnapshotWorker> {
         ConfirmSource,
         ConfirmDestination,
         Write,
+        DrainSession,
     };
 
 public:
@@ -420,17 +421,24 @@ private:
 
     void PassAway() override {
         StopScan();
-        if (SessionId) {
+        if (SessionId && Phase != EPhase::DrainSession) {
             Send(NKqp::MakeKqpProxyID(SelfId().NodeId()), CloseSession(SessionId));
         }
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(Destination.OwnerId));
         IActor::PassAway();
     }
 
-    void NextRound(TDuration delay) {
+    void NextRound(TDuration delay, bool keepSession = false) {
         StopScan();
         Window.Reset();
-        Phase = EPhase::Idle;
+        if (SessionId && !keepSession) {
+            // Attached sessions have no idle timeout. Release the slot before sleeping.
+            // Restart lets the controller confirm closure before starting a new worker.
+            Phase = EPhase::DrainSession;
+            Send(NKqp::MakeKqpProxyID(SelfId().NodeId()), CloseSession(SessionId));
+        } else {
+            Phase = EPhase::Idle;
+        }
         Schedule(delay, new TEvents::TEvWakeup(++Cookie));
     }
 
@@ -451,10 +459,11 @@ private:
         }
         After = std::move(Window->Through);
         Backoff = 1;
-        if (!After) {
-            target->SetColumnIssue(Table.Source, SelfId(), {});
+        if (After) {
+            return NextRound(TDuration::MilliSeconds(1), true);
         }
-        NextRound(After ? TDuration::MilliSeconds(1) : TDuration::Seconds(2));
+        target->SetColumnIssue(Table.Source, SelfId(), {});
+        NextRound(TDuration::Seconds(2));
     }
 
     void Advance(EPhase phase) {
@@ -473,7 +482,7 @@ private:
         if (Phase == EPhase::SaveSession) {
             return SaveSession();
         }
-        if (Phase == EPhase::AttachSession || Phase == EPhase::Write) {
+        if (Phase == EPhase::AttachSession || Phase == EPhase::Write || Phase == EPhase::DrainSession) {
             return Restart();
         }
         Retry("Timed out waiting for a complete snapshot");
@@ -643,7 +652,7 @@ private:
     }
 
     void Handle(NKqp::TEvKqp::TEvCloseSessionResponse::TPtr& ev) {
-        if (SessionId && ev->Get()->Record.GetResponse().GetSessionId() == SessionId) {
+        if (Phase != EPhase::DrainSession && SessionId && ev->Get()->Record.GetResponse().GetSessionId() == SessionId) {
             Restart();
         }
     }

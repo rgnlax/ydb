@@ -3504,6 +3504,11 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL(request.GetExpectedTable().GetTableName(), dst);
         UNIT_ASSERT_VALUES_EQUAL(request.GetExpectedTable().GetTableId().GetOwnerId(), self.GetSchemeshardId());
         UNIT_ASSERT_VALUES_EQUAL(request.GetExpectedTable().GetSchemaVersion(), version);
+        const auto sessionId = request.GetSessionId();
+        using TSession = TEvPrivate::TEvColumnSession;
+        TBlockEvents<TSession> released(runtime, [&](const auto& ev) {
+            return ev->Get()->Action == TSession::EAction::Closed && ev->Get()->SessionId == sessionId;
+        });
         request.MutableExpectedTable()->MutableTableId()->SetTableId(env.DescribeSelf("/Root/src/store27/left27").GetPathId());
         writes.Unblock(1);
 
@@ -3516,7 +3521,9 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
             });
         }, "KQP rejected a stale table id");
         UNIT_ASSERT(env.CountColumnRows(dst) == 0);
+        runtime.WaitFor("rejected writer session released", [&] { return !released.empty(); }, TDuration::Seconds(30));
         writes.Stop().Unblock();
+        released.Stop().Unblock();
         WaitUntil([&] { return env.CountColumnRows(dst) == 1 && env.EventsHealthy(); }, "snapshot retry");
         const auto result = env.ExecuteColumnQuery(R"(
             SELECT body FROM `/Root/dst/store27/left27` WHERE ts = Timestamp('2026-12-15T09:48:32Z') AND id = 1ul;
@@ -3597,6 +3604,30 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteColumnQuery("DELETE FROM `/Root/src/bulk` WHERE id >= 10ul;");
         WaitUntil([&] { return env.CountColumnRows(dst) == 10; }, "delete across multiple key ranges");
         WaitUntil([&] { return env.EventsHealthy(); }, "bulk snapshot completed");
+    }
+
+    Y_UNIT_TEST(ColumnSnapshotReleasesSessionBetweenWrites) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        using TSession = TEvPrivate::TEvColumnSession;
+        TBlockEvents<TSession> released(runtime, [](const auto& ev) {
+            return ev->Get()->Action == TSession::EAction::Closed;
+        });
+        const auto dst = env.CreateReadingsTable();
+        runtime.WaitFor("initial writer session released", [&] { return !released.empty(); }, TDuration::Seconds(30));
+        const auto first = released.front()->Get()->SessionId;
+        UNIT_ASSERT(first);
+
+        // when
+        env.ExecuteColumnQuery("UPSERT INTO `/Root/src/readings` (id) VALUES (20ul);");
+        released.Unblock(1);
+
+        // then
+        WaitUntil([&] { return env.CountColumnRows(dst) == 2 && env.EventsHealthy(); }, "resumed column snapshot");
+        runtime.WaitFor("next writer session released", [&] { return !released.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT_UNEQUAL(first, released.front()->Get()->SessionId);
+        released.Stop().Unblock();
     }
 
     Y_UNIT_TEST_TWIN(ColumnSnapshotCannotDeleteAfterDone, Reboot) {
