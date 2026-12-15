@@ -220,6 +220,10 @@ public:
         return Env.GetDescription(path).GetPathDescription().GetSelf();
     }
 
+    NKikimrSchemeOp::TColumnTableDescription DescribeColumnTable(const TString& path) {
+        return Env.GetDescription(path).GetPathDescription().GetColumnTableDescription();
+    }
+
     bool HasAce(const TString& path, const TString& sid) {
         NACLib::TACL acl(DescribeSelf(path).GetACL());
         return acl.HasAccess(sid);
@@ -523,6 +527,76 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "alive"u);)");
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "row after event error");
         UNIT_ASSERT(!env.HasAce("/Root/dst", "marker@as"));
+    }
+
+    Y_UNIT_TEST(ColumnStoreAndTableFollowSource) {
+        // given
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableColumnStore(true);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+
+        // when
+        env.ExecuteSchemeQuery(R"(
+            CREATE TABLESTORE `/Root/src/store` (ts Timestamp NOT NULL, payload String, PRIMARY KEY(ts))
+            WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )");
+        env.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/src/store/records` (ts Timestamp NOT NULL, payload String, PRIMARY KEY(ts))
+            WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )");
+        env.ExecuteSchemeQuery("ALTER TABLESTORE `/Root/src/store` ADD COLUMN note Uint64;");
+
+        // then
+        const TString dst = "/Root/dst/store/records";
+        WaitUntil([&] {
+            const auto table = env.DescribeColumnTable(dst);
+            return table.GetSchema().ColumnsSize() == 3 && AnyOf(table.GetSchema().GetColumns(), [](const auto& column) {
+                return column.GetName() == "note" && column.GetType() == "Uint64";
+            });
+        }, "column store preset change");
+        const auto storeId = env.DescribeSelf("/Root/dst/store").GetPathId();
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeColumnTable(dst).GetColumnStorePathId().GetLocalId(), storeId);
+        UNIT_ASSERT_UNEQUAL(storeId, env.DescribeSelf("/Root/src/store").GetPathId());
+        env.ExecuteSchemeQuery("ALTER TABLESTORE `/Root/src/store` DROP COLUMN note;");
+        WaitUntil([&] { return env.DescribeColumnTable(dst).GetSchema().ColumnsSize() == 2; }, "preset column removed");
+        env.ExecuteSchemeQuery("DROP TABLE `/Root/src/store/records`;");
+        env.ExecuteSchemeQuery("DROP TABLESTORE `/Root/src/store`;");
+        WaitUntil([&] { return !env.Exists("/Root/dst/store"); }, "store and its table removed");
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST(StandaloneColumnTableRejectsLocalReplacement) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        const TString dst = "/Root/dst/records";
+        env.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/src/records` (ts Timestamp NOT NULL, payload String, PRIMARY KEY(ts))
+            WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/records` ADD COLUMN note Uint64;");
+        WaitUntil([&] { return env.DescribeColumnTable(dst).GetSchema().ColumnsSize() == 3; }, "standalone column added");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/records` DROP COLUMN note;");
+        WaitUntil([&] { return env.DescribeColumnTable(dst).GetSchema().ColumnsSize() == 2; }, "standalone column removed");
+
+        // when
+        env.ExecuteSchemeQuery("DROP TABLE `/Root/dst/records`;");
+        env.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/dst/records` (ts Timestamp NOT NULL, PRIMARY KEY(ts))
+            WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/records` ADD COLUMN other Uint64;");
+
+        // then
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return AnyOf(report.GetTargets(), [](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                    && TStringBuf(target.GetIssues(0).message()).Contains("unowned destination path");
+            });
+        }, "local replacement protected");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeColumnTable(dst).GetSchema().ColumnsSize(), 1);
     }
 
     Y_UNIT_TEST(UnmatchedDropCannotRemoveLocalDirectory) {

@@ -610,6 +610,112 @@ void ApplyTableSettings(NKikimrSchemeOp::TTableDescription& table, const NKikimr
     }
 }
 
+class TColumnStoreCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        const auto& change = event.GetColumnStoreCreated();
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateColumnStore, dstPath);
+        auto& store = *tx.MutableCreateColumnStore();
+        store.SetName(TString(ExtractBase(dstPath)));
+        store.SetColumnShardCount(change.GetColumnShardCount());
+        *store.MutableStorageConfig() = change.GetStorageConfig();
+        store.MutableSchemaPresets()->CopyFrom(change.GetSchemaPresets());
+        return tx;
+    }
+};
+
+class TColumnStoreAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterColumnStore, dstPath);
+        auto& store = *tx.MutableAlterColumnStore();
+        store.SetName(TString(ExtractBase(dstPath)));
+        store.MutableAlterSchemaPresets()->CopyFrom(event.GetColumnStoreAltered().GetAlterSchemaPresets());
+        return tx;
+    }
+};
+
+class TColumnStoreDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropColumnStore, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
+class TColumnTableCreatedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        const auto& change = event.GetColumnTableCreated();
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpCreateColumnTable, dstPath);
+        auto& table = *tx.MutableCreateColumnTable();
+        table.SetName(TString(ExtractBase(dstPath)));
+        table.SetColumnShardCount(change.GetColumnShardCount());
+        if (change.HasSchema()) {
+            auto& schema = *table.MutableSchema();
+            schema = change.GetSchema();
+            ui32 nextId = schema.ColumnsSize() + 1;
+            for (auto& index : *schema.MutableIndexes()) {
+                index.SetId(nextId++);
+            }
+        } else {
+            table.SetSchemaPresetName(change.GetSchemaPresetName());
+        }
+        if (change.HasStorageConfig()) {
+            *table.MutableStorageConfig() = change.GetStorageConfig();
+        }
+        if (change.HasSharding()) {
+            *table.MutableSharding() = change.GetSharding();
+        }
+        if (change.HasTtlSettings()) {
+            *table.MutableTtlSettings() = change.GetTtlSettings();
+        }
+        table.MutableMultiColumnStatistics()->CopyFrom(change.GetStatistics());
+        return tx;
+    }
+};
+
+class TColumnTableAlteredHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        const auto& change = event.GetColumnTableAltered();
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpAlterColumnTable, dstPath);
+        auto& table = *tx.MutableAlterColumnTable();
+        table.SetName(TString(ExtractBase(dstPath)));
+        if (change.HasAlterSchema()) {
+            *table.MutableAlterSchema() = change.GetAlterSchema();
+        }
+        if (change.HasAlterTtlSettings()) {
+            *table.MutableAlterTtlSettings() = change.GetAlterTtlSettings();
+        }
+        table.MutableUpsertMultiColumnStatistics()->CopyFrom(change.GetUpsertStatistics());
+        table.MutableDropMultiColumnStatistics()->CopyFrom(change.GetDropStatistics());
+        return tx;
+    }
+};
+
+class TColumnTableDroppedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpDropColumnTable, dstPath);
+        tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
+        return tx;
+    }
+};
+
 class TTableCreatedHandler: public ISchemeObjectEventHandler {
 public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
@@ -1206,6 +1312,12 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TExternalTableAlteredHandler externalTableAltered;
     static const TExternalTableDroppedHandler externalTableDropped;
 
+    static const TColumnStoreCreatedHandler columnStoreCreated;
+    static const TColumnStoreAlteredHandler columnStoreAltered;
+    static const TColumnStoreDroppedHandler columnStoreDropped;
+    static const TColumnTableCreatedHandler columnTableCreated;
+    static const TColumnTableAlteredHandler columnTableAltered;
+    static const TColumnTableDroppedHandler columnTableDropped;
     static const TTableCreatedHandler tableCreated;
     static const TTableAlteredHandler tableAltered;
     static const TTableDroppedHandler tableDropped;
@@ -1309,6 +1421,18 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &externalTableAltered;
     case NKikimrSchemeObjectEvents::TEvent::kExternalTableDropped:
         return &externalTableDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnStoreCreated:
+        return &columnStoreCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnStoreAltered:
+        return &columnStoreAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnStoreDropped:
+        return &columnStoreDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnTableCreated:
+        return &columnTableCreated;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnTableAltered:
+        return &columnTableAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kColumnTableDropped:
+        return &columnTableDropped;
     case NKikimrSchemeObjectEvents::TEvent::kTableCreated:
         return &tableCreated;
     case NKikimrSchemeObjectEvents::TEvent::kTableAltered:
