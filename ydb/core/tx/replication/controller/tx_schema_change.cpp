@@ -966,6 +966,18 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         return;
     }
 
+    bool requireEvent = false;
+    TString eventIssue;
+    for (const auto* candidate : replication->GetTargets()) {
+        if (candidate->GetKind() == TReplication::ETargetKind::SchemeObjectEvents) {
+            requireEvent = true;
+            if (candidate->GetDstState() == TReplication::EDstState::Error) {
+                eventIssue = TStringBuilder() << "Cannot receive the required schema event: " << candidate->GetIssue();
+            }
+            break;
+        }
+    }
+
     const bool global = IsGlobalConsistency(*replication);
     const TSchemaChangeDstAlterSettings settings{
         .TxId = it->second.DstAlterTxId,
@@ -973,9 +985,8 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
             && !GlobalWriteTxs.GetAssignedTxIds().empty()
             && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
-        .RequireIndexEvent = AnyOf(replication->GetTargets(), [](const auto* candidate) {
-            return candidate->GetKind() == TReplication::ETargetKind::SchemeObjectEvents;
-        }),
+        .RequireIndexEvent = requireEvent,
+        .IndexEventIssue = std::move(eventIssue),
         .IndexEvent = it->second.IndexEvent,
         .ReplicationPathId = replication->GetPathId(),
         .Database = replication->GetDatabase(),

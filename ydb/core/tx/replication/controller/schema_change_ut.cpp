@@ -17,6 +17,7 @@
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
+#include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
@@ -3489,6 +3490,57 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT(result->Get()->WaitingForIndexEvent);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstAlterTxId, 0);
         env.ExpectUnlink();
+    }
+
+    Y_UNIT_TEST_TWIN(IndexBarrierFailsWhenEventsTargetStops, BarrierFirst) {
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableSchemeObjectEvents(true);
+        TTestEnv env(flags, true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        UNIT_ASSERT_VALUES_EQUAL(env.RunCall([&] { return env.MkDir("/Root", ".metadata"); }), NMsgBusProxy::MSTATUS_OK);
+        UNIT_ASSERT_VALUES_EQUAL(env.RunCall([&] {
+            return env.CreateTopic("/Root/.metadata", *MakeTopicDescription(
+                TTestTopicDescription{.Name = "scheme_object_events"}));
+        }), NMsgBusProxy::MSTATUS_OK);
+        const auto info = StartReplication(env);
+        const auto first = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto second = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const bool eventsFirst = first->Get()->Record.GetCommand().HasSchemeObjectEventsWriter();
+        const auto events = TWorkerId::Parse((eventsFirst ? first : second)->Get()->Record.GetWorker());
+        const auto table = TWorkerId::Parse((eventsFirst ? second : first)->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {events, table});
+
+        bool waiting = false;
+        auto observer = runtime.AddObserver<TEvPrivate::TEvSchemaChangeDstAlterResult>(
+            [&](TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev) {
+                waiting |= ev->Get()->WaitingForIndexEvent;
+            });
+        if (BarrierFirst) {
+            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(table, MakeSyncIndexSchemaChange()));
+            runtime.WaitFor("index barrier awaiting an event", [&] { return waiting; }, TDuration::Seconds(30));
+        }
+
+        auto badEvent = MakeHolder<TEvService::TEvSchemeObjectEventReport>();
+        events.Serialize(*badEvent->Record.MutableWorker());
+        badEvent->Record.SetEvent(TString(1, '\0'));
+        env.SendAsync(info.ControllerId, badEvent.Release());
+        if (!BarrierFirst) {
+            const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT(stop);
+            UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), events);
+            UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
+            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(table, MakeSyncIndexSchemaChange()));
+        }
+
+        UNIT_ASSERT(WaitFor([&] {
+            const auto report = DescribeReplication(env, info);
+            return report->Get()->Record.GetState().HasError() && AnyOf(report->Get()->Record.GetTargets(),
+                [](const auto& target) {
+                    return target.GetSrcPath() == "/Root/table1" && target.IssuesSize()
+                        && TStringBuf(target.GetIssues(0).message()).Contains("Cannot receive the required schema event");
+                });
+        }));
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize(), 0);
     }
 
     Y_UNIT_TEST(IndexBarrierValidatesEventBeforeDdl) {
