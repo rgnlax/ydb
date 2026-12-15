@@ -2792,7 +2792,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.DescribeReplication().TargetsSize() == 2; }, "unique index stream removal");
     }
 
-    Y_UNIT_TEST_TWIN(IndexReplacementBehindChangefeed, Unique) {
+    void CheckIndexReplacementBehindChangefeed(bool unique, bool forceDone) {
         // given
         auto flags = MakeCatalogFlags();
         flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
@@ -2800,9 +2800,9 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.SourceStreamReady() && env.FindEventsConsumer().has_value(); }, "replication streams");
         env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "first row");
-        env.ExecuteSchemeQuery(Unique ? "ALTER TABLE `/Root/src/table` ADD INDEX old_idx GLOBAL UNIQUE ON (value);"
+        env.ExecuteSchemeQuery(unique ? "ALTER TABLE `/Root/src/table` ADD INDEX old_idx GLOBAL UNIQUE ON (value);"
                                       : "ALTER TABLE `/Root/src/table` ADD INDEX old_idx GLOBAL SYNC ON (value);");
-        const auto type = Unique ? NKikimrSchemeOp::EIndexTypeGlobalUnique : NKikimrSchemeOp::EIndexTypeGlobal;
+        const auto type = unique ? NKikimrSchemeOp::EIndexTypeGlobalUnique : NKikimrSchemeOp::EIndexTypeGlobal;
         WaitUntil([&] { return env.HasIndex("old_idx", type); }, "ready old index");
         const auto report = env.DescribeReplication();
         const auto& targets = report.GetTargets();
@@ -2849,11 +2849,12 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
                 }
             });
             auto stopRetirement = runtime.AddObserver([hidden](IEventHandle::TPtr& ev) {
-                if (ev->GetTypeRewrite() == TEvPrivate::EvIndexRetired && ev->HasEvent()
-                    && dynamic_cast<TEvPrivate::TEvIndexRetired*>(ev->GetBase()))
-                {
-                    *hidden = true;
-                    ev.Reset();
+                if (ev->GetTypeRewrite() == TEvPrivate::EvIndexRetired && ev->HasEvent()) {
+                    const auto* retired = dynamic_cast<TEvPrivate::TEvIndexRetired*>(ev->GetBase());
+                    if (retired && !retired->Prepare) {
+                        *hidden = true;
+                        ev.Reset();
+                    }
                 }
             });
             std::mutex lock;
@@ -2885,6 +2886,18 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
             UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).GetName(), "old_idx");
             UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateNotReady);
             UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplication().TargetsSize(), targets.size());
+            if (forceDone) {
+                env.RebootController();
+                env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+                WaitUntil([&] { return env.DescribeReplication().GetState().HasError(); }, "unsafe forced completion");
+                const auto failure = env.DescribeReplication();
+                UNIT_ASSERT_STRING_CONTAINS(failure.GetState().GetError().GetIssues(0).message(), "index replacement");
+                env.RebootController();
+                UNIT_ASSERT(env.DescribeReplication().GetState().HasError());
+                env.ExecuteSchemeQuery("DROP ASYNC REPLICATION `/Root/replication` CASCADE FORCE;");
+                UNIT_ASSERT(!env.Exists("/Root/dst/table"));
+                return;
+            }
         }
         env.RebootController();
 
@@ -2900,6 +2913,90 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.AsyncIndexHasRow("new_idx", "live", 30); }, "new index consumes changes");
     }
 
+    Y_UNIT_TEST_TWIN(IndexReplacementBehindChangefeed, Unique) {
+        CheckIndexReplacementBehindChangefeed(Unique, false);
+    }
+
+    Y_UNIT_TEST(ForceDoneWithHiddenIndexAfterRestart) {
+        CheckIndexReplacementBehindChangefeed(false, true);
+    }
+
+    Y_UNIT_TEST_TWIN(ForceDoneWithPendingWriteBeforeIndexReplacement, Reboot) {
+        // given
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
+        TSchemeObjectEventsEnv env(flags, true, {.ExactGlobalPair = true});
+        env.WaitForCatalog();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "first row");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` ADD INDEX old_idx GLOBAL SYNC ON (value);");
+        WaitUntil([&] { return env.HasIndex("old_idx", NKikimrSchemeOp::EIndexTypeGlobal); }, "ready old index");
+        const auto report = env.DescribeReplication();
+        UNIT_ASSERT(report.GetConsistencySettings().GetGlobal().GetExactSchemaVersions());
+        const auto& targets = report.GetTargets();
+        const auto index = FindIf(targets, [](const auto& target) {
+            return target.GetSrcPath() == "/Root/src/table/old_idx";
+        });
+        UNIT_ASSERT(index != targets.end());
+        const auto oldId = env.DescribeReplicaTable().GetTableIndexes(0).GetLocalPathId();
+        auto& runtime = env.GetRuntime();
+        auto delayed = std::make_shared<std::atomic<bool>>(false);
+        auto assigned = std::make_shared<std::atomic<bool>>(false);
+        auto prepared = std::make_shared<std::atomic<bool>>(false);
+        auto hold = runtime.AddObserver([tid = index->GetId(), delayed, assigned, prepared](IEventHandle::TPtr& ev) {
+            if ((ev->GetTypeRewrite() == TEvService::EvHeartbeat
+                    && ev->Get<TEvService::TEvHeartbeat>()->Record.GetWorker().GetTargetId() == tid)
+                || (ev->GetTypeRewrite() == TEvService::EvIndexBuildProgress
+                    && ev->Get<TEvService::TEvIndexBuildProgress>()->Record.GetWorker().GetTargetId() == tid))
+            {
+                *delayed = true;
+                ev.Reset();
+            } else if (ev->GetTypeRewrite() == TEvService::EvTxIdResult
+                && ev->Get<TEvService::TEvTxIdResult>()->Record.VersionTxIdsSize())
+            {
+                *assigned = true;
+            } else if (ev->GetTypeRewrite() == TEvService::EvSchemaChangeReport
+                && ev->Get<TEvService::TEvSchemaChangeReport>()->Record.GetSchema().HasReplacedIndex())
+            {
+                ev.Reset();
+            } else if (ev->GetTypeRewrite() == TEvService::EvSchemeObjectEventReport) {
+                NKikimrSchemeObjectEvents::TEvent event;
+                if (event.ParseFromString(ev->Get<TEvService::TEvSchemeObjectEventReport>()->Record.GetEvent())
+                    && event.GetIndexCreated().HasReplacedIndex())
+                {
+                    ev.Reset();
+                }
+            } else if (Reboot && ev->GetTypeRewrite() == TEvPrivate::EvIndexRetired && ev->HasEvent()) {
+                const auto* retired = dynamic_cast<TEvPrivate::TEvIndexRetired*>(ev->GetBase());
+                if (retired && retired->Prepare && !prepared->exchange(true)) {
+                    ev.Reset();
+                }
+            }
+        });
+        WaitUntil([&] { return delayed->load(); }, "old index heartbeat");
+        *assigned = false;
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (20u, "pending"u);)");
+        WaitUntil([&] { return assigned->load(); }, "pending exact write");
+
+        // when
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` RENAME INDEX old_idx TO new_idx;");
+        env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        if (Reboot) {
+            WaitUntil([&] { return prepared->load(); }, "retirement before either replacement report");
+            env.RebootController();
+        }
+
+        // then
+        WaitUntil([&] { return env.DescribeReplication().GetState().HasError(); }, "out-of-range index replacement");
+        const auto failure = env.DescribeReplication();
+        UNIT_ASSERT_STRING_CONTAINS(failure.GetState().GetError().GetIssues(0).message(), "index replacement");
+        const auto table = env.DescribeReplicaTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.TableIndexesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).GetLocalPathId(), oldId);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableIndexes(0).GetState(), NKikimrSchemeOp::EIndexStateReady);
+        UNIT_ASSERT_VALUES_EQUAL(env.CountRows("/Root/dst/table").value_or(0), 1u);
+    }
+
     Y_UNIT_TEST(DelayedRenameEventKeepsOldIndexHidden) {
         // given
         auto flags = MakeCatalogFlags();
@@ -2911,6 +3008,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` ADD INDEX old_idx GLOBAL SYNC ON (value);");
         WaitUntil([&] { return env.HasIndex("old_idx", NKikimrSchemeOp::EIndexTypeGlobal); }, "ready old index");
         const auto oldId = env.DescribeReplicaTable().GetTableIndexes(0).GetLocalPathId();
+        const auto previousTargets = env.DescribeReplication().TargetsSize();
 
         // when
         auto delayed = std::make_shared<std::atomic<bool>>(false);
@@ -2928,7 +3026,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
                 const auto table = env.DescribeReplicaTable();
                 return delayed->load() && table.TableIndexesSize() == 1 && table.GetTableIndexes(0).GetLocalPathId() == oldId
                     && table.GetTableIndexes(0).GetState() == NKikimrSchemeOp::EIndexStateNotReady
-                    && env.DescribeReplication().TargetsSize() == 2;
+                    && env.DescribeReplication().TargetsSize() == previousTargets - 1;
             }, "hidden index while the replacement event is absent");
         }
 

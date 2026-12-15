@@ -114,7 +114,8 @@ class TReplication::TImpl: public TLagProvider {
 
     bool CanApplyResolvedCredentials() const {
         // DROP still needs source credentials to remove retained streams after DONE.
-        return State != EState::Done && (DesiredState != EState::Done || State == EState::Removing)
+        return State != EState::Done && (DesiredState != EState::Done || State == EState::Removing
+            || (State == EState::Ready && ResolvingIndexDrain))
             && (State != EState::Removing || HasSourceStreams());
     }
 
@@ -325,11 +326,11 @@ public:
     }
 
     void Progress(const TActorContext& ctx) {
-        if (State == EState::Done) {
+        if (State == EState::Done || (State == EState::Error && DesiredState == EState::Done)) {
             return;
         }
 
-        if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused)) {
+        if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused) && !ResolvingIndexDrain) {
             // Forced DONE only needs local destination cleanup. In particular,
             // unresolved source credentials must not prevent it after restart.
             if (!YdbProxy && HasSchemaSyncStreamWork()) {
@@ -388,6 +389,11 @@ public:
             }
         }
 
+        if (ResolvingIndexDrain) {
+            ResolvingIndexDrain = false;
+            return ProgressTargets(ctx);
+        }
+
         switch (State) {
         case EState::Ready:
         case EState::Paused:
@@ -435,6 +441,9 @@ public:
     }
 
     void SetState(EState state, TString issue = {}) {
+        if (state != EState::Ready) {
+            ResolvingIndexDrain = false;
+        }
         State = state;
         Issue = TruncatedIssue(issue);
     }
@@ -499,6 +508,7 @@ public:
     }
 
     void ResetCredentials(const TActorContext& ctx) {
+        ResolvingIndexDrain = false;
         ++CredentialsRevision;
         TargetDiscoveryComplete = false;
         StopTargetDescribers(ctx);
@@ -563,6 +573,7 @@ private:
     TString Issue;
     EState DesiredState = EState::Ready;
     ui64 DoneDrainStep = 0;
+    bool ResolvingIndexDrain = false;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
     THashSet<ui64> PendingAlterTargets;
@@ -685,6 +696,13 @@ void TReplication::SetDoneDrainStep(ui64 step) {
     Impl->DoneDrainStep = step;
 }
 
+void TReplication::ResolveIndexDrainSource(const TActorContext& ctx) {
+    if (!Impl->YdbProxy && Impl->DesiredState == EState::Done && Impl->State == EState::Ready) {
+        Impl->ResolvingIndexDrain = true;
+        Impl->Progress(ctx);
+    }
+}
+
 bool TReplication::WaitsForCatalogWalk() const {
     // DONE retires source lookups. Drain writes for the existing targets and
     // leave the walk pending until DONE erases the catalog or STANDBY resumes it.
@@ -787,6 +805,9 @@ void TReplication::SetDesiredState(EState state) {
         // Even a deferred DONE retires source lookups immediately. A subsequent
         // DROP may need fresh lookups before the deferred reset has run.
         ++Impl->CredentialsRevision;
+    }
+    if (state != EState::Done) {
+        Impl->ResolvingIndexDrain = false;
     }
     Impl->DesiredState = state;
 }
