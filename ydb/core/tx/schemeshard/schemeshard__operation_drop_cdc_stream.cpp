@@ -5,6 +5,8 @@
 #include "schemeshard__scheme_object_events.h"
 #include "schemeshard_cdc_stream_common.h"
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard {
@@ -636,6 +638,18 @@ void DoDropStream(
         result.push_back(CreateAlterTableIndex(NextPartId(opId, result), outTx));
     }
 
+    DropStreamPaths(result, opId, tablePath, streamPaths, context, lockTxId, owner);
+}
+
+void DropStreamPaths(
+        TVector<ISubOperation::TPtr>& result,
+        const TOperationId& opId,
+        const TPath& tablePath,
+        const TVector<TPath>& streamPaths,
+        TOperationContext& context,
+        TTxId lockTxId,
+        TPathId owner)
+{
     for (const auto& streamPath : streamPaths) {
         auto outTx = TransactionTemplate(tablePath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropCdcStreamImpl);
         NCdcStreamAtTable::SetReplicationOwner(outTx, owner);
@@ -691,8 +705,19 @@ ISubOperation::TPtr CreateDropCdcStreamAtTable(TOperationId id, TTxState::ETxSta
 bool CreateDropCdcStream(TOperationId opId, const TTxTransaction& tx, TOperationContext& context, TVector<ISubOperation::TPtr>& result) {
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpDropCdcStream);
 
-    const auto& op = tx.GetDropCdcStream();
+    auto op = tx.GetDropCdcStream();
     const auto& tableName = op.GetTableName();
+
+    if (op.HasDropIf()) {
+        const auto& condition = op.GetDropIf();
+        if (op.StreamNameSize() || condition.name().empty()
+            || (!condition.expected_create_tx_id() && !condition.expected_table_create_tx_id() && condition.expected_attributes().empty()))
+        {
+            result = {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, "Expected one conditional changefeed drop")};
+            return false;
+        }
+        op.AddStreamName(condition.name());
+    }
 
     TVector<TString> streamNames;
     for (const auto& name : op.GetStreamName()) {
@@ -726,6 +751,21 @@ bool CreateDropCdcStream(TOperationId opId, const TTxTransaction& tx, TOperation
     }
 
     const auto [tablePath, firstStreamPath] = std::get<TStreamPaths>(firstStreamChecksResult);
+    if (op.HasDropIf()) {
+        const auto& condition = op.GetDropIf();
+        const auto& attrs = firstStreamPath->UserAttrs->Attrs;
+        if ((condition.expected_create_tx_id() && condition.expected_create_tx_id() != ui64(firstStreamPath->CreateTxId))
+            || (condition.expected_table_create_tx_id() && condition.expected_table_create_tx_id() != ui64(tablePath->CreateTxId))
+            || AnyOf(condition.expected_attributes(), [&](const auto& item) {
+                const auto it = attrs.find(item.first);
+                return it == attrs.end() || it->second != item.second;
+            }))
+        {
+            result = {CreateReject(opId, NKikimrScheme::StatusSuccess, "Changefeed was replaced, cleanup skipped")};
+            return false;
+        }
+        op.ClearDropIf();
+    }
     streamPaths.push_back(firstStreamPath);
 
     for (size_t i = 1; i < streamNames.size(); ++i) {

@@ -176,6 +176,7 @@ public:
     bool IsUnderRestoring() const;
     bool IsUnderDeleting() const;
     bool IsUnderMoving() const;
+    bool IsMovingReplicationSource() const;
     bool IsUnderOutgoingIncrementalRestore() const;
     bool IsUnderIncomingIncrementalRestore() const;
     TPath& RiseUntilOlapStore();

@@ -72,6 +72,17 @@ static void FillStoragePool(TStoragePoolHolder* out, TAddStoragePoolFunc<TStorag
 }
 
 template <typename TRequest>
+static const Ydb::Table::DropChangefeedIf* GetConditionalChangefeedDrop(const TRequest* req)
+{
+    if constexpr (std::is_same_v<TRequest, Ydb::Table::AlterTableRequest>) {
+        if (req->has_drop_changefeed_if()) {
+            return &req->drop_changefeed_if();
+        }
+    }
+    return nullptr;
+}
+
+template <typename TRequest>
 static THashSet<EAlterOperationKind> GetAlterOperationKindsImpl(const TRequest* req)
 {
     THashSet<EAlterOperationKind> ops;
@@ -104,7 +115,7 @@ static THashSet<EAlterOperationKind> GetAlterOperationKindsImpl(const TRequest* 
         ops.emplace(EAlterOperationKind::AddChangefeed);
     }
 
-    if (req->drop_changefeeds_size()) {
+    if (req->drop_changefeeds_size() || GetConditionalChangefeedDrop(req)) {
         ops.emplace(EAlterOperationKind::DropChangefeed);
     }
 
@@ -813,7 +824,8 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
         return false;
     }
 
-    if (req->drop_changefeeds_size() != 1 && OpType == EAlterOperationKind::DropChangefeed) {
+    const auto* conditionalDrop = GetConditionalChangefeedDrop(req);
+    if (OpType == EAlterOperationKind::DropChangefeed && req->drop_changefeeds_size() + (conditionalDrop != nullptr) != 1) {
         code = Ydb::StatusIds::UNSUPPORTED;
         error = "Only one changefeed can be removed by one operation";
         return false;
@@ -849,6 +861,12 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
         auto op = modifyScheme->MutableDropCdcStream();
         op->AddStreamName(drop);
         op->SetTableName(name);
+    }
+    if (conditionalDrop) {
+        modifyScheme->SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpDropCdcStream);
+        auto* op = modifyScheme->MutableDropCdcStream();
+        op->SetTableName(name);
+        op->MutableDropIf()->CopyFrom(*conditionalDrop);
     }
 
     for (const auto &add : req->add_changefeeds()) {

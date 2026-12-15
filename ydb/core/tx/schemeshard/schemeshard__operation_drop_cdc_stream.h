@@ -23,6 +23,15 @@ ISubOperation::TPtr DoDropStreamChecks(
     const TTxId lockTxId,
     TOperationContext& context);
 
+void DropStreamPaths(
+    TVector<ISubOperation::TPtr>& result,
+    const TOperationId& opId,
+    const TPath& tablePath,
+    const TVector<TPath>& streamPaths,
+    TOperationContext& context,
+    TTxId lockTxId = InvalidTxId,
+    TPathId owner = {});
+
 void DoDropStream(
     TVector<ISubOperation::TPtr>& result,
     const NKikimrSchemeOp::TDropCdcStream& op,

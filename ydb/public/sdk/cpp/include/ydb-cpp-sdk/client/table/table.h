@@ -2676,6 +2676,14 @@ private:
     TPartitioningSettingsBuilder Builder_;
 };
 
+//! Drop a feed only when all nonzero creation transaction IDs and supplied attributes match.
+struct TDropChangefeedIf {
+    std::string Name;
+    uint64_t ExpectedCreateTxId = 0;
+    uint64_t ExpectedTableCreateTxId = 0;
+    std::unordered_map<std::string, std::string> ExpectedAttributes;
+};
+
 //! Schema and settings changes for TSession::AlterTable() and TSession::AlterTableLong().
 struct TAlterTableSettings : public TOperationRequestSettings<TAlterTableSettings> {
     using TSelf = TAlterTableSettings;
@@ -2711,6 +2719,9 @@ struct TAlterTableSettings : public TOperationRequestSettings<TAlterTableSetting
     //! @fn TSelf& AppendDropChangefeeds(const std::string& value)
     //! Appends the name of a changefeed to drop.
     FLUENT_SETTING_VECTOR(std::string, DropChangefeeds);
+    //! @fn TSelf& DropChangefeedIf(const std::optional<TDropChangefeedIf>& value)
+    //! Requests a conditional changefeed drop, mutually exclusive with AppendDropChangefeeds().
+    FLUENT_SETTING_OPTIONAL(TDropChangefeedIf, DropChangefeedIf);
 
     //! Moves a column to the named column family.
     TSelf& AlterColumnFamily(std::string name, std::string family) {
