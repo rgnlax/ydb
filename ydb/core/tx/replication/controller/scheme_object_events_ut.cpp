@@ -784,6 +784,45 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.HasAce("/Root/dst", "after_missing@as"); }, "missing DROP was a no-op");
     }
 
+    Y_UNIT_TEST(RetryRootGrantAfterConcurrentChildCreation) {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer(); }, "event worker");
+        const auto rootId = env.DescribeSelf("/Root/dst").GetPathId();
+        TAutoPtr<IEventHandle> held;
+        ui32 attempts = 0;
+        auto describe = runtime.AddObserver<TEvSchemeShard::TEvDescribeScheme>([&](const auto& ev) {
+            if (ev->Get()->Record.GetPath() == "/Root/dst") {
+                runtime.EnableScheduleForActor(ev->Sender);
+            }
+        });
+        auto proposals = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.GetSchemeObjectEvent().GetProducerId() != ProducerId) {
+                return;
+            }
+            const auto& fence = record.GetTransaction(0).GetApplyIf(0);
+            UNIT_ASSERT_VALUES_EQUAL(fence.GetPathId(), rootId);
+            UNIT_ASSERT(fence.HasPathVersion());
+            if (++attempts == 1) {
+                held.Reset(ev.Release());
+            }
+        });
+
+        // when
+        env.WriteEvent(MakeGrantsAltered(1, "/Root/src", "root_grant@as"));
+        runtime.WaitFor("first grant proposal", [&] { return !!held; }, TDuration::Seconds(60));
+        env.ExecuteSchemeQuery("CREATE TABLE `/Root/dst/new_child` (id Uint64, PRIMARY KEY (id));");
+        runtime.Send(held.Release());
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "root_grant@as"); }, "root grant retried");
+        UNIT_ASSERT_GE(attempts, 2);
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeSelf("/Root/dst").GetPathId(), rootId);
+    }
+
     Y_UNIT_TEST(DelayedMkdirDoesNotAdoptImplicitDirectory) {
         // given
         TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, NTestHelpers::ERuntimeMode::RealThreads, "dir/table");

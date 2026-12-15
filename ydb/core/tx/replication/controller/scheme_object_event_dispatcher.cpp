@@ -39,6 +39,10 @@ using TCatalogGuard = TSchemeObjectEventDispatcher::TCatalogGuard;
 using TDecision = TSchemeObjectEventDispatcher::TDecision;
 using EAction = TSchemeObjectEventDispatcher::EAction;
 
+bool IsPathMetadata(const NKikimrSchemeObjectEvents::TEvent& event) {
+    return event.HasGrantsAltered() || event.HasOwnerAltered() || event.HasUserAttributesAltered();
+}
+
 ui64 ResourceId(const NKikimrSchemeObjectEvents::TEvent& event) {
     switch (event.GetChangeCase()) {
     case NKikimrSchemeObjectEvents::TEvent::kRateLimiterResourceCreated:
@@ -255,7 +259,11 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 << "Refusing to modify an unowned catalog path " << DstPath);
         }
         LookupOnly = false;
-        ObservedDirectory = false;
+        if (ObservedPathId && (!exists || dst.GetSelf().GetPathId() != ObservedPathId
+            || dst.GetSelf().GetSchemeshardId() != SchemeShardId))
+        {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, "Observed destination path was replaced");
+        }
         ChangedPathId.reset();
         switch (OperationType) {
         case NKikimrSchemeOp::ESchemeOpAlterExtSubDomain:
@@ -310,8 +318,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                     return Fail(NKikimrScheme::StatusPreconditionFailed, "Expected a destination directory");
                 }
                 LookupOnly = true;
-                ObservedDirectory = true;
-                ChangedPathId = dst.GetSelf().GetPathId();
+                ObservedPathId = dst.GetSelf().GetPathId();
+                ChangedPathId = ObservedPathId;
             }
             break;
         case NKikimrSchemeOp::ESchemeOpModifyACL:
@@ -331,8 +339,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                         << "Refusing to modify metadata of an unowned destination path " << DstPath);
                 }
                 if (!ExpectedPathId) {
-                    ObservedDirectory = true;
-                    ChangedPathId = path.GetPathId();
+                    ObservedPathId = path.GetPathId();
+                    ChangedPathId = ObservedPathId;
                 }
                 auto& fence = *tx.AddApplyIf();
                 fence.SetPathId(path.GetPathId());
@@ -449,7 +457,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "Create did not return a path id");
             }
             ChangedPathId = record.GetPathId();
-            ObservedDirectory = false;
+            ObservedPathId = 0;
         }
         if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
             if (record.HasOriginalTxId()) {
@@ -499,14 +507,14 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void Fail(NKikimrScheme::EStatus status, const TString& reason) {
-        if (Catalog && status == NKikimrScheme::StatusPreconditionFailed && reason.Contains("ApplyIf")
-            && CatalogRetries < MaxMissingPathRetries)
+        if ((Catalog || IsPathMetadata(Event)) && status == NKikimrScheme::StatusPreconditionFailed
+            && reason.Contains("ApplyIf") && ApplyIfRetries < MaxMissingPathRetries)
         {
-            ++CatalogRetries;
+            ++ApplyIfRetries;
             return Retry();
         }
         if (status == NKikimrScheme::StatusPathDoesNotExist
-            && (OperationType == NKikimrSchemeOp::ESchemeOpModifyACL || OperationType == NKikimrSchemeOp::ESchemeOpAlterUserAttributes)
+            && IsPathMetadata(Event)
             && MissingPathRetries < MaxMissingPathRetries)
         {
             ++MissingPathRetries;
@@ -540,7 +548,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     void Reply(NKikimrScheme::EStatus status, const TString& error = {}) {
         auto reply = MakeHolder<TEvPrivate::TEvSchemeObjectEventApplied>(ReplicationId, TargetId, status, error);
         reply->ChangedPathId = ChangedPathId;
-        reply->ObservedDirectory = ObservedDirectory;
+        reply->ObservedDirectory = ObservedPathId != 0;
         Send(Parent, reply.Release());
         PassAway();
     }
@@ -610,7 +618,7 @@ private:
     const ui64 Fingerprint;
     const bool DirectoryRoot;
     bool LookupOnly = false;
-    bool ObservedDirectory = false;
+    ui64 ObservedPathId = 0;
     bool CreatingPath = false;
     bool Accepted = false;
     std::optional<ui64> ChangedPathId;
@@ -621,7 +629,7 @@ private:
     TActorId PipeCache;
     NKikimrSchemeOp::EOperationType OperationType = NKikimrSchemeOp::ESchemeOpModifyACL;
     ui32 MissingPathRetries = 0;
-    ui32 CatalogRetries = 0;
+    ui32 ApplyIfRetries = 0;
     static constexpr ui32 MaxMissingPathRetries = 15;
     static constexpr auto RetryInterval = TDuration::Seconds(1);
     static constexpr auto ReplyTimeout = TDuration::Seconds(10);
@@ -679,10 +687,6 @@ std::optional<TString> MapToDst(const TReplication& replication, const NKikimrSc
     }
 
     return CanonizePath(TStringBuilder() << best->second << '/' << path.substr(best->first.size()));
-}
-
-bool IsPathMetadata(const NKikimrSchemeObjectEvents::TEvent& event) {
-    return event.HasGrantsAltered() || event.HasOwnerAltered() || event.HasUserAttributesAltered();
 }
 
 TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObjectEvents::TEvent& event,
