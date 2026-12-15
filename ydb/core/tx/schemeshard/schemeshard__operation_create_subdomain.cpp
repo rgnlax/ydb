@@ -131,9 +131,12 @@ public:
         const TString acl = Transaction.GetModifyACL().GetDiffACL();
 
         NSchemeShard::TPath dstPath = parentPath.Child(name);
-        if (dstPath.IsResolved() && !dstPath.IsDeleted() && !context.SS->CheckDatabaseReplicationOwner(Transaction, dstPath)) {
-            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed");
-            return result;
+        if (dstPath.IsResolved() && !dstPath.IsDeleted()) {
+            const auto [status, reason] = context.SS->CheckDatabaseReplicationOwner(Transaction, dstPath);
+            if (status != NKikimrScheme::StatusSuccess) {
+                result->SetError(status, reason);
+                return result;
+            }
         }
         {
             NSchemeShard::TPath::TChecker checks = dstPath.Check();

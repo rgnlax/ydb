@@ -292,6 +292,49 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_VALUES_EQUAL(toAdd.at(0).Config->GetDstPath(), "/Root/Replicated/Dir/Table");
     }
 
+    Y_UNIT_TEST(DiscoveryDoesNotEnterMappedTenant) {
+        // given
+        TEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        auto& mapping = *runtime.GetAppData().ReplicationConfig.AddDatabaseMappings();
+        mapping.SetSourceEndpoint("localhost:2136");
+        mapping.SetSourceDirectory("/Root");
+        mapping.SetDestinationDirectory("/Root/dbdst");
+        auto config = CreateConfig({{"/Root", "/Root/dbdst"}});
+        config.MutableSrcConnectionParams()->SetEndpoint(mapping.GetSourceEndpoint());
+        config.MutableSrcConnectionParams()->SetDatabase("/Root");
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTable("/Root", *MakeTableDescription(DummyTable())),
+            NMsgBusProxy::MSTATUS_OK);
+
+        auto observer = runtime.AddObserver<TEvYdbProxy::TEvListDirectoryRequest>(
+            [&](TEvYdbProxy::TEvListDirectoryRequest::TPtr& ev) {
+                const auto& path = std::get<0>(ev->Get()->GetArgs());
+                UNIT_ASSERT_VALUES_EQUAL(path, "/Root");
+                std::vector<NYdb::NScheme::TSchemeEntry> children(2);
+                children[0].Name = "Table";
+                children[0].Type = NYdb::NScheme::ESchemeEntryType::Table;
+                children[1].Name = "tenant";
+                children[1].Type = NYdb::NScheme::ESchemeEntryType::SubDomain;
+                runtime.Send(new IEventHandle(ev->Sender, env.GetYdbProxy(),
+                    new TEvYdbProxy::TEvListDirectoryResponse(
+                        NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), NYdb::NScheme::TSchemeEntry(), std::move(children)),
+                    0, ev->Cookie));
+                ev.Reset();
+            });
+
+        // when
+        runtime.Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config,
+            "/Root/.metadata/scheme_object_events"));
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(
+            env.GetSender(), TDuration::Minutes(1));
+
+        // then
+        UNIT_ASSERT(result && result->Get()->IsSuccess());
+        const auto& targets = result->Get()->ToAdd;
+        UNIT_ASSERT_VALUES_EQUAL(targets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(targets.front().Config->GetDstPath(), "/Root/dbdst/Table");
+    }
+
     Y_UNIT_TEST(InternalObjects) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
