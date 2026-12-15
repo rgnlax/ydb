@@ -11,6 +11,10 @@ class ISchemeObjectEventHandler {
 public:
     virtual ~ISchemeObjectEventHandler() = default;
 
+    virtual bool RequiresDatabaseRoot() const {
+        return false;
+    }
+
     virtual NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const = 0;
 };

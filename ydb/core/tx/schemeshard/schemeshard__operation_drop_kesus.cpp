@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/subdomain.h>
@@ -46,6 +47,8 @@ public:
         Y_ABORT_UNLESS(!path->Dropped());
         path->SetDropped(step, OperationId.GetTxId());
         context.SS->PersistDropStep(db, pathId, step, OperationId);
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step),
+            NKikimrSchemeObjectEvents::TCoordinationNodeDropped());
         auto domainInfo = context.SS->ResolveDomainInfo(pathId);
         domainInfo->DecPathsInside(context.SS);
         DecAliveChildrenDirect(OperationId, parentDir, context); // for correct discard of ChildrenExist prop

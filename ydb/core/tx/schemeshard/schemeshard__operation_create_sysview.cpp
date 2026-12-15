@@ -1,6 +1,7 @@
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/library/actors/core/log.h>
@@ -53,6 +54,13 @@ public:
 
         path.Base()->StepCreated = step;
         context.SS->PersistCreateStep(db, pathId, step);
+        const auto database = TPath::Init(context.SS->GetCurrentSubDomainPathId(), context.SS);
+        if (context.SS->AreSchemeObjectEventsEnabledFor(database)) {
+            NKikimrSchemeObjectEvents::TSysViewCreated change;
+            change.SetName(path.LeafName());
+            change.SetType(static_cast<i32>(context.SS->SysViews.at(pathId)->Type));
+            PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change));
+        }
 
         IncParentDirAlterVersionWithRepublish(OperationId, path, context);
 

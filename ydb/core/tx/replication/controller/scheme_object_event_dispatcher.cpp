@@ -355,6 +355,13 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         return {.Action = EAction::Skip};
     }
 
+    if (handler->RequiresDatabaseRoot()) {
+        const auto srcDatabase = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
+        if (event.GetEntity().GetPath().GetPath() != srcDatabase || *dstPath != replication.GetDatabase()) {
+            return {.Action = EAction::Fail, .Error = "Database event requires a database-to-database mapping"};
+        }
+    }
+
     return {.Action = EAction::Apply, .DstPath = std::move(*dstPath), .Handler = handler};
 }
 

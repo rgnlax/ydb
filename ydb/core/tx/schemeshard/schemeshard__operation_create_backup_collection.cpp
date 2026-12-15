@@ -1,4 +1,5 @@
 #include "schemeshard__backup_collection_common.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard_impl.h"
@@ -53,6 +54,24 @@ public:
 
         path->StepCreated = step;
         context.SS->PersistCreateStep(db, pathId, step);
+        const auto database = TPath::Init(context.SS->GetCurrentSubDomainPathId(), context.SS);
+        const auto& description = context.SS->BackupCollections.at(pathId)->Description;
+        if (description.HasCluster() && !description.HasIncrementalBackupConfig()
+            && context.SS->AreSchemeObjectEventsEnabledFor(database))
+        {
+            NKikimrSchemeObjectEvents::TBackupCollectionCreated change;
+            change.SetName(path.LeafName());
+            change.SetDatabase(description.HasDatabase());
+            const TString prefix = database.PathString() + "/";
+            for (const auto& table : description.GetExplicitEntryList().GetEntries()) {
+                if (table.GetPath().StartsWith(prefix)) {
+                    change.AddTables(table.GetPath().substr(prefix.size()));
+                }
+            }
+            if (change.TablesSize() == description.GetExplicitEntryList().EntriesSize()) {
+                PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change));
+            }
+        }
 
         IncParentDirAlterVersionWithRepublish(OperationId, path, context);
 
