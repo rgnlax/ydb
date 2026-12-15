@@ -66,6 +66,10 @@ public:
             return Error(Ydb::StatusIds::NOT_FOUND,
                          Sprintf("Database '%s' doesn't exist", path.data()), ctx);
 
+        const auto& owner = Request->Get()->Record.GetExpectedReplicationOwner();
+        if (owner && owner != Tenant->ReplicationOwner) {
+            return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Database is not owned by this replication generation", ctx);
+        }
         if (Tenant->IsRemoving()) {
             FillTenantResponse();
             // Set null to avoid removal actions trigger.

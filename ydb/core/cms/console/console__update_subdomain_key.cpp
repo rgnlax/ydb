@@ -45,8 +45,10 @@ public:
         }
 
         Self->DbUpdateTenantSubdomain(Tenant, SchemeShardId, PathId, txc, ctx);
-        if (Tenant->State == TTenant::CREATING_SUBDOMAIN)
+        if (Tenant->State == TTenant::CREATING_SUBDOMAIN) {
             Self->DbUpdateTenantState(Tenant, TTenant::CONFIGURING_SUBDOMAIN, txc, ctx);
+            Events = Self->PublishDatabaseEvent(txc, Tenant, TDomainId(SchemeShardId, PathId), TTenant::CREATE);
+        }
 
         for (auto &pr : Tenant->StoragePools) {
             auto config = pr.second->Config;
@@ -72,6 +74,7 @@ public:
             }
 
             Tenant->DomainId = TDomainId(SchemeShardId, PathId);
+            Self->EnqueueDatabaseEvents(std::move(Events), ctx);
 
             Y_ABORT_UNLESS(!Self->TenantIdToName.contains(Tenant->DomainId));
             Self->TenantIdToName[Tenant->DomainId] = Tenant->Path;
@@ -95,6 +98,7 @@ public:
     }
 
 private:
+    TVector<NSchemeObjectEvents::TOutboxRecord> Events;
     TTenant::TPtr Tenant;
     TString Path;
     ui64 SchemeShardId;

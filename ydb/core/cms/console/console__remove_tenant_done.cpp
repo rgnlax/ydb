@@ -26,6 +26,7 @@ public:
         Self->DbRemoveComputationalUnits(Tenant, txc, ctx);
         Self->DbRemoveTenantAndPools(Tenant, txc, ctx);
         Self->DbUpdateRemovedTenant(Tenant, Ydb::StatusIds::SUCCESS, txc, ctx);
+        Events = Self->PublishDatabaseEvent(txc, Tenant, Tenant->DomainId, TTenant::REMOVE);
 
         return true;
     }
@@ -35,6 +36,7 @@ public:
         auto ctx = executorCtx.MakeFor(Self->SelfId());
         YDB_LOG_DEBUG_CTX(ctx, "TTxRemoveTenantDone complete");
 
+        Self->EnqueueDatabaseEvents(std::move(Events), ctx);
         Self->SendTenantNotifications(Tenant, TTenant::REMOVE, Ydb::StatusIds::SUCCESS, ctx);
         Self->Counters.Inc(Ydb::StatusIds::SUCCESS, COUNTER_REMOVE_RESPONSES);
 
@@ -44,6 +46,7 @@ public:
     }
 
 private:
+    TVector<NSchemeObjectEvents::TOutboxRecord> Events;
     TTenant::TPtr Tenant;
 };
 

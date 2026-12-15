@@ -14,6 +14,21 @@ package NKikimrReplication;
 option java_package = "ru.yandex.kikimr.proto";
 
 message TReplicationDefaults {
+    message TDatabaseMapping {
+        optional string SourceEndpoint = 1;
+        optional string SourceDirectory = 2;
+        optional string DestinationDirectory = 3;
+        optional string SourceStorageKind = 4;
+        optional string DestinationStorageKind = 5;
+        optional uint64 MaxStorageUnits = 6;
+        optional string SourceComputeKind = 7;
+        optional string DestinationComputeKind = 8;
+        optional string SourceZone = 9;
+        optional string DestinationZone = 10;
+        optional uint64 MaxComputeUnits = 11;
+        optional bool AllowSharedResources = 12;
+    }
+
     message TSchemeOperationLimits {
         optional uint32 InflightCreateStreamLimit = 1 [default = 1];
         optional uint32 InflightDropStreamLimit = 2 [default = 1];
@@ -49,6 +64,7 @@ message TReplicationDefaults {
     optional uint32 SchemaSyncWalkIntervalSeconds = 12 [default = 600];
     // Completed checksum comparisons retained per target. Zero disables pruning.
     optional uint32 ChecksumHistoryLimit = 13 [default = 10];
+    repeated TDatabaseMapping DatabaseMappings = 14;
 }
 
 message TStaticCredentials {

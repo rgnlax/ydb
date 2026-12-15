@@ -13,6 +13,31 @@ Y_UNIT_TEST_SUITE(TSchemeShardExtSubDomainTest) {
     Y_UNIT_TEST(Fake) {
     }
 
+    Y_UNIT_TEST(ReplicationOwnerFencesSubdomainReplayAfterReboot) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        const TString first = R"(Name: "tenant" DatabaseReplicationOwner: "mirror:1")";
+        const TString second = R"(Name: "tenant" DatabaseReplicationOwner: "mirror:2")";
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", first);
+        env.TestWaitNotification(runtime, txId);
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "manual")");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        // then
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", first, {NKikimrScheme::StatusAlreadyExists});
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", second,
+            {{NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed"}});
+        TestAlterExtSubDomain(runtime, ++txId, "/MyRoot", second,
+            {{NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed"}});
+        TestCreateExtSubDomain(runtime, ++txId, "/MyRoot", R"(Name: "manual" DatabaseReplicationOwner: "mirror:1")",
+            {{NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed"}});
+    }
+
     Y_UNIT_TEST(Create) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

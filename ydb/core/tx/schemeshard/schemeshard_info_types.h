@@ -2457,6 +2457,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     void SetAlter(TPtr alterData) {
         Y_ENSURE(alterData);
         Y_ENSURE(GetVersion() < alterData->GetVersion());
+        alterData->DatabaseReplicationOwner = DatabaseReplicationOwner;
         AlterData = alterData;
     }
 
@@ -3158,6 +3159,8 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     void SetTablesMetricsLevel(ETablesMetricsLevel level) {
         TablesMetricsLevel = level;
     }
+
+    TString DatabaseReplicationOwner;
 
 private:
     bool InitiatedAsGlobal = false;

@@ -152,8 +152,10 @@ public:
         Y_ABORT_UNLESS(path->UserAttrs->AlterVersion < path->UserAttrs->AlterData->AlterVersion);
         const TUserAttributes::TPtr previousAttrs = path->UserAttrs;
         context.SS->ApplyAndPersistUserAttrs(db, path->PathId);
-        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), path->UserAttrs->AlterVersion,
-            MakeUserAttributesAltered(*previousAttrs, *path->UserAttrs));
+        if (!path->IsDomainRoot() || path->IsRoot() || previousAttrs->Attrs != path->UserAttrs->Attrs) {
+            PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), path->UserAttrs->AlterVersion,
+                MakeUserAttributesAltered(*previousAttrs, *path->UserAttrs));
+        }
 
         context.SS->ClearDescribePathCaches(path);
         context.OnComplete.PublishToSchemeBoard(OperationId, pathId);

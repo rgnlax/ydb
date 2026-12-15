@@ -12,6 +12,8 @@ message TCreateTenantRequest {
     optional Ydb.Cms.CreateDatabaseRequest Request = 1;
     optional bytes UserToken = 2 [(Ydb.sensitive) = true];
     optional string PeerName = 3;
+    optional string ReplicationOwner = 4;
+    optional string ExpectedSharedReplicationOwner = 5;
 }
 
 message TCreateTenantResponse {
@@ -52,6 +54,7 @@ message TRemoveTenantRequest {
     optional Ydb.Cms.RemoveDatabaseRequest Request = 1;
     optional bytes UserToken = 2 [(Ydb.sensitive) = true];
     optional string PeerName = 3;
+    optional string ExpectedReplicationOwner = 4;
 }
 
 message TRemoveTenantResponse {

@@ -98,6 +98,15 @@ public:
         const TString acl = Transaction.GetModifyACL().GetDiffACL();
 
         NSchemeShard::TPath dstPath = parentPath.Child(name);
+        if (settings.HasDatabaseReplicationOwner() && dstPath.IsResolved() && !dstPath.IsDeleted()) {
+            const auto pathId = dstPath.Base()->PathId;
+            if (!context.SS->SubDomains.contains(pathId)
+                || context.SS->SubDomains.at(pathId)->DatabaseReplicationOwner != settings.GetDatabaseReplicationOwner())
+            {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed");
+                return result;
+            }
+        }
         {
             NSchemeShard::TPath::TChecker checks = dstPath.Check();
             checks.IsAtLocalSchemeShard();
@@ -259,6 +268,7 @@ public:
         Y_ABORT_UNLESS(!context.SS->SubDomains.contains(newNode->PathId));
         auto& subDomainInfo = context.SS->SubDomains.Emplace(newNode->PathId);
         subDomainInfo = new TSubDomainInfo();
+        subDomainInfo->DatabaseReplicationOwner = settings.GetDatabaseReplicationOwner();
         subDomainInfo->SetAlter(alter);
 
         context.SS->PersistSubDomain(db, newNode->PathId, *subDomainInfo);

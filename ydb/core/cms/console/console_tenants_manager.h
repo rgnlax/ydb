@@ -11,6 +11,7 @@
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/storage_pool_kinds.h>
 #include <ydb/core/scheme/scheme_pathid.h>
+#include <ydb/core/scheme_object_events/outbox.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/mind/tenant_slot_broker.h>
@@ -555,6 +556,7 @@ public:
         TActorId ScaleRecommenderPoliciesWorker;
         TString CreateIdempotencyKey;
         TString AlterIdempotencyKey;
+        TString ReplicationOwner;
     };
 
     struct TRemovedTenant {
@@ -761,6 +763,12 @@ public:
     class TTxUpdateTenantState;
     class TTxUpdateTenantPoolConfig;
     class TTxDecommitGroups;
+    class TTxRemoveDeliveredSchemeObjectEvents;
+
+    TVector<NSchemeObjectEvents::TOutboxRecord> PublishDatabaseEvent(
+        TTransactionContext& txc, TTenant::TPtr tenant, const TDomainId& domainId, TTenant::EAction action);
+    void EnqueueDatabaseEvents(TVector<NSchemeObjectEvents::TOutboxRecord> records, const TActorContext& ctx);
+    void Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered::TPtr& ev, const TActorContext& ctx);
 
     ITransaction *CreateTxAlterTenant(TEvConsole::TEvAlterTenantRequest::TPtr &ev);
     ITransaction *CreateTxCreateTenant(TEvConsole::TEvCreateTenantRequest::TPtr &ev);
@@ -1009,6 +1017,7 @@ public:
             HFuncTraced(TEvConsole::TEvRemoveTenantRequest, Handle);
             HFuncTraced(TEvConsole::TEvUpdateTenantPoolConfig, Handle);
             HFuncTraced(TEvPrivate::TEvStateLoaded, Handle);
+            HFuncTraced(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvDelivered, Handle);
             HFuncTraced(TEvPrivate::TEvPoolAllocated, Handle);
             HFuncTraced(TEvPrivate::TEvPoolDeleted, Handle);
             HFuncTraced(TEvPrivate::TEvPoolFailed, Handle);
@@ -1068,6 +1077,9 @@ private:
     TConsole &Self;
     TDomainsInfo::TDomain::TPtr Domain;
     TActorId TenantSlotBrokerPipe;
+    NSchemeObjectEvents::TOutbox DatabaseOutbox;
+    TActorId DatabaseEventSender;
+    TVector<NSchemeObjectEvents::TOutboxRecord> PendingDatabaseEvents;
     THashMap<TString, TTenant::TPtr> Tenants;
     THashMap<TDomainId, TString> TenantIdToName;
     THashMap<TString, TRemovedTenant> RemovedTenants;

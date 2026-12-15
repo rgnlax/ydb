@@ -1185,6 +1185,10 @@ TVector<ISubOperation::TPtr> CreateCompatibleAlterExtSubDomain(TOperationId id, 
     auto subdomainInfo = context.SS->SubDomains.at(basenameId);
     Y_ABORT_UNLESS(subdomainInfo);
 
+    if (inputSettings.HasDatabaseReplicationOwner() && inputSettings.GetDatabaseReplicationOwner() != subdomainInfo->DatabaseReplicationOwner) {
+        return errorResult(NKikimrScheme::StatusPreconditionFailed, "Database replication owner or generation changed");
+    }
+
     if (subdomainInfo->GetAlter()) {
         return errorResult(NKikimrScheme::StatusMultipleModifications, "extsubdomain is under another alter operation");
     }

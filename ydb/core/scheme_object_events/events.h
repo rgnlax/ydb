@@ -490,6 +490,24 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TIndexAltered> {
 };
 
 template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TDatabaseCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TDatabaseCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableDatabaseCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TDatabaseDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TDatabaseDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableDatabaseDropped();
+    }
+};
+
+template <>
 struct TEventTraits<NKikimrSchemeObjectEvents::TDatabaseAltered> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Settings;

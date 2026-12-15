@@ -279,9 +279,13 @@ void CheckSetConfig(TTenantTestRuntime &runtime,
 TString SendTenantCreationCommand(
         TTenantTestRuntime &runtime, const TString &name,
         const TString &idempotencyKey = TString(),
-        TMaybe<Ydb::StatusIds::StatusCode> expectedStatus = Nothing())
+        TMaybe<Ydb::StatusIds::StatusCode> expectedStatus = Nothing(),
+        const TString& replicationOwner = {})
 {
     auto *request = new TEvConsole::TEvCreateTenantRequest;
+    if (replicationOwner) {
+        request->Record.SetReplicationOwner(replicationOwner);
+    }
     request->Record.MutableRequest()->set_path(name);
     auto &unit = *request->Record.MutableRequest()->mutable_resources()->add_storage_units();
     unit.set_unit_kind("hdd");
@@ -751,6 +755,43 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
     Y_UNIT_TEST(TestCreateTenantExtSubdomain) {
         TTenantTestRuntime runtime(DefaultConsoleTestConfig(), {}, true);
         RunTestCreateTenant(runtime);
+    }
+
+    Y_UNIT_TEST(ReplicationOwnerSurvivesRestartAndFencesRecreatedTenant) {
+        // given
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig(), {}, true);
+        const auto remove = [&](const TString& owner) {
+            auto* request = new TEvConsole::TEvRemoveTenantRequest;
+            request->Record.MutableRequest()->set_path(TENANT1_1_NAME);
+            request->Record.SetExpectedReplicationOwner(owner);
+            runtime.SendToConsole(request);
+            TAutoPtr<IEventHandle> handle;
+            auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvRemoveTenantResponse>(handle);
+            return reply->Record.GetResponse().operation();
+        };
+        const auto create = [&](const TString& owner) {
+            return SendTenantCreationCommand(runtime, TENANT1_1_NAME, {}, Nothing(), owner);
+        };
+        const auto id = create("owner:1");
+        WaitForOperationCompletion(runtime, id, Ydb::StatusIds::SUCCESS);
+
+        // when
+        RestartConsole(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(create("owner:1"), id);
+        SendTenantCreationCommand(runtime, TENANT1_1_NAME, {}, Ydb::StatusIds::PRECONDITION_FAILED, "owner:2");
+        UNIT_ASSERT_VALUES_EQUAL(remove("owner:2").status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        WaitForOperationCompletion(runtime, remove("owner:1").id(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(remove("owner:1").status(), Ydb::StatusIds::NOT_FOUND);
+        const auto nextId = create("owner:2");
+        WaitForOperationCompletion(runtime, nextId, Ydb::StatusIds::SUCCESS);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(remove("owner:1").status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(create("owner:2"), nextId);
+        WaitForOperationCompletion(runtime, remove("owner:2").id(), Ydb::StatusIds::SUCCESS);
+        WaitForOperationCompletion(runtime, create({}), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(remove("owner:2").status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        SendTenantCreationCommand(runtime, TENANT1_1_NAME, {}, Ydb::StatusIds::PRECONDITION_FAILED, "owner:2");
     }
 
     Y_UNIT_TEST(TestCreateSharedTenant) {

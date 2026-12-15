@@ -102,6 +102,7 @@ PEERDIR(
     ydb/core/node_whiteboard
     ydb/core/path_aliasing
     ydb/core/protos
+    ydb/core/scheme_object_events
     ydb/core/tablet
     ydb/core/tablet_flat
     ydb/core/util

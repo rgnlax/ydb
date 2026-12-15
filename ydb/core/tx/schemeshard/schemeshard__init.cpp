@@ -1702,6 +1702,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         timeCastBuckets,
                         resourcesDomainId);
                     Self->SubDomains.Set(pathId, domainInfo);
+                    domainInfo->DatabaseReplicationOwner = rowset.GetValueOrDefault<Schema::SubDomains::DatabaseReplicationOwner>(TString());
 
                     TTabletId sharedHiveId = rowset.GetValue<Schema::SubDomains::SharedHiveId>();
                     domainInfo->SetSharedHive(sharedHiveId);

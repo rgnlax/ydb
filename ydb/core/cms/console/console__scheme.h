@@ -53,6 +53,7 @@ struct Schema : NIceDb::Schema {
         struct IsExternalBackupController : Column<29, NScheme::NTypeIds::Bool> {};
         struct ScaleRecommenderPolicies : Column<30, NScheme::NTypeIds::String> {};
         struct PeerName : Column<31, NScheme::NTypeIds::Utf8> {};
+        struct ReplicationOwner : Column<32, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<Path>;
         using TColumns = TableColumns<Path, State, Coordinators, Mediators, PlanResolution,
@@ -60,7 +61,7 @@ struct Schema : NIceDb::Schema {
             Attributes, Generation, SchemeShardId, PathId, ErrorCode, IsExternalSubDomain, IsExternalHive,
             AreResourcesShared, SharedDomainSchemeShardId, SharedDomainPathId, IsExternalSysViewProcessor,
             SchemaOperationQuotas, CreateIdempotencyKey, AlterIdempotencyKey, DatabaseQuotas, IsExternalStatisticsAggregator,
-            IsExternalBackupController, ScaleRecommenderPolicies, PeerName>;
+            IsExternalBackupController, ScaleRecommenderPolicies, PeerName, ReplicationOwner>;
     };
 
     struct TenantPools : Table<3> {
@@ -125,6 +126,22 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<GroupId, DecommitTime>;
     };
 
+    struct SchemeObjectEventsOutbox : Table<9> {
+        struct SeqNo : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Body : Column<2, NScheme::NTypeIds::String> {};
+
+        using TKey = TableKey<SeqNo>;
+        using TColumns = TableColumns<SeqNo, Body>;
+    };
+
+    struct SchemeObjectEventsOutboxState : Table<10> {
+        struct Id : Column<1, NScheme::NTypeIds::Uint32> {};
+        struct NextSeqNo : Column<2, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<Id>;
+        using TColumns = TableColumns<Id, NextSeqNo>;
+    };
+
     struct ConfigItems : Table<100> {
         struct Id : Column<1, NScheme::NTypeIds::Uint64> {};
         struct Generation : Column<2, NScheme::NTypeIds::Uint64> {};
@@ -186,7 +203,8 @@ struct Schema : NIceDb::Schema {
 
     using TTables = SchemaTables<Config, Tenants, TenantPools, TenantUnits, RemovedTenants,
                                  RegisteredUnits, LogRecords, ConfigItems, ConfigSubscriptions, DisabledValidators,
-                                 YamlConfig, DatabaseYamlConfigs, DecommittedGroups>;
+                                 YamlConfig, DatabaseYamlConfigs, DecommittedGroups,
+                                 SchemeObjectEventsOutbox, SchemeObjectEventsOutboxState>;
     using TSettings = SchemaSettings<ExecutorLogBatching<true>,
                                      ExecutorLogFlushPeriod<TDuration::MicroSeconds(512).GetValue()>>;
 };

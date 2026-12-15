@@ -7,7 +7,10 @@
 #include "target_scheme_object_events.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/domain.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/tabletid.h>
+#include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/replication.pb.h>
@@ -37,6 +40,7 @@ using TPathsTable = TControllerSchema::SchemeObjectEventPaths;
 using TCatalogGuard = TSchemeObjectEventDispatcher::TCatalogGuard;
 using TDecision = TSchemeObjectEventDispatcher::TDecision;
 using EAction = TSchemeObjectEventDispatcher::EAction;
+using NConsole::TEvConsole;
 
 ui64 ResourceId(const NKikimrSchemeObjectEvents::TEvent& event) {
     switch (event.GetChangeCase()) {
@@ -70,7 +74,89 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     void Handle(TEvTxUserProxy::TEvAllocateTxIdResult::TPtr& ev) {
         TxId = ev->Get()->TxId;
         PipeCache = ev->Get()->Services.LeaderPipeCache;
+        if (Event.HasDatabaseCreated() || Event.HasDatabaseDropped()) {
+            return ApplyDatabase();
+        }
         DescribeDst();
+    }
+
+    TString DatabaseOwner(const NKikimrProto::TPathID& source) const {
+        return TStringBuilder() << ReplicationPathId.OwnerId << ':' << ReplicationPathId.LocalPathId
+            << ':' << Event.GetProducerId() << ':' << source.GetOwnerId() << ':' << source.GetLocalId()
+            << ':' << SourceEndpoint;
+    }
+
+    void ApplyDatabase() {
+        auto operation = Handler.BuildOperation(Event, DstPath, {});
+        if (const auto error = MapDatabaseResources(AppData()->ReplicationConfig, SourceEndpoint, Event, DstPath, operation)) {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, error);
+        }
+        OperationShard = MakeConsoleID();
+        const auto owner = DatabaseOwner(Event.GetEntity().GetPath().GetPathId());
+        if (Event.HasDatabaseCreated()) {
+            auto request = MakeHolder<TEvConsole::TEvCreateTenantRequest>();
+            request->Record.SetReplicationOwner(owner);
+            if (Event.GetDatabaseCreated().HasSharedDatabaseId()) {
+                request->Record.SetExpectedSharedReplicationOwner(DatabaseOwner(Event.GetDatabaseCreated().GetSharedDatabaseId()));
+            }
+            *request->Record.MutableRequest() = std::move(std::get<Ydb::Cms::CreateDatabaseRequest>(operation));
+            Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), OperationShard, true));
+        } else {
+            auto request = MakeHolder<TEvConsole::TEvRemoveTenantRequest>();
+            request->Record.SetExpectedReplicationOwner(owner);
+            *request->Record.MutableRequest() = std::move(std::get<Ydb::Cms::RemoveDatabaseRequest>(operation));
+            Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), OperationShard, true));
+        }
+        Become(&TThis::StateDatabase);
+    }
+
+    STATEFN(StateDatabase) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvConsole::TEvCreateTenantResponse, Handle);
+            hFunc(TEvConsole::TEvRemoveTenantResponse, Handle);
+            hFunc(TEvConsole::TEvGetOperationResponse, Handle);
+            sFunc(TEvents::TEvWakeup, PollDatabaseOperation);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void PollDatabaseOperation() {
+        auto request = MakeHolder<TEvConsole::TEvGetOperationRequest>();
+        request->Record.MutableRequest()->set_id(DatabaseOperationId);
+        Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), OperationShard, true));
+    }
+
+    void Handle(TEvConsole::TEvCreateTenantResponse::TPtr& ev) {
+        FinishDatabaseOperation(ev->Get()->Record.GetResponse().operation());
+    }
+
+    void Handle(TEvConsole::TEvRemoveTenantResponse::TPtr& ev) {
+        const auto& operation = ev->Get()->Record.GetResponse().operation();
+        if (operation.ready() && operation.status() == Ydb::StatusIds::NOT_FOUND) {
+            return Reply(NKikimrScheme::StatusSuccess);
+        }
+        FinishDatabaseOperation(operation);
+    }
+
+    void Handle(TEvConsole::TEvGetOperationResponse::TPtr& ev) {
+        FinishDatabaseOperation(ev->Get()->Record.GetResponse().operation());
+    }
+
+    void FinishDatabaseOperation(const Ydb::Operations::Operation& operation) {
+        if (!operation.ready() && !operation.id().empty()) {
+            DatabaseOperationId = operation.id();
+            Schedule(RetryInterval, new TEvents::TEvWakeup());
+            return;
+        }
+        if (operation.status() == Ydb::StatusIds::SUCCESS) {
+            return Reply(NKikimrScheme::StatusSuccess);
+        }
+        if (operation.status() == Ydb::StatusIds::UNAVAILABLE || operation.status() == Ydb::StatusIds::OVERLOADED) {
+            return Retry();
+        }
+        Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+            << "Database operation failed at Console with status " << operation.status());
     }
 
     TString ObjectPath() const {
@@ -476,7 +562,7 @@ public:
 
     explicit TSchemeObjectEventApplier(const TActorId& parent, ui64 schemeShardId, ui64 rid, ui64 tid,
             NKikimrSchemeObjectEvents::TEvent&& event, const TDecision& decision,
-            ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId)
+            ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId, const TString& sourceEndpoint)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
@@ -488,6 +574,7 @@ public:
         , ExpectedPathId(expectedPathId)
         , ReplicationPathId(replicationPathId)
         , ExpectedNodeId(expectedNodeId)
+        , SourceEndpoint(sourceEndpoint)
         , LogPrefix(CreateActorLogPrefix("SchemeObjectEventApplier", ReplicationId, TargetId))
     {
     }
@@ -519,6 +606,8 @@ private:
     const ui64 ExpectedPathId;
     const TPathId ReplicationPathId;
     const ui64 ExpectedNodeId;
+    const TString SourceEndpoint;
+    TString DatabaseOperationId;
     bool CreatingPath = false;
     bool Accepted = false;
     std::optional<ui64> ChangedPathId;
@@ -754,6 +843,16 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         return {.Action = EAction::Skip};
     }
 
+    if (event.HasDatabaseCreated() || event.HasDatabaseDropped()) {
+        const auto srcDatabase = CanonizePath(GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase()));
+        if (replication.GetSchemeShardId() != AppData()->DomainsInfo->GetDomain()->SchemeRoot || !replication.GetPathId()
+            || srcDatabase != "/" + TString(ExtractDomain(event.GetEntity().GetPath().GetPath()))
+            || CanonizePath(replication.GetDatabase()) != "/" + TString(ExtractDomain(*dstPath)))
+        {
+            return {.Action = EAction::Fail, .Error = "Database replication must run between root domains"};
+        }
+    }
+
     if (event.HasChangefeedCreated()
         && event.GetChangefeedCreated().GetPartitioningMode() != NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
     {
@@ -868,7 +967,7 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
     }
     it->second.Applier = ctx.Register(new TSchemeObjectEventApplier(ctx.SelfID, replication.GetSchemeShardId(),
         replication.GetId(), targetId, std::move(event), decision, expected ? *expected : 0,
-        replication.GetPathId(), expectedNodeId));
+        replication.GetPathId(), expectedNodeId, replication.GetConfig().GetSrcConnectionParams().GetEndpoint()));
 }
 
 std::optional<TSchemeObjectEventDispatcher::TInFlight> TSchemeObjectEventDispatcher::Finish(

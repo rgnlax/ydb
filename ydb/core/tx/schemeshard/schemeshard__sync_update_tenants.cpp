@@ -117,7 +117,22 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
                 Self->PersistSubDomainDatabaseQuotas(db, Self->RootPathId(), *subdomain);
             }
 
+            NKikimrSchemeObjectEvents::TDatabaseAltered change;
             if (record.HasSchemeLimits()) {
+                const auto& limits = record.GetSchemeLimits();
+                const auto& previous = subdomain->GetSchemeLimits();
+                if (limits.HasMaxPaths() && limits.GetMaxPaths() != previous.MaxPaths) {
+                    change.SetMaxPaths(limits.GetMaxPaths());
+                }
+                if (limits.HasMaxShards() && limits.GetMaxShards() != previous.MaxShards) {
+                    change.SetMaxShards(limits.GetMaxShards());
+                }
+                if (limits.HasMaxShardsInPath() && limits.GetMaxShardsInPath() != previous.MaxShardsInPath) {
+                    change.SetMaxShardsInPath(limits.GetMaxShardsInPath());
+                }
+                if (limits.HasMaxChildrenInDir() && limits.GetMaxChildrenInDir() != previous.MaxChildrenInDir) {
+                    change.SetMaxChildrenInDir(limits.GetMaxChildrenInDir());
+                }
                 subdomain->MergeSchemeLimits(record.GetSchemeLimits(), Self);
                 Self->PersistSchemeLimits(db, Self->RootPathId(), *subdomain);
             }
@@ -133,18 +148,20 @@ struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {
             }
 
             if (record.HasTablesMetricsLevel()) {
-                const auto root = TPath::Init(Self->RootPathId(), Self);
-                if (subdomain->GetTablesMetricsLevel() != record.GetTablesMetricsLevel() && Self->AreSchemeObjectEventsEnabledFor(root)) {
-                    NKikimrSchemeObjectEvents::TDatabaseAltered change;
+                if (subdomain->GetTablesMetricsLevel() != record.GetTablesMetricsLevel()) {
                     change.SetTablesMetricsLevel(record.GetTablesMetricsLevel());
-                    auto event = Self->SchemeObjectEventsOutbox.Publish<Schema>(db,
-                        NSchemeObjectEvents::TPathKey{Self->RootPathId(), root.PathString()},
-                        record.GetSubdomainVersion(), std::move(change));
-                    SideEffects.Send(Self->SchemeObjectEventSender,
-                        new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(event)}));
                 }
                 subdomain->SetTablesMetricsLevel(record.GetTablesMetricsLevel());
                 Self->PersistSubDomainTablesMetricsLevel(db, Self->RootPathId(), *subdomain);
+            }
+            const auto root = TPath::Init(Self->RootPathId(), Self);
+            if (change.ByteSizeLong() && Self->AreSchemeObjectEventsEnabledFor(root)) {
+                auto event = Self->SchemeObjectEventsOutbox.Publish<Schema>(db,
+                    NSchemeObjectEvents::TPathKey{Self->RootPathId(), root.PathString(),
+                        ui64(root.Base()->CreateTxId), root.Base()->PathType},
+                    record.GetSubdomainVersion(), std::move(change));
+                SideEffects.Send(Self->SchemeObjectEventSender,
+                    new NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue(TVector<NSchemeObjectEvents::TOutboxRecord>{std::move(event)}));
             }
 
             Self->PersistStoragePools(db, Self->RootPathId(), *subdomain);

@@ -848,6 +848,7 @@ struct Schema : NIceDb::Schema {
         struct TablesMetricsLevel : Column<34, NScheme::NTypeIds::Uint32> { using Type = ETablesMetricsLevel; };
         struct StorageSpaceExhausted : Column<35, NScheme::NTypeIds::Bool> {};
         struct TiersLimit : Column<36, NScheme::NTypeIds::Uint64> {};
+        struct DatabaseReplicationOwner : Column<37, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<PathId>;
         using TColumns = TableColumns<
@@ -886,7 +887,8 @@ struct Schema : NIceDb::Schema {
             SmallBlobsQuotaExceeded,
             TablesMetricsLevel,
             StorageSpaceExhausted,
-            TiersLimit
+            TiersLimit,
+            DatabaseReplicationOwner
         >;
     };
 

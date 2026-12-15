@@ -83,7 +83,14 @@ public:
             return Error(Ydb::StatusIds::BAD_REQUEST, error, ctx);
         path = CanonizePath(path);
 
+        const auto& replicationOwner = Request->Get()->Record.GetReplicationOwner();
         if (auto tenant = Self->GetTenant(path)) {
+            if (replicationOwner) {
+                if (tenant->ReplicationOwner != replicationOwner || tenant->IsRemoving()) {
+                    return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Database is not owned by this replication generation", ctx);
+                }
+                return Pending(tenant);
+            }
             if (rec.idempotency_key() && tenant->CreateIdempotencyKey == rec.idempotency_key()) {
                 return Pending(tenant);
             } else if (tenant->IsRemoving()) {
@@ -127,6 +134,7 @@ public:
         }
 
         Tenant = new TTenant(path, TTenant::CREATING_POOLS, token, peer);
+        Tenant->ReplicationOwner = replicationOwner;
 
         Tenant->IsExternalSubdomain = Self->FeatureFlags.GetEnableExternalSubdomains();
         Tenant->IsExternalHive = Self->FeatureFlags.GetEnableExternalHive();
@@ -251,6 +259,11 @@ public:
 
             if (const TString& sharedDbPath = rec.serverless_resources().shared_database_path()) {
                 if (auto tenant = Self->GetTenant(CanonizePath(sharedDbPath))) {
+                    if (Request->Get()->Record.HasReplicationOwner()
+                        && (!tenant->ReplicationOwner || tenant->ReplicationOwner != Request->Get()->Record.GetExpectedSharedReplicationOwner()))
+                    {
+                        return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Shared database has a different replication owner or generation", ctx);
+                    }
                     if (!tenant->AreResourcesShared) {
                         return Error(Ydb::StatusIds::PRECONDITION_FAILED,
                             TStringBuilder() << "Database is not shared: " << sharedDbPath, ctx);
