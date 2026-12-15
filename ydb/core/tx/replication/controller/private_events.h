@@ -262,6 +262,7 @@ struct TEvPrivate {
 
     struct TEvSchemeObjectEventApplied: public TGenericSchemeResult<TEvSchemeObjectEventApplied, EvSchemeObjectEventApplied> {
         std::optional<ui64> ChangedPathId;
+        bool ObservedDirectory = false;
 
         explicit TEvSchemeObjectEventApplied(ui64 rid, ui64 tid,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});

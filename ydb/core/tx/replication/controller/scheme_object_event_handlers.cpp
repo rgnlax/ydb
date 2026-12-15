@@ -27,9 +27,11 @@ public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
     {
+        const auto& acl = event.GetGrantsAltered().GetAcl();
         NACLib::TDiffACL diff;
+        diff.SetInterruptInheritance(acl.GetInterruptInheritance());
         diff.ClearAccess();
-        for (const auto& ace : event.GetGrantsAltered().GetAcl().GetACE()) {
+        for (const auto& ace : acl.GetACE()) {
             diff.AddAccess(ace);
         }
 

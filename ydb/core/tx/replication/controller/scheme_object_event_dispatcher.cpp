@@ -22,6 +22,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
 
+#include <util/digest/city.h>
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 
@@ -41,6 +42,10 @@ using TPathsTable = TControllerSchema::SchemeObjectEventPaths;
 using TCatalogGuard = TSchemeObjectEventDispatcher::TCatalogGuard;
 using TDecision = TSchemeObjectEventDispatcher::TDecision;
 using EAction = TSchemeObjectEventDispatcher::EAction;
+
+bool IsPathMetadata(const NKikimrSchemeObjectEvents::TEvent& event) {
+    return event.HasGrantsAltered() || event.HasOwnerAltered() || event.HasUserAttributesAltered();
+}
 
 ui64 ResourceId(const NKikimrSchemeObjectEvents::TEvent& event) {
     switch (event.GetChangeCase()) {
@@ -93,6 +98,9 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         }
         if (Event.HasResourcePoolDropped()) {
             return DstPath + "/.metadata/workload_manager/pools/" + Event.GetResourcePoolDropped().GetName();
+        }
+        if (Event.HasResourcePoolAltered()) {
+            return DstPath + "/.metadata/workload_manager/pools/" + Event.GetResourcePoolAltered().GetName();
         }
         if (Event.HasBackupCollectionDropped()) {
             return DstPath + "/.backups/collections/" + Event.GetBackupCollectionDropped().GetName();
@@ -219,8 +227,10 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 && config.GetPartitionConfig().GetMirrorFrom().GetConsumer() == Catalog->MirrorConsumer;
         }
         const auto& config = dst.GetTable().GetReplicationConfig();
-        return config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == ReplicationPathId
-            && config.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY;
+        const bool owned = config.HasOwnerPathId()
+            ? TPathId::FromProto(config.GetOwnerPathId()) == ReplicationPathId
+            : Catalog->AllowMissingOwner;
+        return owned && config.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY;
     }
 
     bool GuardCatalogPath(NKikimrSchemeOp::TModifyScheme& tx, const NKikimrSchemeOp::TPathDescription& dst) const {
@@ -473,6 +483,12 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             OperationShard = domain.GetSchemeShard();
         }
         auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, OperationShard);
+        auto& eventId = *ev->Record.MutableSchemeObjectEvent();
+        ReplicationPathId.ToProto(eventId.MutableReplicationPathId());
+        eventId.SetTargetId(TargetId);
+        eventId.SetProducerId(Event.GetProducerId());
+        eventId.SetSeqNo(Event.GetSeqNo());
+        eventId.SetFingerprint(Fingerprint);
         auto& tx = *ev->Record.AddTransaction();
         tx = std::move(std::get<NKikimrSchemeOp::TModifyScheme>(operation));
         tx.SetInternal(true);
@@ -487,6 +503,13 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             return Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
                 << "Refusing to modify an unowned catalog path " << DstPath);
         }
+        LookupOnly = false;
+        if (ObservedPathId && (!exists || dst.GetSelf().GetPathId() != ObservedPathId
+            || dst.GetSelf().GetSchemeshardId() != SchemeShardId))
+        {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, "Observed destination path was replaced");
+        }
+        ChangedPathId.reset();
         if (OperationType == NKikimrSchemeOp::ESchemeOpCreateColumnTable) {
             ReplicationPathId.ToProto(tx.MutableExpectedReplicationOwnerPathId());
             if (tx.GetCreateColumnTable().HasSchemaPresetName()) {
@@ -547,8 +570,49 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 tx.AddApplyIf()->SetPathId(ExpectedPathId);
                 break;
             }
-            tx.SetFailOnExist(OperationType != NKikimrSchemeOp::ESchemeOpMkDir);
+            tx.SetFailOnExist(true);
             CreatingPath = true;
+            if (OperationType == NKikimrSchemeOp::ESchemeOpMkDir && exists) {
+                if (!dst.GetSelf().GetCreateFinished() || dst.GetSelf().GetPathState() == NKikimrSchemeOp::EPathStateDrop) {
+                    return Retry();
+                }
+                const auto type = dst.GetSelf().GetPathType();
+                if (type != NKikimrSchemeOp::EPathTypeDir
+                    && !(DirectoryRoot && (type == NKikimrSchemeOp::EPathTypeSubDomain
+                        || type == NKikimrSchemeOp::EPathTypeExtSubDomain)))
+                {
+                    return Fail(NKikimrScheme::StatusPreconditionFailed, "Expected a destination directory");
+                }
+                LookupOnly = true;
+                ObservedPathId = dst.GetSelf().GetPathId();
+                ChangedPathId = ObservedPathId;
+            }
+            break;
+        case NKikimrSchemeOp::ESchemeOpModifyACL:
+        case NKikimrSchemeOp::ESchemeOpAlterUserAttributes:
+            if (!exists) {
+                return Fail(NKikimrScheme::StatusPathDoesNotExist, DstPath);
+            }
+            if (!Catalog || !Catalog->PathId) {
+                const auto& path = dst.GetSelf();
+                const bool mappedRoot = DirectoryRoot && (path.GetPathType() == NKikimrSchemeOp::EPathTypeDir
+                    || path.GetPathType() == NKikimrSchemeOp::EPathTypeSubDomain
+                    || path.GetPathType() == NKikimrSchemeOp::EPathTypeExtSubDomain);
+                if (!path.GetPathId() || path.GetSchemeshardId() != SchemeShardId
+                    || (ExpectedPathId ? path.GetPathId() != ExpectedPathId : !mappedRoot))
+                {
+                    return Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                        << "Refusing to modify metadata of an unowned destination path " << DstPath);
+                }
+                if (!ExpectedPathId) {
+                    ObservedPathId = path.GetPathId();
+                    ChangedPathId = ObservedPathId;
+                }
+                auto& fence = *tx.AddApplyIf();
+                fence.SetPathId(path.GetPathId());
+                fence.SetPathOwnerId(path.GetSchemeshardId());
+                fence.SetPathVersion(path.GetPathVersion());
+            }
             break;
         case NKikimrSchemeOp::ESchemeOpDropTransfer:
         case NKikimrSchemeOp::ESchemeOpDropReplication:
@@ -574,7 +638,8 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrSchemeOp::ESchemeOpDropSysView:
             ChangedPathId = 0;
             if (!exists) {
-                return Reply(NKikimrScheme::StatusSuccess);
+                LookupOnly = true;
+                break;
             }
             [[fallthrough]];
         case NKikimrSchemeOp::ESchemeOpAlterColumnTable:
@@ -586,6 +651,11 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         case NKikimrSchemeOp::ESchemeOpAlterTransfer:
         case NKikimrSchemeOp::ESchemeOpAlterReplication:
         case NKikimrSchemeOp::ESchemeOpAlterCdcStream:
+        case NKikimrSchemeOp::ESchemeOpAlterSequence:
+        case NKikimrSchemeOp::ESchemeOpAlterKesus:
+        case NKikimrSchemeOp::ESchemeOpAlterResourcePool:
+        case NKikimrSchemeOp::ESchemeOpAlterSecret:
+        case NKikimrSchemeOp::ESchemeOpAlterStreamingQuery:
             if (!ExpectedPathId || dst.GetSelf().GetPathId() != ExpectedPathId
                 || dst.GetSelf().GetSchemeshardId() != SchemeShardId)
             {
@@ -598,7 +668,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
             break;
         }
 
-        if (CreatingPath || ChangedPathId.has_value() || tx.GetReplaceIfExists()
+        if (CreatingPath || ChangedPathId.has_value() || tx.GetReplaceIfExists() || ExpectedPathId
             || OperationType == NKikimrSchemeOp::ESchemeOpAlterColumnTable
             || OperationType == NKikimrSchemeOp::ESchemeOpAlterColumnStore
             || Event.HasBlockStoreVolumeAltered() || Event.HasBlockStoreVolumeAssigned()
@@ -620,7 +690,12 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "BlockStore mount token version mismatch");
             }
         }
+        if (LookupOnly) {
+            eventId.SetLookupOnly(true);
+            tx.AddApplyIf()->SetPathId(0);
+        }
         Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), OperationShard, true));
+        Schedule(ReplyTimeout, new TEvents::TEvWakeup(++ReplyTimer));
         Become(&TThis::StateExecute);
     }
 
@@ -630,36 +705,73 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvSchemeShard::TEvModifySchemeTransactionResult, Handle);
             hFunc(TEvSchemeShard::TEvNotifyTxCompletionResult, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
         default:
             return StateBase(ev);
         }
     }
 
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag == ReplyTimer) {
+            Resume();
+        }
+    }
+
     void Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
         const auto& record = ev->Get()->Record;
-        if (record.GetTxId() != TxId) {
+        if (record.GetTxId() != TxId || Accepted) {
             return;
         }
 
+        if (LookupOnly && !record.HasOriginalTxId()) {
+            if (record.GetStatus() == NKikimrScheme::StatusTxIdNotExists) {
+                if (CreatingPath && !DirectoryRoot) {
+                    return Fail(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                        << "Refusing to adopt an unowned destination directory " << DstPath);
+                }
+                return Reply(NKikimrScheme::StatusSuccess);
+            }
+            if (CreatingPath && record.GetStatus() == NKikimrScheme::StatusSuccess && !record.HasPathId()) {
+                return Reply(NKikimrScheme::StatusSuccess);
+            }
+        }
         if (Event.HasBlockStoreVolumeDropped() && record.GetStatus() == NKikimrScheme::StatusSuccess) {
             return Fail(NKikimrScheme::StatusPreconditionFailed, "Destination BlockStore volume rejected the fill generation condition");
         }
+        if (record.GetStatus() != NKikimrScheme::StatusAccepted && record.GetStatus() != NKikimrScheme::StatusSuccess) {
+            if (OperationType == NKikimrSchemeOp::ESchemeOpMkDir && !LookupOnly && record.GetPathCreateTxId()
+                && (record.GetStatus() == NKikimrScheme::StatusSchemeError || record.GetStatus() == NKikimrScheme::StatusAlreadyExists))
+            {
+                return Retry();
+            }
+            return Fail(record.GetStatus(), record.GetReason());
+        }
+        if (!record.GetReason().empty()) {
+            return Fail(NKikimrScheme::StatusPreconditionFailed, record.GetReason());
+        }
+        if (CreatingPath && (!Event.GetColumnTableCreated().GetSchema().IndexesSize()
+            || record.GetStatus() == NKikimrScheme::StatusSuccess))
+        {
+            if (!record.GetPathId()) {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, "Create did not return a path id");
+            }
+            ChangedPathId = record.GetPathId();
+            ObservedPathId = 0;
+        }
         if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
-            if (CreatingPath && !Event.GetColumnTableCreated().GetSchema().IndexesSize()) {
-                if (!record.GetPathId()) {
-                    return Fail(NKikimrScheme::StatusPreconditionFailed, "Create did not return a path id");
-                }
-                ChangedPathId = record.GetPathId();
+            if (record.HasOriginalTxId()) {
+                TxId = record.GetOriginalTxId();
             }
             Accepted = true;
             return AwaitCompletion();
         }
 
-        Finish(record.GetStatus(), record.GetReason());
+        Reply(NKikimrScheme::StatusSuccess);
     }
 
     void AwaitCompletion() {
         Send(PipeCache, new TEvPipeCache::TEvForward(new TEvSchemeShard::TEvNotifyTxCompletion(TxId), OperationShard, true));
+        Schedule(ReplyTimeout, new TEvents::TEvWakeup(++ReplyTimer));
         Become(&TThis::StateExecute);
     }
 
@@ -671,7 +783,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void Handle(TEvSchemeShard::TEvNotifyTxCompletionResult::TPtr& ev) {
-        if (ev->Get()->Record.GetTxId() == TxId) {
+        if (Accepted && ev->Get()->Record.GetTxId() == TxId) {
             if (CreatingPath && !ChangedPathId) {
                 return DescribeDst();
             }
@@ -696,30 +808,15 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         }
     }
 
-    static bool IsAlreadyApplied(NKikimrSchemeOp::EOperationType type, NKikimrScheme::EStatus status) {
-        if (type == NKikimrSchemeOp::ESchemeOpMkDir) {
-            return status == NKikimrScheme::StatusAlreadyExists;
-        }
-        return type == NKikimrSchemeOp::ESchemeOpRmDir && status == NKikimrScheme::StatusPathDoesNotExist;
-    }
-
-    void Finish(NKikimrScheme::EStatus status, const TString& reason) {
-        if (status == NKikimrScheme::StatusSuccess || IsAlreadyApplied(OperationType, status)) {
-            return Reply(NKikimrScheme::StatusSuccess);
-        }
-
-        Fail(status, reason);
-    }
-
     void Fail(NKikimrScheme::EStatus status, const TString& reason) {
-        if (Catalog && status == NKikimrScheme::StatusPreconditionFailed && reason.Contains("ApplyIf")
-            && CatalogRetries < MaxMissingPathRetries)
+        if ((Catalog || IsPathMetadata(Event)) && status == NKikimrScheme::StatusPreconditionFailed
+            && reason.Contains("ApplyIf") && ApplyIfRetries < MaxMissingPathRetries)
         {
-            ++CatalogRetries;
+            ++ApplyIfRetries;
             return Retry();
         }
         if (status == NKikimrScheme::StatusPathDoesNotExist
-            && (OperationType == NKikimrSchemeOp::ESchemeOpModifyACL || OperationType == NKikimrSchemeOp::ESchemeOpAlterUserAttributes)
+            && IsPathMetadata(Event)
             && MissingPathRetries < MaxMissingPathRetries)
         {
             ++MissingPathRetries;
@@ -739,13 +836,13 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
 
     void Retry() {
         YDB_LOG_DEBUG("Retry");
-        Schedule(RetryInterval, new TEvents::TEvWakeup);
+        Schedule(RetryInterval, new TEvents::TEvWakeup(++ReplyTimer));
         Become(&TThis::StateRetry);
     }
 
     STATEFN(StateRetry) {
         switch (ev->GetTypeRewrite()) {
-            sFunc(TEvents::TEvWakeup, Resume);
+            hFunc(TEvents::TEvWakeup, Handle);
             sFunc(TEvents::TEvPoison, PassAway);
         }
     }
@@ -753,6 +850,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     void Reply(NKikimrScheme::EStatus status, const TString& error = {}) {
         auto reply = MakeHolder<TEvPrivate::TEvSchemeObjectEventApplied>(ReplicationId, TargetId, status, error);
         reply->ChangedPathId = ChangedPathId;
+        reply->ObservedDirectory = ObservedPathId != 0;
         Send(Parent, reply.Release());
         PassAway();
     }
@@ -775,7 +873,7 @@ public:
     explicit TSchemeObjectEventApplier(const TActorId& parent, ui64 schemeShardId, ui64 rid, ui64 tid,
             NKikimrSchemeObjectEvents::TEvent&& event, const TDecision& decision,
             ui64 expectedPathId, const TPathId& replicationPathId, ui64 expectedNodeId,
-            const TSchemeObjectEventDispatcher::TWorkerSession& session)
+            const TSchemeObjectEventDispatcher::TWorkerSession& session, ui64 fingerprint, bool directoryRoot)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , ReplicationId(rid)
@@ -788,6 +886,8 @@ public:
         , ReplicationPathId(replicationPathId)
         , ExpectedNodeId(expectedNodeId)
         , Session(session)
+        , Fingerprint(fingerprint)
+        , DirectoryRoot(directoryRoot)
         , LogPrefix(CreateActorLogPrefix("SchemeObjectEventApplier", ReplicationId, TargetId))
     {
     }
@@ -823,18 +923,24 @@ private:
     static constexpr auto TopicLookupTimeout = TDuration::Seconds(5);
     TString TopicLookupPath;
     bool TopicGenerationMismatch = false;
+    const ui64 Fingerprint;
+    const bool DirectoryRoot;
+    bool LookupOnly = false;
+    ui64 ObservedPathId = 0;
     bool CreatingPath = false;
     bool Accepted = false;
     std::optional<ui64> ChangedPathId;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     ui64 TxId = 0;
+    ui64 ReplyTimer = 0;
     TActorId PipeCache;
     NKikimrSchemeOp::EOperationType OperationType = NKikimrSchemeOp::ESchemeOpModifyACL;
     ui32 MissingPathRetries = 0;
-    ui32 CatalogRetries = 0;
+    ui32 ApplyIfRetries = 0;
     static constexpr ui32 MaxMissingPathRetries = 15;
     static constexpr auto RetryInterval = TDuration::Seconds(1);
+    static constexpr auto ReplyTimeout = TDuration::Seconds(10);
 
 }; // TSchemeObjectEventApplier
 
@@ -924,7 +1030,7 @@ TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObject
 {
     using EKind = TReplication::ETargetKind;
     const auto& path = event.GetEntity().GetPath();
-    const bool metadata = event.HasGrantsAltered() || event.HasOwnerAltered() || event.HasUserAttributesAltered();
+    const bool metadata = IsPathMetadata(event);
     const bool table = event.HasTableCreated() || event.HasTableDropped() || event.HasTableAltered()
         || event.HasColumnConstraintsChanged()
         || event.HasStatisticsCreated() || event.HasStatisticsDropped() || event.HasChangefeedCreated()
@@ -1034,7 +1140,10 @@ bool TSchemeObjectEventDispatcher::Load(NIceDb::TNiceDb& db) {
     while (!paths.EndOfSet()) {
         const auto key = std::make_tuple(paths.GetValue<TPathsTable::ReplicationId>(), paths.GetValue<TPathsTable::TargetId>(),
             paths.GetValue<TPathsTable::ProducerId>(), paths.GetValue<TPathsTable::SrcPathId>());
-        CreatedPaths[key] = paths.GetValue<TPathsTable::DstPathId>();
+        PathBindings[key] = {
+            .Owned = paths.GetValue<TPathsTable::DstPathId>(),
+            .ObservedDirectory = paths.GetValueOrDefault<TPathsTable::ObservedDirectoryId>(0),
+        };
         if (!paths.Next()) {
             return false;
         }
@@ -1043,7 +1152,7 @@ bool TSchemeObjectEventDispatcher::Load(NIceDb::TNiceDb& db) {
 }
 
 void TSchemeObjectEventDispatcher::Clear() {
-    CreatedPaths.clear();
+    PathBindings.clear();
     LastSeqNo.clear();
     InFlight.clear();
 }
@@ -1092,6 +1201,9 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         return {.Action = EAction::Skip};
     }
 
+    if (event.HasGrantsAltered() && !event.GetGrantsAltered().HasAcl()) {
+        return {.Action = EAction::Fail, .Error = TStringBuilder() << "GrantsAltered has no ACL snapshot for " << *dstPath};
+    }
     if (event.HasColumnConstraintsChanged()) {
         auto& change = *event.MutableColumnConstraintsChanged();
         if (!event.GetVersion() || !change.GetBarrierTxId() || !change.ColumnsSize()) {
@@ -1212,7 +1324,8 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         || event.HasAsyncReplicationAltered() || event.HasAsyncReplicationDropped())
     {
         const auto key = std::make_tuple(rid, targetId, event.GetProducerId(), event.GetEntity().GetPath().GetPathId().GetLocalId());
-        if (!CreatedPaths.contains(key)) {
+        const auto* binding = PathBindings.FindPtr(key);
+        if (!binding || !binding->Owned) {
             return {.Action = EAction::Skip};
         }
         if (event.GetTransferAltered().GetUnsupportedConfig() || event.GetAsyncReplicationAltered().GetUnsupportedConfig()) {
@@ -1260,30 +1373,40 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     if (IsSchemaSync(replication.GetConfig())) {
         return RouteCatalogEvent(replication, event, std::move(decision));
     }
-    if (event.HasTopicAltered()) {
+    const bool metadata = IsPathMetadata(event);
+    if (event.HasTopicAltered() || metadata) {
         for (const auto* target : replication.GetTargets()) {
-            if (target->GetKind() == TReplication::ETargetKind::Topic && target->GetDstPath() == decision.DstPath) {
-                if (target->GetDstState() != TReplication::EDstState::Ready || !target->GetDstPathId()
-                    || target->GetStreamState() != TReplication::EStreamState::Ready)
-                {
-                    return {.Action = EAction::Wait};
-                }
-                decision.Catalog = TCatalogGuard{
-                    .PathId = target->GetDstPathId(),
-                    .MirrorConsumer = target->GetStreamConsumerName(),
-                    .SourceProxy = replication.GetYdbProxy(),
-                    .StaticTopicPath = ToSourcePath(target->GetSrcPath(),
-                        GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase())),
-                };
-                break;
+            const bool table = metadata && target->GetKind() == TReplication::ETargetKind::Table;
+            if ((!table && target->GetKind() != TReplication::ETargetKind::Topic) || target->GetDstPath() != decision.DstPath) {
+                continue;
             }
+            const auto database = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
+            if (ToSourcePath(target->GetSrcPath(), database) != ToSourcePath(event.GetEntity().GetPath().GetPath(), database)) {
+                return {.Action = EAction::Fail, .Error = TStringBuilder() << "Mismatched replication source for " << decision.DstPath};
+            }
+            if (target->GetDstState() == TReplication::EDstState::Error) {
+                return {.Action = EAction::Fail, .Error = TStringBuilder() << "Failed replication target " << decision.DstPath};
+            }
+            if (target->GetDstState() != TReplication::EDstState::Ready || !target->GetDstPathId()
+                || (!table && (target->GetStreamState() != TReplication::EStreamState::Ready || target->GetStreamConsumerName().empty())))
+            {
+                return {.Action = EAction::Wait};
+            }
+            decision.Catalog = TCatalogGuard{
+                .PathId = target->GetDstPathId(),
+                .MirrorConsumer = table ? TString() : target->GetStreamConsumerName(),
+                .SourceProxy = replication.GetYdbProxy(),
+                .StaticTopicPath = table ? TString() : ToSourcePath(target->GetSrcPath(), database),
+                .AllowMissingOwner = table,
+            };
+            break;
         }
     }
     return decision;
 }
 
 void TSchemeObjectEventDispatcher::Begin(const TWorkerId& worker, ui64 offset,
-        const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath)
+        const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath, TStringBuf encodedEvent)
 {
     InFlight.emplace(std::make_pair(worker.ReplicationId(), worker.TargetId()), TInFlight{
         .Worker = worker,
@@ -1292,6 +1415,7 @@ void TSchemeObjectEventDispatcher::Begin(const TWorkerId& worker, ui64 offset,
         .SeqNo = event.GetSeqNo(),
         .SrcPathId = ResourceId(event) ? ResourceId(event) : event.GetEntity().GetPath().GetPathId().GetLocalId(),
         .DstPath = dstPath,
+        .Fingerprint = CityHash64WithSeed(encodedEvent, CityHash64(dstPath)),
     });
 }
 
@@ -1311,14 +1435,20 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
         lookupId = event.GetColumnTableCreated().GetSourceStoreId();
     }
     const auto key = std::make_tuple(replication.GetId(), targetId, it->second.ProducerId, lookupId);
-    const auto* expected = CreatedPaths.FindPtr(key);
+    ui64 expected = 0;
+    if (const auto* binding = PathBindings.FindPtr(key)) {
+        expected = binding->Owned;
+        if (!expected && IsPathMetadata(event)) {
+            expected = binding->ObservedDirectory;
+        }
+    }
     if (IsIndexEvent(event)) {
-        expected = nullptr;
+        expected = 0;
         for (const auto* target : replication.GetTargets()) {
             if (target->GetKind() == TReplication::ETargetKind::Table
                 && target->GetDstState() == TReplication::EDstState::Ready && target->GetDstPath() == it->second.DstPath)
             {
-                expected = &target->GetDstPathId().LocalPathId;
+                expected = target->GetDstPathId().LocalPathId;
                 break;
             }
         }
@@ -1326,8 +1456,8 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
     ui64 expectedNodeId = 0;
     if (ResourceId(event)) {
         const auto& node = event.GetEntity().GetPath().GetPathId();
-        if (const auto* expectedNode = CreatedPaths.FindPtr(std::make_tuple(replication.GetId(), targetId, node.GetOwnerId(), node.GetLocalId()))) {
-            expectedNodeId = *expectedNode;
+        if (const auto* expectedNode = PathBindings.FindPtr(std::make_tuple(replication.GetId(), targetId, node.GetOwnerId(), node.GetLocalId()))) {
+            expectedNodeId = expectedNode->Owned;
         }
     }
     if (event.HasViewCreated() && !event.GetViewCreated().GetPathPrefix().empty()) {
@@ -1345,9 +1475,15 @@ void TSchemeObjectEventDispatcher::Start(const TReplication& replication, ui64 t
         change.ClearDropped();
         change.ClearChangedFamilies();
     }
+    const bool directoryRoot = (event.HasDirectoryCreated() || IsPathMetadata(event)) && AnyOf(
+        replication.GetConfig().GetSpecific().GetTargets(), [&](const auto& root) {
+            const auto database = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
+            return ToSourcePath(root.GetSrcPath(), database) == ToSourcePath(event.GetEntity().GetPath().GetPath(), database)
+                && CanonizePath(root.GetDstPath()) == it->second.DstPath;
+        });
     it->second.Applier = ctx.Register(new TSchemeObjectEventApplier(ctx.SelfID, replication.GetSchemeShardId(),
-        replication.GetId(), targetId, std::move(event), decision, expected ? *expected : 0,
-        replication.GetPathId(), expectedNodeId, session));
+        replication.GetId(), targetId, std::move(event), decision, expected,
+        replication.GetPathId(), expectedNodeId, session, it->second.Fingerprint, directoryRoot));
 }
 
 std::optional<TSchemeObjectEventDispatcher::TInFlight> TSchemeObjectEventDispatcher::Finish(
@@ -1377,30 +1513,36 @@ void TSchemeObjectEventDispatcher::PersistApplied(NIceDb::TNiceDb& db, ui64 repl
 
 ui64 TSchemeObjectEventDispatcher::FindPath(const TWorkerId& worker, ui64 producerId, ui64 srcPathId) const {
     const auto key = std::make_tuple(worker.ReplicationId(), worker.TargetId(), producerId, srcPathId);
-    return CreatedPaths.Value(key, 0);
+    const auto* binding = PathBindings.FindPtr(key);
+    return binding ? binding->Owned : 0;
 }
 
 void TSchemeObjectEventDispatcher::SavePath(NIceDb::TNiceDb& db, const TWorkerId& worker, ui64 producerId,
-        ui64 srcPathId, ui64 dstPathId)
+        ui64 srcPathId, ui64 dstPathId, bool observedDirectory)
 {
     const auto rid = worker.ReplicationId();
     const auto tid = worker.TargetId();
     const auto key = std::make_tuple(rid, tid, producerId, srcPathId);
     if (dstPathId) {
-        CreatedPaths[key] = dstPathId;
-        db.Table<TPathsTable>().Key(rid, tid, producerId, srcPathId)
-            .Update<TPathsTable::DstPathId>(dstPathId);
+        const TPathBinding binding{
+            .Owned = observedDirectory ? 0 : dstPathId,
+            .ObservedDirectory = observedDirectory ? dstPathId : 0,
+        };
+        PathBindings[key] = binding;
+        db.Table<TPathsTable>().Key(rid, tid, producerId, srcPathId).Update(
+            NIceDb::TUpdate<TPathsTable::DstPathId>(binding.Owned),
+            NIceDb::TUpdate<TPathsTable::ObservedDirectoryId>(binding.ObservedDirectory));
     } else {
-        CreatedPaths.erase(key);
+        PathBindings.erase(key);
         db.Table<TPathsTable>().Key(rid, tid, producerId, srcPathId).Delete();
     }
 }
 
 void TSchemeObjectEventDispatcher::RemoveTarget(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId) {
-    auto path = CreatedPaths.lower_bound(std::make_tuple(replicationId, targetId, ui64(0), ui64(0)));
-    while (path != CreatedPaths.end() && std::get<0>(path->first) == replicationId && std::get<1>(path->first) == targetId) {
+    auto path = PathBindings.lower_bound(std::make_tuple(replicationId, targetId, ui64(0), ui64(0)));
+    while (path != PathBindings.end() && std::get<0>(path->first) == replicationId && std::get<1>(path->first) == targetId) {
         db.Table<TPathsTable>().Key(replicationId, targetId, std::get<2>(path->first), std::get<3>(path->first)).Delete();
-        path = CreatedPaths.erase(path);
+        path = PathBindings.erase(path);
     }
     auto it = LastSeqNo.lower_bound(std::make_tuple(replicationId, targetId, ui64(0)));
     while (it != LastSeqNo.end() && std::get<0>(it->first) == replicationId && std::get<1>(it->first) == targetId) {

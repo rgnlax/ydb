@@ -10,6 +10,7 @@
 #include "schemeshard_impl.h"
 #include "schemeshard_operation_factory.h"
 #include "schemeshard_operation_registry.h"
+#include "schemeshard_schema.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/auth.h>
@@ -496,6 +497,152 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
 
     TTxType GetTxType() const override { return TXTYPE_PROPOSE; }
 
+    using TReceipts = Schema::SchemeObjectEventReceipts;
+
+    bool ValidReplicationOwner(const TPathId& owner, const TTxTransaction& tx) const {
+        if (tx.HasExpectedReplicationOwnerPathId()
+            && TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId()) != owner)
+        {
+            return false;
+        }
+        if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterExtSubDomain) {
+            if (tx.GetApplyIf().size() != 1) {
+                return false;
+            }
+            const TPathId tenant(Self->TabletID(), tx.GetApplyIf(0).GetPathId());
+            return Self->SubDomains.contains(tenant)
+                && ui64(Self->SubDomains.at(tenant)->GetTenantSchemeShardID()) == owner.OwnerId;
+        }
+        return owner.OwnerId == Self->TabletID() && Self->Replications.contains(owner)
+            && Self->PathsById.contains(owner) && !Self->PathsById.at(owner)->Dropped();
+    }
+
+    bool IsImplicitReplicationDirectory(const TTxTransaction& tx, const TPathId& owner) const {
+        if (tx.GetOperationType() != NKikimrSchemeOp::ESchemeOpMkDir) {
+            return false;
+        }
+        const auto dir = TPath::Resolve(tx.GetWorkingDir(), Self).Child(tx.GetMkDir().GetName());
+        if (!dir.IsResolved() || !dir->IsDirectory() || dir->Dropped() || dir->PlannedToDrop()
+            || dir->CreateTxId == InvalidTxId)
+        {
+            return false;
+        }
+        TVector<TPathId> pending{dir->PathId};
+        while (!pending.empty()) {
+            const auto parent = pending.back();
+            pending.pop_back();
+            for (const auto& [_, childId] : Self->PathsById.at(parent)->GetChildren()) {
+                if (!Self->PathsById.contains(childId)) {
+                    continue;
+                }
+                const auto& child = Self->PathsById.at(childId);
+                if (child->CreateTxId != dir->CreateTxId || child->Dropped() || child->PlannedToDrop()) {
+                    continue;
+                }
+                if (child->IsDirectory()) {
+                    pending.push_back(childId);
+                } else if (child->IsTable() && Self->Tables.contains(childId)) {
+                    const auto& config = Self->Tables.at(childId)->ReplicationConfig();
+                    if (config.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY
+                        && config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == owner)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    bool CheckSchemeObjectEvent(NIceDb::TNiceDb& db) {
+        const auto& record = Request->Get()->Record;
+        const auto& event = record.GetSchemeObjectEvent();
+        const auto owner = TPathId::FromProto(event.GetReplicationPathId());
+        const auto reject = [&](TStringBuf reason) {
+            Response = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                NKikimrScheme::StatusPreconditionFailed, record.GetTxId(), Self->TabletID(), reason);
+            return true;
+        };
+        if (record.HasUserToken() || record.HasUserSID() || record.HasOwner() || !record.GetTxId()
+            || record.TransactionSize() != 1 || !record.GetTransaction(0).GetInternal()
+            || !owner.OwnerId || !owner.LocalPathId || !event.GetTargetId() || !event.GetProducerId()
+            || !event.GetSeqNo() || !event.HasFingerprint() || !ValidReplicationOwner(owner, record.GetTransaction(0)))
+        {
+            return reject("Invalid scheme object event owner or identity");
+        }
+
+        auto receipt = db.Table<TReceipts>()
+            .Key(owner.OwnerId, owner.LocalPathId, event.GetTargetId(), event.GetProducerId()).Select();
+        if (!receipt.IsReady()) {
+            return false;
+        }
+        if (receipt.IsValid() && receipt.GetValue<TReceipts::SeqNo>() >= event.GetSeqNo()) {
+            if (receipt.GetValue<TReceipts::SeqNo>() != event.GetSeqNo()
+                || receipt.GetValue<TReceipts::Fingerprint>() != event.GetFingerprint())
+            {
+                return reject("Stale or conflicting scheme object event");
+            }
+            const auto originalTxId = receipt.GetValue<TReceipts::TxId>();
+            const auto pathId = receipt.GetValue<TReceipts::PathId>();
+            const auto& tx = record.GetTransaction(0);
+            if ((tx.HasModifyACL() || tx.HasAlterUserAttributes()) && pathId
+                && (tx.GetApplyIf().empty() || tx.GetApplyIf(0).GetPathId() != pathId))
+            {
+                return reject("Replicated metadata target has been replaced");
+            }
+            if (tx.GetFailOnExist() && !tx.GetReplaceIfExists()) {
+                const TPathId created(Self->TabletID(), pathId);
+                if (!pathId || !Self->PathsById.contains(created)) {
+                    return reject("Replicated object no longer exists");
+                }
+                const auto& path = Self->PathsById.at(created);
+                if (path->Dropped() || path->PlannedToDrop() || ui64(path->CreateTxId) != originalTxId) {
+                    return reject("Replicated object has been dropped or replaced");
+                }
+            }
+            Response = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+                receipt.GetValue<TReceipts::Status>(), record.GetTxId(), Self->TabletID());
+            Response->Record.SetOriginalTxId(originalTxId);
+            if (pathId) {
+                Response->Record.SetPathId(pathId);
+            }
+            return true;
+        }
+
+        if (event.GetLookupOnly()) {
+            const auto status = IsImplicitReplicationDirectory(record.GetTransaction(0), owner)
+                ? NKikimrScheme::StatusSuccess : NKikimrScheme::StatusTxIdNotExists;
+            Response = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(status, record.GetTxId(), Self->TabletID());
+            return true;
+        }
+
+        TString reason;
+        if (!Self->CheckApplyIf(record.GetTransaction(0), reason)) {
+            return reject(reason);
+        }
+        return true;
+    }
+
+    void SaveSchemeObjectEvent(NIceDb::TNiceDb& db) {
+        const auto& event = Request->Get()->Record.GetSchemeObjectEvent();
+        const auto& owner = event.GetReplicationPathId();
+        const auto& tx = Request->Get()->Record.GetTransaction(0);
+        auto pathId = (tx.HasModifyACL() || tx.HasAlterUserAttributes()) && !tx.GetApplyIf().empty()
+            ? tx.GetApplyIf(0).GetPathId() : Response->Record.GetPathId();
+        if (tx.HasCreateColumnTable() && tx.GetCreateColumnTable().GetSchema().IndexesSize()) {
+            const auto table = TPath::Resolve(tx.GetWorkingDir(), Self).Child(tx.GetCreateColumnTable().GetName());
+            pathId = table.IsResolved() && table->IsColumnTable()
+                    && ui64(table->CreateTxId) == Request->Get()->Record.GetTxId()
+                ? table->PathId.LocalPathId : 0;
+        }
+        db.Table<TReceipts>().Key(owner.GetOwnerId(), owner.GetLocalId(), event.GetTargetId(), event.GetProducerId())
+            .Update(NIceDb::TUpdate<TReceipts::SeqNo>(event.GetSeqNo()),
+                NIceDb::TUpdate<TReceipts::Fingerprint>(event.GetFingerprint()),
+                NIceDb::TUpdate<TReceipts::TxId>(Request->Get()->Record.GetTxId()),
+                NIceDb::TUpdate<TReceipts::PathId>(pathId),
+                NIceDb::TUpdate<TReceipts::Status>(Response->Record.GetStatus()));
+    }
+
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx) override {
         TTabletId selfId = Self->SelfTabletId();
         auto txId = TTxId(Request->Get()->Record.GetTxId());
@@ -505,14 +652,23 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
             {"schemeshard", selfId},
         );
 
+        const auto& record = Request->Get()->Record;
+        NIceDb::TNiceDb db(txc.DB);
+        if (record.HasSchemeObjectEvent()) {
+            if (!CheckSchemeObjectEvent(db)) {
+                return false;
+            }
+            if (Response) {
+                return true;
+            }
+        }
         txc.DB.NoMoreReadsForTx();
 
-        auto [userToken, tokenParseError] = ParseUserToken(Request->Get()->Record.GetUserToken());
+        auto [userToken, tokenParseError] = ParseUserToken(record.GetUserToken());
         if (tokenParseError) {
             Response = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(NKikimrScheme::StatusInvalidParameter, ui64(txId), ui64(selfId), "Failed to parse user token");
             return true;
         }
-        const auto& record = Request->Get()->Record;
         if (userToken) {
             UserSID = userToken->GetUserSID();
             SanitizedToken = userToken->GetSanitizedToken();
@@ -570,6 +726,10 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
             }
         }
 
+        if (record.HasSchemeObjectEvent() && (Response->IsAccepted() || Response->IsDone())) {
+            SaveSchemeObjectEvent(db);
+        }
+
         // Apply accumulated changes (changes could be empty)
         OnComplete.ApplyOnExecute(Self, txc, ctx);
 
@@ -588,13 +748,15 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
             {"schemeshard", Self->TabletID()},
         );
 
-        AuditLogModifySchemeTransaction(record, Response->Record, Self, PeerName, UserSID, SanitizedToken);
-        SendTopicCloudEventIfNeeded(record, Response->Record, Self, PeerName, UserSID);
+        if (!Response->Record.HasOriginalTxId() && !record.GetSchemeObjectEvent().GetLookupOnly()) {
+            AuditLogModifySchemeTransaction(record, Response->Record, Self, PeerName, UserSID, SanitizedToken);
+            SendTopicCloudEventIfNeeded(record, Response->Record, Self, PeerName, UserSID);
 
-        //NOTE: Double audit output into the common log as a way to ease
-        // transition to a new auditlog stream.
-        // Should be removed when no longer needed.
-        AuditLogModifySchemeTransactionDeprecated(record, Response->Record, Self, UserSID);
+            //NOTE: Double audit output into the common log as a way to ease
+            // transition to a new auditlog stream.
+            // Should be removed when no longer needed.
+            AuditLogModifySchemeTransactionDeprecated(record, Response->Record, Self, UserSID);
+        }
 
         const TActorId sender = Request->Sender;
         const ui64 cookie = Request->Cookie;

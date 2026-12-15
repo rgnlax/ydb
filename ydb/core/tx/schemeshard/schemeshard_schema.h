@@ -2794,6 +2794,22 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<Id, NextSeqNo>;
     };
 
+    struct SchemeObjectEventReceipts : Table<144> {
+        struct ReplicationOwnerId : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct ReplicationPathId : Column<2, NScheme::NTypeIds::Uint64> {};
+        struct TargetId : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct ProducerId : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct SeqNo : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct Fingerprint : Column<6, NScheme::NTypeIds::Uint64> {};
+        struct TxId : Column<7, NScheme::NTypeIds::Uint64> {};
+        struct PathId : Column<8, NScheme::NTypeIds::Uint64> {};
+        struct Status : Column<9, NScheme::NTypeIds::Uint32> { using Type = NKikimrScheme::EStatus; };
+
+        using TKey = TableKey<ReplicationOwnerId, ReplicationPathId, TargetId, ProducerId>;
+        using TColumns = TableColumns<ReplicationOwnerId, ReplicationPathId, TargetId, ProducerId,
+            SeqNo, Fingerprint, TxId, PathId, Status>;
+    };
+
     using TTables = SchemaTables<
         DatabaseFreezes,
         Paths,
@@ -2935,7 +2951,8 @@ struct Schema : NIceDb::Schema {
         SetColumnConstraintShardStatus,
         TestShardSet,
         SchemeObjectEventsOutbox,
-        SchemeObjectEventsOutboxState
+        SchemeObjectEventsOutboxState,
+        SchemeObjectEventReceipts
     >;
 
     static constexpr ui64 SysParam_NextPathId = 1;
