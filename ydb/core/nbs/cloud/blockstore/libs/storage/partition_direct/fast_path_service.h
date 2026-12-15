@@ -43,7 +43,7 @@ private:
     const IArenaAllocatorPtr ArenaAllocator;
     // Chaos controllers are indexed by DirectBlockGroup index.
     const TVector<NTransport::IChaosInjectorControlPtr> ChaosInjectorControls;
-    const TVector<TRegionPtr> Regions;   // 4 GiB each
+    TVector<TRegionPtr> Regions;   // 4 GiB each
 
     TLogTitle LogTitle;
     std::atomic<ui64> SequenceGenerator;
@@ -54,6 +54,7 @@ private:
 
     TVolumeCounters Counters;
     TVChunkCounters VChunkCounters;
+    mutable TAdaptiveLock GeometryLock;
     TVolumeConfigPtr VolumeConfig;
 
     // Accessed only from the partition actor thread.
@@ -112,6 +113,10 @@ public:
 
     // IPartitionDirectService implementation
     TVolumeConfigPtr GetVolumeConfig() const override;
+    void Grow(
+        ui64 blockCount,
+        ITouchedProvider* touchedProvider,
+        const TVChunkConfigs& vChunkConfigs);
 
     void ScheduleAfterDelay(
         NYdb::NBS::TExecutorPtr executor,
@@ -190,6 +195,7 @@ public:
         std::optional<size_t> dbgIndex = std::nullopt) const;
 
 private:
+    TRegionPtr GetRegion(size_t regionIndex) const;
     void OnRegionStopped(size_t regionIndex);
     void OnAllRegionsStopped();
 

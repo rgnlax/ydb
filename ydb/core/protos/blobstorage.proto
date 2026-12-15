@@ -1885,6 +1885,12 @@ message TEvControllerAllocateDDiskBlockGroup {
         }
         repeated TDeleteDDisk DeleteDDisks = 7;
 
+        message TGrowDirectBlockGroup {
+            optional uint32 NumChunksPerDDisk = 1;
+            repeated NKikimrBlobStorage.NDDisk.TDDiskId ExpectedDDiskId = 2;
+            repeated NKikimrBlobStorage.NDDisk.TDDiskId ExpectedPersistentBufferDDiskId = 3;
+        }
+        optional TGrowDirectBlockGroup GrowDirectBlockGroup = 8;
     }
     repeated TDirectBlockGroupOperation DirectBlockGroupOperations = 5;
 }
@@ -1913,6 +1919,7 @@ message TEvControllerAllocateDDiskBlockGroupResult {
         repeated NKikimrBlobStorage.NDDisk.TDDiskId DDiskId = 2; // a set of DDisk for this direct block group
         repeated NKikimrBlobStorage.NDDisk.TDDiskId PersistentBufferDDiskId = 3; // persistent buffers
         optional bool Error = 4; // if an error has occured while processing this item
+        optional uint32 ConfirmedNumChunksPerDDisk = 5;
     }
     repeated TDirectBlockGroup DirectBlockGroups = 4;
 }

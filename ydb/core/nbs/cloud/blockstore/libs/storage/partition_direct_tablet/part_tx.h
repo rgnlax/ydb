@@ -91,6 +91,7 @@ struct TTxPartition
     struct TStoreVolumeConfig
     {
         const NKikimrBlockStore::TVolumeConfig VolumeConfig;
+        TVChunkConfigs NewVChunkConfigs;
 
         explicit TStoreVolumeConfig(
             NKikimrBlockStore::TVolumeConfig volumeConfig)
@@ -99,7 +100,7 @@ struct TTxPartition
 
         void Clear()
         {
-            // nothing to do
+            NewVChunkConfigs.clear();
         }
     };
 

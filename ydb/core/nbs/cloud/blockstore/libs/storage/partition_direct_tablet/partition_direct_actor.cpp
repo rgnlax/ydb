@@ -8,6 +8,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/common/memory/arena_allocator.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/nbs_frontend/blockstore_facade.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/service/volume_config.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/api/service.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/counters_helpers.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/classic_volume.h>
@@ -551,13 +552,27 @@ void TPartitionActor::AllocateDDiskBlockGroup(const NActors::TActorContext& ctx)
         THolder<IEventBase>(request.release()));
 }
 
-void TPartitionActor::RetryInitialAllocation(const NActors::TActorContext& ctx)
+void TPartitionActor::RetryAllocation(
+    const TEvents::TEvWakeup::TPtr& ev,
+    const TActorContext& ctx)
 {
+    if (const auto cookie = ev->Get()->Tag) {
+        const auto it = BscRequestsInFlight.find(cookie);
+        if (it != BscRequestsInFlight.end() && it->second == EBscRequest::Grow) {
+            // Growth is idempotent and never overlaps membership changes.
+            // Discard the pipe as well as the cookie on a lost response.
+            StopBscProxy(ctx);
+            ScheduleVolumeUpdateRetry(ctx);
+        }
+        return;
+    }
     if (!InitialAllocationRetryScheduled) {
         return;
     }
     InitialAllocationRetryScheduled = false;
-    if (!DDiskBlockGroupAllocated && BscRequestsInFlight.empty()) {
+    if (VolumeUpdate && DDiskBlockGroupAllocated && !PendingVolumeConfigStores) {
+        ApplyVolumeUpdate(ctx);
+    } else if (!DDiskBlockGroupAllocated && BscRequestsInFlight.empty()) {
         AllocateDDiskBlockGroup(ctx);
     }
 }
@@ -837,6 +852,9 @@ void TPartitionActor::HandleControllerAllocateDDiskBlockGroupResult(
         case EBscRequest::InitialAllocation:
             HandleInitialAllocationResult(ev, ctx);
             break;
+        case EBscRequest::Grow:
+            HandleGrowResult(ev->Get()->Record, ctx);
+            break;
         case EBscRequest::AddHost:
             HandleAddHostAllocationResult(ev, ctx);
             break;
@@ -920,8 +938,145 @@ void TPartitionActor::ReplyUpdateVolumeConfig(
     ctx.Send(ev->Sender, response.release());
 }
 
+ui32 TPartitionActor::GetRequestedVChunksPerGroup() const
+{
+    const auto& config = VolumeUpdate->Get()->Record.GetVolumeConfig();
+    return GetVChunkCountPerDirectBlockGroup(
+        GetRegionCount(
+            config.GetPartitions(0).GetBlockCount(),
+            config.GetBlockSize(),
+            StorageConfig->GetVChunkSize()),
+        DefaultVolumeDirectBlockGroupCount);
+}
+
+void TPartitionActor::ScheduleVolumeUpdateRetry(const TActorContext& ctx)
+{
+    if (!InitialAllocationRetryScheduled) {
+        InitialAllocationRetryScheduled = true;
+        ctx.Schedule(
+            InitialAllocationRetryDelay.GetDelayAndIncrease(),
+            new TEvents::TEvWakeup());
+    }
+}
+
+void TPartitionActor::ApplyVolumeUpdate(const TActorContext& ctx)
+{
+    if (VolumeConfig.GetVersion() ==
+        VolumeUpdate->Get()->Record.GetVolumeConfig().GetVersion())
+    {
+        return ConfirmVolumeUpdate(ctx);
+    }
+    if (!FastPathService || AddHostInFlight || RemoveHostInFlight ||
+        !BscRequestsInFlight.empty())
+    {
+        return ScheduleVolumeUpdateRetry(ctx);
+    }
+
+    const auto requested = GetRequestedVChunksPerGroup();
+    if (requested == GetInitialVChunksPerGroup()) {
+        ++PendingVolumeConfigStores;
+        ExecuteTx(ctx, CreateTx<TStoreVolumeConfig>(
+            VolumeUpdate->Get()->Record.GetVolumeConfig()));
+        return;
+    }
+
+    auto request = MakeAllocateDDiskBlockGroupRequest();
+    for (const auto& group:
+         DirectBlockGroupsConnections.GetDirectBlockGroupConnections())
+    {
+        const auto groupId = request->Record.DirectBlockGroupOperationsSize();
+        auto* operation = request->Record.AddDirectBlockGroupOperations();
+        operation->SetDirectBlockGroupId(groupId);
+        auto* grow = operation->MutableGrowDirectBlockGroup();
+        grow->SetNumChunksPerDDisk(requested);
+        for (const auto& slot: group.GetConnections()) {
+            if (slot.GetRemovedFromBSC()) {
+                continue;
+            }
+            *grow->AddExpectedDDiskId() = slot.GetDDiskId();
+            *grow->AddExpectedPersistentBufferDDiskId() =
+                slot.GetPersistentBufferDDiskId();
+        }
+        if (grow->ExpectedDDiskIdSize() < DirectBlockGroupHostCount) {
+            return ScheduleVolumeUpdateRetry(ctx);
+        }
+    }
+    SendToBsc(ctx, EBscRequest::Grow, THolder<IEventBase>(request.release()));
+}
+
+void TPartitionActor::HandleGrowResult(
+    const NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult& result,
+    const TActorContext& ctx)
+{
+    const auto requested = GetRequestedVChunksPerGroup();
+    if (!result.HasStatus() || result.GetStatus() != NKikimrProto::OK ||
+        result.DirectBlockGroupsSize() != DefaultVolumeDirectBlockGroupCount)
+    {
+        LOG_ERROR(
+            ctx,
+            NKikimrServices::NBS_PARTITION,
+            "%s Failed to reserve space for volume growth: %s",
+            LogTitle.GetWithTime().c_str(),
+            result.GetErrorReason().c_str());
+        return ScheduleVolumeUpdateRetry(ctx);
+    }
+    for (size_t groupId = 0; groupId < DefaultVolumeDirectBlockGroupCount; ++groupId) {
+        const auto& group = result.GetDirectBlockGroups(groupId);
+        if (!group.HasDirectBlockGroupId() ||
+            group.GetDirectBlockGroupId() != groupId || group.GetError() ||
+            group.GetConfirmedNumChunksPerDDisk() != requested)
+        {
+            LOG_ERROR(
+                ctx,
+                NKikimrServices::NBS_PARTITION,
+                "%s Missing growth confirmation for group %zu",
+                LogTitle.GetWithTime().c_str(),
+                groupId);
+            return ScheduleVolumeUpdateRetry(ctx);
+        }
+    }
+    ++PendingVolumeConfigStores;
+    ExecuteTx(ctx, CreateTx<TStoreVolumeConfig>(
+        VolumeUpdate->Get()->Record.GetVolumeConfig()));
+}
+
+void TPartitionActor::CompleteVolumeUpdate(const TActorContext& ctx)
+{
+    const auto blocks = VolumeConfig.GetPartitions(0).GetBlockCount();
+    const bool grow = blocks > FastPathService->GetVolumeConfig()->BlockCount;
+    if (grow) {
+        FastPathService->Grow(blocks, &TouchedVChunks, VChunkConfigs);
+    }
+    if (Session) {
+        Session->UpdateVolume(VolumeConfig, FastPathService->GetVolumeConfig());
+    }
+    ConfirmVolumeUpdate(ctx);
+}
+
+void TPartitionActor::ConfirmVolumeUpdate(const TActorContext& ctx)
+{
+    if (LoadActorAdapter) {
+        const auto error = GetNbsService()->VhostServer->UpdateEndpoint(
+            GetSocketPath(),
+            VolumeConfig.GetPartitions(0).GetBlockCount());
+        if (HasError(error)) {
+            LOG_ERROR(
+                ctx,
+                NKikimrServices::NBS_PARTITION,
+                "%s Failed to resize the vhost endpoint: %s",
+                LogTitle.GetWithTime().c_str(),
+                FormatError(error).c_str());
+            return ScheduleVolumeUpdateRetry(ctx);
+        }
+    }
+
+    ReplyUpdateVolumeConfig(ctx, VolumeUpdate, NKikimrBlockStore::OK);
+    VolumeUpdate.Reset();
+    InitialAllocationRetryDelay.Reset();
+}
+
 void TPartitionActor::HandleUpdateVolumeConfig(
-    const NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr& ev,
+    NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr& ev,
     const NActors::TActorContext& ctx)
 {
     const auto* msg = ev->Get();
@@ -933,37 +1088,59 @@ void TPartitionActor::HandleUpdateVolumeConfig(
         LogTitle.GetWithTime().c_str(),
         msg->Record.GetVolumeConfig().GetVersion());
 
-    if (DDiskBlockGroupAllocated) {
-        // The config is already applied. SchemeShard aborts on any status
-        // other than OK or ERROR_UPDATE_IN_PROGRESS. Answer a repeated
-        // delivery of the applied config and a newer alter (resize) with OK.
-        // Capacity is not grown yet: do not persist or reallocate, so IO
-        // bounds stay at the original size until grow is implemented.
-        const ui64 appliedVersion = VolumeConfig.GetVersion();
-        const ui64 requestedVersion =
-            msg->Record.GetVolumeConfig().GetVersion();
-
-        LOG_INFO(
-            ctx,
-            NKikimrServices::NBS_PARTITION,
-            "%s Already has ddisk connections, applied version %lu, "
-            "requested version %lu, status OK",
-            LogTitle.GetWithTime().c_str(),
-            appliedVersion,
-            requestedVersion);
-
-        ReplyUpdateVolumeConfig(ctx, ev, NKikimrBlockStore::OK);
-        return;
-    }
-
     const auto& volumeConfig = msg->Record.GetVolumeConfig();
-    Y_ABORT_UNLESS(volumeConfig.PartitionsSize() == 1);
-
-    if (!IsSupportedBlockSize(volumeConfig.GetBlockSize())) {
+    if (VolumeUpdate) {
+        const auto& pending = VolumeUpdate->Get()->Record;
+        if (pending.GetTxId() == msg->Record.GetTxId() &&
+            pending.GetVolumeConfig().SerializeAsString() == volumeConfig.SerializeAsString())
+        {
+            VolumeUpdate = std::move(ev);
+            return;
+        }
+        return ReplyUpdateVolumeConfig(
+            ctx, ev, NKikimrBlockStore::ERROR_UPDATE_IN_PROGRESS);
+    }
+    if (VolumeConfig.PartitionsSize()) {
+        if (volumeConfig.GetVersion() == VolumeConfig.GetVersion() &&
+            volumeConfig.SerializeAsString() == VolumeConfig.SerializeAsString())
+        {
+            if (!DDiskBlockGroupAllocated) {
+                AllocateDDiskBlockGroup(ctx);
+            }
+            return ReplyUpdateVolumeConfig(ctx, ev, NKikimrBlockStore::OK);
+        }
+        if (volumeConfig.GetVersion() <= VolumeConfig.GetVersion()) {
+            return ReplyUpdateVolumeConfig(
+                ctx, ev, NKikimrBlockStore::ERROR_UPDATE_IN_PROGRESS);
+        }
+        if (volumeConfig.PartitionsSize() != 1 ||
+            volumeConfig.GetBlockSize() != VolumeConfig.GetBlockSize() ||
+            volumeConfig.GetDiskId() != VolumeConfig.GetDiskId() ||
+            volumeConfig.GetPartitions(0).GetBlockCount() >
+                MaxVolumeSize / VolumeConfig.GetBlockSize() ||
+            ((DDiskBlockGroupAllocated || !volumeConfig.GetSizeDecreaseAllowed()) &&
+             volumeConfig.GetPartitions(0).GetBlockCount() <
+                 VolumeConfig.GetPartitions(0).GetBlockCount()))
+        {
+            LOG_ERROR(
+                ctx,
+                NKikimrServices::NBS_PARTITION,
+                "%s Incompatible direct partition configuration",
+                LogTitle.GetWithTime().c_str());
+            return ReplyUpdateVolumeConfig(
+                ctx, ev, NKikimrBlockStore::ERROR_UPDATE_IN_PROGRESS);
+        }
+    }
+    if (volumeConfig.PartitionsSize() != 1 ||
+        !IsSupportedBlockSize(volumeConfig.GetBlockSize()) ||
+        !volumeConfig.GetPartitions(0).GetBlockCount() ||
+        volumeConfig.GetPartitions(0).GetBlockCount() >
+            MaxVolumeSize / volumeConfig.GetBlockSize())
+    {
         LOG_ERROR(
             ctx,
             NKikimrServices::NBS_PARTITION,
-            "%s Unsupported block size: %u",
+            "%s Unsupported partition geometry, block size: %u",
             LogTitle.GetWithTime().c_str(),
             volumeConfig.GetBlockSize());
 
@@ -971,17 +1148,12 @@ void TPartitionActor::HandleUpdateVolumeConfig(
         return;
     }
 
-    LOG_INFO(
-        ctx,
-        NKikimrServices::NBS_PARTITION,
-        "%s Handle UpdateVolumeConfig request VolumeConfig: %s",
-        LogTitle.GetWithTime().c_str(),
-        volumeConfig.DebugString().c_str());
-
+    VolumeUpdate = std::move(ev);
+    if (DDiskBlockGroupAllocated) {
+        return ApplyVolumeUpdate(ctx);
+    }
     ++PendingVolumeConfigStores;
     ExecuteTx(ctx, CreateTx<TStoreVolumeConfig>(volumeConfig));
-
-    ReplyUpdateVolumeConfig(ctx, ev, NKikimrBlockStore::OK);
 }
 
 void TPartitionActor::HandleStatVolume(
@@ -1135,6 +1307,9 @@ void TPartitionActor::SendToBsc(
 
     const ui64 cookie = NextBscCookie++;
     BscRequestsInFlight[cookie] = kind;
+    if (kind == EBscRequest::Grow) {
+        ctx.Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup(cookie));
+    }
 
     if (!BscProxy) {
         BscProxy = ctx.Register(new TBscProxy(SelfId(), LogTitle));
@@ -1193,7 +1368,7 @@ STFUNC(TPartitionActor::StateWork)
         ev->Sender.LocalId());
 
     switch (ev->GetTypeRewrite()) {
-        CFunc(TEvents::TEvWakeup::EventType, RetryInitialAllocation);
+        HFunc(TEvents::TEvWakeup, RetryAllocation);
         HFunc(
             TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult,
             HandleControllerAllocateDDiskBlockGroupResult);
