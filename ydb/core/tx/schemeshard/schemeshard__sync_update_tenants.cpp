@@ -14,14 +14,56 @@ using namespace NTabletFlatExecutor;
 
 struct TSchemeShard::TTxSyncTenant : public TSchemeShard::TRwTxBase {
     TPathId PathId;
+    TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr Ev;
     TSideEffects SideEffects;
 
-    TTxSyncTenant(TSelf *self, TPathId pathId)
+    TTxSyncTenant(TSelf *self, TPathId pathId, TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev)
         : TRwTxBase(self)
           , PathId(pathId)
+          , Ev(ev)
     {}
 
     TTxType GetTxType() const override { return TXTYPE_SYNC_TENANT; }
+
+    NKikimrScheme::EStatus SyncDatabaseOwner(TTransactionContext& txc) {
+        const auto& record = Ev->Get()->Record;
+        const auto& state = record.GetDatabaseOwnerState();
+        const auto& link = Self->SubDomainsLinks.GetLink(PathId);
+        const auto& domain = *Self->SubDomains.at(PathId);
+        const auto& current = domain.DatabaseOwnerState;
+        if (link.ActorId != Ev->Sender || link.Generation != record.GetGeneration()
+            || state.GetGeneration() != record.GetGeneration()
+            || domain.GetTenantSchemeShardID() != TTabletId(record.GetTabletID())
+            || domain.DatabaseReplicationOwner != record.GetDatabaseReplicationOwner()
+            || state.GetGeneration() < current.GetGeneration()
+            || (state.GetGeneration() == current.GetGeneration() && state.GetRevision() < current.GetRevision()))
+        {
+            return NKikimrScheme::StatusPreconditionFailed;
+        }
+        if (current.GetRevoked()
+            || (state.GetRevoked() && (!state.GetCommittedTxId() || state.GetCommittedTxId() != current.GetPendingTxId())))
+        {
+            return NKikimrScheme::StatusPreconditionFailed;
+        }
+        if (state.GetPendingTxId()) {
+            auto path = TPath::Init(PathId, Self);
+            if (!Self->IsDatabaseReplica(path) || state.GetRevoked() || Self->IsReadOnlyMode) {
+                return NKikimrScheme::StatusPreconditionFailed;
+            }
+            if (path.IsUnderOperation()) {
+                return NKikimrScheme::StatusMultipleModifications;
+            }
+        }
+        if (state.GetGeneration() == current.GetGeneration() && state.GetRevision() == current.GetRevision()) {
+            return state.GetPendingTxId() == current.GetPendingTxId()
+                ? NKikimrScheme::StatusSuccess : NKikimrScheme::StatusPreconditionFailed;
+        }
+        if (state.GetRevision() || state.GetRevoked() || current.GetPendingTxId()) {
+            NIceDb::TNiceDb db(txc.DB);
+            Self->PersistDatabaseOwnerState(db, PathId, state);
+        }
+        return NKikimrScheme::StatusSuccess;
+    }
 
     void DoExecute(TTransactionContext &txc, const TActorContext &ctx) override {
         YDB_LOG_DEBUG_CTX(ctx, "TTxSyncTenant DoExecute",
@@ -29,7 +71,20 @@ struct TSchemeShard::TTxSyncTenant : public TSchemeShard::TRwTxBase {
             {"schemeshard", Self->TabletID()},
         );
         Y_ABORT_UNLESS(Self->IsDomainSchemeShard);
+        if (!Self->SubDomains.contains(PathId) || !Self->PathsById.contains(PathId) || Self->PathsById.at(PathId)->Dropped()) {
+            return;
+        }
 
+        const auto& record = Ev->Get()->Record;
+        if (record.HasDatabaseOwnerState()) {
+            const auto status = SyncDatabaseOwner(txc);
+            if (record.GetDatabaseOwnerState().GetPendingTxId()) {
+                auto reply = MakeHolder<TEvSchemeShard::TEvUpdateTenantSchemeShard>(Self->TabletID(), Self->Generation());
+                *reply->Record.MutablePreparedDatabaseOwner() = record.GetDatabaseOwnerState();
+                reply->Record.SetDatabaseOwnerStatus(status);
+                SideEffects.Send(Ev->Sender, reply.Release());
+            }
+        }
         SideEffects.UpdateTenants({PathId});
         SideEffects.ApplyOnExecute(Self, txc, ctx);
     }
@@ -42,8 +97,8 @@ struct TSchemeShard::TTxSyncTenant : public TSchemeShard::TRwTxBase {
     }
 };
 
-NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxSyncTenant(TPathId pathId) {
-    return new TTxSyncTenant(this, pathId);
+NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxSyncTenant(TPathId pathId, TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev) {
+    return new TTxSyncTenant(this, pathId, ev);
 }
 
 struct TSchemeShard::TTxUpdateTenant : public TSchemeShard::TRwTxBase {

@@ -1840,6 +1840,14 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
         DescribeChildren(path);
     }
 
+    if ((Params.HasExpectedDatabaseReplicationOwner() || Params.HasExpectedDatabaseMapping())
+        && path.Base()->IsDomainRoot() && (path.DomainInfo()->DatabaseOwnerState.GetPendingTxId()
+            || (path.Base()->IsRoot() && Self->PendingDatabaseOwnerTxId)))
+    {
+        Result->Record.SetStatus(NKikimrScheme::StatusMultipleModifications);
+        Result->Record.SetReason("Database ownership transfer is pending");
+        return std::move(Result);
+    }
     if (Params.HasExpectedDatabaseReplicationOwner()) {
         NKikimrSchemeOp::TReplicateDatabase guard;
         guard.SetReplicationOwner(Params.GetExpectedDatabaseReplicationOwner());

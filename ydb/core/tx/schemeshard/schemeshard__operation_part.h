@@ -187,6 +187,8 @@ public:
 // of the base context makes such improper uses a compilation error.
 struct TProposeContext : TOperationContext {
     TMemoryChanges& MemChanges;
+    bool PrepareDatabaseOwnerChange = false;
+    bool DatabaseOwnerPrepared = false;
 
     TProposeContext(
             TSchemeShard* ss,
