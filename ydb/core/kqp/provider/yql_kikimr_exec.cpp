@@ -2579,21 +2579,26 @@ public:
                             )) {
                                 return SyncError();
                             }
-                        } else if (name == "keyBloomFilter") {
-                            auto val = to_lower(TString(setting.Value().Cast<TCoAtom>().Value()));
+                        } else if (name == "keyBloomFilter" || name == "storeExternalBlobs") {
+                            const auto val = to_lower(TString(setting.Value().Cast<TCoAtom>().Value()));
+                            Ydb::FeatureFlag::Status flag;
                             if (val == "enabled") {
-                                alterTableRequest.set_set_key_bloom_filter(Ydb::FeatureFlag::ENABLED);
+                                flag = Ydb::FeatureFlag::ENABLED;
                             } else if (val == "disabled") {
-                                alterTableRequest.set_set_key_bloom_filter(Ydb::FeatureFlag::DISABLED);
+                                flag = Ydb::FeatureFlag::DISABLED;
                             } else {
                                 auto errText = TStringBuilder() << "Unknown feature flag '"
                                     << val
-                                    << "' for key bloom filter";
+                                    << "' for " << (name == "keyBloomFilter" ? "key bloom filter" : "store external blobs");
                                 ctx.AddError(TIssue(ctx.GetPosition(setting.Value().Cast<TCoAtom>().Pos()),
                                     errText));
                                 return SyncError();
                             }
-
+                            if (name == "keyBloomFilter") {
+                                alterTableRequest.set_set_key_bloom_filter(flag);
+                            } else {
+                                alterTableRequest.mutable_alter_storage_settings()->set_store_external_blobs(flag);
+                            }
                         } else if (name == "readReplicasSettings") {
                             if (!ParseReadReplicasSettings(*alterTableRequest.mutable_set_read_replicas_settings(), setting, ctx)) {
                                 return SyncError();

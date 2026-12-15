@@ -949,8 +949,7 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
 
         // Apply storage settings to the default column family
         if (req->has_alter_storage_settings()) {
-            if (!families.ApplyStorageSettings(req->alter_storage_settings(), &code,
-                                            &error)) {
+            if (!families.ApplyStorageSettings(req->alter_storage_settings(), &code, &error, true)) {
                 return false;
             }
         }
