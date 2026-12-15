@@ -1257,6 +1257,17 @@ message AnalyzeMetadata {
     optional float progress = 5;
 }
 
+// Remove a changefeed only if all specified conditions still match.
+// A replacement at the same path is left intact and counts as a successful no-op.
+message DropChangefeedIf {
+    string name = 1;
+    // Transaction that created the changefeed, as reported by DescribeTopic.
+    uint64 expected_create_tx_id = 2;
+    // Transaction that created the parent table, as reported by DescribeTable.
+    uint64 expected_table_create_tx_id = 3;
+    map<string, string> expected_attributes = 4;
+}
+
 // Alter table with given path
 message AlterTableRequest {
     // Session identifier
@@ -1320,6 +1331,8 @@ message AlterTableRequest {
     repeated TableMultiColumnStatistics add_statistics = 28;
     // Remove multi-column table statistics (by its names)
     repeated string drop_statistics = 29;
+    // Mutually exclusive with drop_changefeeds so older servers cannot perform an unconditional drop.
+    DropChangefeedIf drop_changefeed_if = 30;
 }
 
 message AlterTableResponse {

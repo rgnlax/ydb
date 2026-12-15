@@ -224,7 +224,8 @@ class TReplication::TImpl: public TLagProvider {
         }
         for (const auto& [_, object] : SchemaSync.Objects) {
             if (object.State == ESchemaObjectState::Active) {
-                request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
+                request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind,
+                    object.Kind == ETargetKind::Table && HeldTargets.contains(object.TargetId)});
             }
         }
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();

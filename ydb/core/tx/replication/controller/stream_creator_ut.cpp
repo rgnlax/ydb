@@ -1,6 +1,7 @@
 #include "dst_creator.h"
 #include "private_events.h"
 #include "stream_creator.h"
+#include "stream_remover.h"
 #include "target_table.h"
 #include "target_transfer.h"
 
@@ -848,6 +849,42 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         const auto result = setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(setup.Parent);
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->CreatedAt, TRowVersion(101, 42));
+    }
+
+    Y_UNIT_TEST_TWIN(CatalogCleanupAfterLostCreateResultRequiresMatchingOwner, OwnFeed) {
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto parent = runtime.AllocateEdgeActor();
+        const auto proxy = runtime.AllocateEdgeActor();
+        const auto remover = runtime.Register(CreateStreamRemover(parent, proxy, 1, 2,
+            TReplication::ETargetKind::Table, "/Root/Table", "feed", "101", TString("/Root/Replica")));
+        runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(parent);
+        runtime.Send(remover, parent, new TEvPrivate::TEvAllowDropStream());
+        const auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
+        Ydb::Table::DescribeTableResult table;
+        auto* feed = table.add_changefeeds();
+        feed->set_name("feed");
+        feed->set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+        feed->set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        const auto marker = OwnFeed ? R"({"id":"1","path":"/Root/Replica"})" : R"({"id":"2","path":"/Root/Other"})";
+        (*feed->mutable_attributes())["__async_replication"] = marker;
+        runtime.Send(new IEventHandle(remover, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
+            0, describe->Cookie));
+
+        if (OwnFeed) {
+            const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(proxy);
+            const auto& settings = std::get<NYdb::NTable::TAlterTableSettings>(request->Get()->GetArgs());
+            UNIT_ASSERT(settings.DropChangefeeds_.empty());
+            UNIT_ASSERT(settings.DropChangefeedIf_);
+            UNIT_ASSERT_VALUES_EQUAL(settings.DropChangefeedIf_->Name, "feed");
+            UNIT_ASSERT_VALUES_EQUAL(settings.DropChangefeedIf_->ExpectedTableCreateTxId, 101);
+            UNIT_ASSERT_VALUES_EQUAL(settings.DropChangefeedIf_->ExpectedAttributes.at("__async_replication"), marker);
+            runtime.Send(new IEventHandle(remover, proxy, new TEvYdbProxy::TEvAlterTableResponse(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {})), 0, request->Cookie));
+        }
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvDropStreamResult>(parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
     }
 
     Y_UNIT_TEST(ExplicitStreamPathUsedForIndexTable) {

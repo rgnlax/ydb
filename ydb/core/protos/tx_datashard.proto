@@ -682,6 +682,7 @@ message TMoveTable {
     optional string DstPath = 4;
 
     repeated TRemapIndexPathId ReMapIndexes = 5;
+    repeated NKikimrProto.TPathID DropCdcStreamPathId = 6;
 }
 
 message TMoveIndex {

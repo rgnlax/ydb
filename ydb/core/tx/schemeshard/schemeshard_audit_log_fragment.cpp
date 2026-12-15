@@ -544,10 +544,12 @@ TVector<TString> ExtractChangingPaths(const NKikimrSchemeOp::TModifyScheme& tx) 
         break;
     case NKikimrSchemeOp::EOperationType::ESchemeOpDropCdcStream:
         {
-            const auto& tablePath = NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetDropCdcStream().GetTableName()});
-            // Add entry for each stream being dropped
-            for (const auto& streamName : tx.GetDropCdcStream().GetStreamName()) {
-                result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), tx.GetDropCdcStream().GetTableName(), streamName}));
+            const auto& op = tx.GetDropCdcStream();
+            if (op.HasDropIf()) {
+                result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), op.GetTableName(), op.GetDropIf().name()}));
+            }
+            for (const auto& streamName : op.GetStreamName()) {
+                result.emplace_back(NKikimr::JoinPath({tx.GetWorkingDir(), op.GetTableName(), streamName}));
             }
         }
         break;

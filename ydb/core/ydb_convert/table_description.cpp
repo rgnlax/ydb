@@ -104,7 +104,7 @@ static THashSet<EAlterOperationKind> GetAlterOperationKindsImpl(const TRequest* 
         ops.emplace(EAlterOperationKind::AddChangefeed);
     }
 
-    if (req->drop_changefeeds_size()) {
+    if (req->drop_changefeeds_size() || req->has_drop_changefeed_if()) {
         ops.emplace(EAlterOperationKind::DropChangefeed);
     }
 
@@ -813,7 +813,7 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
         return false;
     }
 
-    if (req->drop_changefeeds_size() != 1 && OpType == EAlterOperationKind::DropChangefeed) {
+    if (req->drop_changefeeds_size() + req->has_drop_changefeed_if() != 1 && OpType == EAlterOperationKind::DropChangefeed) {
         code = Ydb::StatusIds::UNSUPPORTED;
         error = "Only one changefeed can be removed by one operation";
         return false;
@@ -849,6 +849,12 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
         auto op = modifyScheme->MutableDropCdcStream();
         op->AddStreamName(drop);
         op->SetTableName(name);
+    }
+    if (req->has_drop_changefeed_if()) {
+        modifyScheme->SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpDropCdcStream);
+        auto* op = modifyScheme->MutableDropCdcStream();
+        op->SetTableName(name);
+        op->MutableDropIf()->CopyFrom(req->drop_changefeed_if());
     }
 
     for (const auto &add : req->add_changefeeds()) {
