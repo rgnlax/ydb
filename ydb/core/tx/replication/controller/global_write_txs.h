@@ -4,9 +4,11 @@
 
 #include <ydb/core/base/row_version.h>
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tx/replication/common/worker_id.h>
 
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
+#include <util/generic/set.h>
 #include <util/generic/vector.h>
 
 #include <optional>
@@ -14,7 +16,8 @@
 
 namespace NKikimr::NReplication::NController {
 
-using TPendingWriteVersions = TMap<TRowVersion, THashSet<ui32>>;
+using TWriteTxRequester = std::tuple<ui32, ui64, TWorkerId>; // service node, request cookie, exact worker
+using TPendingWriteVersions = TMap<TRowVersion, THashSet<TWriteTxRequester>>;
 using TIndexBuilds = TMap<std::pair<ui64, ui64>, NKikimrReplication::TIndexBuildState>;
 
 struct TGlobalWriteTxsConfig {
@@ -73,6 +76,10 @@ public:
         TAllocatedTxIds::TPtr allocatedTxIds,
         TAssignedTxIds assignedTxIds);
 
+    bool CanReserveExactVersions(ui64 limit, const TPendingWriteVersions& pending,
+        const TSet<TRowVersion>& requested = {}) const;
+    bool StartExactIndexJoin(const TRowVersion& joinVersion, ui64 limit, const TPendingWriteVersions& pending);
+    std::optional<TAssignedWriteTx> AssignExactWriteTx(const TRowVersion& end, ui64 committingWriteTxId);
     TWriteTxAssignment AssignTableWriteTxs(
         const TPendingWriteVersions& pendingVersions,
         const TIndexBuilds& indexBuilds,
@@ -87,6 +94,7 @@ public:
     std::optional<TAssignedWriteTx> GetWriteTxToCommit() const;
     std::optional<TAssignedWriteTx> FindWriteTx(ui64 writeTxId) const;
     void ConfirmWriteTxCommit(ui64 writeTxId);
+    void DiscardAssignments();
 
     const TAssignedTxIds& GetAssignedTxIds() const;
     TGlobalWriteTxsDiff ExtractChanges();

@@ -2071,6 +2071,15 @@ static Ydb::Table::AlterTableRequest MakeAlterTableProtoRequest(
     for (const auto& name : settings.DropChangefeeds_) {
         request.add_drop_changefeeds(TStringType{name});
     }
+    if (const auto& drop = settings.DropChangefeedIf_) {
+        auto* condition = request.mutable_drop_changefeed_if();
+        condition->set_name(TStringType{drop->Name});
+        condition->set_expected_create_tx_id(drop->ExpectedCreateTxId);
+        condition->set_expected_table_create_tx_id(drop->ExpectedTableCreateTxId);
+        for (const auto& [key, value] : drop->ExpectedAttributes) {
+            (*condition->mutable_expected_attributes())[TStringType{key}] = TStringType{value};
+        }
+    }
 
     if (settings.AlterStorageSettings_) {
         request.mutable_alter_storage_settings()->CopyFrom(settings.AlterStorageSettings_->GetProto());

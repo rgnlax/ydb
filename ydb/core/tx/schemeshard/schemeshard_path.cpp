@@ -445,6 +445,21 @@ const TPath::TChecker& TPath::TChecker::NotAsyncReplicaTable(EStatus status) con
         << " (" << BasicPathInfo(Path.Base()) << ")");
 }
 
+const TPath::TChecker& TPath::TChecker::NotAsyncReplicaTableUnlessOwnedBy(const TPathId& owner, bool rowOnly) const {
+    if (!Failed && owner && owner.OwnerId && owner.LocalPathId && Path.IsAsyncReplicaTable() && Path.IsCommonSensePath()) {
+        using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+        const auto& config = Path.SS->Tables.at(Path.Base()->PathId)->ReplicationConfig();
+        if (config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == owner
+            && config.GetMode() == TConfig::REPLICATION_MODE_READ_ONLY
+            && (!rowOnly || config.GetConsistencyLevel() == TConfig::CONSISTENCY_LEVEL_ROW)
+            && !Path.IsWaitingImportReplica() && !Path.IsImportingReplica())
+        {
+            return *this;
+        }
+    }
+    return NotAsyncReplicaTable();
+}
+
 const TPath::TChecker& TPath::TChecker::IsBlockStoreVolume(EStatus status) const {
     if (Failed) {
         return *this;
@@ -1689,6 +1704,18 @@ bool TPath::IsUnderMoving() const {
     Y_ABORT_UNLESS(IsResolved());
 
     return Base()->PathState == NKikimrSchemeOp::EPathState::EPathStateMoving;
+}
+
+bool TPath::IsMovingReplicationSource() const {
+    if (IsUnderMoving() && Base()->IsTable()) {
+        for (const auto& [_, childId] : Base()->GetChildren()) {
+            const auto& child = SS->PathsById.at(childId);
+            if (child->IsCdcStream() && child->DropTxId == Base()->LastTxId) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool TPath::IsUnderOutgoingIncrementalRestore() const {

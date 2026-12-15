@@ -10,9 +10,22 @@ class TTenantsManager::TTxRemoveTenant : public TTransactionBase<TTenantsManager
 public:
     TTxRemoveTenant(TEvConsole::TEvRemoveTenantRequest::TPtr ev, TTenantsManager *self)
         : TBase(self)
-        , Path(CanonizePath(ev->Get()->Record.GetRequest().path()))
-        , Request(std::move(ev))
+        , Sender(ev->Sender)
+        , Cookie(ev->Cookie)
+        , Request(std::move(ev->Get()->Record))
     {
+    }
+
+    TTxRemoveTenant(TEvConsole::TEvReplicateDatabaseRequest::TPtr ev, TTenantsManager *self)
+        : TBase(self)
+        , Sender(ev->Sender)
+        , Cookie(ev->Cookie)
+        , Replicated(true)
+    {
+        auto& record = ev->Get()->Record;
+        Request.MutableRequest()->Swap(record.MutableRemove());
+        Request.SetUserToken(record.GetUserToken());
+        Request.SetExpectedReplicationOwner(record.GetReplicationOwner());
     }
 
     bool Error(Ydb::StatusIds::StatusCode code, const TString &error,
@@ -48,17 +61,20 @@ public:
         Ydb::StatusIds::StatusCode code;
         TString error;
 
-        auto &rec = Request->Get()->Record.GetRequest();
-        auto &token = Request->Get()->Record.GetUserToken();
-        auto &peer = Request->Get()->Record.GetPeerName();
+        auto &rec = Request.GetRequest();
+        auto &token = Request.GetUserToken();
+        auto &peer = Request.GetPeerName();
 
         YDB_LOG_DEBUG_CTX(ctx, "TTxRemoveTenant execute",
-            {"ev", Request->Get()->Record.ShortDebugString()});
+            {"path", rec.path()});
 
         Response = new TEvConsole::TEvRemoveTenantResponse;
 
         if (!Self->CheckAccess(token, code, error, ctx))
             return Error(code, error, ctx);
+        if (!Replicated && Request.HasExpectedReplicationOwner()) {
+            return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Use a database replication request", ctx);
+        }
 
         auto path = CanonizePath(rec.path());
         Tenant = Self->GetTenant(path);
@@ -66,12 +82,17 @@ public:
             return Error(Ydb::StatusIds::NOT_FOUND,
                          Sprintf("Database '%s' doesn't exist", path.data()), ctx);
 
+        const auto& owner = Request.GetExpectedReplicationOwner();
+        if (owner && owner != Tenant->ReplicationOwner) {
+            return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Database is not owned by this replication generation", ctx);
+        }
         if (Tenant->IsRemoving()) {
             FillTenantResponse();
             // Set null to avoid removal actions trigger.
             Tenant = nullptr;
             return true;
-        } else if (!Tenant->IsConfiguring() && !Tenant->IsRunning()) {
+        } else if ((!Tenant->IsConfiguring() && !Tenant->IsRunning())
+            || (Tenant->ReplicationOwner && !Tenant->ConfirmedSubdomain && !Tenant->IsReplicationCreateFailed())) {
             return Error(Ydb::StatusIds::UNAVAILABLE,
                          Sprintf("Database '%s' is busy", path.data()), ctx);
         } else if (Tenant->HostedTenants) {
@@ -101,7 +122,13 @@ public:
 
         YDB_LOG_TRACE_CTX(ctx, "Send",
             {"ev", Response->ToString()});
-        ctx.Send(Request->Sender, Response.Release(), 0, Request->Cookie);
+        if (Replicated) {
+            auto result = MakeHolder<TEvConsole::TEvReplicateDatabaseResponse>();
+            result->Record.MutableResponse()->mutable_operation()->Swap(Response->Record.MutableResponse()->mutable_operation());
+            ctx.Send(Sender, result.Release(), 0, Cookie);
+        } else {
+            ctx.Send(Sender, Response.Release(), 0, Cookie);
+        }
 
         if (Tenant) {
             if (Tenant->IsCreating())
@@ -109,7 +136,7 @@ public:
                                               Ydb::StatusIds::ABORTED, ctx);
 
             Self->ChangeTenantState(Tenant, TTenant::REMOVING_SUBDOMAIN, ctx);
-            Tenant->UserToken = NACLib::TUserToken(Request->Get()->Record.GetUserToken());
+            Tenant->UserToken = NACLib::TUserToken(Request.GetUserToken());
             Tenant->Worker = TActorId();
 
             Self->ProcessTenantActions(Tenant, ctx);
@@ -119,13 +146,20 @@ public:
     }
 
 private:
-    TString Path;
-    TEvConsole::TEvRemoveTenantRequest::TPtr Request;
+    const TActorId Sender;
+    const ui64 Cookie;
+    const bool Replicated = false;
+    NKikimrConsole::TRemoveTenantRequest Request;
     TAutoPtr<TEvConsole::TEvRemoveTenantResponse> Response;
     TTenant::TPtr Tenant;
 };
 
 ITransaction *TTenantsManager::CreateTxRemoveTenant(TEvConsole::TEvRemoveTenantRequest::TPtr &ev)
+{
+    return new TTxRemoveTenant(ev, this);
+}
+
+ITransaction *TTenantsManager::CreateTxRemoveTenant(TEvConsole::TEvReplicateDatabaseRequest::TPtr &ev)
 {
     return new TTxRemoveTenant(ev, this);
 }

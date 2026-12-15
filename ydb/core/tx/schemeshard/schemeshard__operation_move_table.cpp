@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__table_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/table_index.h>
@@ -124,6 +125,11 @@ public:
                     continue;
                 }
                 if (srcChildPath.IsSequence()) {
+                    continue;
+                }
+                if (srcChildPath.IsCdcStream()) {
+                    Y_ABORT_UNLESS(srcChildPath->DropTxId == OperationId.GetTxId());
+                    srcChildPath->PathId.ToProto(move->AddDropCdcStreamPathId());
                     continue;
                 }
 
@@ -469,6 +475,21 @@ public:
             Y_ABORT_UNLESS(context.SS->Tables.contains(dstPath.Base()->PathId));
             auto tableInfo = context.SS->Tables.at(dstPath.Base()->PathId);
 
+            if (const auto& topic = txState->SchemeObjectEventTopic) {
+                EnqueueSchemeObjectEvent(context, db, srcPath, ui64(txState->PlanStep), NKikimrSchemeObjectEvents::TTableDropped(), topic);
+                PublishTableCreated(context, db, dstPath, *tableInfo, topic);
+                if (dstPath->ACL) {
+                    EnqueueSchemeObjectEvent(context, db, dstPath, dstPath->ACLVersion, MakeGrantsAltered({}, dstPath->ACL), topic);
+                }
+                if (dstPath->Owner) {
+                    EnqueueSchemeObjectEvent(context, db, dstPath, dstPath->DirAlterVersion, MakeOwnerAltered(dstPath->Owner), topic);
+                }
+                if (dstPath->UserAttrs->Size()) {
+                    EnqueueSchemeObjectEvent(context, db, dstPath, dstPath->UserAttrs->AlterVersion,
+                        MakeUserAttributesAltered(TUserAttributes(0), *dstPath->UserAttrs), topic);
+                }
+            }
+
             if (tableInfo->IsTTLEnabled() && !context.SS->TTLEnabledTables.contains(dstPath.Base()->PathId)) {
                 context.SS->TTLEnabledTables[dstPath.Base()->PathId] = tableInfo;
                 // MarkSrcDropped() removes srcPath from TTLEnabledTables & decrements the counters
@@ -776,6 +797,20 @@ public:
             return result;
         }
 
+        NSchemeObjectEvents::TEventTopicIdentity topic;
+        if (srcPath->IsTable() && HasReplicationStream(context, srcPath)) {
+            // All live streams have opted in to MOVE. Bind both events before the stream drop parts run.
+            const auto& table = *context.SS->Tables.at(srcPath->PathId);
+            topic = context.SS->GetSchemeObjectEventTopic(srcPath);
+            if (!topic || topic != context.SS->GetSchemeObjectEventTopic(dstPath)
+                || !IsUserTablePath(srcPath) || !IsUserTablePath(dstPath) || table.IsRestore || table.IsTemporary)
+            {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Cannot move table with cdc streams without scheme object events for both paths");
+                return result;
+            }
+        }
+
         auto guard = context.DbGuard();
         TPathId allocatedPathId = context.SS->AllocatePathId();
         context.MemChanges.GrabNewPath(context.SS, allocatedPathId);
@@ -807,6 +842,7 @@ public:
         // create tx state, do not catch shards right now
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxMoveTable, dstPath.Base()->PathId, srcPath.Base()->PathId);
         txState.State = TTxState::ConfigureParts;
+        txState.SchemeObjectEventTopic = topic;
 
         srcPath->PathState = TPathElement::EPathState::EPathStateMoving;
         srcPath->LastTxId = OperationId.GetTxId();

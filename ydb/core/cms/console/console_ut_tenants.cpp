@@ -8,10 +8,14 @@
 #include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/mind/tenant_slot_broker.h>
 #include <ydb/core/mind/tenant_slot_broker_impl.h>
+#include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/scheme_object_events/database.h>
+#include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/core/testlib/tenant_runtime.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_user_attr_limits.h>
 
@@ -305,6 +309,41 @@ TString SendTenantCreationCommand(
     return reply->Record.GetResponse().operation().id();
 }
 
+Ydb::Operations::Operation ReplicateDatabase(TTenantTestRuntime& runtime, TTenantsManager::TTenant::EAction action,
+        const TString& owner, const TString& token = NACLib::TUserToken("root@builtin", {}).SerializeAsString(),
+        const TVector<TString>& storageKinds = {"hdd"})
+{
+    auto request = MakeHolder<TEvConsole::TEvReplicateDatabaseRequest>();
+    request->Record.SetUserToken(token);
+    request->Record.SetReplicationOwner(owner);
+    if (action == TTenantsManager::TTenant::CREATE) {
+        auto& create = *request->Record.MutableCreate();
+        create.set_path(TENANT1_1_NAME);
+        for (const auto& kind : storageKinds) {
+            auto& unit = *create.mutable_resources()->add_storage_units();
+            unit.set_unit_kind(kind);
+            unit.set_count(1);
+        }
+    } else {
+        request->Record.MutableRemove()->set_path(TENANT1_1_NAME);
+    }
+
+    runtime.SendToConsole(request.Release());
+    TAutoPtr<IEventHandle> handle;
+    auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvReplicateDatabaseResponse>(handle);
+    return reply->Record.GetResponse().operation();
+}
+
+Ydb::Operations::Operation PollTenantOperation(TTenantTestRuntime& runtime, const TString& id)
+{
+    auto request = MakeHolder<TEvConsole::TEvGetOperationRequest>();
+    request->Record.MutableRequest()->set_id(id);
+    runtime.SendToConsole(request.Release());
+    TAutoPtr<IEventHandle> handle;
+    auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGetOperationResponse>(handle);
+    return reply->Record.GetResponse().operation();
+}
+
 TString SendTenantRemovalCommand(TTenantTestRuntime &runtime, const TString &name)
 {
     auto *request = new TEvConsole::TEvRemoveTenantRequest;
@@ -447,7 +486,10 @@ void RestartConsole(TTenantTestRuntime &runtime)
 {
     runtime.Register(CreateTabletKiller(MakeConsoleID()));
     TDispatchOptions options;
-    options.FinalEvents.emplace_back(&IsTabletActiveEvent, 1);
+    options.FinalEvents.emplace_back([](IEventHandle& ev) {
+        return IsTabletActiveEvent(ev)
+            && ev.Get<NNodeWhiteboard::TEvWhiteboard::TEvTabletStateUpdate>()->Record.GetTabletId() == MakeConsoleID();
+    }, 1);
     runtime.DispatchEvents(options);
 }
 
@@ -751,6 +793,762 @@ Y_UNIT_TEST_SUITE(TConsoleTests) {
     Y_UNIT_TEST(TestCreateTenantExtSubdomain) {
         TTenantTestRuntime runtime(DefaultConsoleTestConfig(), {}, true);
         RunTestCreateTenant(runtime);
+    }
+
+    void StartDatabaseNode(TTenantTestRuntime& runtime) {
+        // The fake Hive defers placement until a client serves this domain.
+        // Match CMS clients that provision the node once storage is allocated.
+        using TStatus = Ydb::Cms::GetDatabaseStatusResult;
+        WaitTenantStatus(runtime, TENANT1_1_NAME, {TStatus::PENDING_RESOURCES, TStatus::CONFIGURING, TStatus::RUNNING});
+        RestartTenantPool(runtime);
+    }
+
+    void ProposeAndWait(TTenantTestRuntime& runtime, THolder<TEvTxUserProxy::TEvProposeTransaction> request) {
+        runtime.Send(new IEventHandle(MakeTxProxyID(), runtime.Sender, request.Release()), 0);
+        TAutoPtr<IEventHandle> handle;
+        using TStatus = TEvTxUserProxy::TEvProposeTransactionStatus;
+        auto reply = runtime.GrabEdgeEventRethrow<TStatus>(handle);
+        if (reply->Record.GetStatus() == TStatus::EStatus::ExecInProgress) {
+            const auto txId = reply->Record.GetTxId();
+            ForwardToTablet(runtime, reply->Record.GetSchemeShardTabletId(), runtime.Sender,
+                new TEvSchemeShard::TEvNotifyTxCompletion(txId));
+            auto done = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvNotifyTxCompletionResult>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(done->Record.GetTxId(), txId);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL_C(reply->Record.GetStatus(), TStatus::EStatus::ExecComplete, reply->Record.ShortDebugString());
+        }
+    }
+
+    Y_UNIT_TEST(ReplicationOwnerSurvivesRestartAndFencesRecreatedTenant) {
+        // given
+        using TTenant = TTenantsManager::TTenant;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        const auto create = [&](const TString& owner) {
+            return ReplicateDatabase(runtime, TTenant::CREATE, owner);
+        };
+        const auto remove = [&](const TString& owner) {
+            return ReplicateDatabase(runtime, TTenant::REMOVE, owner);
+        };
+        auto config = GetCurrentConfig(runtime);
+        config.MutableTenantsConfig()->SetDefaultStorageUnitsQuota(1);
+        config.MutableTenantsConfig()->MutableClusterQuota()->SetTenantsQuota(1);
+        CheckSetConfig(runtime, config, Ydb::StatusIds::SUCCESS);
+        auto id = create("owner:1").id();
+        UNIT_ASSERT(!id.empty());
+        StartDatabaseNode(runtime);
+        WaitForOperationCompletion(runtime, id, Ydb::StatusIds::SUCCESS);
+        CheckPoolScope(runtime, TENANT1_1_NAME + ":hdd");
+        SendTenantCreationCommand(runtime, TENANT1_2_NAME, {}, Ydb::StatusIds::UNAVAILABLE);
+
+        // A nonempty tenant has to be force-dropped before its one pool can be reused.
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        request->Record.SetDatabaseName(TENANT1_1_NAME);
+        request->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
+        request->Record.SetExecTimeoutPeriod(Max<ui64>());
+        auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+        tx.SetWorkingDir(TENANT1_1_NAME);
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpMkDir);
+        tx.MutableMkDir()->SetName("probe27");
+        ProposeAndWait(runtime, std::move(request));
+
+        // when
+        RestartConsole(runtime);
+        UNIT_ASSERT_VALUES_EQUAL(create("owner:1").id(), id);
+        UNIT_ASSERT_VALUES_EQUAL(create("owner:2").status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(remove("owner:2").status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        WaitForOperationCompletion(runtime, remove("owner:1").id(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(ReadPoolState(runtime, TENANT1_1_NAME + ":hdd").GetResponse().GetStatus(0).StoragePoolSize(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(remove("owner:1").status(), Ydb::StatusIds::NOT_FOUND);
+        const auto nextId = create("owner:2").id();
+        StartDatabaseNode(runtime);
+        WaitForOperationCompletion(runtime, nextId, Ydb::StatusIds::SUCCESS);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(remove("owner:1").status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(create("owner:2").id(), nextId);
+        WaitForOperationCompletion(runtime, remove("owner:2").id(), Ydb::StatusIds::SUCCESS);
+        WaitForOperationCompletion(runtime, SendTenantCreationCommand(runtime, TENANT1_1_NAME), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(remove("owner:2").status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(create("owner:2").status(), Ydb::StatusIds::PRECONDITION_FAILED);
+    }
+
+    Y_UNIT_TEST(DatabaseReplicationRequiresLocalAdministrator) {
+        // given
+        using TTenant = TTenantsManager::TTenant;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        for (ui32 i = 0; i < runtime.GetNodeCount(); ++i) {
+            runtime.GetAppData(i).AdministrationAllowedSIDs.push_back("root@builtin");
+        }
+        const auto user = NACLib::TUserToken("user@builtin", {"root@builtin"}).SerializeAsString();
+
+        // when
+        UNIT_ASSERT_VALUES_EQUAL(ReplicateDatabase(runtime, TTenant::CREATE, "owner:1", {}).status(), Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(ReplicateDatabase(runtime, TTenant::CREATE, "owner:1", user).status(), Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(ReplicateDatabase(runtime, TTenant::CREATE, {}).status(), Ydb::StatusIds::BAD_REQUEST);
+        const auto id = ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").id();
+        StartDatabaseNode(runtime);
+        WaitForOperationCompletion(runtime, id, Ydb::StatusIds::SUCCESS);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(ReplicateDatabase(runtime, TTenant::REMOVE, "owner:1", user).status(), Ydb::StatusIds::UNAUTHORIZED);
+        auto legacy = MakeHolder<TEvConsole::TEvRemoveTenantRequest>();
+        legacy->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
+        legacy->Record.SetExpectedReplicationOwner("owner:1");
+        legacy->Record.MutableRequest()->set_path(TENANT1_1_NAME);
+        runtime.SendToConsole(legacy.Release());
+        TAutoPtr<IEventHandle> handle;
+        auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvRemoveTenantResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetResponse().operation().status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").id(), id);
+    }
+
+    Y_UNIT_TEST(ReplicationAdministratorNeedsRootAccessForDatabaseAttributes) {
+        // given
+        using TTenant = TTenantsManager::TTenant;
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableStrictAclCheck(true);
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig(), config);
+        const TString principal = "replication@builtin";
+        const auto token = NACLib::TUserToken(principal, {}).SerializeAsString();
+        const auto grant = [&](ui32 access) {
+            NACLib::TDiffACL acl;
+            acl.AddAccess(NACLib::EAccessType::Allow, access, principal, NACLib::EInheritanceType::InheritNone);
+            auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+            request->Record.SetDatabaseName("/" + DOMAIN1_NAME);
+            request->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
+            request->Record.SetExecTimeoutPeriod(Max<ui64>());
+            auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+            tx.SetWorkingDir("/");
+            tx.SetOperationType(NKikimrSchemeOp::ESchemeOpModifyACL);
+            tx.MutableModifyACL()->SetName(DOMAIN1_NAME);
+            tx.MutableModifyACL()->SetDiffACL(acl.SerializeAsString());
+            ProposeAndWait(runtime, std::move(request));
+        };
+        const auto create = [&] {
+            auto request = MakeHolder<TEvConsole::TEvReplicateDatabaseRequest>();
+            request->Record.SetUserToken(token);
+            request->Record.SetReplicationOwner("owner:1");
+            auto& body = *request->Record.MutableCreate();
+            body.set_path(TENANT1_1_NAME);
+            (*body.mutable_attributes())["marker"] = "case";
+            auto& storage = *body.mutable_resources()->add_storage_units();
+            storage.set_unit_kind("hdd");
+            storage.set_count(1);
+            runtime.SendToConsole(request.Release());
+            auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvReplicateDatabaseResponse>(runtime.Sender);
+            const auto& operation = reply->Get()->Record.GetResponse().operation();
+            UNIT_ASSERT_C(!operation.ready() && !operation.id().empty(), operation.ShortDebugString());
+            return operation.id();
+        };
+
+        // when
+        grant(NACLib::EAccessRights::CreateDatabase);
+        const auto denied = create();
+        WaitForOperationCompletion(runtime, denied, Ydb::StatusIds::UNAUTHORIZED);
+        WaitForTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::NOT_FOUND);
+        const auto result = PollTenantOperation(runtime, denied);
+        UNIT_ASSERT_VALUES_EQUAL(result.status(), Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(result.issues_size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(result.issues(0).message(), "Access denied for replication@builtin on path /dc-1");
+        UNIT_ASSERT_VALUES_EQUAL(ReadPoolState(runtime, TENANT1_1_NAME + ":hdd").GetResponse().GetStatus(0).StoragePoolSize(), 0);
+
+        // then
+        grant(NACLib::EAccessRights::WriteUserAttributes);
+        const auto id = create();
+        StartDatabaseNode(runtime);
+        WaitForOperationCompletion(runtime, id, Ydb::StatusIds::SUCCESS);
+        CheckGetTenantAttributes(runtime, TENANT1_1_NAME, {{"marker", "case"}});
+        const auto other = NACLib::TUserToken("other@builtin", {}).SerializeAsString();
+        const auto deniedDrop = ReplicateDatabase(runtime, TTenant::REMOVE, "owner:1", other).id();
+        WaitForOperationCompletion(runtime, deniedDrop, Ydb::StatusIds::UNAUTHORIZED);
+        const auto failure = PollTenantOperation(runtime, deniedDrop);
+        UNIT_ASSERT_VALUES_EQUAL(failure.status(), Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(failure.issues_size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(failure.issues(0).message(), "Access denied for other@builtin on path " + TENANT1_1_NAME);
+        CheckPoolScope(runtime, TENANT1_1_NAME + ":hdd");
+        const auto remove = ReplicateDatabase(runtime, TTenant::REMOVE, "owner:1", token).id();
+        WaitForOperationCompletion(runtime, remove, Ydb::StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST(SyncReplicatedAttributesFromDestinationSchemeShard) {
+        // given
+        using TReady = TTenantsManager::TEvPrivate::TEvSubdomainReady;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        for (ui32 i = 0; i < runtime.GetNodeCount(); ++i) {
+            runtime.GetAppData(i).AdministrationAllowedSIDs.push_back("root@builtin");
+        }
+        const auto token = NACLib::TUserToken("root@builtin", {}).SerializeAsString();
+        TBlockEvents<TReady> ready(runtime, HasEventType<TReady>);
+        const auto create = ReplicateDatabase(runtime, TTenantsManager::TTenant::CREATE, "owner:1").id();
+        StartDatabaseNode(runtime);
+        runtime.WaitFor("database configuration", [&] { return !ready.empty(); });
+        const auto id = ready.front()->Get()->Tenant->DomainId;
+        ready.Stop().Unblock();
+        WaitForOperationCompletion(runtime, create, Ydb::StatusIds::SUCCESS);
+        auto sync = [&](TPathId destination, const TString& owner, const TString& user) {
+            auto request = MakeHolder<TEvConsole::TEvReplicateDatabaseRequest>();
+            request->Record.SetUserToken(user);
+            request->Record.SetReplicationOwner(owner);
+            auto& args = *request->Record.MutableSyncAttributes();
+            args.SetDatabase(TENANT1_1_NAME);
+            destination.ToProto(args.MutableDestinationId());
+            runtime.SendToConsole(request.Release());
+            TAutoPtr<IEventHandle> handle;
+            auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvReplicateDatabaseResponse>(handle);
+            UNIT_ASSERT(reply->Record.GetResponse().operation().ready());
+            return reply->Record.GetResponse().operation().status();
+        };
+        auto alter = [&](const TString& value) {
+            auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+            request->Record.SetDatabaseName(TString(ExtractDomain(TENANT1_1_NAME)));
+            request->Record.SetUserToken(token);
+            request->Record.SetExecTimeoutPeriod(Max<ui64>());
+            auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+            tx.SetWorkingDir(TString(ExtractParent(TENANT1_1_NAME)));
+            tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterUserAttributes);
+            tx.MutableAlterUserAttributes()->SetPathName(TString(ExtractBase(TENANT1_1_NAME)));
+            auto& attr = *tx.MutableAlterUserAttributes()->AddUserAttributes();
+            attr.SetKey("region");
+            if (value) {
+                attr.SetValue(value);
+            }
+            auto& condition = *tx.AddApplyIf();
+            condition.SetPathId(id.LocalPathId);
+            condition.SetPathOwnerId(id.OwnerId);
+            NSchemeObjectEvents::SetDatabaseReplicationOwner(tx, "owner:1");
+            ProposeAndWait(runtime, std::move(request));
+        };
+
+        // when
+        alter("east");
+        const auto user = NACLib::TUserToken("user@builtin", {"root@builtin"}).SerializeAsString();
+        UNIT_ASSERT_VALUES_EQUAL(sync(id, "owner:1", user), Ydb::StatusIds::UNAUTHORIZED);
+        UNIT_ASSERT_VALUES_EQUAL(sync(id.NextId(), "owner:1", token), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT_VALUES_EQUAL(sync(id, "owner:2", token), Ydb::StatusIds::PRECONDITION_FAILED);
+        CheckGetTenantAttributes(runtime, TENANT1_1_NAME, {});
+        UNIT_ASSERT_VALUES_EQUAL(sync(id, "owner:1", token), Ydb::StatusIds::SUCCESS);
+        RestartConsole(runtime);
+
+        // then
+        CheckGetTenantAttributes(runtime, TENANT1_1_NAME, {{"region", "east"}});
+        UNIT_ASSERT_VALUES_EQUAL(sync(id, "owner:1", token), Ydb::StatusIds::SUCCESS);
+        CheckTenantGeneration(runtime, TENANT1_1_NAME, 2);
+        alter("west");
+        UNIT_ASSERT_VALUES_EQUAL(sync(id, "owner:1", token), Ydb::StatusIds::SUCCESS);
+        CheckGetTenantAttributes(runtime, TENANT1_1_NAME, {{"region", "west"}});
+        alter({});
+        UNIT_ASSERT_VALUES_EQUAL(sync(id, "owner:1", token), Ydb::StatusIds::SUCCESS);
+        CheckGetTenantAttributes(runtime, TENANT1_1_NAME, {});
+        CheckTenantGeneration(runtime, TENANT1_1_NAME, 4);
+    }
+
+    Y_UNIT_TEST(ReplicatedDatabaseWaitsForConfiguration) {
+        // given
+        using TReady = TTenantsManager::TEvPrivate::TEvSubdomainReady;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        TBlockEvents<TReady> ready(runtime, HasEventType<TReady>);
+        const auto id = ReplicateDatabase(runtime, TTenantsManager::TTenant::CREATE, "owner:1").id();
+
+        // when
+        StartDatabaseNode(runtime);
+        runtime.WaitFor("database configuration", [&] { return !ready.empty(); });
+        UNIT_ASSERT(!PollTenantOperation(runtime, id).ready());
+        CheckNotificationRequest(runtime, id);
+        ready.Stop().Unblock();
+
+        // then
+        TAutoPtr<IEventHandle> handle;
+        auto notification = runtime.GrabEdgeEventRethrow<TEvConsole::TEvOperationCompletionNotification>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(notification->Record.GetResponse().operation().id(), id);
+        UNIT_ASSERT_VALUES_EQUAL(PollTenantOperation(runtime, id).status(), Ydb::StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST(ReplicationConfigurationFailureSurvivesRestart) {
+        // given
+        using TReady = TTenantsManager::TEvPrivate::TEvSubdomainReady;
+        using TFailed = TTenantsManager::TEvPrivate::TEvSubdomainFailed;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        TBlockEvents<TReady> ready(runtime, HasEventType<TReady>);
+        const auto id = ReplicateDatabase(runtime, TTenantsManager::TTenant::CREATE, "owner:1").id();
+        StartDatabaseNode(runtime);
+        runtime.WaitFor("database configuration", [&] { return !ready.empty(); });
+        CheckNotificationRequest(runtime, id);
+
+        // when
+        const auto& event = ready.front();
+        auto failure = MakeHolder<TFailed>(event->Get()->Tenant, "Database owner changed", Ydb::StatusIds::PRECONDITION_FAILED);
+        runtime.Send(new IEventHandle(event->Recipient, event->Sender, failure.Release()), 0, true);
+        TAutoPtr<IEventHandle> handle;
+        auto notification = runtime.GrabEdgeEventRethrow<TEvConsole::TEvOperationCompletionNotification>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(notification->Record.GetResponse().operation().status(), Ydb::StatusIds::PRECONDITION_FAILED);
+        ready.Stop();
+        RestartConsole(runtime);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(PollTenantOperation(runtime, id).status(), Ydb::StatusIds::PRECONDITION_FAILED);
+    }
+
+    Y_UNIT_TEST(ReplicatedDropRepeatsDescribeAfterDisconnect) {
+        // given
+        using TTenant = TTenantsManager::TTenant;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        const auto id = ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").id();
+        StartDatabaseNode(runtime);
+        WaitForOperationCompletion(runtime, id, Ydb::StatusIds::SUCCESS);
+        THashMap<TActorId, TActorId> clients;
+        auto connected = runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](const auto& ev) {
+            if (ev->Get()->TabletId == SCHEME_SHARD1_ID && ev->Get()->Status == NKikimrProto::OK) {
+                clients[ev->GetRecipientRewrite()] = ev->Get()->ClientId;
+            }
+        });
+        using TDescribe = NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult;
+        TBlockEvents<TDescribe> replies(runtime, [](const auto& ev) {
+            return ev->Get()->GetRecord().GetDatabaseReplicationOwnerConfirmed();
+        });
+        const auto drop = ReplicateDatabase(runtime, TTenant::REMOVE, "owner:1").id();
+        runtime.WaitFor("initial database describe", [&] { return !replies.empty(); });
+        const auto worker = replies.front()->GetRecipientRewrite();
+        runtime.WaitFor("initial database pipe", [&] { return clients.contains(worker); });
+        const auto client = clients.at(worker);
+
+        // when
+        runtime.Send(new IEventHandle(worker, client,
+            new TEvTabletPipe::TEvClientDestroyed(SCHEME_SHARD1_ID, client, {})), 0, true);
+        runtime.WaitFor("repeated database describe", [&] { return replies.size() == 2; });
+        replies.pop_front();
+
+        // then
+        UNIT_ASSERT(!PollTenantOperation(runtime, drop).ready());
+        CheckPoolScope(runtime, TENANT1_1_NAME + ":hdd");
+        replies.Stop().Unblock();
+        WaitForOperationCompletion(runtime, drop, Ydb::StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST(ReplicatedDatabaseRetriesPendingOwnerTransfer) {
+        // given
+        using TTenant = TTenantsManager::TTenant;
+        using TReady = TTenantsManager::TEvPrivate::TEvSubdomainReady;
+        using TDescribe = NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        TBlockEvents<TReady> ready(runtime, HasEventType<TReady>);
+        const auto create = ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").id();
+        StartDatabaseNode(runtime);
+        runtime.WaitFor("database configuration", [&] { return !ready.empty(); });
+        const auto id = ready.front()->Get()->Tenant->DomainId;
+        ready.Stop().Unblock();
+        WaitForOperationCompletion(runtime, create, Ydb::StatusIds::SUCCESS);
+
+        enum class EBusy { None, Parent, Tenant };
+        EBusy busy = EBusy::Parent;
+        auto transfer = runtime.AddObserver<TDescribe>([&](auto& ev) {
+            const auto& rec = ev->Get()->GetRecord();
+            if (!rec.HasDatabaseReplicationOwnerConfirmed() ||
+                busy != (rec.GetPathOwnerId() == SCHEME_SHARD1_ID ? EBusy::Parent : EBusy::Tenant))
+            {
+                return;
+            }
+            busy = EBusy::None;
+            const auto worker = ev->GetRecipientRewrite();
+            runtime.EnableScheduleForActor(worker, true);
+            auto response = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            response->Record.SetStatus(NKikimrScheme::StatusMultipleModifications);
+            response->Record.SetReason("Database ownership transfer is pending");
+            runtime.Send(new IEventHandle(worker, ev->Sender, response.Release(), 0, ev->Cookie), 0, true);
+            ev.Reset();
+        });
+
+        // when
+        UNIT_ASSERT_VALUES_EQUAL(ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").status(),
+            Ydb::StatusIds::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").id(), create);
+
+        busy = EBusy::Parent;
+        auto sync = MakeHolder<TEvConsole::TEvReplicateDatabaseRequest>();
+        sync->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
+        sync->Record.SetReplicationOwner("owner:1");
+        sync->Record.MutableSyncAttributes()->SetDatabase(TENANT1_1_NAME);
+        id.ToProto(sync->Record.MutableSyncAttributes()->MutableDestinationId());
+        runtime.SendToConsole(sync.Release());
+        TAutoPtr<IEventHandle> handle;
+        auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvReplicateDatabaseResponse>(handle);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetResponse().operation().status(), Ydb::StatusIds::UNAVAILABLE);
+        CheckTenantGeneration(runtime, TENANT1_1_NAME, 1);
+
+        busy = EBusy::Tenant;
+        const auto drop = ReplicateDatabase(runtime, TTenant::REMOVE, "owner:1").id();
+        runtime.WaitFor("pending transfer at the tenant root", [&] { return busy == EBusy::None; });
+        TBlockEvents<TDescribe> retry(runtime, [](const auto& ev) {
+            const auto& rec = ev->Get()->GetRecord();
+            return rec.HasDatabaseReplicationOwnerConfirmed() && rec.GetPathOwnerId() == SCHEME_SHARD1_ID;
+        });
+        runtime.WaitFor("owner rechecked from the parent", [&] { return !retry.empty(); });
+
+        // then
+        UNIT_ASSERT(!PollTenantOperation(runtime, drop).ready());
+        CheckPoolScope(runtime, TENANT1_1_NAME + ":hdd");
+        retry.Stop().Unblock();
+        WaitForOperationCompletion(runtime, drop, Ydb::StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST(ReplicatedDropRequiresTenantSchemeShardOwner) {
+        // given
+        using TTenant = TTenantsManager::TTenant;
+        using TDescribe = NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        const auto id = ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").id();
+        StartDatabaseNode(runtime);
+        WaitForOperationCompletion(runtime, id, Ydb::StatusIds::SUCCESS);
+        TBlockEvents<TDescribe> child(runtime, [](const auto& ev) {
+            const auto& rec = ev->Get()->GetRecord();
+            return rec.HasDatabaseReplicationOwnerConfirmed() && rec.GetPathOwnerId() != SCHEME_SHARD1_ID;
+        });
+        const auto drop = ReplicateDatabase(runtime, TTenant::REMOVE, "owner:1").id();
+        runtime.WaitFor("tenant SchemeShard ownership check", [&] { return !child.empty(); });
+
+        // when
+        child.Stop();
+        const auto& reply = child.front();
+        auto changed = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+        changed->Record.CopyFrom(reply->Get()->GetRecord());
+        changed->Record.SetDatabaseReplicationOwnerConfirmed(false);
+        runtime.Send(new IEventHandle(reply->GetRecipientRewrite(), reply->Sender,
+            changed.Release(), 0, reply->Cookie), 0, true);
+
+        // then
+        WaitForOperationCompletion(runtime, drop, Ydb::StatusIds::PRECONDITION_FAILED);
+        CheckPoolScope(runtime, TENANT1_1_NAME + ":hdd");
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+            Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 1, 1}}, {});
+    }
+
+    Y_UNIT_TEST(ReplicatedDatabaseRejectsStorageOverflowBeforeAllocation) {
+        // given
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        auto config = GetCurrentConfig(runtime);
+        config.MutableTenantsConfig()->SetDefaultStorageUnitsQuota(1);
+        CheckSetConfig(runtime, config, Ydb::StatusIds::SUCCESS);
+
+        // when
+        for (const auto& counts : TVector<TVector<ui64>>{{ui64(Max<ui32>()) + 2}, {Max<ui32>(), 2}, {2}}) {
+            auto request = MakeHolder<TEvConsole::TEvReplicateDatabaseRequest>();
+            request->Record.SetUserToken(NACLib::TUserToken("root@builtin", {}).SerializeAsString());
+            request->Record.SetReplicationOwner("owner:1");
+            auto& create = *request->Record.MutableCreate();
+            create.set_path(TENANT1_1_NAME);
+            for (const auto count : counts) {
+                auto& unit = *create.mutable_resources()->add_storage_units();
+                unit.set_unit_kind("hdd");
+                unit.set_count(count);
+            }
+            runtime.SendToConsole(request.Release());
+            TAutoPtr<IEventHandle> handle;
+            auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvReplicateDatabaseResponse>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetResponse().operation().status(), Ydb::StatusIds::BAD_REQUEST);
+        }
+
+        // then
+        CheckListTenants(runtime, {});
+        UNIT_ASSERT_VALUES_EQUAL(ReadPoolState(runtime, TENANT1_1_NAME + ":hdd").GetResponse().GetStatus(0).StoragePoolSize(), 0);
+    }
+
+    Y_UNIT_TEST(ReplicatedDatabaseRetriesGroupFitWithSameScope) {
+        // given
+        using TTenant = TTenantsManager::TTenant;
+        using TRequest = TEvBlobStorage::TEvControllerConfigRequest;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        TBlockEvents<TRequest> writes(runtime, [](const auto& ev) {
+            const auto& request = ev->Get()->Record.GetRequest();
+            return request.CommandSize() == 1 && request.GetCommand(0).HasDefineStoragePool()
+                && request.GetCommand(0).GetDefineStoragePool().GetName() == TENANT1_1_NAME + ":hdd";
+        });
+        const auto id = ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").id();
+        runtime.WaitFor("first pool allocation", [&] { return !writes.empty(); });
+        const auto scope = writes.front()->Get()->Record.GetRequest().GetCommand(0).GetDefineStoragePool().GetScopeId();
+        UNIT_ASSERT(scope.GetX1() && scope.GetX2());
+
+        // when
+        auto failure = MakeHolder<TEvBlobStorage::TEvControllerConfigResponse>();
+        auto& response = *failure->Record.MutableResponse();
+        response.SetSuccess(false);
+        response.AddStatus()->SetErrorDescription("Group fit error: all slots are occupied");
+        runtime.Send(new IEventHandle(writes.front()->Sender, writes.front()->Recipient, failure.Release()), 0);
+        writes.pop_front();
+        runtime.WaitFor("retry pool allocation", [&] { return !writes.empty(); }, TDuration::Minutes(1));
+
+        // then
+        const auto& retry = writes.front()->Get()->Record.GetRequest().GetCommand(0).GetDefineStoragePool();
+        UNIT_ASSERT_VALUES_EQUAL(retry.GetScopeId().GetX1(), scope.GetX1());
+        UNIT_ASSERT_VALUES_EQUAL(retry.GetScopeId().GetX2(), scope.GetX2());
+        UNIT_ASSERT_VALUES_EQUAL(retry.GetNumGroups(), 1);
+        UNIT_ASSERT(!PollTenantOperation(runtime, id).ready());
+        UNIT_ASSERT_VALUES_EQUAL(ReplicateDatabase(runtime, TTenant::CREATE, "owner:1").id(), id);
+        writes.Stop().Unblock();
+        StartDatabaseNode(runtime);
+        WaitForOperationCompletion(runtime, id, Ydb::StatusIds::SUCCESS);
+        CheckTenantStatus(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS,
+            Ydb::Cms::GetDatabaseStatusResult::RUNNING, {{"hdd", 1, 1}}, {});
+        WaitForOperationCompletion(runtime, ReplicateDatabase(runtime, TTenant::REMOVE, "owner:1").id(),
+            Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(ReadPoolState(runtime, TENANT1_1_NAME + ":hdd").GetResponse().GetStatus(0).StoragePoolSize(), 0);
+    }
+
+    Y_UNIT_TEST(ReplicationRollbackWaitsForOutstandingPoolReads) {
+        // given
+        using TTenant = TTenantsManager::TTenant;
+        using TFailed = TTenantsManager::TEvPrivate::TEvPoolFailed;
+        using TDeleted = TTenantsManager::TEvPrivate::TEvPoolDeleted;
+        using TRequest = TEvBlobStorage::TEvControllerConfigRequest;
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        TBlockEvents<TRequest> reads(runtime, [](const auto& ev) {
+            const auto& request = ev->Get()->Record.GetRequest();
+            if (request.CommandSize() != 1 || !request.GetCommand(0).HasReadStoragePool()) {
+                return false;
+            }
+            const auto& read = request.GetCommand(0).GetReadStoragePool();
+            return read.NameSize() && read.GetName(0).StartsWith(TENANT1_1_NAME + ":");
+        });
+        TBlockEvents<TFailed> failed(runtime, HasEventType<TFailed>);
+        TBlockEvents<TDeleted> deleted(runtime, HasEventType<TDeleted>);
+        const auto id = ReplicateDatabase(runtime, TTenant::CREATE, "owner:1",
+            NACLib::TUserToken("root@builtin", {}).SerializeAsString(), {"hdd", "hdd-1"}).id();
+        runtime.WaitFor("two concurrent storage allocations", [&] { return reads.size() == 2; });
+        auto error = MakeHolder<TEvBlobStorage::TEvControllerConfigResponse>();
+        error->Record.MutableResponse()->SetSuccess(false);
+        error->Record.MutableResponse()->SetErrorDescription("injected first pool failure");
+        runtime.Send(new IEventHandle(reads.front()->Sender, reads.front()->Recipient, error.Release()), 0);
+        reads.pop_front();
+        runtime.WaitFor("one failed allocation", [&] { return !failed.empty(); });
+        const auto tenant = failed.front()->Get()->Tenant;
+        failed.Stop().Unblock();
+
+        // when
+        runtime.WaitFor("rollback reaches storage", [&] { return tenant->State == TTenant::REMOVING_POOLS; });
+        UNIT_ASSERT(deleted.empty());
+        UNIT_ASSERT_VALUES_EQUAL(reads.size(), 1);
+        const auto worker = reads.front()->Sender;
+        UNIT_ASSERT(AnyOf(tenant->StoragePools, [&](const auto& item) { return item.second->Worker == worker; }));
+        reads.Stop().Unblock();
+        runtime.WaitFor("both pools released", [&] { return deleted.size() == 2; });
+        deleted.Stop().Unblock();
+
+        // then
+        for (const auto& kind : {"hdd", "hdd-1"}) {
+            const auto reply = ReadPoolState(runtime, TENANT1_1_NAME + ":" + kind);
+            UNIT_ASSERT_VALUES_EQUAL(reply.GetResponse().GetStatus(0).StoragePoolSize(), 0);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(PollTenantOperation(runtime, id).status(), Ydb::StatusIds::GENERIC_ERROR);
+    }
+
+    Y_UNIT_TEST(ReplicatedPoolVerificationRepeatsReadAfterDisconnect) {
+        // given
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        THashMap<TActorId, TActorId> clients;
+        auto connected = runtime.AddObserver<TEvTabletPipe::TEvClientConnected>([&](const auto& ev) {
+            if (ev->Get()->TabletId == MakeBSControllerID() && ev->Get()->Status == NKikimrProto::OK) {
+                clients[ev->GetRecipientRewrite()] = ev->Get()->ClientId;
+            }
+        });
+        size_t writes = 0;
+        auto observer = runtime.AddObserver<TEvBlobStorage::TEvControllerConfigRequest>([&](const auto& ev) {
+            const auto& request = ev->Get()->Record.GetRequest();
+            if (request.CommandSize() && request.GetCommand(0).HasDefineStoragePool()) {
+                ++writes;
+            }
+        });
+        TBlockEvents<TEvBlobStorage::TEvControllerConfigResponse> checks(runtime, [&](const auto& ev) {
+            const auto& response = ev->Get()->Record.GetResponse();
+            return writes && response.StatusSize() && response.GetStatus(0).StoragePoolSize();
+        });
+        const auto id = ReplicateDatabase(runtime, TTenantsManager::TTenant::CREATE, "owner:1").id();
+        runtime.WaitFor("first storage pool verification", [&] { return !checks.empty(); });
+        const auto worker = checks.front()->GetRecipientRewrite();
+        const auto client = clients.at(worker);
+
+        // when
+        runtime.Send(new IEventHandle(worker, client,
+            new TEvTabletPipe::TEvClientDestroyed(MakeBSControllerID(), client, {})), 0, true);
+        runtime.WaitFor("retried verification", [&] { return checks.size() == 2 || writes > 1; });
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(writes, 1);
+        checks.pop_front();
+        checks.Stop().Unblock();
+        StartDatabaseNode(runtime);
+        WaitForOperationCompletion(runtime, id, Ydb::StatusIds::SUCCESS);
+        CheckPoolScope(runtime, TENANT1_1_NAME + ":hdd");
+    }
+
+    Y_UNIT_TEST(ReplicationLeavesAnExistingStoragePoolIntact) {
+        // given
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig());
+        CheckCreateTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS, {{"hdd", 1}});
+        RestartTenantPool(runtime);
+        const auto pool = TENANT1_1_NAME + ":hdd";
+        MakePoolBorrowed(runtime, TENANT1_1_NAME, "hdd");
+        RestartConsole(runtime);
+        CheckRemoveTenant(runtime, TENANT1_1_NAME, Ydb::StatusIds::SUCCESS);
+        const auto before = ReadPoolState(runtime, pool).GetResponse().GetStatus(0).GetStoragePool(0);
+        using TDeleted = TTenantsManager::TEvPrivate::TEvPoolDeleted;
+        TBlockEvents<TDeleted> rollback(runtime, HasEventType<TDeleted>);
+
+        // when
+        const auto id = ReplicateDatabase(runtime, TTenantsManager::TTenant::CREATE, "owner:1").id();
+        runtime.WaitFor("storage pool rollback", [&] { return !rollback.empty(); });
+        rollback.Stop().Unblock();
+
+        // then
+        const auto after = ReadPoolState(runtime, pool).GetResponse().GetStatus(0).GetStoragePool(0);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetStoragePoolId(), before.GetStoragePoolId());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetItemConfigGeneration(), before.GetItemConfigGeneration());
+        UNIT_ASSERT_VALUES_EQUAL(after.GetScopeId().GetX2(), before.GetScopeId().GetX2());
+        UNIT_ASSERT_VALUES_EQUAL(PollTenantOperation(runtime, id).status(), Ydb::StatusIds::GENERIC_ERROR);
+    }
+
+    Y_UNIT_TEST(DatabaseEventsArePublishedAfterConfiguration) {
+        // given
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableSchemeObjectEvents(true);
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig(), config);
+        for (ui32 i = 0; i < runtime.GetNodeCount(); ++i) {
+            runtime.GetAppData(i).ReplicationConfig.AddDatabaseMappings()->SetSourceDirectory(TString(ExtractParent(TENANT1_1_NAME)));
+        }
+        RestartConsole(runtime);
+        using TReady = TTenantsManager::TEvPrivate::TEvSubdomainReady;
+        using TPublish = TEvConsole::TEvPublishDatabaseAlterRequest;
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        const NSchemeObjectEvents::TEventTopicIdentity topic{{SCHEME_SHARD1_ID, 1}, {SCHEME_SHARD1_ID, 42}};
+        auto navigation = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
+            auto& request = ev->Get()->Request;
+            if (request->ResultSet.size() != 1 || request->ResultSet.front().Operation != TNavigate::OpTopic) {
+                return;
+            }
+            auto& entry = request->ResultSet.front();
+            UNIT_ASSERT(entry.SyncVersion && entry.ShowPrivatePath);
+            entry.Status = TNavigate::EStatus::Ok;
+            entry.Kind = TNavigate::KindTopic;
+            entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(topic.Domain, topic.Domain);
+            entry.TableId.PathId = topic.Topic;
+            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
+                new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request)), 0, true);
+            ev.Reset();
+        });
+        TBlockEvents<TReady> ready(runtime, HasEventType<TReady>);
+        TBlockEvents<TPublish> sourceSnapshots(runtime, [&](const auto& ev) { return ev->Sender != runtime.Sender; });
+        TBlockEvents<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue> events(runtime);
+        auto publish = [&](TPathId id, ui64 settingsVersion, ui64 attributesVersion,
+                           const NKikimrSchemeObjectEvents::TGrantsAltered* grants = nullptr) {
+            auto request = MakeHolder<TPublish>();
+            auto& rec = request->Record;
+            rec.SetDatabase(TENANT1_1_NAME);
+            id.ToProto(rec.MutableDatabaseId());
+            const auto version = settingsVersion + attributesVersion + (grants ? 2 : 0);
+            rec.SetVersion(version);
+            if (grants) {
+                NKikimrSchemeObjectEvents::TOwnerAltered owner;
+                owner.SetOwner("root@builtin");
+                rec.SetOwner(owner.SerializeAsString());
+                rec.SetOwnerVersion(1);
+                rec.SetGrants(grants->SerializeAsString());
+                rec.SetGrantsVersion(1);
+            }
+            if (settingsVersion) {
+                NKikimrSchemeObjectEvents::TDatabaseAltered change;
+                change.SetMaxPaths(1000 + settingsVersion);
+                rec.SetChange(change.SerializeAsString());
+                rec.SetSettingsVersion(settingsVersion);
+            }
+            if (attributesVersion) {
+                rec.SetAttributes("");
+                rec.SetAttributesVersion(attributesVersion);
+            }
+            runtime.SendToConsole(request.Release());
+            TAutoPtr<IEventHandle> handle;
+            auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvPublishDatabaseAlterResponse>(handle);
+            UNIT_ASSERT_EQUAL(TPathId::FromProto(reply->Record.GetDatabaseId()), id);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetVersion(), version);
+            return reply->Record.GetAccepted();
+        };
+
+        // when
+        SendTenantCreationCommand(runtime, TENANT1_1_NAME);
+        StartDatabaseNode(runtime);
+        runtime.WaitFor("database configuration", [&] { return !ready.empty(); });
+        const auto id = ready.front()->Get()->Tenant->DomainId;
+        UNIT_ASSERT(!publish(id, 2, 0));
+        UNIT_ASSERT(events.empty());
+        ready.Stop().Unblock();
+        runtime.WaitFor("database creation event", [&] { return !events.empty(); });
+        navigation.Remove();
+        UNIT_ASSERT(publish(id, 2, 0));
+        runtime.WaitFor("database settings", [&] { return events.size() >= 2; });
+        RestartConsole(runtime);
+        UNIT_ASSERT(publish(id, 2, 0));
+        UNIT_ASSERT(publish(id.NextId(), 3, 0));
+        UNIT_ASSERT(publish(id, 1, 1));
+        runtime.WaitFor("empty attributes snapshot", [&] { return events.size() >= 3; });
+        NKikimrSchemeObjectEvents::TGrantsAltered grants;
+        UNIT_ASSERT(!publish(id, 0, 0, &grants));
+        grants.MutableAcl();
+        UNIT_ASSERT(publish(id, 0, 0, &grants));
+        UNIT_ASSERT(publish(id, 0, 0, &grants));
+        runtime.WaitFor("tenant SchemeShard permissions", [&] { return events.size() >= 4; });
+        WaitForOperationCompletion(runtime, SendTenantRemovalCommand(runtime, TENANT1_1_NAME), Ydb::StatusIds::SUCCESS);
+        runtime.WaitFor("database removal event", [&] { return events.size() >= 5; });
+        UNIT_ASSERT(publish(id, 3, 2));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 5);
+        TVector<NKikimrSchemeObjectEvents::TEvent> parsed;
+        for (const auto& batch : events) {
+            for (const auto& record : batch->Get()->Records) {
+                UNIT_ASSERT(record.Destination == topic);
+                auto& event = parsed.emplace_back();
+                UNIT_ASSERT(event.ParseFromString(record.Body));
+                UNIT_ASSERT_EQUAL(TPathId::FromProto(event.GetEntity().GetPath().GetPathId()), id);
+                UNIT_ASSERT_VALUES_EQUAL(event.GetSeqNo(), parsed.front().GetSeqNo() + parsed.size() - 1);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(parsed.size(), 6);
+        const auto& created = parsed.front();
+        const auto& dropped = parsed.back();
+        UNIT_ASSERT(created.HasDatabaseCreated());
+        UNIT_ASSERT_VALUES_EQUAL(parsed[1].GetDatabaseSettingsChanged().GetMaxPaths(), 1002);
+        UNIT_ASSERT(parsed[2].HasDatabaseUserAttributesAltered());
+        UNIT_ASSERT(parsed[3].GetDatabaseGrantsAltered().HasAcl());
+        UNIT_ASSERT_VALUES_EQUAL(parsed[4].GetDatabaseOwnerAltered().GetOwner(), "root@builtin");
+        UNIT_ASSERT(dropped.HasDatabaseDropped());
+        UNIT_ASSERT_VALUES_EQUAL(created.GetProducerId(), MakeConsoleID());
+        UNIT_ASSERT_VALUES_EQUAL(created.GetEntity().GetPath().GetPathId().GetLocalId(),
+            dropped.GetEntity().GetPath().GetPathId().GetLocalId());
+        UNIT_ASSERT(created.GetSeqNo() < dropped.GetSeqNo());
+    }
+
+    Y_UNIT_TEST(DatabaseWithoutTopicDoesNotPublishAfterRestart) {
+        // given
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableSchemeObjectEvents(true);
+        TTenantTestRuntime runtime(DefaultConsoleTestConfig(), config);
+        for (ui32 i = 0; i < runtime.GetNodeCount(); ++i) {
+            runtime.GetAppData(i).ReplicationConfig.AddDatabaseMappings()->SetSourceDirectory(TString(ExtractParent(TENANT1_1_NAME)));
+        }
+        RestartConsole(runtime);
+        using TReady = TTenantsManager::TEvPrivate::TEvSubdomainReady;
+        TBlockEvents<TReady> ready(runtime, HasEventType<TReady>);
+        TBlockEvents<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvEnqueue> events(runtime);
+
+        // when
+        SendTenantCreationCommand(runtime, TENANT1_1_NAME);
+        StartDatabaseNode(runtime);
+        runtime.WaitFor("configuration without events topic", [&] { return !ready.empty(); });
+        const auto tenant = ready.front()->Get()->Tenant;
+        UNIT_ASSERT(!ready.front()->Get()->EventTopic);
+        ready.Stop().Unblock();
+        runtime.WaitFor("configuration committed", [&] { return tenant->IsRunning(); });
+        RestartConsole(runtime);
+        WaitForOperationCompletion(runtime, SendTenantRemovalCommand(runtime, TENANT1_1_NAME), Ydb::StatusIds::SUCCESS);
+
+        // then
+        UNIT_ASSERT(events.empty());
     }
 
     Y_UNIT_TEST(TestCreateSharedTenant) {

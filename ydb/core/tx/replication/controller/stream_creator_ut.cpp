@@ -1,6 +1,7 @@
 #include "dst_creator.h"
 #include "private_events.h"
 #include "stream_creator.h"
+#include "stream_remover.h"
 #include "target_table.h"
 #include "target_transfer.h"
 
@@ -336,7 +337,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
     }
 
     void Basic(const std::optional<TDuration>& resolvedTimestamps = {}, bool enableOmitBackupAttribute = false,
-            bool supportsKeyRangeAutopartitioning = false, bool schemaChanges = false, bool initialScan = true)
+            bool supportsKeyRangeAutopartitioning = false, bool schemaChanges = false, bool initialScan = true,
+            bool supportsColumnConstraints = false)
     {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
@@ -368,7 +370,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
             "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), resolvedTimestamps,
             false, true, schemaChanges, initialScan, false, TDuration::Seconds(1), TDuration::Days(1), false,
-            enableOmitBackupAttribute, supportsKeyRangeAutopartitioning
+            enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, supportsColumnConstraints
         ));
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
@@ -405,6 +407,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
             NJson::TJsonValue replication;
             UNIT_ASSERT(NJson::ReadJsonTree(attributes.Get(0).GetValue(), &replication));
+            UNIT_ASSERT(!replication.Has("supports_column_constraints"));
+            UNIT_ASSERT_VALUES_EQUAL(replication.Has("supports_column_constraint_barriers"), schemaChanges && supportsColumnConstraints);
             UNIT_ASSERT_VALUES_EQUAL(replication.Has("supports_key_range_autopartitioning"), supportsKeyRangeAutopartitioning);
             if (supportsKeyRangeAutopartitioning) {
                 UNIT_ASSERT(replication["supports_key_range_autopartitioning"].GetBoolean());
@@ -421,6 +425,10 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
     Y_UNIT_TEST(Basic) {
         Basic();
+    }
+
+    Y_UNIT_TEST_TWIN(ColumnConstraintsRequireSchemaChanges, SchemaChanges) {
+        Basic({}, false, false, SchemaChanges, true, true);
     }
 
     Y_UNIT_TEST(OmitBackupAttributeEnabled) {
@@ -740,7 +748,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         explicit TStreamSetup(bool transfer = false, TDuration retention = TDuration::Seconds(1),
                 TDuration availability = TDuration::Days(1), bool describeOnly = false, bool important = false,
-                TString streamPath = {}, bool enableOmitBackupAttribute = false)
+                TString streamPath = {}, bool enableOmitBackupAttribute = false, bool exact = false, bool replacement = false)
         {
             Runtime.Initialize(TAppPrepare().Unwrap());
             Parent = Runtime.AllocateEdgeActor();
@@ -754,6 +762,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             if (transfer) {
                 config = std::make_shared<TTargetTransfer::TTransferConfig>("/Root/Topic", "/Root/Replica",
                     NKikimrReplication::TReplicationConfig{});
+            } else if (describeOnly) {
+                config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica");
             } else {
                 config = std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/Table/Index", "/Root/Replica", false);
             }
@@ -762,7 +772,8 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             }
             Creator = Runtime.Register(CreateStreamCreator(Parent, Proxy, 1, 1, config,
                 "Stream", streamPath, "replicationConsumer", TDuration::Days(1), std::nullopt,
-                false, true, false, true, describeOnly, retention, availability, important, enableOmitBackupAttribute));
+                false, true, false, true, describeOnly, retention, availability, important, enableOmitBackupAttribute,
+                false, false, exact, false, {}, replacement));
             Runtime.EnableScheduleForActor(Creator);
         }
 
@@ -812,6 +823,169 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(), status);
         }
     };
+
+    Y_UNIT_TEST_TWIN(ExactGlobalVersionsRequireAcknowledgementFromSource, Acknowledged) {
+        const TString path = "/Root/Table/Stream";
+        TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1), true, false, path, false, true);
+        setup.VerifyConsumer(false, TDuration::Days(1), path);
+        const auto lookup = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(setup.Proxy);
+        NYdb::NScheme::TSchemeEntry entry;
+        entry.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        entry.CreatedAt.PlanStep = 101;
+        entry.CreatedAt.TxId = 42;
+        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), entry), 0, lookup->Cookie));
+        const auto describe = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(setup.Proxy);
+        Ydb::Table::DescribeTableResult table;
+        auto& stream = *table.add_changefeeds();
+        stream.set_name("Stream");
+        stream.set_schema_changes(true);
+        stream.set_virtual_timestamps(true);
+        stream.mutable_resolved_timestamps_interval()->set_seconds(1);
+        (*stream.mutable_attributes())["__async_replication"] = Acknowledged
+            ? R"({"request_exact_schema_versions":true,"exact_schema_versions":true})"
+            : R"({"request_exact_schema_versions":true})";
+        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
+            0, describe->Cookie));
+        setup.Finish(Acknowledged ? NYdb::EStatus::SUCCESS : NYdb::EStatus::PRECONDITION_FAILED);
+    }
+
+    Y_UNIT_TEST_TWIN(IndexReplacementVerifiesMissingTopicGeneration, Missing) {
+        // given
+        TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1), false, false, {}, false, false, true);
+        const auto create = setup.CreateConsumer();
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(create->Cookie);
+        setup.VerifyConsumer();
+        const auto retention = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(retention->Cookie);
+
+        // when
+        const auto lookup = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(setup.Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(lookup->Get()->GetArgs()), "/Root/Table/Index/indexImplTable/Stream");
+        NYdb::NScheme::TSchemeEntry entry;
+        entry.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        entry.CreatedAt.PlanStep = 101;
+        entry.CreatedAt.TxId = Missing ? 0 : 42;
+        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), entry), 0, lookup->Cookie));
+
+        // then
+        const auto result = setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(setup.Parent);
+        if (Missing) {
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(), NYdb::EStatus::PRECONDITION_FAILED);
+        } else {
+            UNIT_ASSERT(result->Get()->IsSuccess());
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->CreatedAt, TRowVersion(101, 42));
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(LegacyIndexStreamRejectsMissingConsumerOrDifferentOwner, MissingConsumer) {
+        // given
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto parent = runtime.AllocateEdgeActor();
+        const auto proxy = runtime.AllocateEdgeActor();
+        const TString impl = "/Root/Table/Index/indexImplTable";
+        const auto config = std::make_shared<TTargetIndexTable::TIndexTableConfig>(
+            "/Root/Table/Index", "/Root/Replica/Index/indexImplTable", false);
+        const auto creator = runtime.Register(CreateStreamCreator(parent, proxy, 1, 2, config, "Stream",
+            impl + "/Stream", "replicationConsumer", TDuration::Days(1), std::nullopt, false, true, true, true, true));
+
+        // when
+        const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
+        Ydb::Topic::DescribeTopicResult topic;
+        topic.add_consumers()->set_name(MissingConsumer ? "other" : "replicationConsumer");
+        runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(topic)), 0, request->Cookie));
+        if (!MissingConsumer) {
+            const auto lookup = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(proxy);
+            NYdb::NScheme::TSchemeEntry entry;
+            entry.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+            entry.CreatedAt.PlanStep = 101;
+            entry.CreatedAt.TxId = 42;
+            runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribePathResponse(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), entry), 0, lookup->Cookie));
+            const auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
+            UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(describe->Get()->GetArgs()), impl);
+            Ydb::Table::DescribeTableResult table;
+            auto* feed = table.add_changefeeds();
+            feed->set_name("Stream");
+            (*feed->mutable_attributes())["__async_replication"] = R"({"id":"2","path":"/Root/Replica/Index/indexImplTable"})";
+            runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
+                0, describe->Cookie));
+        }
+
+        // then
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(parent);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(),
+            MissingConsumer ? NYdb::EStatus::SCHEME_ERROR : NYdb::EStatus::PRECONDITION_FAILED);
+    }
+
+    Y_UNIT_TEST(DescribeStreamRecoversMissingTopicTimestampFromPath) {
+        // given
+        const TString path = "/Root/Table/Stream";
+        TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1), true, false, path);
+        setup.VerifyConsumer(false, TDuration::Days(1), path);
+
+        // when
+        const auto lookup = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathRequest>(setup.Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(lookup->Get()->GetArgs()), path);
+        NYdb::NScheme::TSchemeEntry entry;
+        entry.Type = NYdb::NScheme::ESchemeEntryType::Topic;
+        entry.CreatedAt.PlanStep = 101;
+        entry.CreatedAt.TxId = 42;
+        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribePathResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), entry), 0, lookup->Cookie));
+        const auto describe = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(setup.Proxy);
+        Ydb::Table::DescribeTableResult table;
+        table.add_changefeeds()->set_name("Stream");
+        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
+            0, describe->Cookie));
+
+        // then
+        const auto result = setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(setup.Parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->CreatedAt, TRowVersion(101, 42));
+    }
+
+    Y_UNIT_TEST_TWIN(CatalogCleanupAfterLostCreateResultRequiresMatchingOwner, OwnFeed) {
+        TTestActorRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+        const auto parent = runtime.AllocateEdgeActor();
+        const auto proxy = runtime.AllocateEdgeActor();
+        const auto remover = runtime.Register(CreateStreamRemover(parent, proxy, 1, 2,
+            TReplication::ETargetKind::Table, "/Root/Table", "feed", "101", TString("/Root/Replica")));
+        runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(parent);
+        runtime.Send(remover, parent, new TEvPrivate::TEvAllowDropStream());
+        const auto describe = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(proxy);
+        Ydb::Table::DescribeTableResult table;
+        auto* feed = table.add_changefeeds();
+        feed->set_name("feed");
+        feed->set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+        feed->set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+        const auto marker = OwnFeed ? R"({"id":"1","path":"/Root/Replica"})" : R"({"id":"2","path":"/Root/Other"})";
+        (*feed->mutable_attributes())["__async_replication"] = marker;
+        runtime.Send(new IEventHandle(remover, proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()),
+            0, describe->Cookie));
+
+        if (OwnFeed) {
+            const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(proxy);
+            const auto& settings = std::get<NYdb::NTable::TAlterTableSettings>(request->Get()->GetArgs());
+            UNIT_ASSERT(settings.DropChangefeeds_.empty());
+            UNIT_ASSERT(settings.DropChangefeedIf_);
+            UNIT_ASSERT_VALUES_EQUAL(settings.DropChangefeedIf_->Name, "feed");
+            UNIT_ASSERT_VALUES_EQUAL(settings.DropChangefeedIf_->ExpectedTableCreateTxId, 101);
+            UNIT_ASSERT_VALUES_EQUAL(settings.DropChangefeedIf_->ExpectedAttributes.at("__async_replication"), marker);
+            runtime.Send(new IEventHandle(remover, proxy, new TEvYdbProxy::TEvAlterTableResponse(
+                NYdb::TStatus(NYdb::EStatus::SUCCESS, {})), 0, request->Cookie));
+        }
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvDropStreamResult>(parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
+    }
 
     Y_UNIT_TEST(ExplicitStreamPathUsedForIndexTable) {
         const TString streamPath = "/Root/ResolvedStream";

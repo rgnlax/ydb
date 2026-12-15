@@ -1260,6 +1260,12 @@ namespace Tests {
             TLocalConfig::TTabletClassInfo(new TTabletSetupInfo(
                 &NUdfStore::CreateWasmCompileController, TMailboxType::Revolving, appData.UserPoolId,
                 TMailboxType::Revolving, appData.SystemPoolId));
+        for (const auto& [type, factory] : Settings->AdditionalTablets) {
+            UNIT_ASSERT(factory && !localConfig.TabletClassInfo.contains(type));
+            localConfig.TabletClassInfo[type] = TLocalConfig::TTabletClassInfo(new TTabletSetupInfo(
+                factory, TMailboxType::Revolving, appData.UserPoolId,
+                TMailboxType::Revolving, appData.SystemPoolId));
+        }
     }
 
     void TServer::SetupLocalService(ui32 nodeIdx, const TString &domainName) {

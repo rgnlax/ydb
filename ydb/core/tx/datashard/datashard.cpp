@@ -2060,6 +2060,9 @@ TUserTable::TPtr TDataShard::MoveUserTable(TOperation::TPtr op, const NKikimrTxD
     Y_ENSURE(version);
 
     auto newTableInfo = AlterTableSchemaVersion(ctx, txc, prevId, version, false);
+    for (const auto& id : move.GetDropCdcStreamPathId()) {
+        newTableInfo->DropCdcStream(TPathId::FromProto(id));
+    }
     newTableInfo->SetPath(move.GetDstPath());
 
     const THashMap<TPathId, TPathId> remap = GetRemapIndexes(move);

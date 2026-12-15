@@ -444,9 +444,24 @@ public:
         TBlockStoreVolumeInfo::TPtr volume = context.SS->BlockStoreVolumes.at(path.Base()->PathId);
         Y_ABORT_UNLESS(volume);
 
+        if (context.IsSchemeObjectEvent && !NBSVState::CheckDirectReplica(*volume, *result)) {
+            return result;
+        }
+        if (context.IsSchemeObjectEvent && !volume->MountToken.empty()) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot alter a locally assigned BlockStore volume");
+            return result;
+        }
+
         const auto* alterVolumeConfig = ParseParams(volume->VolumeConfig, alter, errStr);
         if (!alterVolumeConfig) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+            return result;
+        }
+
+        if (volume->VolumeConfig.GetTabletVersion() == 3 && alterVolumeConfig->HasDiskId()
+            && alterVolumeConfig->GetDiskId() != volume->VolumeConfig.GetDiskId())
+        {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot change a Direct BlockStore disk identity");
             return result;
         }
 
@@ -510,7 +525,7 @@ public:
             }
 
             for (ui32 i = 0; i < volume->VolumeConfig.PartitionsSize(); ++i) {
-                if (!volume->VolumeConfig.GetSizeDecreaseAllowed()) {
+                if (volume->VolumeConfig.GetTabletVersion() == 3 || !volume->VolumeConfig.GetSizeDecreaseAllowed()) {
                     const auto newBlockCount =
                         alterVolumeConfig->GetPartitions(i).GetBlockCount();
                     const auto prevBlockCount =
@@ -594,6 +609,10 @@ public:
             alterData->VolumeConfig.ClearTags();
         }
         alterData->VolumeConfig.MergeFrom(*alterVolumeConfig);
+        if (!NBSVState::ValidateDirectGeometry(alterData->VolumeConfig, errStr)) {
+            result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
+            return result;
+        }
         alterData->VolumeConfig.ClearSizeDecreaseAllowed();
         alterData->VolumeConfig.ClearPoolKindChangeAllowed();
         alterData->DefaultPartitionCount =

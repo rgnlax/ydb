@@ -84,6 +84,7 @@ class TController::TTxInit: public TTxBase {
             }
             replication->SetNextTargetId(nextTid);
             replication->SetDesiredState(desiredState);
+            replication->SetDoneDrainStep(rowset.GetValueOrDefault<Schema::Replications::DoneDrainStep>(0));
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
@@ -117,6 +118,7 @@ class TController::TTxInit: public TTxBase {
             state.LastRoundTime = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaSync::LastRoundTime>(0));
             state.LastWalkTime = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaSync::LastWalkTime>(0));
             state.InitialRoundDone = rowset.GetValueOrDefault<Schema::SchemaSync::InitialRoundDone>(false);
+            state.PendingCommitWalk = rowset.GetValueOrDefault<Schema::SchemaSync::PendingCommitWalk>(false);
             state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
             state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
 
@@ -162,7 +164,7 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
-    bool LoadTargets(NIceDb::TNiceDb& db) {
+    bool LoadTargets(NIceDb::TNiceDb& db, THashSet<ui64>& withEvents) {
         auto rowset = db.Table<Schema::Targets>().Select();
         if (!rowset.IsReady()) {
             return false;
@@ -202,6 +204,7 @@ class TController::TTxInit: public TTxBase {
                 config = std::make_shared<TTargetTopic::TTopicConfig>(srcPath, dstPath);
                 break;
             case TReplication::ETargetKind::SchemeObjectEvents:
+                withEvents.insert(rid);
                 config = std::make_shared<TTargetSchemeObjectEvents::TSchemeObjectEventsConfig>(srcPath, dstPath);
                 break;
             }
@@ -215,6 +218,10 @@ class TController::TTxInit: public TTxBase {
                 : dstState);
             target->SetDstPathId(dstPathId);
             target->SetIssue(issue);
+            if (const auto step = rowset.GetValueOrDefault<Schema::Targets::IndexRetirementStep>(0)) {
+                Self->PendingIndexReplacements[{rid, tid}] = TRowVersion(step,
+                    rowset.GetValueOrDefault<Schema::Targets::IndexRetirementTxId>(0));
+            }
             const auto indexBuild = rowset.GetValueOrDefault<Schema::Targets::IndexBuild>(TString());
             if (indexBuild) {
                 target->SetIndexBuild(true);
@@ -234,6 +241,16 @@ class TController::TTxInit: public TTxBase {
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);
+                if (barrier.Schema.HasReplacedIndex()) {
+                    barrier.IndexDropTxId = rowset.GetValueOrDefault<Schema::Targets::IndexDropTxId>(0);
+                }
+                barrier.AppliedChangefeeds = rowset.GetValueOrDefault<Schema::Targets::AppliedChangefeeds>(0);
+                barrier.BootstrapTableId = rowset.GetValueOrDefault<Schema::Targets::BootstrapTableId>(0);
+                if (const auto encoded = rowset.GetValueOrDefault<Schema::Targets::ObjectEvent>(TString())) {
+                    auto event = std::make_shared<NKikimrSchemeObjectEvents::TEvent>();
+                    Y_ABORT_UNLESS(event->ParseFromString(encoded));
+                    barrier.ObjectEvent = std::move(event);
+                }
                 NKikimrReplicationController::TSchemaBarrierFlushTxIds writeTxIdsBeforeSchemaChange;
                 Y_ABORT_UNLESS(writeTxIdsBeforeSchemaChange.ParseFromString(
                     rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierFlushTxIds>(TString())));
@@ -250,7 +267,7 @@ class TController::TTxInit: public TTxBase {
         return true;
     }
 
-    bool LoadSrcStreams(NIceDb::TNiceDb& db) {
+    bool LoadSrcStreams(NIceDb::TNiceDb& db, const THashSet<ui64>& withEvents) {
         auto rowset = db.Table<Schema::SrcStreams>().Select();
         if (!rowset.IsReady()) {
             return false;
@@ -274,8 +291,18 @@ class TController::TTxInit: public TTxBase {
             target->SetStreamName(name);
             target->SetStreamState(state);
             target->SetStreamConsumerName(consumerName);
-            if (rowset.HaveValue<Schema::SrcStreams::SchemaChanges>()) {
-                target->SetStreamSchemaChanges(rowset.GetValue<Schema::SrcStreams::SchemaChanges>());
+            const bool index = target->GetKind() == TReplication::ETargetKind::IndexTable;
+            if (index || rowset.HaveValue<Schema::SrcStreams::SchemaChanges>()) {
+                const TRowVersion createdAt(rowset.GetValueOrDefault<Schema::SrcStreams::CreateStep>(0),
+                    rowset.GetValueOrDefault<Schema::SrcStreams::CreateTxId>(0));
+                const bool missingTable = target->GetKind() == TReplication::ETargetKind::Table
+                    && (withEvents.contains(rid) || IsSchemaSync(replication->GetConfig()))
+                    && (!createdAt.Step || !createdAt.TxId);
+                const bool missingIndex = index && withEvents.contains(rid)
+                    && replication->GetConfig().GetConsistencySettings().HasGlobal() && !createdAt.TxId;
+                const bool needsDiscovery = state == TReplication::EStreamState::Ready && (missingTable || missingIndex);
+                target->SetStreamMetadata(rowset.GetValueOrDefault<Schema::SrcStreams::SchemaChanges>(false),
+                    needsDiscovery ? std::nullopt : std::make_optional(createdAt));
             }
 
             if (!rowset.Next()) {
@@ -304,6 +331,13 @@ class TController::TTxInit: public TTxBase {
                 rowset.GetValueOrDefault<Schema::TxIds::FromVersionTxId>(version.TxId)
             );
 
+            if (rowset.GetValueOrDefault<Schema::TxIds::CommitProposed>(false)) {
+                Y_ABORT_UNLESS(!Self->CommittingTxId);
+                Self->CommittingTxId = txId;
+                if (const auto data = rowset.GetValueOrDefault<Schema::TxIds::CommitProposal>(TString())) {
+                    Y_ABORT_UNLESS(Self->CatalogCommit.ParseFromString(data) && Self->CatalogCommit.GetWriteTxId() == txId);
+                }
+            }
             auto res = assignedTxIds.emplace(TWriteTxRange{.From = from, .To = version}, txId);
             Y_VERIFY_S(res.second, "Duplicate version: " << version);
 
@@ -486,12 +520,13 @@ class TController::TTxInit: public TTxBase {
 
     inline bool Load(NIceDb::TNiceDb& db) {
         Self->Reset();
+        THashSet<ui64> withEvents;
         return LoadSysParams(db)
             && LoadReplications(db)
             && LoadSchemaSync(db)
             && LoadSchemaObjects(db)
-            && LoadTargets(db)
-            && LoadSrcStreams(db)
+            && LoadTargets(db, withEvents)
+            && LoadSrcStreams(db, withEvents)
             && LoadTxIds(db)
             && LoadWorkers(db)
             && LoadCompletedSplitMergeWorkers(db)
@@ -499,7 +534,7 @@ class TController::TTxInit: public TTxBase {
             && LoadIndexBuildWorkers(db)
             && LoadProcessedSourceOffsets(db)
             && LoadChecksumResults(db)
-            && Self->SchemeObjectEventDispatcher.Load(db)
+            && Self->SchemeObjectEventDispatcher.Load(db, Self->Replications)
             && ForgetTransitionsOfLoadedWorkers(db)
             && MarkCatalogTargetsLate();
     }
@@ -546,7 +581,27 @@ public:
         YDB_LOG_DEBUG_CTX(ctx, "Execute");
 
         NIceDb::TNiceDb db(txc.DB);
-        return Load(db);
+        if (!Load(db)) {
+            return false;
+        }
+        if (const auto replication = Self->GetSingle()) {
+            if (Self->CommittingTxId && !Self->CatalogCommit.HasWriteTxId()) {
+                // Older rows recorded only the fact that a proposal was sent.
+                // Freeze the restored paths before the first retry.
+                const auto tx = Self->GlobalWriteTxs.FindWriteTx(Self->CommittingTxId);
+                Y_ABORT_UNLESS(tx);
+                Self->PrepareGlobalCommit(db, *replication, *tx);
+            }
+            Self->DiscardOrphanedWrites(db, *replication);
+            if (Self->DeferredAlters.contains(replication->GetId())) {
+                Self->CancelCollectingTruncates(db, *replication);
+                if (replication->DrainsGlobalWrites()) {
+                    Self->FreezeDoneDrainStep(db, *replication);
+                    Self->FailUnsafeIndexDrain(db, *replication);
+                }
+            }
+        }
+        return true;
     }
 
     void Complete(const TActorContext& ctx) override {

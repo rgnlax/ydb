@@ -1,7 +1,9 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/base/hive.h>
 #include <ydb/core/filestore/core/filestore.h>
 #include <ydb/core/protos/filestore_config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 
 #include <google/protobuf/text_format.h>
 
@@ -188,6 +190,42 @@ Y_UNIT_TEST_SUITE(TFileStoreWithReboots) {
                                 NLs::Finished,
                                 NLs::PathVersionEqual(3)});
         });
+    }
+
+    Y_UNIT_TEST(AlterRestoresNewChannelBindingsBeforeReplayingHiveRequest) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        NKikimrSchemeOp::TFileStoreDescription store;
+        auto& config = InitCreateFileStoreConfig("FS", store);
+        TestCreateFileStore(runtime, ++txId, "/MyRoot", store.DebugString());
+        env.TestWaitNotification(runtime, txId);
+        const auto tablet = DescribePath(runtime, "/MyRoot/FS").GetPathDescription().GetFileStoreDescription().GetIndexTabletId();
+        TBlockEvents<TEvHive::TEvCreateTablet> blocked(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTabletType() == TTabletTypes::FileStore;
+        });
+
+        // when
+        config.ClearBlockSize();
+        config.SetVersion(1);
+        config.MutableExplicitChannelProfiles(3)->SetSize(777);
+        auto* added = config.AddExplicitChannelProfiles();
+        added->SetPoolKind("pool-kind-2");
+        added->SetSize(888);
+        TestAlterFileStore(runtime, ++txId, "/MyRoot", store.DebugString());
+        runtime.WaitFor("FileStore channel update to Hive", [&] { return !blocked.empty(); });
+        blocked.Stop();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto hive = env.GetHiveState();
+        const auto& bindings = hive->Tablets.at(hive->TabletIdToOwner.at(tablet)).BoundChannels;
+        UNIT_ASSERT_VALUES_EQUAL(bindings.size(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(bindings[3].GetSize(), 777);
+        UNIT_ASSERT_VALUES_EQUAL(bindings[4].GetSize(), 888);
+        UNIT_ASSERT_VALUES_EQUAL(bindings[4].GetStoragePoolKind(), "pool-kind-2");
     }
 
     Y_UNIT_TEST(AlterHandlesDuplicateUpdateConfigResponse) {

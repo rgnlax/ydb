@@ -6,8 +6,12 @@
 #include <util/generic/string.h>
 
 #include <optional>
+#include <type_traits>
 
 namespace NKikimr::NSchemeObjectEvents {
+
+inline constexpr char TableMoveAttribute[] = "__async_replication_move";
+inline constexpr char RetiredIndexAttribute[] = "__async_replication_retired_index_";
 
 TString MakeEventsTopicPath(const TString& database);
 
@@ -23,6 +27,8 @@ enum class EVersionAxis: ui8 {
 struct TPathKey {
     TPathId PathId;
     TString Path;
+    ui64 CreateTxId = 0;
+    std::optional<NKikimrSchemeOp::EPathType> PathType = std::nullopt;
 };
 
 template <class TChange>
@@ -317,6 +323,60 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TExternalTableDropped> {
 };
 
 template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnStoreCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TColumnStoreCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnStoreCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnStoreAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TColumnStoreAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnStoreAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnStoreDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TColumnStoreDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnStoreDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnTableCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TColumnTableCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnTableCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnTableAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TColumnTableAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnTableAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnTableDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TColumnTableDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnTableDropped();
+    }
+};
+
+template <>
 struct TEventTraits<NKikimrSchemeObjectEvents::TTableCreated> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Existence;
@@ -331,6 +391,15 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TTableAltered> {
     static constexpr EVersionAxis Axis = EVersionAxis::Settings;
     static NKikimrSchemeObjectEvents::TTableAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
         return *event.MutableTableAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TTableTruncated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TTableTruncated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableTableTruncated();
     }
 };
 
@@ -479,6 +548,51 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TGroupRenamed> {
 };
 
 template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnConstraintsChanged> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TColumnConstraintsChanged& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnConstraintsChanged();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TIndexCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TIndexCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableIndexCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TPrimaryKeyExtended> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TPrimaryKeyExtended& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutablePrimaryKeyExtended();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TIndexDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TIndexDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableIndexDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TIndexRenamed> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TIndexRenamed& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableIndexRenamed();
+    }
+};
+
+template <>
 struct TEventTraits<NKikimrSchemeObjectEvents::TIndexAltered> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Settings;
@@ -488,11 +602,29 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TIndexAltered> {
 };
 
 template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TDatabaseCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TDatabaseCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableDatabaseCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TDatabaseDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TDatabaseDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableDatabaseDropped();
+    }
+};
+
+template <>
 struct TEventTraits<NKikimrSchemeObjectEvents::TDatabaseAltered> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Settings;
     static NKikimrSchemeObjectEvents::TDatabaseAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
-        return *event.MutableDatabaseAltered();
+        return *event.MutableDatabaseSettingsChanged();
     }
 };
 
@@ -551,6 +683,33 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TAsyncReplicationDropped> {
 };
 
 template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolClassifierCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TResourcePoolClassifierCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableResourcePoolClassifierCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolClassifierAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TResourcePoolClassifierAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableResourcePoolClassifierAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TResourcePoolClassifierDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TResourcePoolClassifierDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableResourcePoolClassifierDropped();
+    }
+};
+
+template <>
 struct TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceCreated> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Existence;
@@ -577,6 +736,134 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TRateLimiterResourceDropped> {
     }
 };
 
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TBlockStoreVolumeCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TBlockStoreVolumeCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableBlockStoreVolumeCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TBlockStoreVolumeDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TBlockStoreVolumeDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableBlockStoreVolumeDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TBlockStoreVolumeAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TBlockStoreVolumeAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableBlockStoreVolumeAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TBlockStoreVolumeAssigned> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Security;
+    static NKikimrSchemeObjectEvents::TBlockStoreVolumeAssigned& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableBlockStoreVolumeAssigned();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TFileStoreCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TFileStoreCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableFileStoreCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TFileStoreDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TFileStoreDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableFileStoreDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TFileStoreAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TFileStoreAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableFileStoreAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TSolomonVolumeCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TSolomonVolumeCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableSolomonVolumeCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TSolomonVolumeDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TSolomonVolumeDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableSolomonVolumeDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TSolomonVolumeAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TSolomonVolumeAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableSolomonVolumeAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TBlobDepotCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TBlobDepotCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableBlobDepotCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TRtmrVolumeCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TRtmrVolumeCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableRtmrVolumeCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TTestShardSetCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TTestShardSetCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableTestShardSetCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TTestShardSetDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Existence;
+    static NKikimrSchemeObjectEvents::TTestShardSetDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableTestShardSetDropped();
+    }
+};
+
+bool IsPortableBlockStoreConfig(const NKikimrBlockStore::TVolumeConfig& config);
+std::optional<NKikimrBlockStore::TVolumeConfig> MakePortableBlockStoreConfig(NKikimrBlockStore::TVolumeConfig config);
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key);
 
 template <class TChange>
@@ -584,6 +871,18 @@ NKikimrSchemeObjectEvents::TEvent MakeEvent(const typename TEventTraits<TChange>
     NKikimrSchemeObjectEvents::TEvent event;
     FillEntity(*event.MutableEntity(), key);
     event.SetVersion(version);
+    if (key.PathType == NKikimrSchemeOp::EPathTypeExtSubDomain || key.PathType == NKikimrSchemeOp::EPathTypeSubDomain) {
+        if constexpr (std::is_same_v<TChange, NKikimrSchemeObjectEvents::TGrantsAltered>) {
+            *event.MutableDatabaseGrantsAltered() = std::move(change);
+            return event;
+        } else if constexpr (std::is_same_v<TChange, NKikimrSchemeObjectEvents::TOwnerAltered>) {
+            *event.MutableDatabaseOwnerAltered() = std::move(change);
+            return event;
+        } else if constexpr (std::is_same_v<TChange, NKikimrSchemeObjectEvents::TUserAttributesAltered>) {
+            *event.MutableDatabaseUserAttributesAltered() = std::move(change);
+            return event;
+        }
+    }
     TEventTraits<TChange>::MutableChange(event) = std::move(change);
     return event;
 }

@@ -45,7 +45,8 @@ public:
 
             const auto oldTable = DataShard.FindUserTable(pathId);
             if (const auto it = oldTable->Indexes.find(indexPathId); it != oldTable->Indexes.end()) {
-                schemaChanged = it->second.State != NKikimrSchemeOp::EIndexStateReady;
+                schemaChanged = it->second.State != NKikimrSchemeOp::EIndexStateReady
+                    && !it->second.IsRebuild;
             }
 
             tableInfo = DataShard.AlterTableSwitchIndexState(ctx, txc, pathId, version, indexPathId, NKikimrSchemeOp::EIndexStateReady);
@@ -77,7 +78,7 @@ public:
         }
 
         if (schemaChanged) {
-            PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo);
+            PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo, nullptr, {.ColumnConstraintsChanged = schemeTx.GetColumnConstraintsChanged()});
         }
 
         ui64 step = params.GetSnapshotStep();

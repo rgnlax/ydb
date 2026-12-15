@@ -11,6 +11,7 @@ namespace NDataShard {
 // Empty on success. Shared by row uploads and direct-part imports.
 TString CheckUploadKeySizeLimit(TConstArrayRef<TCell> keys);
 TString CheckUploadValueSizeLimit(TConstArrayRef<TCell> values);
+bool IsReplicaColumnBuild(const TDataShard& self, const NKikimrTxDataShard::TEvUploadRowsRequest& record);
 
 template <typename TEvRequest, typename TEvResponse>
 class TCommonUploadOps {

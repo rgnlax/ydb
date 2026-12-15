@@ -75,9 +75,15 @@ public:
 
     EStreamState GetStreamState() const override;
     void SetStreamState(EStreamState value) override;
+    bool IsExpectedWorkerRegistar(const TActorId& actorId) const override;
+    bool RequiresStreamConfirmation() const override;
+    bool CanStartWorkers() const override;
+    void ConfirmStreamRegistration(const TActorId& sender) override;
+    void RecheckStreamOnRestart(const TActorContext& ctx) override;
 
     std::optional<bool> GetStreamSchemaChanges() const override;
-    void SetStreamSchemaChanges(bool value) override;
+    std::optional<TRowVersion> GetStreamCreatedAt() const override;
+    void SetStreamMetadata(bool schemaChanges, std::optional<TRowVersion> createdAt) override;
 
     const TString& GetIssue() const override;
     void SetIssue(const TString& value) override;
@@ -108,6 +114,7 @@ private:
     TString StreamConsumerName;
     EStreamState StreamState = EStreamState::Ready;
     std::optional<bool> StreamSchemaChanges;
+    std::optional<TRowVersion> StreamCreatedAt;
     TString Issue;
     bool IndexBuild = false;
 
@@ -116,6 +123,7 @@ private:
     TActorId DstRemover;
     TActorId WorkerRegistar;
     TActorId WorkerRegistarProxy;
+    TActorId ConfirmedRegistar;
     THashMap<ui64, TWorker> Workers;
     bool PendingRemoveWorkers = false;
 

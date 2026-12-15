@@ -6,6 +6,7 @@
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
+#include <ydb/core/scheme/protos/pathid.pb.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/library/table_digest/aggregate.h>
@@ -300,6 +301,12 @@ ui64 TChangeRecord::GetTxId() const {
 
 bool TChangeRecord::IsValidJson(TString& error) const {
     if (JsonParsed) {
+        if (Schema && GetKind() == EKind::CdcDataChange && JsonBody.Has("key") && JsonBody["key"].IsArray()
+            && JsonBody["key"].GetArray().size() != Schema->KeyColumns.size())
+        {
+            error = "primary key width does not match the current replica schema";
+            return false;
+        }
         return true;
     }
     error = JsonError;
@@ -494,12 +501,17 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
     }
 
     const auto& change = changes.GetArray().front();
-    if (!change.IsMap() || !change.Has("table") || !change["table"].IsMap()) {
-        error = "schema record has no table snapshot";
+    if (!change.IsMap() || change.Has("table") == change.Has("truncateTable")) {
+        error = "schema record must contain exactly one table snapshot";
         return false;
     }
 
-    const auto& table = change["table"];
+    const bool truncate = change.Has("truncateTable");
+    const auto& table = change[truncate ? "truncateTable" : "table"];
+    if (!table.IsMap()) {
+        error = "schema record has no table snapshot";
+        return false;
+    }
     if (!table.Has("schemaVersion") || !table["schemaVersion"].IsUInteger()
         || table["schemaVersion"].GetUInteger() == 0
         || !table.Has("columns") || !table["columns"].IsMap()
@@ -510,9 +522,55 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
     }
 
     schema.Clear();
+    if (truncate) {
+        if (!timestamp.GetArray()[0].GetUInteger() || !timestamp.GetArray()[1].GetUInteger()
+            || !table["ownerId"].IsUInteger() || !table["ownerId"].GetUInteger()
+            || !table["pathId"].IsUInteger() || !table["pathId"].GetUInteger())
+        {
+            error = "truncate record has no source table identity";
+            return false;
+        }
+        schema.MutableTruncatedTableId()->SetOwnerId(table["ownerId"].GetUInteger());
+        schema.MutableTruncatedTableId()->SetLocalId(table["pathId"].GetUInteger());
+    }
     schema.SetSourceSchemaVersion(table["schemaVersion"].GetUInteger());
+    if (table.Has("replacedIndex")) {
+        const auto& name = table["replacedIndex"];
+        if (!name.IsString() || !name.GetString() || name.GetString() == "." || name.GetString() == ".."
+            || name.GetString().Contains('/') || !table.Has("indexes")
+            || truncate || table.Has("changefeedIds") || table.Has("columnConstraintsChanged") || table.Has("previousPrimaryKeySize"))
+        {
+            error = "invalid index replacement barrier";
+            return false;
+        }
+        schema.SetReplacedIndex(name.GetString());
+    }
+    if (table.Has("columnConstraintsChanged")) {
+        if (!table["columnConstraintsChanged"].IsBoolean() || !table["columnConstraintsChanged"].GetBoolean()) {
+            error = "invalid column constraints barrier";
+            return false;
+        }
+        schema.SetColumnConstraintsChanged(true);
+    }
     schema.MutableVersion()->SetStep(timestamp.GetArray()[0].GetUInteger());
     schema.MutableVersion()->SetTxId(timestamp.GetArray()[1].GetUInteger());
+
+    if (table.Has("changefeedIds")) {
+        const auto& ids = table["changefeedIds"];
+        if (!ids.IsArray() || ids.GetArray().empty()) {
+            error = "schema record has an invalid changefeed barrier";
+            return false;
+        }
+        ui64 previous = 0;
+        for (const auto& id : ids.GetArray()) {
+            if (!id.IsUInteger() || id.GetUInteger() <= previous) {
+                error = "schema record has an invalid changefeed id";
+                return false;
+            }
+            previous = id.GetUInteger();
+            schema.AddChangefeedIds(previous);
+        }
+    }
 
     const bool hasFamilies = table.Has("columnFamilies");
     THashSet<TString> families;
@@ -646,6 +704,15 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
     if (schema.PrimaryKeyColumnNamesSize() == 0) {
         error = "schema record has no primary key";
         return false;
+    }
+
+    if (table.Has("previousPrimaryKeySize")) {
+        const auto& previous = table["previousPrimaryKeySize"];
+        if (!previous.IsUInteger() || !previous.GetUInteger() || previous.GetUInteger() >= schema.PrimaryKeyColumnNamesSize()) {
+            error = "schema record has an invalid previous primary key size";
+            return false;
+        }
+        schema.SetPreviousPrimaryKeySize(previous.GetUInteger());
     }
 
     if (table.Has("indexes")) {

@@ -116,6 +116,7 @@ namespace Tests {
         using TControls = NKikimrConfig::TImmediateControlsConfig;
         using TLoggerInitializer = std::function<void (TTestActorRuntime&)>;
         using TStoragePoolKinds = TDomainsInfo::TDomain::TStoragePoolKinds;
+        using TAdditionalTablets = TMap<TTabletTypes::EType, TTabletSetupInfo::TTabletCreationFunc>;
 
         ui16 Port;
         ui16 GrpcPort = 0;
@@ -147,6 +148,7 @@ namespace Tests {
         std::shared_ptr<std::vector<std::string>> AuditLogBackendLines;
         TLoggerInitializer LoggerInitializer;
         TStoragePoolKinds StoragePoolTypes;
+        TAdditionalTablets AdditionalTablets;
         TVector<NKikimrKqp::TKqpSetting> KqpSettings;
         bool EnableForceFollowers = false;
         bool EnableConsole = true;
@@ -219,6 +221,7 @@ namespace Tests {
         TServerSettings& SetLogBackend(TAutoPtr<TLogBackend> value) { LogBackend = value; return *this; }
         TServerSettings& SetAuditLogBackendLines(std::shared_ptr<std::vector<std::string>> value) { AuditLogBackendLines = value; return *this; }
         TServerSettings& SetLoggerInitializer(TLoggerInitializer value) { LoggerInitializer = std::move(value); return *this; }
+        TServerSettings& SetAdditionalTablets(TAdditionalTablets value) { AdditionalTablets = std::move(value); return *this; }
         TServerSettings& AddStoragePoolType(const TString& poolKind, ui32 encryptionMode = 0);
         TServerSettings& AddStoragePool(const TString& poolKind, const TString& poolName = {}, ui32 numGroups = 1, ui32 encryptionMode = 0);
         TServerSettings& SetKqpSettings(const TVector<NKikimrKqp::TKqpSetting>& settings) { KqpSettings = settings; return *this; }

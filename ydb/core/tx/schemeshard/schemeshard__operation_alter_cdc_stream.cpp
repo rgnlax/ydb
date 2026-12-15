@@ -63,6 +63,8 @@ public:
         if (!path->AsyncReplication.IsDefined() && stream->State == NKikimrSchemeOp::ECdcStreamStateDisabled) {
             NKikimrSchemeObjectEvents::TChangefeedAltered change;
             change.SetName(path->Name);
+            change.SetBarrierTxId(ui64(OperationId.GetTxId()));
+            NCdcStreamAtTable::FillChangefeedSubscribers(path->ParentPathId, context, *change.MutableSubscribers());
             PublishSchemeObjectEvent(context, db, TPath::Init(path->ParentPathId, context.SS), ui64(step), std::move(change), pathId);
         }
 
@@ -147,7 +149,7 @@ public:
                 .IsResolved()
                 .NotDeleted()
                 .IsTable()
-                .NotAsyncReplicaTable()
+                .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction), false)
                 .NotUnderDeleting();
 
             // Allow CDC operations on tables that are under incremental backup/restore
@@ -278,6 +280,9 @@ protected:
 
             Y_ABORT_UNLESS(stream->AlterData);
             context.SS->DescribeCdcStream(childPathId, childName, stream->AlterData, *notice.MutableStreamDescription());
+            if (stream->AlterData->State == NKikimrSchemeOp::ECdcStreamStateDisabled) {
+                NCdcStreamAtTable::FillChangefeedBarrier(pathId, context, {childPathId}, *notice.MutableChangefeedBarrier());
+            }
         }
     }
 
@@ -389,7 +394,7 @@ public:
                 .IsResolved()
                 .NotDeleted()
                 .IsTable()
-                .NotAsyncReplicaTable()
+                .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction), false)
                 .NotUnderDeleting();
 
             // Allow CDC operations on tables that are under incremental backup/restore
@@ -508,7 +513,8 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoAlterStreamPathChecks(
         const TOperationId& opId,
         const TPath& workingDirPath,
         const TString& tableName,
-        const TString& streamName)
+        const TString& streamName,
+        TPathId owner)
 {
     const auto tablePath = workingDirPath.Child(tableName, TPath::TSplitChildTag{});
     {
@@ -520,7 +526,7 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoAlterStreamPathChecks(
             .IsResolved()
             .NotDeleted()
             .IsTable()
-            .NotAsyncReplicaTable();
+            .NotAsyncReplicaTableUnlessOwnedBy(owner, false);
 
         // Allow CDC operations on tables that are under incremental backup/restore
         if (checks && tablePath.IsUnderOperation() &&
@@ -562,10 +568,12 @@ void DoAlterStream(
         const NKikimrSchemeOp::TAlterCdcStream& op,
         const TOperationId& opId,
         const TPath& workingDirPath,
-        const TPath& tablePath)
+        const TPath& tablePath,
+        TPathId owner)
 {
     {
         auto outTx = TransactionTemplate(tablePath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterCdcStreamImpl);
+        NCdcStreamAtTable::SetReplicationOwner(outTx, owner);
         outTx.MutableAlterCdcStream()->CopyFrom(op);
         if (op.HasGetReady()) {
             outTx.MutableLockGuard()->SetOwnerTxId(op.GetGetReady().GetLockTxId());
@@ -575,6 +583,7 @@ void DoAlterStream(
     }
     {
         auto outTx = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpAlterCdcStreamAtTable);
+        NCdcStreamAtTable::SetReplicationOwner(outTx, owner);
         outTx.MutableAlterCdcStream()->CopyFrom(op);
         if (op.HasGetReady()) {
             outTx.MutableLockGuard()->SetOwnerTxId(op.GetGetReady().GetLockTxId());
@@ -619,7 +628,8 @@ TVector<ISubOperation::TPtr> CreateAlterCdcStream(TOperationId opId, const TTxTr
 
     const auto workingDirPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
 
-    const auto checksResult = DoAlterStreamPathChecks(opId, workingDirPath, tableName, streamName);
+    const auto owner = NCdcStreamAtTable::GetReplicationOwner(tx);
+    const auto checksResult = DoAlterStreamPathChecks(opId, workingDirPath, tableName, streamName, owner);
     if (std::holds_alternative<ISubOperation::TPtr>(checksResult)) {
         return {std::get<ISubOperation::TPtr>(checksResult)};
     }
@@ -637,7 +647,7 @@ TVector<ISubOperation::TPtr> CreateAlterCdcStream(TOperationId opId, const TTxTr
 
     TVector<ISubOperation::TPtr> result;
 
-    DoAlterStream(result, op, opId, workingDirPath, tablePath);
+    DoAlterStream(result, op, opId, workingDirPath, tablePath, owner);
 
     if (op.HasGetReady()) {
         auto outTx = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpDropLock);

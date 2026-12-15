@@ -713,6 +713,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
 
         // Neither ordinary replicas nor placeholders accept index-builder writes.
         rejectUpload(NTxProxy::EUploadRowsMode::WriteToTableShadow);
+        rejectUpload(NTxProxy::EUploadRowsMode::UpsertIfExists);
         setImportState(TConfig::WAITING_IMPORT);
         rejectUpload(NTxProxy::EUploadRowsMode::WriteToTableShadow);
         setImportState(TConfig::IMPORTING);

@@ -16,6 +16,7 @@
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct_tablet/model/touched_vchunks.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/public.h>
 
+#include <ydb/core/nbs/cloud/storage/core/libs/common/backoff_delay_provider.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error.h>
 #include <ydb/core/nbs/cloud/storage/core/libs/coroutine/executor_pool.h>
 
@@ -70,6 +71,7 @@ private:
     {
         // First bulk allocation that creates the direct block groups.
         InitialAllocation,
+        Grow,
         // Add one host to an existing direct block group.
         AddHost,
         // Remove one host from an existing direct block group.
@@ -83,7 +85,13 @@ private:
     THashMap<ui64, EBscRequest> BscRequestsInFlight;
 
     NActors::TActorId LoadActorAdapter;
+    NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr VolumeUpdate;
+    size_t PendingVolumeConfigStores = 0;
     bool DDiskBlockGroupAllocated = false;
+    bool InitialAllocationRetryScheduled = false;
+    TBackoffDelayProvider InitialAllocationRetryDelay{
+        TDuration::Seconds(1),
+        TDuration::Seconds(30)};
     TFastPathServicePtr FastPathService;
     TPartitionSessionPtr Session;
     // A queued Ready event must not republish metadata after backend shutdown.
@@ -207,7 +215,21 @@ private:
     // Publish volume identity without changing the tablet health state.
     void ReportDiskId(const NActors::TActorContext& ctx);
 
+    ui32 GetInitialVChunksPerGroup() const;
+
     void AllocateDDiskBlockGroup(const NActors::TActorContext& ctx);
+
+    void RetryAllocation(
+        const NActors::TEvents::TEvWakeup::TPtr& ev,
+        const NActors::TActorContext& ctx);
+    void ApplyVolumeUpdate(const NActors::TActorContext& ctx);
+    void ScheduleVolumeUpdateRetry(const NActors::TActorContext& ctx);
+    void CompleteVolumeUpdate(const NActors::TActorContext& ctx);
+    void ConfirmVolumeUpdate(const NActors::TActorContext& ctx);
+    ui32 GetRequestedVChunksPerGroup() const;
+    void HandleGrowResult(
+        const NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult& result,
+        const NActors::TActorContext& ctx);
 
     [[nodiscard]] std::unique_ptr<
         NKikimr::TEvBlobStorage::TEvControllerAllocateDDiskBlockGroup>
@@ -258,7 +280,7 @@ private:
         NKikimrBlockStore::EStatus status);
 
     void HandleUpdateVolumeConfig(
-        const NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr& ev,
+        NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr& ev,
         const NActors::TActorContext& ctx);
 
     // Answers NBS1 StatVolume from the stored VolumeConfig. Volume gets

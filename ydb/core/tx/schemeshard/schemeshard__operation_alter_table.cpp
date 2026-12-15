@@ -1,14 +1,16 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard__table_events.h"
-#include <ydb/core/base/table_index.h>
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_impl.h"
 
+#include "index/index_build_info.h"
 #include "index/index_utils.h"
 
 #include <ydb/core/base/auth.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/subdomain.h>
+#include <ydb/core/base/table_index.h>
 
 #include <util/generic/algorithm.h>
 
@@ -134,6 +136,21 @@ TString CheckCdcActivation(const TTxTransaction& tx, const TPath& tablePath, TOp
     return {};
 }
 
+bool IsReplicaSchemaReady(const TPath& streamPath, TOperationContext& context) {
+    const auto topicPath = streamPath.Child("streamImpl");
+    const auto checks = topicPath.Check();
+    checks.NotEmpty().IsResolved().NotDeleted().IsPQGroup().NotUnderOperation();
+    if (!checks) {
+        return false;
+    }
+
+    const auto& topic = context.SS->Topics.at(topicPath.Base()->PathId);
+    const auto txId = ui64(topicPath.Base()->CreateTxId);
+    return !topic->AlterData && txId && AnyOf(topic->GetTabletConfig().GetConsumers(), [txId](const auto& consumer) {
+        return consumer.GetName() == "replicationConsumer" && consumer.GetReplicaSchemaReadyFor() == txId;
+    });
+}
+
 bool CheckDefaultColumnFamilies(const NKikimrSchemeOp::TPartitionConfig& partitionConfig) {
     // checks that partitionConfig contains only default column families
     for (const auto& family : partitionConfig.GetColumnFamilies()) {
@@ -209,7 +226,7 @@ bool CheckIndexNotNullConstraints(const NKikimrSchemeOp::TTableDescription& alte
 TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table, const NKikimrSchemeOp::TTableDescription& alter,
                                       const bool shadowDataAllowed, const THashSet<TString>& localSequences,
                                       TString& errStr, NKikimrScheme::EStatus& status, TOperationContext& context,
-                                      bool isInternal = false) {
+                                      bool& requiresExistingBindings, bool isInternal) {
     const TAppData* appData = AppData(context.Ctx);
 
     if (!path.IsCommonSensePath()) {
@@ -376,10 +393,69 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
 
     const bool isServerless = context.SS->IsServerlessDomain(TPath::Init(context.SS->RootPathId(), context.SS));
 
+    const auto isLogChannelBound = [&](ui32 channel, TStringBuf kind) {
+        if (kind.empty() || !path.IsCommonSensePath() || table->GetPartitionStore().empty()) {
+            return false;
+        }
+        const auto& pools = path.DomainInfo()->EffectiveStoragePools();
+        for (const auto& shardIdx : table->GetPartitionStore() | std::views::keys) {
+            const auto* shard = context.SS->ShardInfos.FindPtr(shardIdx);
+            if (!shard || shard->PathId != path.Base()->PathId || shard->TabletType != ETabletType::DataShard
+                || shard->TabletID == InvalidTabletId || shard->BindedChannels.size() <= channel)
+            {
+                return false;
+            }
+            const auto& binding = shard->BindedChannels[channel];
+            if (binding.GetStoragePoolKind() != kind || binding.GetStoragePoolName().empty()
+                || !AnyOf(pools, [&](const auto& pool) {
+                    return pool.GetName() == binding.GetStoragePoolName() && pool.GetKind() == kind;
+                }))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Check an explicit request even on replay. An inherited mandatory log must
+    // not constrain unrelated storage changes on a subsequent ALTER.
+    const auto& changes = alter.GetPartitionConfig();
+    const auto requiresLogMedia = [](const NKikimrSchemeOp::TFamilyDescription& family) {
+        const auto& storage = family.GetStorageConfig();
+        return !storage.GetSysLog().GetAllowOtherKinds() || !storage.GetLog().GetAllowOtherKinds();
+    };
+    requiresExistingBindings = AnyOf(changes.GetColumnFamilies(), requiresLogMedia)
+        || AnyOf(changes.GetTiers(), [&](const auto& tier) { return requiresLogMedia(tier.GetFamily()); });
+    std::array<TStringBuf, 2> verifiedLogKinds{};
+    if (requiresExistingBindings) {
+        if (changes.TiersSize() || changes.ColumnFamiliesSize() != 1
+            || changes.GetColumnFamilies(0).HasStorage()
+            || !CheckAllowedFields(changes.GetColumnFamilies(0).GetStorageConfig(), {"SysLog", "Log"})
+            || AnyOf(alter.GetColumns(), [](const auto& column) { return column.HasFamily() || column.HasFamilyName(); }))
+        {
+            status = NKikimrScheme::StatusInvalidParameter;
+            errStr = "Cannot require commit log media together with other storage or family changes";
+            return nullptr;
+        }
+        const auto& storage = changes.GetColumnFamilies(0).GetStorageConfig();
+        for (ui32 channel = 0; channel < verifiedLogKinds.size(); ++channel) {
+            const auto& log = channel == 0 ? storage.GetSysLog() : storage.GetLog();
+            if (!log.GetAllowOtherKinds()) {
+                if (!isLogChannelBound(channel, log.GetPreferredPoolKind())) {
+                    status = NKikimrScheme::StatusInvalidParameter;
+                    errStr = TStringBuilder() << "Incompatible alter of storage config: cannot confirm media for commit log channel "
+                        << channel << " on every shard";
+                    return nullptr;
+                }
+                verifiedLogKinds[channel] = log.GetPreferredPoolKind();
+            }
+        }
+    }
+
     NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
     const bool tieringPolicySpecified = copyAlter.GetPartitionConfig().HasTieringPolicy();
     if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, table->PartitionConfig(), copyAlter.GetPartitionConfig(), copyAlter.GetColumns(), appData, isServerless, errStr)
-        || !TPartitionConfigMerger::VerifyAlterParams(table->PartitionConfig(), compilationPartitionConfig, appData, shadowDataAllowed, errStr)) {
+        || !TPartitionConfigMerger::VerifyAlterParams(table->PartitionConfig(), compilationPartitionConfig, appData, shadowDataAllowed, errStr, verifiedLogKinds)) {
         status = NKikimrScheme::StatusInvalidParameter;
         return nullptr;
     }
@@ -434,12 +510,24 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     return alterData;
 }
 
-void PrepareChanges(TOperationId opId, TPathElement::TPtr path, TTableInfo::TPtr table, const TBindingsRoomsChanges& bindingChanges, TOperationContext& context) {
+void PrepareChanges(TOperationId opId, TPathElement::TPtr path, TTableInfo::TPtr table, const TBindingsRoomsChanges& bindingChanges,
+        const NSchemeObjectEvents::TEventTopicIdentity& eventTopic, TOperationContext& context) {
 
     path->LastTxId = opId.GetTxId();
     path->PathState = TPathElement::EPathState::EPathStateAlter;
 
     TTxState& txState = context.SS->CreateTx(opId, TTxState::TxAlterTable, path->PathId);
+    txState.SchemeObjectEventTopic = eventTopic;
+    if (table->IsAsyncReplica()) {
+        const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(opId.GetTxId());
+        const auto* build = buildId ? context.SS->IndexBuilds.FindPtr(*buildId) : nullptr;
+        if (build && *build && (*build)->IsBuildColumns() && (*build)->AlterMainTableTxId == opId.GetTxId()
+            && (*build)->TablePathId == path->PathId && (*build)->ReplicationOwner
+            && (*build)->ReplicationOwner == TPathId::FromProto(table->ReplicationConfig().GetOwnerPathId()))
+        {
+            txState.BuildIndexId = TTxId(ui64(*buildId));
+        }
+    }
     txState.State = TTxState::CreateParts;
 
     NIceDb::TNiceDb db(context.GetDB());
@@ -560,6 +648,7 @@ public:
 
         txState->ClearShardsInProgress();
 
+        const bool changedConstraints = ColumnConstraintsChange(context, *txState, false).ColumnsSize();
         for (ui32 i = 0; i < txState->Shards.size(); ++i) {
             auto idx = txState->Shards[i].Idx;
             auto datashardId = context.SS->ShardInfos[idx].TabletID;
@@ -569,7 +658,8 @@ public:
             );
 
             const auto seqNo = context.SS->StartRound(*txState);
-            const auto txBody = context.SS->FillAlterTableTxBody(txState->TargetPathId, idx, seqNo);
+            const auto txBody = context.SS->FillAlterTableTxBody(txState->TargetPathId, idx, seqNo,
+                changedConstraints, ui64(txState->BuildIndexId));
             auto event = context.SS->MakeDataShardProposal(txState->TargetPathId, OperationId, txBody, context.Ctx);
             context.OnComplete.BindMsgToPipe(OperationId, datashardId, idx, event.Release());
         }
@@ -641,6 +731,8 @@ public:
             }
         }
         const auto tablePath = TPath::Init(pathId, context.SS);
+        PublishColumnConstraintsChange(context, db, *txState, step, OperationId.GetTxId(), false);
+        PublishPrimaryKeyExtended(context, db, tablePath, *table, step, OperationId.GetTxId(), txState->SchemeObjectEventTopic);
         if (!table->IsBackup && !table->IsRestore && !table->IsTemporary && !table->IsAsyncReplica()
             && IsUserTablePath(tablePath) && context.SS->AreSchemeObjectEventsEnabledFor(tablePath))
         {
@@ -666,6 +758,7 @@ public:
                 change.MutablePartitioningPolicy()->CopyFrom(current.GetPartitioningPolicy());
             }
             if (previous.GetFollowerCount() != current.GetFollowerCount()
+                || previous.GetCrossDataCenterFollowerCount() != current.GetCrossDataCenterFollowerCount()
                 || previous.FollowerGroupsSize() != current.FollowerGroupsSize()
                 || !std::equal(previous.GetFollowerGroups().begin(), previous.GetFollowerGroups().end(),
                     current.GetFollowerGroups().begin(), [](const auto& lhs, const auto& rhs) {
@@ -674,12 +767,18 @@ public:
             {
                 if (current.FollowerGroupsSize()) {
                     change.MutableFollowerGroups()->CopyFrom(current.GetFollowerGroups());
+                } else if (current.HasCrossDataCenterFollowerCount()) {
+                    change.SetCrossDataCenterFollowerCount(current.GetCrossDataCenterFollowerCount());
                 } else {
                     change.SetFollowerCount(current.GetFollowerCount());
                 }
             }
-            if (change.ByteSizeLong()) {
-                PublishSchemeObjectEvent(context, db, tablePath, table->AlterVersion, std::move(change));
+            const auto indexPath = tablePath.Parent();
+            const auto basePath = indexPath.Parent();
+            if (change.ByteSizeLong() && !context.SS->Tables.at(basePath.Base()->PathId)->IsAsyncReplica()) {
+                change.SetName(indexPath.LeafName());
+                change.SetType(parentIndex->second->Type);
+                PublishSchemeObjectEvent(context, db, basePath, table->AlterVersion, std::move(change), indexPath.Base()->PathId);
             }
         } else {
             table->FinishAlter();
@@ -726,6 +825,7 @@ public:
         }
 
         context.SS->PersistTableAltered(db, pathId, table);
+        context.SS->ConfirmColumnBuildProposalOnPlan(db, pathId, OperationId.GetTxId());
 
         context.SS->ClearDescribePathCaches(path);
         context.OnComplete.PublishToSchemeBoard(OperationId, pathId);
@@ -909,6 +1009,21 @@ public:
                     }
                 }
 
+                if (!sequencePath.Parent()->IsLikeDirectory()
+                    && (Transaction.HasExpectedReplicationOwnerPathId() || HasReplicationStream(context, path)))
+                {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Replicated defaults require a standalone sequence with its own CREATE event");
+                    return result;
+                }
+                if (Transaction.HasExpectedReplicationOwnerPathId() && !AnyOf(Transaction.GetApplyIf(), [&](const auto& guard) {
+                    return guard.GetPathOwnerId() == sequencePath.Base()->PathId.OwnerId
+                        && guard.GetPathId() == sequencePath.Base()->PathId.LocalPathId;
+                })) {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed, "Replica default sequence generation changed");
+                    return result;
+                }
+
                 // CreateAlterData compares the column's raw DefaultFromSequence against this set
                 // and stores it verbatim, so insert the same (possibly relative) form.
                 localSequences.insert(defaultFromSequence);
@@ -991,8 +1106,20 @@ public:
             }
         }
 
+        const auto* validationId = context.SS->TxIdToSetColumnConstraintOperations.FindPtr(OperationId.GetTxId());
+        const auto* validation = validationId ? context.SS->SetColumnConstraintOperations.FindPtr(*validationId) : nullptr;
+        const bool pendingValidation = Transaction.GetInternal() && validation && *validation
+            && (*validation)->TablePathId == path.Base()->PathId
+            && AllOf(alter.GetColumns(), [](const auto& column) {
+                return column.HasSetNotNullInProgress()
+                    && CheckAllowedFields(column, {"Name", "SetNotNullInProgress", "NotNull"});
+            });
         bool hasLegacyReplicationStream = false;
         bool hasSchemaReplicationStream = false;
+        bool supportsColumnConstraints = true;
+        bool supportsSequenceIdentity = true;
+        bool supportsPrimaryKeyExtension = true;
+        bool hasTableIndex = false;
         bool hasSchemaCdcStream = false;
         bool hasKeyRangeCdcStream = false;
         if (path.Base()->GetAliveChildren()) {
@@ -1000,6 +1127,7 @@ public:
                 Y_ABORT_UNLESS(context.SS->PathsById.contains(childPathId));
                 auto childPath = context.SS->PathsById.at(childPathId);
 
+                hasTableIndex |= childPath->IsTableIndex() && !childPath->Dropped();
                 if (!childPath->IsCdcStream() || childPath->Dropped()) {
                     continue;
                 }
@@ -1014,6 +1142,15 @@ public:
                 }
                 if (stream->SchemaChanges) {
                     hasSchemaReplicationStream = true;
+                    supportsColumnConstraints &= SupportsColumnConstraints(*childPath, pendingValidation);
+                    const auto& attrs = childPath->AsyncReplication;
+                    supportsSequenceIdentity &= attrs.IsMap() && attrs["supports_sequence_path_id"].GetBoolean();
+                    if (alter.KeyColumnNamesSize()) {
+                        supportsPrimaryKeyExtension &= attrs.IsMap() && attrs["supports_primary_key_extension"].GetBoolean()
+                            && stream->State == NKikimrSchemeOp::ECdcStreamStateReady
+                            && !stream->VirtualTimestamps && !stream->ResolvedTimestamps
+                            && IsReplicaSchemaReady(TPath::Init(childPathId, context.SS), context);
+                    }
                 } else {
                     // A legacy stream will not receive the column DDL record.
                     hasLegacyReplicationStream = true;
@@ -1022,11 +1159,17 @@ public:
         }
 
         NKikimrScheme::EStatus status;
+        bool requiresExistingBindings = false;
         TTableInfo::TAlterDataPtr alterData = ParseParams(
             path, table, alter, IsShadowDataAllowed(), localSequences, errStr, status, context,
-            Transaction.GetInternal());
+            requiresExistingBindings, Transaction.GetInternal());
         if (!alterData) {
             result->SetError(status, errStr);
+            return result;
+        }
+        if (requiresExistingBindings && !table->GetSplitOpsInFlight().empty()) {
+            result->SetError(NKikimrScheme::StatusMultipleModifications,
+                "Cannot verify commit log media while table partitions are changing");
             return result;
         }
 
@@ -1073,20 +1216,75 @@ public:
 
         // CDC schema records contain the resulting column name/type/key
         // snapshot, but cannot reproduce defaults or NOT NULL transitions.
+        NSchemeObjectEvents::TEventTopicIdentity eventTopic;
         if (hasSchemaReplicationStream) {
             if (alterData->KeyColumnIds.size() > table->KeyColumnIds.size()) {
+                eventTopic = context.SS->GetSchemeObjectEventTopic(path);
+                if (!supportsPrimaryKeyExtension || hasLegacyReplicationStream || hasTableIndex
+                    || table->IsBackup || table->IsRestore || table->IsTemporary || table->IsAsyncReplica()
+                    || !IsUserTablePath(path) || !eventTopic)
+                {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Cannot change the primary key of a replicated table");
+                    return result;
+                }
+            }
+            const bool dropsSequenceColumn = AnyOf(alterData->Columns, [&](const auto& item) {
+                return DropsSequenceColumn(item.second, alterData->AlterVersion);
+            });
+            if (dropsSequenceColumn && (!supportsColumnConstraints || !supportsSequenceIdentity || !IsUserTablePath(path)
+                || alterData->KeyColumnIds.size() > table->KeyColumnIds.size()))
+            {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Cannot change the primary key of a replicated table");
+                    "Dropping a sequence-backed column requires sequence identity support. DROP DEFAULT first");
                 return result;
             }
+            bool needsConstraintBarrier = dropsSequenceColumn;
             for (const auto& column : alter.GetColumns()) {
                 const bool altersExistingColumn = table->GetColumnIdByNameSlow(column.GetName())
                     != TTableInfo::InvalidColumnId;
-                if (column.HasDefaultFromLiteral() || column.HasDefaultFromSequence()
-                    || column.HasDefaultFromExpression() || column.HasEmptyDefault()
-                    || (column.HasSetNotNullInProgress() && column.GetSetNotNullInProgress())
-                    || (column.HasNotNull() && (column.GetNotNull() || altersExistingColumn)))
+                if (Transaction.GetInternal() && path.IsInsideTableIndexPath() && column.HasNotNull() && !column.GetNotNull()
+                    && CheckAllowedFields(column, {"Name", "NotNull"}))
                 {
+                    continue;
+                }
+                const bool changedConstraints = column.HasDefaultFromLiteral() || column.HasDefaultFromSequence()
+                    || column.HasEmptyDefault() || column.GetSetNotNullInProgress()
+                    || (column.HasNotNull() && (column.GetNotNull() || altersExistingColumn));
+                needsConstraintBarrier |= changedConstraints;
+                if (column.HasDefaultFromSequence() && (!supportsSequenceIdentity || column.GetIsBuildInProgress()
+                    || !column.GetDefaultFromSequence().StartsWith('/') || (!altersExistingColumn && column.GetNotNull())))
+                {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Sequence defaults require an absolute path, a nullable new column and sequence identity support on all replicas");
+                    return result;
+                }
+                if (column.HasDefaultFromExpression()
+                    || (changedConstraints && (hasLegacyReplicationStream || !supportsColumnConstraints || !IsUserTablePath(path)
+                        || alterData->KeyColumnIds.size() > table->KeyColumnIds.size())))
+                {
+                    result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                        "Cannot alter column defaults or NOT NULL on replicated table");
+                    return result;
+                }
+            }
+            if (needsConstraintBarrier) {
+                if (pendingValidation) {
+                    eventTopic = (*validation)->SchemeObjectEventTopic;
+                } else if (Transaction.GetInternal() && alter.ColumnsSize() && AllOf(alter.GetColumns(), [](const auto& column) {
+                    return column.GetIsBuildInProgress();
+                })) {
+                    const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(OperationId.GetTxId());
+                    const auto* build = buildId ? context.SS->IndexBuilds.FindPtr(*buildId) : nullptr;
+                    if (build && *build && (*build)->IsBuildColumns() && (*build)->AlterMainTableTxId == OperationId.GetTxId()
+                        && (*build)->TablePathId == path.Base()->PathId)
+                    {
+                        eventTopic = (*build)->SchemeObjectEventTopic;
+                    }
+                } else if (AppData()->FeatureFlags.GetEnableAsyncReplicationColumnConstraints()) {
+                    eventTopic = context.SS->GetSchemeObjectEventTopic(path);
+                }
+                if (!pendingValidation && !eventTopic) {
                     result->SetError(NKikimrScheme::StatusPreconditionFailed,
                         "Cannot alter column defaults or NOT NULL on replicated table");
                     return result;
@@ -1096,7 +1294,9 @@ public:
 
         TBindingsRoomsChanges bindingChanges;
 
-        if (context.SS->IsStorageConfigLogic(table)) {
+        // Re-resolving unrelated data pools could move a family to another
+        // already bound channel even if the list of pool names stays the same.
+        if (!requiresExistingBindings && context.SS->IsStorageConfigLogic(table)) {
             if (!context.SS->GetBindingsRoomsChanges(path.GetPathIdForDomain(), table->GetPartitions(), alterData->PartitionConfigFull(), bindingChanges, errStr)) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
                 return result;
@@ -1105,7 +1305,8 @@ public:
 
         *alterData->TableDescriptionFull->MutableActivateCdcStreams() = alter.GetActivateCdcStreams();
         table->PrepareAlter(alterData);
-        PrepareChanges(OperationId, path.Base(), table, bindingChanges, context);
+        PrepareChanges(OperationId, path.Base(), table, bindingChanges, eventTopic, context);
+        context.SS->UpdateSequenceDefaults(path.Base()->PathId, *table);
 
         SetState(NextState());
         return result;
@@ -1157,12 +1358,12 @@ ISubOperation::TPtr CreateFinalizeBuildIndexImplTable(TOperationId id, TTxState:
 // __ydb_row_id column), append a DropSequence sub-operation so the backing sequence is
 // removed together with the column. Sequences that live outside the table (an explicit
 // user-created sequence referenced as a column default) are left untouched.
-static void AppendOwnedSequenceDrops(TVector<ISubOperation::TPtr>& result, TOperationId id,
+static ISubOperation::TPtr AppendOwnedSequenceDrops(TVector<ISubOperation::TPtr>& result, TOperationId id,
         const TTxTransaction& tx, const TPath& tablePath, TOperationContext& context)
 {
     const auto& alter = tx.GetAlterTable();
     if (alter.DropColumnsSize() == 0) {
-        return;
+        return nullptr;
     }
 
     Y_ABORT_UNLESS(context.SS->Tables.contains(tablePath.Base()->PathId));
@@ -1202,11 +1403,17 @@ static void AppendOwnedSequenceDrops(TVector<ISubOperation::TPtr>& result, TOper
             continue;
         }
 
+        if (IsReplicatedSequenceDefault(context, seqPath, tablePath.Base()->PathId)) {
+            return CreateReject(id, NKikimrScheme::StatusPreconditionFailed,
+                "Sequence is a default for a replicated column");
+        }
+
         auto dropSequence = TransactionTemplate(tablePath.PathString(),
             NKikimrSchemeOp::EOperationType::ESchemeOpDropSequence);
         dropSequence.MutableDrop()->SetName(seqLeaf);
         result.push_back(CreateDropSequence(NextPartId(id, result), dropSequence));
     }
+    return nullptr;
 }
 
 // Collect changes by implementation-table path so independent alterations can share
@@ -1580,6 +1787,18 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
         return {CreateAlterTable(id, tx)};
     }
 
+    const bool indexChange = !alter.HasReplicationConfig() && (alter.TableIndexesSize() || path.IsInsideTableIndexPath());
+    const bool columnChange = !alter.HasReplicationConfig()
+        && (alter.ColumnsSize() || alter.DropColumnsSize() || alter.KeyColumnNamesSize());
+    if (tx.HasExpectedReplicationOwnerPathId() && (indexChange || columnChange)) {
+        const auto base = path.IsInsideTableIndexPath() ? path.Parent().Parent() : path;
+        const auto checks = base.Check();
+        checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(tx), false);
+        if (!checks || !base.IsAsyncReplicaTable()) {
+            return {CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Replica table owner changed")};
+        }
+    }
+
     // Fence cleanup before creating sub-operations for an index table.
     if (tx.HasExpectedReplicationOwnerPathId()) {
         const auto checks = path.Check().NotUnderOperation();
@@ -1594,6 +1813,9 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
             const auto& config = table->second->ReplicationConfig();
             if (config.HasOwnerPathId()
                 && TPathId::FromProto(config.GetOwnerPathId()) != TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId())) {
+                if (indexChange) {
+                    return {CreateReject(id, NKikimrScheme::StatusPreconditionFailed, "Replica index owner changed")};
+                }
                 return {CreateReject(id, NKikimrScheme::StatusSuccess,
                     "Table is owned by another replication; cleanup skipped")};
             }
@@ -1611,7 +1833,9 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
     if (path.IsCommonSensePath()) {
         TVector<ISubOperation::TPtr> result;
         result.push_back(CreateAlterTable(NextPartId(id, result), tx));
-        AppendOwnedSequenceDrops(result, id, tx, path, context);
+        if (auto reject = AppendOwnedSequenceDrops(result, id, tx, path, context)) {
+            return {reject};
+        }
         if (auto reject = AppendIndexImplTableAlters(result, id, tx, path, context)) {
             return {reject};
         }
@@ -1640,7 +1864,7 @@ TVector<ISubOperation::TPtr> CreateConsistentAlterTable(TOperationId id, const T
         && (!CheckAllowedFields(alter, {"Name", "PathId", "PartitionConfig", "ReplicationConfig", "IncrementalBackupConfig"})
             || (alter.HasPartitionConfig()
                 && !CheckAllowedFields(alter.GetPartitionConfig(), tx.GetInternal()
-                    ? THashSet<TString>{"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies", "CompactionPolicy"}
+                    ? THashSet<TString>{"PartitioningPolicy", "FollowerCount", "CrossDataCenterFollowerCount", "FollowerGroups", "ColumnFamilies", "CompactionPolicy"}
                     : THashSet<TString>{"PartitioningPolicy", "FollowerCount", "FollowerGroups", "ColumnFamilies"})
             )
             || !CheckDefaultColumnFamilies(alter.GetPartitionConfig())

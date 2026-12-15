@@ -2,6 +2,7 @@
 #include "schema_poller.h"
 #include "topic_mirror.h"
 
+#include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
@@ -312,6 +313,55 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         TPollingObserver observer;
         const ISchemaObserver& seam = observer;
         UNIT_ASSERT(seam.PathsToCheck().empty());
+    }
+
+    Y_UNIT_TEST(HeldWorkerDoesNotFailWhileItsTableIsMoving) {
+        // given
+        TFixture f;
+        auto& s = *f.State;
+        s.Paths["/Root/app/t"] = EType::Table;
+        s.Dirs["/Root/app"] = {Entry("t", EType::Table, 10, 101)};
+        auto& table = s.Tables["/Root/app/t"];
+        table = TableProto(false);
+        (*table.mutable_attributes())[NSchemeObjectEvents::TableMoveAttribute] = "102";
+        const auto request = f.Request({{"/Root/app/t", "101", TReplication::ETargetKind::Table, true}});
+
+        // when
+        auto* result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!FindSeen(*result, "/Root/app/t"));
+        UNIT_ASSERT(!FindAbsent(*result, "/Root/app/t").Gone);
+
+        // then
+        s.Paths.erase("/Root/app/t");
+        s.Dirs["/Root/app"] = {Entry("moved", EType::Table, 11, 102)};
+        s.Tables["/Root/app/moved"] = TableProto(false);
+        result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(FindAbsent(*result, "/Root/app/t").Gone);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/moved").Identity, "102");
+    }
+
+    Y_UNIT_TEST(TableReplacedBetweenListingAndDescribeDoesNotConfirmHeldWorkerError) {
+        TFixture f;
+        auto& s = *f.State;
+        s.Paths["/Root/app/t"] = EType::Table;
+        s.Dirs["/Root/app"] = {Entry("t", EType::Table, 10, 101)};
+        auto& replacement = s.Tables["/Root/app/t"];
+        replacement = TableProto(false);
+        replacement.mutable_self()->mutable_created_at()->set_tx_id(103);
+        const auto request = f.Request({{"/Root/app/t", "101", TReplication::ETargetKind::Table, true}});
+
+        auto* result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!FindSeen(*result, "/Root/app/t"));
+        UNIT_ASSERT(!FindAbsent(*result, "/Root/app/t").Gone);
+        UNIT_ASSERT(!result->VersionCoversScope);
+
+        s.Dirs["/Root/app"] = {Entry("t", EType::Table, 12, 103)};
+        result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Identity, "103");
     }
 
     Y_UNIT_TEST(WalksNestedDirectories) {
@@ -902,9 +952,9 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             (TVector<TString>{"/Root/app/gap", "/Root/app/split"}));
         UNIT_ASSERT(result->Absent.empty());
 
-        auto global = f.TopicRequest();
-        global.RowConsistency = false;
-        auto refused = f.Run(std::move(global));
+        auto disabled = f.TopicRequest();
+        disabled.FollowTopics = false;
+        auto refused = f.Run(std::move(disabled));
         UNIT_ASSERT_C(refused->Success, refused->Error);
         UNIT_ASSERT(refused->Objects.empty());
         UNIT_ASSERT_VALUES_EQUAL(refused->NotReplicated.size(), 4);

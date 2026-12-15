@@ -391,6 +391,7 @@ PEERDIR(
     ydb/core/blob_depot
     ydb/core/blobstorage/base
     ydb/core/blockstore/core
+    ydb/core/cms/console/events
     ydb/core/engine
     ydb/core/engine/minikql
     ydb/core/external_sources
@@ -438,6 +439,7 @@ PEERDIR(
     ydb/library/backup/proto
     ydb/library/login
     ydb/library/login/protos
+    ydb/library/naming_conventions
     ydb/library/protobuf_printer
     ydb/public/lib/ydb_cli/dump/files
     ydb/public/lib/ydb_cli/dump/util/compatibility
@@ -450,6 +452,21 @@ PEERDIR(
     ydb/core/tx/columnshard/bg_tasks/manager
     ydb/core/tx/tiering/tier
 )
+
+DEFAULT(YDB_EMBEDDED_NBS_ENABLED yes)
+
+IF (OS_LINUX AND YDB_EMBEDDED_NBS_ENABLED)
+    CFLAGS(
+        -DYDB_EMBEDDED_NBS_ENABLED
+    )
+    PEERDIR(
+        ydb/core/nbs/cloud/blockstore/libs/common
+        ydb/core/nbs/cloud/blockstore/libs/service
+        ydb/core/nbs/cloud/blockstore/libs/storage/api
+        ydb/core/nbs/cloud/storage/core/libs/common
+        ydb/core/nbs/cloud/storage/core/protos
+    )
+ENDIF()
 
 IF (OS_WINDOWS)
     SRCS(

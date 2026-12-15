@@ -3,6 +3,7 @@
 #include "sys_params.h"
 
 #include <ydb/core/base/defs.h>
+#include <ydb/core/base/row_version.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/datetime/base.h>
@@ -98,6 +99,12 @@ public:
         virtual EDstState GetDstState() const = 0;
         virtual void SetDstState(const EDstState value) = 0;
 
+        bool ParticipatesInGlobalWrites() const {
+            const auto kind = GetKind();
+            return GetDstState() != EDstState::Removing && kind != ETargetKind::SchemeObjectEvents
+                && kind != ETargetKind::Topic;
+        }
+
         virtual bool IsExpectedDstCreator(const TActorId& actorId) const = 0;
         virtual bool IsExpectedDstAlterer(const TActorId& actorId) const = 0;
 
@@ -114,9 +121,15 @@ public:
         virtual EStreamState GetStreamState() const = 0;
         virtual void SetStreamState(EStreamState value) = 0;
         virtual bool IsExpectedStreamCreator(const TActorId& actorId) const = 0;
+        virtual bool IsExpectedWorkerRegistar(const TActorId& actorId) const = 0;
+        virtual bool RequiresStreamConfirmation() const = 0;
+        virtual bool CanStartWorkers() const = 0;
+        virtual void ConfirmStreamRegistration(const TActorId& sender) = 0;
+        virtual void RecheckStreamOnRestart(const TActorContext& ctx) = 0;
 
         virtual std::optional<bool> GetStreamSchemaChanges() const = 0;
-        virtual void SetStreamSchemaChanges(bool value) = 0;
+        virtual std::optional<TRowVersion> GetStreamCreatedAt() const = 0;
+        virtual void SetStreamMetadata(bool schemaChanges, std::optional<TRowVersion> createdAt) = 0;
 
         virtual const TString& GetIssue() const = 0;
         virtual void SetIssue(const TString& value) = 0;
@@ -165,9 +178,19 @@ public:
     const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const;
     void RemoveTarget(ui64 id);
     TVector<ITarget*> GetTargets() const;
+    bool HasTableTargets() const;
+    bool HasGlobalCatalog() const;
+    bool HasExactSchemaVersions() const;
+    bool DrainsGlobalWrites() const;
+    ui64 GetDoneDrainStep() const;
+    void SetDoneDrainStep(ui64 step);
+    void ResolveGlobalDrainSource(const TActorContext& ctx);
+    bool WaitsForCatalogWalk() const;
     TVector<TString> GetTargetTablePaths() const;
+    bool CanReplicateColumnConstraints() const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;
+    bool IsDiscoveringTargets() const;
     void FinishTargetDiscovery();
 
     void Progress(const TActorContext& ctx);

@@ -322,7 +322,7 @@ TNbsBlockStoreFacade::ExecuteMountVolume(
             } else {
                 response.SetSessionId(result.GetResult());
                 *response.MutableVolume() =
-                    MakeClassicVolume(session->GetVolumeMetadata());
+                    MakeClassicVolume(*session->GetVolumeMetadata());
                 // No inactivity expiry in MVP.
                 response.SetInactiveClientsTimeout(0);
             }

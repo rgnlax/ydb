@@ -1,3 +1,5 @@
+#include "bsc_proxy.h"
+
 #include <ydb/core/nbs/cloud/blockstore/bootstrap/bootstrap.h>
 #include <ydb/core/nbs/cloud/blockstore/bootstrap/nbs_service.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
@@ -30,6 +32,7 @@
 #include <util/generic/hash_set.h>
 #include <util/string/builder.h>
 
+#include <optional>
 #include <set>
 #include <stdexcept>
 
@@ -523,7 +526,8 @@ void WriteBlockExpectFailure(
     const TActorId& loadActorAdapter,
     const TActorId& edge,
     ui64 index,
-    const TString& data)
+    const TString& data,
+    std::optional<ui32> expectedCode = std::nullopt)
 {
     auto request = std::make_unique<TEvService::TEvWriteBlocksRequest>();
     request->Record.SetStartIndex(index);
@@ -542,9 +546,13 @@ void WriteBlockExpectFailure(
         const auto& error =
             ev->Get<TEvService::TEvWriteBlocksResponse>()->Record.GetError();
         UNIT_ASSERT_C(error.GetCode() != S_OK, FormatError(error));
+        if (expectedCode) {
+            UNIT_ASSERT_VALUES_EQUAL_C(*expectedCode, error.GetCode(), FormatError(error));
+        }
         return;
     }
 
+    UNIT_ASSERT(!expectedCode);
     UNIT_ASSERT_VALUES_EQUAL(
         NActors::TEvents::TEvUndelivered::EventType,
         ev->GetTypeRewrite());
@@ -2453,6 +2461,422 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         UNIT_ASSERT(response.GetStatus() == NKikimrBlockStore::OK);
         UNIT_ASSERT_VALUES_EQUAL(response.GetTxId(), 2);
         UNIT_ASSERT_VALUES_EQUAL(response.GetOrigin(), PartitionTabletId);
+    }
+
+    Y_UNIT_TEST(ShouldGrowAnAllocatedPartitionWithoutReplacingItsData)
+    {
+        // given
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
+        const auto partition = CreatePartitionTablet(env, 32768);
+        auto edge = env.Runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId, __FILE__, __LINE__);
+        auto adapter = GetLoadActorAdapterActorId(env, partition, edge);
+        const TString first(DefaultBlockSize, 'a');
+        const TString middle(DefaultBlockSize, 'b');
+        const TString last(DefaultBlockSize, 'c');
+        WriteBlock(env, adapter, edge, 27, first);
+        WriteBlockExpectFailure(env, adapter, edge, 32768, middle, E_ARGUMENT);
+
+        // when
+        auto config = CreateVolumeConfig(65536);
+        config.SetVersion(1);
+        const auto resized = SendUpdateVolumeConfig(env, config, 2);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(resized.GetStatus(), NKikimrBlockStore::OK);
+        UNIT_ASSERT_VALUES_EQUAL(SendStatVolume(env, 3).Volume.GetBlocksCount(), 65536);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBlock(env, adapter, edge, 27), first);
+        WriteBlock(env, adapter, edge, 32768, middle);
+        WriteBlock(env, adapter, edge, 65535, last);
+        WriteBlockExpectFailure(env, adapter, edge, 65536, first, E_ARGUMENT);
+        auto conflicting = config;
+        conflicting.MutablePartitions(0)->SetBlockCount(32768);
+        UNIT_ASSERT_VALUES_EQUAL(
+            SendUpdateVolumeConfig(env, conflicting, 2).GetStatus(),
+            NKikimrBlockStore::ERROR_UPDATE_IN_PROGRESS);
+        conflicting = config;
+        conflicting.SetFolderId("another-folder");
+        UNIT_ASSERT_VALUES_EQUAL(
+            SendUpdateVolumeConfig(env, conflicting, 2).GetStatus(),
+            NKikimrBlockStore::ERROR_UPDATE_IN_PROGRESS);
+
+        // when
+        const auto boundary =
+            GetRegionBlockCount(DefaultBlockSize, DefaultVChunkSize);
+        config.MutablePartitions(0)->SetBlockCount(boundary + 1);
+        config.SetVersion(2);
+        using TAllocationResult =
+            TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult;
+        size_t attempts = 0;
+        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev)
+        {
+            if (ev->GetTypeRewrite() == TAllocationResult::EventType &&
+                dynamic_cast<TPartitionActor*>(
+                    env.Runtime->GetActor(ev->GetRecipientRewrite())))
+            {
+                auto& record = ev->Get<TAllocationResult>()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(
+                    record.DirectBlockGroupsSize(),
+                    DefaultVolumeDirectBlockGroupCount);
+                if (++attempts == 1) {
+                    return false;
+                }
+                if (attempts == 2) {
+                    record.MutableDirectBlockGroups(0)->ClearConfirmedNumChunksPerDDisk();
+                }
+            }
+            return true;
+        };
+        const auto expanded = SendUpdateVolumeConfig(env, config, 4);
+        env.Runtime->FilterFunction = {};
+        UNIT_ASSERT_VALUES_EQUAL(attempts, 3);
+        UNIT_ASSERT_VALUES_EQUAL(expanded.GetStatus(), NKikimrBlockStore::OK);
+        WriteBlock(env, adapter, edge, boundary, last);
+        RestartTabletNode(
+            env,
+            scopedService,
+            CreateNbsConfig(EWriteMode::DirectWrite));
+
+        // then
+        const auto replay = SendUpdateVolumeConfig(env, config, 4);
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetStatus(), NKikimrBlockStore::OK);
+        UNIT_ASSERT_VALUES_EQUAL(
+            SendStatVolume(env, 5).Volume.GetBlocksCount(),
+            boundary + 1);
+        edge = env.Runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId, __FILE__, __LINE__);
+        adapter = GetLoadActorAdapterActorId(env, partition, edge);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBlock(env, adapter, edge, 27), first);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBlock(env, adapter, edge, 32768), middle);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBlock(env, adapter, edge, 65535), last);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBlock(env, adapter, edge, boundary), last);
+        WriteBlockExpectFailure(env, adapter, edge, boundary + 1, first, E_ARGUMENT);
+    }
+
+    Y_UNIT_TEST(ShouldGrowUsingLiveHostsBeforeCompaction)
+    {
+        // given
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
+        const auto partition = CreatePartitionTablet(env);
+        SendAddHostToDBG(env, partition, 0, 0);
+        env.Sim(TDuration::Seconds(10));
+        SendRemoveHostFromDBG(env, partition, 0, 2, 1);
+        env.Sim(TDuration::Seconds(10));
+
+        // when
+        const auto boundary =
+            GetRegionBlockCount(DefaultBlockSize, DefaultVChunkSize);
+        auto config = CreateVolumeConfig(boundary + 1);
+        config.SetVersion(1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            SendUpdateVolumeConfig(env, config, 2).GetStatus(),
+            NKikimrBlockStore::OK);
+        auto edge = env.Runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId, __FILE__, __LINE__);
+        auto adapter = GetLoadActorAdapterActorId(env, partition, edge);
+        const TString marker(DefaultBlockSize, 'x');
+        WriteBlock(env, adapter, edge, boundary, marker);
+        RestartTabletNode(
+            env,
+            scopedService,
+            CreateNbsConfig(EWriteMode::DirectWrite));
+
+        // then
+        edge = env.Runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId, __FILE__, __LINE__);
+        adapter = GetLoadActorAdapterActorId(env, partition, edge);
+        UNIT_ASSERT_VALUES_EQUAL(ReadBlock(env, adapter, edge, boundary), marker);
+    }
+
+    Y_UNIT_TEST(ShouldRejectChangedOrShrinkingDDiskClaims)
+    {
+        // given
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
+        const auto partition = CreatePartitionTablet(env);
+        // Select a group sharing a slot with an earlier one. Growing a
+        // private slot to Max<ui32>() would fit the BSC claim counter.
+        std::set<TString> slots;
+        NKikimrBlobStorage::TEvControllerAllocateDDiskBlockGroupResult snapshot;
+        bool shared = false;
+        for (ui32 id = 0; id < DefaultVolumeDirectBlockGroupCount && !shared; ++id) {
+            snapshot = SendBscDirectBlockGroupOperation(
+                env, partition, id, [](auto*) {});
+            UNIT_ASSERT_VALUES_EQUAL(snapshot.GetStatus(), NKikimrProto::OK);
+            for (const auto& disk: snapshot.GetDirectBlockGroups(0).GetDDiskId()) {
+                shared |= !slots.insert(DDiskKey(disk)).second;
+            }
+        }
+        UNIT_ASSERT(shared);
+        const auto& group = snapshot.GetDirectBlockGroups(0);
+        const auto reserve = [&](ui32 chunks, bool changedDisk, bool changedBuffer) {
+            return SendBscDirectBlockGroupOperation(
+                env, partition, group.GetDirectBlockGroupId(), [&](auto* op) {
+                    auto* grow = op->MutableGrowDirectBlockGroup();
+                    grow->SetNumChunksPerDDisk(chunks);
+                    for (const auto& disk: group.GetDDiskId()) {
+                        *grow->AddExpectedDDiskId() = disk;
+                    }
+                    for (const auto& buffer: group.GetPersistentBufferDDiskId()) {
+                        *grow->AddExpectedPersistentBufferDDiskId() = buffer;
+                    }
+                    if (changedDisk) {
+                        grow->MutableExpectedDDiskId(0)->SetNodeId(0);
+                    }
+                    if (changedBuffer) {
+                        grow->MutableExpectedPersistentBufferDDiskId(0)->SetNodeId(0);
+                    }
+                });
+        };
+
+        // when
+        UNIT_ASSERT_VALUES_EQUAL(reserve(2, true, false).GetStatus(), NKikimrProto::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(reserve(2, false, true).GetStatus(), NKikimrProto::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(reserve(Max<ui32>(), false, false).GetStatus(), NKikimrProto::ERROR);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(reserve(1, false, false).GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(reserve(2, false, false).GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(reserve(1, false, false).GetStatus(), NKikimrProto::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(reserve(2, false, false).GetStatus(), NKikimrProto::OK);
+    }
+
+    Y_UNIT_TEST(ShouldRetryAfterIncompleteInitialAllocation)
+    {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
+        WaitForTabletBoot(env);
+
+        using TAllocationResult =
+            TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult;
+        auto& runtime = env.Runtime;
+        ui32 replies = 0;
+        ui32 starts = 0;
+        TInstant lastReply;
+        runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev)
+        {
+            const auto type = ev->GetTypeRewrite();
+            if (type ==
+                TEvPartitionDirectPrivate::TEvFastPathServiceReady::EventType)
+            {
+                ++starts;
+            }
+            if (type == TAllocationResult::EventType &&
+                dynamic_cast<TPartitionActor*>(
+                    runtime->GetActor(ev->GetRecipientRewrite())))
+            {
+                auto& record = ev->Get<TAllocationResult>()->Record;
+                UNIT_ASSERT(record.HasStatus());
+                UNIT_ASSERT_VALUES_EQUAL(NKikimrProto::OK, record.GetStatus());
+                UNIT_ASSERT_VALUES_EQUAL(
+                    DefaultVolumeDirectBlockGroupCount,
+                    record.ResponsesSize());
+                const auto now = runtime->GetClock();
+                if (lastReply) {
+                    UNIT_ASSERT(now - lastReply >= TDuration::Seconds(1));
+                }
+                lastReply = now;
+                auto* group =
+                    record.MutableResponses(record.ResponsesSize() - 1);
+                switch (++replies) {
+                    case 1:
+                        group->ClearNodes();
+                        break;
+                    case 2:
+                        record.MutableResponses()->RemoveLast();
+                        break;
+                    case 3:
+                        group->MutableNodes(0)->ClearPersistentBufferDDiskId();
+                        break;
+                    case 4:
+                        group->SetDirectBlockGroupId(0);
+                        break;
+                    case 5:
+                        record.ClearStatus();
+                        break;
+                    case 6:
+                        group->ClearActualNumVChunks();
+                        break;
+                    case 7:
+                        group->SetActualNumVChunks(2);
+                        break;
+                }
+            }
+            return true;
+        };
+
+        const auto config = CreateVolumeConfig(DefaultVolumeBlockCount);
+        const auto response = SendUpdateVolumeConfig(env, config, 1);
+        UNIT_ASSERT(response.GetStatus() == NKikimrBlockStore::OK);
+        const auto deadline = runtime->GetClock() + TDuration::Seconds(30);
+        runtime->Sim(
+            [&] { return replies < 3 && runtime->GetClock() < deadline; });
+        UNIT_ASSERT_VALUES_EQUAL(3u, replies);
+        UNIT_ASSERT_VALUES_EQUAL(0u, starts);
+
+        lastReply = TInstant::Zero();
+        RestartTabletNode(
+            env,
+            scopedService,
+            CreateNbsConfig(EWriteMode::DirectWrite));
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL(8u, replies);
+        UNIT_ASSERT_VALUES_EQUAL(1u, starts);
+        runtime->FilterFunction = {};
+
+        const auto edge = runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId,
+            __FILE__,
+            __LINE__);
+        StopFastPathService(env, PartitionTabletId, edge);
+    }
+
+    static void CheckInitialAllocationAfterResize(bool shrinkFirst)
+    {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto scopedService = SetupStorage(env, EWriteMode::DirectWrite);
+        WaitForTabletBoot(env);
+
+        using TAllocationResult =
+            TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult;
+        auto& runtime = env.Runtime;
+        std::unique_ptr<IEventHandle> original;
+        ui32 originalNodeId = 0;
+        std::unique_ptr<IEventHandle> held;
+        ui32 heldNodeId = 0;
+        bool busy = false;
+        bool resized = false;
+        ui32 starts = 0;
+        runtime->FilterFunction =
+            [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev)
+        {
+            const auto type = ev->GetTypeRewrite();
+            if (type ==
+                TEvPartitionDirectPrivate::TEvFastPathServiceReady::EventType)
+            {
+                UNIT_ASSERT(resized);
+                ++starts;
+            }
+            if (type != TAllocationResult::EventType) {
+                return true;
+            }
+            auto* actor = runtime->GetActor(ev->GetRecipientRewrite());
+            const auto& record = ev->Get<TAllocationResult>()->Record;
+            if (dynamic_cast<TBscProxy*>(actor)) {
+                UNIT_ASSERT_VALUES_EQUAL(NKikimrProto::OK, record.GetStatus());
+                const auto chunks =
+                    record.GetResponses(0).GetActualNumVChunks();
+                if (!heldNodeId && chunks == 1) {
+                    heldNodeId = nodeId;
+                    held = std::move(ev);
+                    return false;
+                }
+                resized = busy && chunks == 2;
+            }
+            if (dynamic_cast<TPartitionActor*>(actor)) {
+                if (shrinkFirst && !originalNodeId) {
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        NKikimrProto::OK,
+                        record.GetStatus());
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        2u,
+                        record.GetResponses(0).GetActualNumVChunks());
+                    originalNodeId = nodeId;
+                    original = std::move(ev);
+                    return false;
+                }
+                if (record.GetStatus() == NKikimrProto::TRYLATER) {
+                    busy = true;
+                }
+            }
+            return true;
+        };
+
+        const auto boundary =
+            GetRegionBlockCount(DefaultBlockSize, DefaultVChunkSize);
+        ui32 version = 0;
+        const auto updateVolume = [&](ui64 blockCount) {
+            auto config = CreateVolumeConfig(blockCount);
+            config.SetSizeDecreaseAllowed(shrinkFirst);
+            config.SetVersion(++version);
+            const auto response = SendUpdateVolumeConfig(env, config, version);
+            UNIT_ASSERT(response.GetStatus() == NKikimrBlockStore::OK);
+            env.Sim(TDuration::Seconds(1));
+        };
+        if (shrinkFirst) {
+            updateVolume(boundary + 1);
+            UNIT_ASSERT(original);
+        }
+        updateVolume(boundary);
+        UNIT_ASSERT(held);
+        updateVolume(boundary + 1);
+        UNIT_ASSERT(busy);
+        auto stale = CreateVolumeConfig(boundary);
+        stale.SetVersion(version - 1);
+        UNIT_ASSERT_VALUES_EQUAL(
+            SendUpdateVolumeConfig(env, stale, version - 1).GetStatus(),
+            NKikimrBlockStore::ERROR_UPDATE_IN_PROGRESS);
+        UNIT_ASSERT_VALUES_EQUAL(
+            SendStatVolume(env, 5).Volume.GetBlocksCount(),
+            boundary + 1);
+        if (original) {
+            runtime->Schedule(
+                TDuration::Zero(),
+                original.release(),
+                nullptr,
+                originalNodeId);
+            env.Sim(TDuration::Seconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(0u, starts);
+        }
+        runtime->Schedule(
+            TDuration::Zero(),
+            held.release(),
+            nullptr,
+            heldNodeId);
+        env.Sim(TDuration::Seconds(20));
+        UNIT_ASSERT_VALUES_EQUAL(1u, starts);
+        runtime->FilterFunction = {};
+
+        const auto edge = runtime->AllocateEdgeActor(
+            env.Settings.ControllerNodeId,
+            __FILE__,
+            __LINE__);
+        const auto adapter =
+            GetLoadActorAdapterActorId(env, PartitionTabletId, edge);
+        const TString marker(DefaultBlockSize, 'x');
+        WriteBlock(env, adapter, edge, boundary, marker);
+        UNIT_ASSERT_VALUES_EQUAL(
+            marker,
+            ReadBlock(env, adapter, edge, boundary));
+        StopFastPathService(env, PartitionTabletId, edge);
+    }
+
+    Y_UNIT_TEST(ShouldRetryInitialAllocationAfterResizeAcrossRegionBoundary)
+    {
+        CheckInitialAllocationAfterResize(false);
+    }
+
+    Y_UNIT_TEST(ShouldIgnoreOldAllocationAfterShrinkAndGrow)
+    {
+        CheckInitialAllocationAfterResize(true);
     }
 
     // A second UpdateVolumeConfig before the first allocation reply is applied
@@ -4468,9 +4892,6 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
 
         const auto update = SendUpdateVolumeConfig(env, volumeConfig, 1);
         UNIT_ASSERT(update.GetStatus() == NKikimrBlockStore::OK);
-        // The store transaction publishes VolumeConfig after the OK reply.
-        env.Sim(TDuration::Seconds(10));
-
         const auto stat = SendStatVolume(env, 42);
         UNIT_ASSERT_VALUES_EQUAL(42u, stat.Cookie);
         UNIT_ASSERT_C(!HasError(stat.Error), FormatError(stat.Error));

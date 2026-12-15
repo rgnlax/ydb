@@ -7,6 +7,8 @@ SRCS(
     initializer.cpp
     manager.cpp
     object.cpp
+    scheme_events.cpp
+    scheme_replay.cpp
     snapshot.cpp
 )
 
@@ -16,6 +18,11 @@ PEERDIR(
     ydb/core/cms/console/events
     ydb/core/protos
     ydb/core/resource_pools
+    ydb/core/scheme
+    ydb/core/scheme_object_events
+    ydb/core/scheme_object_events/protos
+    ydb/core/tx/scheme_cache
+    ydb/library/actors/core
     ydb/library/query_actor
     ydb/services/metadata
     ydb/services/metadata/abstract

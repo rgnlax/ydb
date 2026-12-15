@@ -86,6 +86,7 @@ class TController::TTxAlterReplication: public TTxBase {
     TVector<std::pair<ui64, ui64>> AlterersToStop;
     THashSet<TWorkerId> BarrierWorkersToRestart;
     bool RetriedRemovals = false;
+    bool ResumeGlobalWrites = false;
 
     static bool ShouldCancelBarrier(const TSchemaBarrier& barrier, bool targetUnavailable) {
         return barrier.Phase == ESchemaBarrierPhase::Error
@@ -340,6 +341,7 @@ public:
 
         if (alter && (desiredState == TReplication::EState::Paused || desiredState == TReplication::EState::Done)) {
             ChecksumsAborted = Self->AbortChecksums(*Replication, db, ctx.Now());
+            Self->CancelCollectingTruncates(db, *Replication);
         }
         if (!alter && RetryPausedBootstrap(*Replication, db, ctx)) {
             issue.clear();
@@ -349,6 +351,10 @@ public:
         }
 
         if (alter && desiredState == TReplication::EState::Done) {
+            if (Replication->DrainsGlobalWrites()) {
+                Self->FreezeDoneDrainStep(db, *Replication);
+                ResumeGlobalWrites = Replication->GetSchemaSync().PendingCommitWalk || Replication->GetDoneDrainStep();
+            }
             for (const auto& [key, build] : Self->IndexBuilds) {
                 if (key.first != Replication->GetId() || build.GetPhase() != NKikimrReplication::TIndexBuildState::CANCELLING) {
                     continue;
@@ -385,6 +391,11 @@ public:
         }
 
         Result->Record.SetStatus(NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+
+        if (Self->FailUnsafeIndexDrain(db, *Replication)) {
+            ResumeGlobalWrites = false;
+            return true;
+        }
 
         const bool recoverReady = ResetFailedSchemaBarriers && desiredState == TReplication::EState::Ready;
         if (!recoverReady && Self->HasPendingAlter(Replication->GetId())) {
@@ -478,6 +489,10 @@ public:
         if (ChecksumsAborted) {
             Self->RunTxChecksum(ctx);
         }
+        if (ResumeGlobalWrites) {
+            Self->RunTxHeartbeat(ctx);
+        }
+        Self->ProgressIndexRetirements(ctx);
         Self->RunTxIndexBuild(ctx);
 
         for (const auto& id : BarrierWorkersToRestart) {

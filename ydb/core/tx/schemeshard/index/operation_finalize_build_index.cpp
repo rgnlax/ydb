@@ -1,6 +1,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard__table_events.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
 #include <ydb/core/base/subdomain.h>
@@ -84,6 +85,8 @@ public:
 
         const TTxId snapshotTxId = ResolveFinalizeSnapshotTxId(context.SS, pathId, txState->BuildIndexId);
         const TStepId snapshotStepId = context.SS->SnapshotsStepIds.at(snapshotTxId);
+        const bool changedConstraints = !txState->BuildIndexOutcome
+            && ColumnConstraintsChange(context, *txState, true).ColumnsSize();
 
         for (ui32 i = 0; i < txState->Shards.size(); ++i) {
             TShardIdx shardIdx = txState->Shards[i].Idx;
@@ -92,6 +95,9 @@ public:
             auto seqNo = context.SS->StartRound(*txState);
 
             NKikimrTxDataShard::TFlatSchemeTransaction tx;
+            if (changedConstraints) {
+                tx.SetColumnConstraintsChanged(true);
+            }
             auto* op = tx.MutableFinalizeBuildIndex();
             pathId.ToProto(op->MutablePathId());
 
@@ -171,6 +177,9 @@ public:
 
         const TTableInfo::TPtr tableInfo = context.SS->Tables.at(txState->TargetPathId);
         tableInfo->AlterVersion += 1;
+        if (!txState->BuildIndexOutcome) {
+            PublishColumnConstraintsChange(context, db, *txState, step, OperationId.GetTxId(), true);
+        }
 
         for(auto& column: tableInfo->Columns) {
             if (column.second.IsDropped())
@@ -189,6 +198,7 @@ public:
         tableInfo->ResetDescriptionCache();
 
         context.SS->PersistTableAlterVersion(db, txState->TargetPathId, tableInfo);
+        context.SS->ConfirmColumnBuildProposalOnPlan(db, tableId, OperationId.GetTxId());
 
         context.SS->TabletCounters->Simple()[COUNTER_SNAPSHOTS_COUNT].Sub(1);
 
@@ -387,6 +397,10 @@ public:
 
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxFinalizeBuildIndex, tablePathId);
         txState.BuildIndexId = TTxId(finalizeMainTable.GetBuildIndexId());
+        const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(ui64(txState.BuildIndexId)));
+        if (build && *build && (*build)->IsBuildColumns() && (*build)->TablePathId == tablePathId) {
+            txState.SchemeObjectEventTopic = (*build)->SchemeObjectEventTopic;
+        }
 
         if (finalizeMainTable.HasOutcome()) {
             txState.BuildIndexOutcome = std::make_shared<NKikimrSchemeOp::TBuildIndexOutcome>();

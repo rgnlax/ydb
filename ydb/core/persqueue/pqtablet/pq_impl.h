@@ -249,6 +249,7 @@ private:
     TActorId CacheActor;
     TActorId BatchProcessorActor;
     TActorId ReadBalancerActorId;
+    TPathId BalancerTopicPathId;
 
     TString TopicName;
     TString TopicPath;

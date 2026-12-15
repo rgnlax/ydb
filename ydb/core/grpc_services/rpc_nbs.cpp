@@ -1,4 +1,5 @@
 #include "rpc_deferrable.h"
+#include "service_nbs.h"
 #include <ydb/public/api/protos/draft/ydb_nbs.pb.h>
 
 #include <ydb/core/grpc_services/rpc_common/rpc_common.h>
@@ -20,6 +21,7 @@
 #include <ydb/core/protos/blockstore_config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/string/builder.h>
 #include <util/string/cast.h>
@@ -47,8 +49,6 @@ using TEvListPartitionsRequest =
 using namespace NActors;
 using namespace Ydb;
 using namespace NYdb::NBS::NStorage;
-
-namespace {
 
 Ydb::StatusIds::StatusCode NbsErrorToYdbStatus(
     const NYdb::NBS::NProto::TError& error)
@@ -101,8 +101,6 @@ Ydb::StatusIds::StatusCode NbsErrorToYdbStatus(
     return Ydb::StatusIds::GENERIC_ERROR;
 }
 
-}   // namespace
-
 class TCreatePartitionRequest
     : public TRpcOperationRequestActor<TCreatePartitionRequest, TEvCreatePartitionRequest> {
 
@@ -133,6 +131,11 @@ public:
             Request_->RaiseIssue(issue);
             Reply(Ydb::StatusIds::BAD_REQUEST, ctx);
             return;
+        }
+
+        if (blocksCount > NYdb::NBS::NBlockStore::MaxVolumeSize / blockSize) {
+            Request_->RaiseIssue(NYql::TIssue("Requested partition exceeds the maximum volume size"));
+            return Reply(Ydb::StatusIds::BAD_REQUEST, ctx);
         }
 
         NKikimrBlockStore::TVolumeConfig volumeConfig;
@@ -564,11 +567,6 @@ private:
             YDB_LOG_ERROR_CTX(ctx, "ResizePartition: DescribeScheme failed",
                 {"diskId", DiskId},
                 {"error", NYdb::NBS::FormatError(error)});
-            if (Phase == EResizePhase::ConfirmDescribe) {
-                // Alter already succeeded; report the requested size.
-                ReplySuccess(ctx, NewBlocksCount);
-                return;
-            }
             auto issue = NYql::TIssue(
                 error.GetMessage().empty()
                     ? NYdb::NBS::FormatError(error)
@@ -587,6 +585,16 @@ private:
             Reply(Ydb::StatusIds::BAD_REQUEST, ctx);
             return;
         }
+
+        const auto& self = pathDescription.GetSelf();
+        const TPathId pathId(self.GetSchemeshardId(), self.GetPathId());
+        if (!self.GetSchemeshardId() || !self.GetPathId() ||
+            (OriginalPathId && OriginalPathId != pathId))
+        {
+            Request_->RaiseIssue(NYql::TIssue("Cannot confirm the original partition identity"));
+            return Reply(Ydb::StatusIds::PRECONDITION_FAILED, ctx);
+        }
+        OriginalPathId = pathId;
 
         const auto& volumeDescription =
             pathDescription.GetBlockStoreVolumeDescription();
@@ -611,10 +619,21 @@ private:
         const ui64 currentBlocksCount =
             currentConfig.GetPartitions(0).GetBlockCount();
 
+        if (!NYdb::NBS::NBlockStore::IsSupportedBlockSize(currentConfig.GetBlockSize()) ||
+            NewBlocksCount > NYdb::NBS::NBlockStore::MaxVolumeSize / currentConfig.GetBlockSize())
+        {
+            Request_->RaiseIssue(NYql::TIssue("Unsupported partition geometry"));
+            return Reply(Ydb::StatusIds::BAD_REQUEST, ctx);
+        }
+
         if (Phase == EResizePhase::ConfirmDescribe) {
             YDB_LOG_DEBUG_CTX(ctx, "ResizePartition: confirm describe",
                 {"diskId", DiskId},
                 {"blocksCount", currentBlocksCount});
+            if (currentBlocksCount < NewBlocksCount) {
+                Request_->RaiseIssue(NYql::TIssue("Requested partition size is not visible yet"));
+                return Reply(Ydb::StatusIds::UNAVAILABLE, ctx);
+            }
             ReplySuccess(ctx, currentBlocksCount);
             return;
         }
@@ -637,7 +656,7 @@ private:
 
         NKikimrBlockStore::TVolumeConfig alterConfig;
         alterConfig.SetVersion(volumeDescription.GetAlterVersion());
-        alterConfig.SetDiskId(DiskId);
+        alterConfig.SetDiskId(currentConfig.GetDiskId());
         auto* partition = alterConfig.AddPartitions();
         partition->SetBlockCount(NewBlocksCount);
         partition->SetType(currentConfig.GetPartitions(0).GetType());
@@ -647,8 +666,9 @@ private:
 
         auto alterRequest = CreateModifySchemeRequestForAlterVolume(
             response.Path,
-            pathDescription.GetSelf().GetPathId(),
-            pathDescription.GetSelf().GetPathVersion(),
+            pathId.OwnerId,
+            pathId.LocalPathId,
+            self.GetPathVersion(),
             alterConfig);
 
         YDB_LOG_DEBUG_CTX(ctx, "ResizePartition: sending AlterBlockStoreVolume",
@@ -707,6 +727,7 @@ private:
     }
 
     TString DiskId;
+    TPathId OriginalPathId;
     ui64 NewBlocksCount = 0;
     EResizePhase Phase = EResizePhase::InitialDescribe;
     EAlterAttempt AlterAttempt = EAlterAttempt::First;

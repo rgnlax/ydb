@@ -255,6 +255,8 @@ void TPartitionActor::CompleteLoadState(
                         intent.GetDBGConnectionsConfigGeneration(),
                 };
             }
+        } else {
+            AllocateDDiskBlockGroup(ctx);
         }
     }
 

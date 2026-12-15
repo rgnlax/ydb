@@ -1,11 +1,19 @@
 #pragma once
 
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
+
 #include <memory>
+
+namespace NYdb::NBS::NProto {
+    class TError;
+}
 
 namespace NKikimr::NGRpcService {
 
     class IRequestOpCtx;
     class IFacilityProvider;
+
+    Ydb::StatusIds::StatusCode NbsErrorToYdbStatus(const NYdb::NBS::NProto::TError& error);
 
     void DoCreatePartition(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&);
     void DoDeletePartition(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider&);

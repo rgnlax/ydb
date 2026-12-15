@@ -32,10 +32,12 @@ struct TSchemaRoundRequest {
         TString SrcPath;
         TString Identity;
         TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
+        bool CheckTableMove = false;
     };
 
     TVector<std::pair<TString, TString>> Roots; // src, dst
     TVector<TKnown> Known;
+    std::optional<std::pair<TString, TReplication::ETargetKind>> Probe;
     TVector<TString> Paths; // from ISchemaObserver::PathsToCheck(); empty = whole scope
     TString SourceDatabase;
     TDuration RequestTimeout = TDuration::Seconds(30);
@@ -45,7 +47,6 @@ struct TSchemaRoundRequest {
     ui32 MaxInflight = 32;
     // Topics are listed only when set (TReplicationConfig.SchemaSync.FollowTopics).
     bool FollowTopics = false;
-    bool RowConsistency = true;
     TString TopicMirrorError; // why topics cannot be mirrored over the source connection; empty if they can
 };
 

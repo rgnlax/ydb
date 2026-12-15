@@ -121,7 +121,8 @@ public:
 
             target->Shutdown(ctx);
 
-            target->SetStreamState(record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON
+            const bool removed = target->GetStreamState() == TReplication::EStreamState::Removed;
+            target->SetStreamState(removed || record.GetSourceCleanup() == NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON
                 ? TReplication::EStreamState::Removed
                 : TReplication::EStreamState::Removing);
             db.Table<Schema::SrcStreams>().Key(Replication->GetId(), tid).Update(

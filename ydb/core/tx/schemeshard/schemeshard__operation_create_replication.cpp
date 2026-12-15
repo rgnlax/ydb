@@ -31,9 +31,11 @@ bool QualifiesForSchemaSync(const NKikimrReplication::TReplicationConfig& config
     using TConfig = NKikimrReplication::TReplicationConfig;
     const auto& flags = AppData()->FeatureFlags;
     const auto bootstrap = config.GetBootstrap();
-    return flags.GetEnableAsyncReplicationSchemaSync()
+    return !config.GetNestedTableOnly()
+        && flags.GetEnableAsyncReplicationSchemaSync()
         && flags.GetEnableAsyncReplicationSchemaChanges()
-        && config.GetConsistencySettings().HasRow()
+        && (config.GetConsistencySettings().HasRow()
+            || (config.GetConsistencySettings().HasGlobal() && flags.GetEnableSchemeObjectEvents()))
         && config.GetInitialScan()
         && (bootstrap == TConfig::BOOTSTRAP_MODE_UNSPECIFIED || bootstrap == TConfig::BOOTSTRAP_MODE_SCAN)
         && !config.GetSrcConnectionParams().GetEndpoint().empty()
@@ -451,6 +453,17 @@ public:
             return result;
         }
 
+        const auto& config = desc.GetConfig();
+        const bool nested = context.IsSchemeObjectEvent && !config.HasTransferSpecific();
+        if (config.GetNestedTableOnly() != nested || (nested && (!Transaction.GetInternal()
+            || !config.GetConsistencySettings().HasRow() || !config.HasInitialScan() || !config.GetInitialScan()
+            || config.HasBootstrap() || config.GetSpecific().TargetsSize() != 1)))
+        {
+            result->SetError(NKikimrScheme::StatusInvalidParameter,
+                "A nested replication requires one internal ROW target and an initial scan");
+            return result;
+        }
+
         auto path = parentPath.Child(name, TPath::TSplitChildTag{});
         {
             const auto checks = path.Check();
@@ -564,11 +577,31 @@ public:
         } else if (!desc.GetConfig().HasInitialScan()) {
             desc.MutableConfig()->SetInitialScan(AppData()->ReplicationConfig.GetInitialScan());
         }
+        if (desc.GetConfig().GetConsistencySettings().HasGlobal()) {
+            auto* global = desc.MutableConfig()->MutableConsistencySettings()->MutableGlobal();
+            const auto& flags = AppData()->FeatureFlags;
+            if (desc.GetConfig().HasSpecific() && AppData()->ReplicationConfig.GetEnableExactGlobalSchemaVersions()
+                && flags.GetEnableAsyncReplicationSchemaChanges() && flags.GetEnableSchemeObjectEvents())
+            {
+                global->SetExactSchemaVersions(true);
+            } else {
+                global->ClearExactSchemaVersions();
+            }
+        }
         if (QualifiesForSchemaSync(desc.GetConfig())) {
             auto& schemaSync = *desc.MutableConfig()->MutableSchemaSync();
             schemaSync.SetEnabled(true);
-            if (AppData()->FeatureFlags.GetEnableTopicReplication()) {
+            const auto& consistency = desc.GetConfig().GetConsistencySettings();
+            const auto& flags = AppData()->FeatureFlags;
+            const bool independentMirrors = consistency.HasGlobal()
+                && AppData()->ReplicationConfig.GetEnableIndependentTopicMirrorsInGlobalCatalog()
+                && flags.GetEnableTopicSchemaReplication();
+            if (flags.GetEnableTopicReplication() && (consistency.HasRow() || independentMirrors)) {
                 schemaSync.SetFollowTopics(true);
+                if (independentMirrors) {
+                    YDB_LOG_NOTICE_CTX(context.Ctx, "PQ delivers messages independently of GLOBAL table commits",
+                        {"path", workingDir + "/" + name});
+                }
             } else {
                 schemaSync.ClearFollowTopics();
             }

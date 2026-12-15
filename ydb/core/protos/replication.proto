@@ -14,6 +14,30 @@ package NKikimrReplication;
 option java_package = "ru.yandex.kikimr.proto";
 
 message TReplicationDefaults {
+    message TDatabaseMapping {
+        optional string SourceEndpoint = 1;
+        optional string SourceDirectory = 2;
+        optional string DestinationDirectory = 3;
+        optional string SourceStorageKind = 4;
+        optional string DestinationStorageKind = 5;
+        optional uint64 MaxStorageUnits = 6;
+        optional string SourceComputeKind = 7;
+        optional string DestinationComputeKind = 8;
+        optional string SourceZone = 9;
+        optional string DestinationZone = 10;
+        optional uint64 MaxComputeUnits = 11;
+        optional bool AllowSharedResources = 12;
+    }
+
+    message TExistingDatabaseMapping {
+        optional string SourceEndpoint = 1;
+        optional string SourceDatabase = 2;
+        optional string DestinationDatabase = 3;
+        optional NKikimrProto.TPathID SourceId = 4;
+        optional NKikimrProto.TPathID DestinationId = 5;
+        optional string DestinationOwner = 6;
+    }
+
     message TSchemeOperationLimits {
         optional uint32 InflightCreateStreamLimit = 1 [default = 1];
         optional uint32 InflightDropStreamLimit = 2 [default = 1];
@@ -49,6 +73,25 @@ message TReplicationDefaults {
     optional uint32 SchemaSyncWalkIntervalSeconds = 12 [default = 600];
     // Completed checksum comparisons retained per target. Zero disables pruning.
     optional uint32 ChecksumHistoryLimit = 13 [default = 10];
+    repeated TDatabaseMapping DatabaseMappings = 14;
+    repeated TExistingDatabaseMapping ExistingDatabaseMappings = 15;
+    optional bool EnableExactGlobalSchemaVersions = 16 [default = false];
+    optional uint32 MaxExactGlobalWriteVersions = 17 [default = 65536];
+    optional bool EnableIndependentTopicMirrorsInGlobalCatalog = 18 [default = false];
+
+    message TNestedJobMapping {
+        enum EKind {
+            UNSPECIFIED = 0;
+            ASYNC_REPLICATION = 1;
+            TRANSFER = 2;
+        }
+        optional EKind Kind = 1;
+        optional string SourceEndpoint = 2;
+        optional string SourcePath = 3;
+        optional string DestinationPath = 4;
+    }
+
+    repeated TNestedJobMapping NestedJobMappings = 19;
 }
 
 message TStaticCredentials {
@@ -87,6 +130,8 @@ message TConsistencySettings {
 
     message TGlobalConsistency {
         optional uint64 CommitIntervalMilliSeconds = 1 [default = 10000]; // 10s
+        // Fixed at CREATE. CommitInterval still controls the source resolved timestamps.
+        optional bool ExactSchemaVersions = 2 [default = false];
     }
 
     oneof Level {
@@ -195,6 +240,9 @@ message TReplicationConfig {
     }
     // 14 and 15 are claimed by the seeded-bootstrap and link plans.
     optional TSchemaSync SchemaSync = 16;
+    // Persisted at CREATE for nested jobs replayed from SchemeObjectEvents.
+    // Every discovery must resolve the mapped source to a single row table.
+    optional bool NestedTableOnly = 17 [default = false];
 
     reserved 6; // InitialSync
 }
@@ -408,11 +456,15 @@ message TEvHandshake {
     // Older controllers compare complete serialized schema reports.
     optional bool SupportsIndexMetadata = 2 [default = false];
     optional bool SupportsSourceOffsets = 3 [default = false];
+    optional bool SupportsTxIdCookie = 4 [default = false];
 }
 
 message TEvStatus {
     repeated TWorkerIdentity Workers = 1;
     optional bool SupportsSourceOffsets = 2 [default = false];
+    optional bool SupportsTxIdCookie = 3 [default = false];
+    optional bool SupportsExactSchemaVersions = 4 [default = false];
+    optional bool SupportsGlobalDrain = 5 [default = false];
 }
 
 message TEvSourceOffsetReport {
@@ -456,6 +508,7 @@ message TIndexBuildState {
     repeated TAssignment Assignments = 3;
     optional uint64 ReadyTxId = 4;
     optional uint64 SnapshotTxId = 5;
+    optional uint64 DstIndexPathId = 6;
 }
 
 message TEvIndexBuildProgress {
@@ -595,6 +648,8 @@ message TEvTxIdResult {
     optional TControllerIdentity Controller = 1;
     repeated TVersionTxId VersionTxIds = 2;
     optional TWorkerIdentity Worker = 3;
+    optional string Error = 4;
+    optional uint64 DrainAtStep = 5;
 }
 
 message TEvHeartbeat {
@@ -648,15 +703,20 @@ message TSchemaChange {
     optional uint64 SourceSchemaVersion = 2;
     repeated TColumn Columns = 3;
     repeated string PrimaryKeyColumnNames = 4;
+    optional uint32 PreviousPrimaryKeySize = 11;
     // Empty for records written before family metadata was introduced.
     repeated TFamily Families = 5;
     // Presence distinguishes a known empty set from legacy snapshots.
     optional TIndexes Indexes = 6;
+    optional bool ColumnConstraintsChanged = 9;
     // Shares only the durable worker barrier handshake with schema changes.
     oneof Checksum {
         NKikimrChangeExchange.TCdcChecksumCheckpoint ChecksumCheckpoint = 7;
         NKikimrChangeExchange.TCdcChecksumResult ChecksumResult = 8;
     }
+    repeated uint64 ChangefeedIds = 10;
+    optional NKikimrProto.TPathID TruncatedTableId = 12;
+    optional string ReplacedIndex = 13;
 }
 
 message TEvSchemaChangeReport {

@@ -187,6 +187,9 @@ public:
 // of the base context makes such improper uses a compilation error.
 struct TProposeContext : TOperationContext {
     TMemoryChanges& MemChanges;
+    bool IsSchemeObjectEvent = false;
+    bool PrepareDatabaseOwnerChange = false;
+    bool DatabaseOwnerPrepared = false;
 
     TProposeContext(
             TSchemeShard* ss,
@@ -462,6 +465,7 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId id, const TTxTransact
 TVector<ISubOperation::TPtr> ApplyBuildIndex(TOperationId id, const TTxTransaction& tx, TOperationContext& context);
 TVector<ISubOperation::TPtr> CancelBuildIndex(TOperationId id, const TTxTransaction& tx, TOperationContext& context);
 
+ISubOperation::TPtr CheckRowIdIndexDrop(TOperationId id, const TPath& indexPath, TOperationContext& context);
 TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId id, const TTxTransaction& tx, TOperationContext& context);
 ISubOperation::TPtr AddDropIndex(TVector<ISubOperation::TPtr>& result, const TOperationId &nextId, const TPath& indexPath);
 ISubOperation::TPtr CreateDropTableIndexAtMainTable(TOperationId id, const TTxTransaction& tx);

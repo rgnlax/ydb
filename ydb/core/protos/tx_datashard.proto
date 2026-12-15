@@ -623,11 +623,17 @@ message TDropIndexNotice {
     optional NKikimrProto.TPathID IndexPathId = 3;
 }
 
+message TChangefeedBarrier {
+    repeated uint64 StreamIds = 1;
+    repeated uint64 ChangefeedIds = 2;
+}
+
 message TCreateCdcStreamNotice {
     optional NKikimrProto.TPathID PathId = 1;
     optional uint64 TableSchemaVersion = 2;
     optional NKikimrSchemeOp.TCdcStreamDescription StreamDescription = 3;
     optional string SnapshotName = 4;
+    optional TChangefeedBarrier ChangefeedBarrier = 5;
 }
 
 message TSnapshot {
@@ -640,6 +646,7 @@ message TAlterCdcStreamNotice {
     optional uint64 TableSchemaVersion = 2;
     optional NKikimrSchemeOp.TCdcStreamDescription StreamDescription = 3;
     optional TSnapshot DropSnapshot = 4;
+    optional TChangefeedBarrier ChangefeedBarrier = 5;
 }
 
 message TDropCdcStreamNotice {
@@ -647,6 +654,7 @@ message TDropCdcStreamNotice {
     optional uint64 TableSchemaVersion = 2;
     repeated NKikimrProto.TPathID StreamPathId = 3;
     optional TSnapshot DropSnapshot = 4;
+    optional TChangefeedBarrier ChangefeedBarrier = 5;
 }
 
 message TRotateCdcStreamNotice {
@@ -674,6 +682,7 @@ message TMoveTable {
     optional string DstPath = 4;
 
     repeated TRemapIndexPathId ReMapIndexes = 5;
+    repeated NKikimrProto.TPathID DropCdcStreamPathId = 6;
 }
 
 message TMoveIndex {
@@ -681,6 +690,7 @@ message TMoveIndex {
     optional uint64 TableSchemaVersion = 2;
 
     optional TRemapIndexPathId ReMapIndex = 3;
+    optional string ReplacedIndex = 4;
 }
 
 
@@ -735,6 +745,7 @@ message TFlatSchemeTransaction {
 
     // Seed the sole leaf of an inline, unprefixed HNSW index during table creation.
     optional bytes InitialHnswCentroid = 27;
+    optional bool ColumnConstraintsChanged = 28;
 }
 
 message TDistributedWriteRow {
@@ -1234,6 +1245,7 @@ message TEvUploadRowsRequest {
     message TFillIfUnset {
         optional uint64 BuildIndexId = 1;
         optional uint32 ColumnId = 2;
+        optional NKikimrProto.TPathID ReplicaTableId = 3;
     }
 
     optional uint64 TableId = 1;

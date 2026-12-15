@@ -524,9 +524,28 @@ protected:
     }
 
     void SerializeSchemaChange(NJson::TJsonValue& json, const TChangeRecord& record) {
+        NKikimrChangeExchange::TChangeRecord proto;
+        record.Serialize(proto);
+        const bool truncate = proto.GetCdcSchemaChange().GetTruncate();
         auto& tableChange = json["tableChanges"].AppendValue({});
-        auto& table = tableChange["table"];
+        auto& table = tableChange[truncate ? "truncateTable" : "table"];
+        if (truncate) {
+            table["ownerId"] = record.GetTableId().OwnerId;
+            table["pathId"] = record.GetTableId().LocalPathId;
+        }
         table["schemaVersion"] = record.GetSchemaVersion();
+        if (proto.GetCdcSchemaChange().HasPreviousPrimaryKeySize()) {
+            table["previousPrimaryKeySize"] = proto.GetCdcSchemaChange().GetPreviousPrimaryKeySize();
+        }
+        if (proto.GetCdcSchemaChange().HasReplacedIndex()) {
+            table["replacedIndex"] = proto.GetCdcSchemaChange().GetReplacedIndex();
+        }
+        if (proto.GetCdcSchemaChange().GetColumnConstraintsChanged()) {
+            table["columnConstraintsChanged"] = true;
+        }
+        for (const auto id : proto.GetCdcSchemaChange().GetChangefeedIds()) {
+            table["changefeedIds"].AppendValue(id);
+        }
 
         Y_ENSURE(record.GetSchema());
         auto schema = record.GetSchema();
@@ -587,7 +606,7 @@ protected:
         auto& indexes = table["indexes"];
         indexes.SetType(NJson::JSON_MAP);
         for (const auto& index : fullSchema.GetTableIndexes()) {
-            if (index.GetState() != NKikimrSchemeOp::EIndexStateReady) {
+            if (index.GetState() != NKikimrSchemeOp::EIndexStateReady || index.GetName().StartsWith("__ydb_rebuild_")) {
                 continue;
             }
 

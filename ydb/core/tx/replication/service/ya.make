@@ -11,6 +11,7 @@ PEERDIR(
     ydb/core/io_formats/json
     ydb/core/protos
     ydb/core/scheme
+    ydb/core/scheme_object_events/protos
     ydb/core/scheme_types
     ydb/core/tablet_flat
     ydb/core/tablet_flat/base
@@ -21,6 +22,7 @@ PEERDIR(
     ydb/library/actors/core
     ydb/library/services
     ydb/library/table_digest
+    ydb/services/workload_manager/metadata_subscription/resource_pool_classifier
 )
 
 SRCS(

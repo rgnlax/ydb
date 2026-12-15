@@ -1,3 +1,4 @@
+#include "cdc_schema_change.h"
 #include "datashard_impl.h"
 #include "datashard_pipeline.h"
 #include "execution_unit_ctors.h"
@@ -94,8 +95,12 @@ public:
         DataShard.SuspendChangeSender(ctx);
 
         const auto& params = schemeTx.GetMoveIndex();
-        DataShard.MoveUserIndex(op, params, ctx, txc);
+        auto table = DataShard.MoveUserIndex(op, params, ctx, txc);
         MoveChangeRecords(db, params, op->ChangeRecords());
+        if (params.HasReplacedIndex()) {
+            PersistCdcSchemaChange(DataShard, txc, op, TPathId::FromProto(params.GetPathId()), *table,
+                nullptr, {.ReplacedIndex = params.GetReplacedIndex()});
+        }
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
         op->Result()->SetStepOrderId(op->GetStepOrder().ToPair());

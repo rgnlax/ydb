@@ -181,12 +181,49 @@ void TTargetBase::SetStreamState(EStreamState value) {
     StreamState = value;
 }
 
+bool TTargetBase::IsExpectedWorkerRegistar(const TActorId& actorId) const {
+    return actorId && WorkerRegistar == actorId;
+}
+
+bool TTargetBase::RequiresStreamConfirmation() const {
+    if (Kind == ETargetKind::IndexTable) {
+        return !StreamCreatedAt || (StreamCreatedAt->TxId && Replication->GetConfig().GetConsistencySettings().HasGlobal());
+    }
+    return Kind == ETargetKind::Table && (IsSchemaSync(Replication->GetConfig()) || Replication->HasExactSchemaVersions());
+}
+
+bool TTargetBase::CanStartWorkers() const {
+    // A persisted worker set describes barrier membership. Only a live registrar
+    // can confirm the source changefeed at a path that may have been reused.
+    return !RequiresStreamConfirmation() || (WorkerRegistar && WorkerRegistar == ConfirmedRegistar);
+}
+
+void TTargetBase::ConfirmStreamRegistration(const TActorId& sender) {
+    if (IsExpectedWorkerRegistar(sender)) {
+        ConfirmedRegistar = sender;
+    }
+}
+
+void TTargetBase::RecheckStreamOnRestart(const TActorContext& ctx) {
+    if (RequiresStreamConfirmation() && WorkerRegistar && WorkerRegistar == ConfirmedRegistar) {
+        Reset(WorkerRegistar);
+        if (Replication->GetYdbProxy()) {
+            Progress(ctx);
+        }
+    }
+}
+
 std::optional<bool> TTargetBase::GetStreamSchemaChanges() const {
     return StreamSchemaChanges;
 }
 
-void TTargetBase::SetStreamSchemaChanges(bool value) {
-    StreamSchemaChanges = value;
+std::optional<TRowVersion> TTargetBase::GetStreamCreatedAt() const {
+    return StreamCreatedAt;
+}
+
+void TTargetBase::SetStreamMetadata(bool schemaChanges, std::optional<TRowVersion> createdAt) {
+    StreamSchemaChanges = schemaChanges;
+    StreamCreatedAt = createdAt;
 }
 
 const TString& TTargetBase::GetIssue() const {

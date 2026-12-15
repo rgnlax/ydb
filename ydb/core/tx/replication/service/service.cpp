@@ -1,4 +1,5 @@
 #include "service.h"
+#include "classifier.h"
 #include "scheme_object_events_writer.h"
 #include "table_writer.h"
 #include "topic_reader.h"
@@ -16,6 +17,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
+#include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/scheme_events.h>
 
 #include <library/cpp/openssl/crypto/sha.h>
 
@@ -26,6 +28,7 @@
 #include <util/generic/map.h>
 #include <util/generic/size_literals.h>
 
+#include <util/random/random.h>
 #include <util/string/hex.h>
 
 #include <tuple>
@@ -175,7 +178,7 @@ public:
         return Generation;
     }
 
-    void Handle(IActorOps* ops, TEvService::TEvHandshake::TPtr& ev) {
+    void Handle(IActorOps* ops, TEvService::TEvHandshake::TPtr& ev, bool reconnect) {
         const ui64 generation = ev->Get()->Record.GetController().GetGeneration();
         Y_ABORT_UNLESS(Generation <= generation);
 
@@ -183,10 +186,19 @@ public:
         Generation = generation;
         SupportsIndexMetadata = ev->Get()->Record.GetSupportsIndexMetadata();
         SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
+        SupportsTxIdCookie = ev->Get()->Record.GetSupportsTxIdCookie();
+        if (reconnect) {
+            // The controller can retire assignments while this service is disconnected.
+            // Keep the waiters and reissue their requests below with a fresh cookie.
+            ResetTxIdCache();
+        }
 
         auto status = MakeHolder<TEvService::TEvStatus>();
         auto& record = status->Record;
         record.SetSupportsSourceOffsets(true);
+        record.SetSupportsTxIdCookie(true);
+        record.SetSupportsExactSchemaVersions(true);
+        record.SetSupportsGlobalDrain(true);
 
         for (const auto& [id, _] : Workers) {
             id.Serialize(*record.AddWorkers());
@@ -201,11 +213,12 @@ public:
             ops->Send(ActorId, ev.Release());
         }
 
-        for (const auto& [id, versions] : PendingIndexTxIds) {
+        for (const auto& [id, versions] : PendingWorkerTxIds) {
             if (HasWorker(id) && !versions.empty()) {
                 auto request = MakeHolder<TEvService::TEvGetTxId>(versions);
                 id.Serialize(*request->Record.MutableWorker());
-                ops->Send(ActorId, request.Release());
+                const auto cookie = NewWorkerRequestCookie(id, 0);
+                ops->Send(ActorId, request.Release(), 0, cookie);
             }
         }
 
@@ -215,12 +228,22 @@ public:
         }
 
         if (versionsWithoutTxId) {
-            ops->Send(ActorId, new TEvService::TEvGetTxId(versionsWithoutTxId));
+            ops->Send(ActorId, new TEvService::TEvGetTxId(versionsWithoutTxId), 0, TxIdCookie);
         }
     }
 
     void SetIndexBuildWorker(const TWorkerId& id) { IndexBuildWorkers.insert(id); }
-    void SetSchemeObjectEventsWorker(const TWorkerId& id) { SchemeObjectEventsWorkers.insert(id); }
+    void SetExactWorker(const TWorkerId& id) { ExactWorkerCookies.try_emplace(id, 0); }
+    void SetSchemeObjectEventsWorker(const TWorkerId& id, const TString& database) {
+        SchemeObjectEventsWorkers.emplace(id, CanonizePath(database));
+    }
+
+    bool CanApplyClassifier(const TActorId& sender, const NKikimrSchemeObjectEvents::TApplyClassifier& request) const {
+        const auto id = TWorkerId::Parse(request.GetWorker());
+        const auto* database = SchemeObjectEventsWorkers.FindPtr(id);
+        return database && *database == CanonizePath(request.GetDatabase()) && HasWorker(id)
+            && ActorId.NodeId() == sender.NodeId() && Generation == request.GetController().GetGeneration();
+    }
 
     void Handle(const TActorContext& ctx, TEvService::TEvSourceOffsetReport::TPtr& ev) {
         if (!SupportsSourceOffsets) {
@@ -288,6 +311,17 @@ public:
         return actorId;
     }
 
+    void ClearUnusedWriteTxIds() {
+        if (Workers.size() != IndexBuildWorkers.size() + SchemeObjectEventsWorkers.size()) {
+            return;
+        }
+
+        // Catalog drops can retire all assignments while the events worker
+        // keeps this session alive. Fence delayed replies to former workers.
+        ResetTxIdCache();
+        PendingTxId.clear();
+    }
+
     void StopWorker(IActorOps* ops, const TWorkerId& id) {
         auto it = Workers.find(id);
         Y_ABORT_UNLESS(it != Workers.end());
@@ -303,10 +337,12 @@ public:
 
         IndexBuildWorkers.erase(id);
         SchemeObjectEventsWorkers.erase(id);
-        PendingIndexTxIds.erase(id);
+        PendingWorkerTxIds.erase(id);
+        ExactWorkerCookies.erase(id);
         DataEnded.erase(id);
         RemoveWorkerHeartbeat(id);
         Workers.erase(it);
+        ClearUnusedWriteTxIds();
     }
 
     template <typename... Args>
@@ -319,10 +355,12 @@ public:
 
         IndexBuildWorkers.erase(it->second);
         SchemeObjectEventsWorkers.erase(it->second);
-        PendingIndexTxIds.erase(it->second);
+        PendingWorkerTxIds.erase(it->second);
+        ExactWorkerCookies.erase(it->second);
         DataEnded.erase(it->second);
         RemoveWorkerHeartbeat(it->second);
         Workers.erase(it->second);
+        ClearUnusedWriteTxIds();
 
         PendingStatsValues.erase(it->second);
         if (PendingStatsValues.empty()) {
@@ -409,14 +447,22 @@ public:
         }
     }
 
+    void InvalidateWriteTxIds() {
+        TxIds.clear();
+    }
+
     void Handle(IActorOps* ops, TEvService::TEvGetTxId::TPtr& ev) {
         const auto id = GetWorkerId(ev->Sender);
-        if (IndexBuildWorkers.contains(id)) {
+        const bool exact = ExactWorkerCookies.contains(id);
+        if (exact || IndexBuildWorkers.contains(id)) {
             id.Serialize(*ev->Get()->Record.MutableWorker());
             for (const auto& version : ev->Get()->Record.GetVersions()) {
-                PendingIndexTxIds[id].insert(TRowVersion::FromProto(version));
+                PendingWorkerTxIds[id].insert(TRowVersion::FromProto(version));
             }
-            ops->Send(ActorId, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
+            // Only the worker that requested this exact version may consume
+            // the reply. Never reuse an assignment across worker generations.
+            const auto cookie = NewWorkerRequestCookie(id, ev->Cookie);
+            ops->Send(ActorId, ev->ReleaseBase().Release(), ev->Flags, cookie);
             return;
         }
 
@@ -438,7 +484,7 @@ public:
         }
 
         if (versionsWithoutTxId) {
-            ops->Send(ActorId, new TEvService::TEvGetTxId(versionsWithoutTxId));
+            ops->Send(ActorId, new TEvService::TEvGetTxId(versionsWithoutTxId), 0, TxIdCookie);
         }
 
         if (result) {
@@ -453,7 +499,13 @@ public:
                 return;
             }
 
-            auto& pending = PendingIndexTxIds[id];
+            if (const auto* cookie = ExactWorkerCookies.FindPtr(id); cookie && *cookie != ev->Cookie) {
+                return;
+            }
+            auto& pending = PendingWorkerTxIds[id];
+            if (ev->Get()->Record.HasDrainAtStep()) {
+                pending.erase(pending.lower_bound(TRowVersion(ev->Get()->Record.GetDrainAtStep(), 0)), pending.end());
+            }
             for (const auto& assignment : ev->Get()->Record.GetVersionTxIds()) {
                 const auto begin = TRowVersion::FromProto(assignment.GetBegin());
                 const auto end = TRowVersion::FromProto(assignment.GetVersion());
@@ -463,6 +515,24 @@ public:
             }
             ops->Send(GetWorkerActorId(id), ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
             return;
+        }
+
+        if (ev->Cookie != TxIdCookie) {
+            return;
+        }
+
+        if (ev->Get()->Record.HasDrainAtStep()) {
+            const auto step = ev->Get()->Record.GetDrainAtStep();
+            THashSet<TActorId> waiting;
+            for (auto it = PendingTxId.lower_bound(TRowVersion(step, 0)); it != PendingTxId.end();) {
+                waiting.insert(it->second.begin(), it->second.end());
+                it = PendingTxId.erase(it);
+            }
+            for (const auto& actorId : waiting) {
+                auto result = MakeHolder<TEvService::TEvTxIdResult>();
+                result->Record.SetDrainAtStep(step);
+                ops->Send(actorId, result.Release());
+            }
         }
 
         THashMap<TActorId, TMap<TRowVersion, TVersionTxId>> results;
@@ -563,6 +633,19 @@ public:
     }
 
 private:
+    ui64 NewWorkerRequestCookie(const TWorkerId& id, ui64 fallback) {
+        if (auto* cookie = ExactWorkerCookies.FindPtr(id)) {
+            *cookie = ++NextRequestCookie;
+            return *cookie;
+        }
+        return fallback;
+    }
+
+    void ResetTxIdCache() {
+        TxIds.clear();
+        TxIdCookie = SupportsTxIdCookie ? TxIdCookie + 1 : 0;
+    }
+
     void RemoveWorkerHeartbeat(const TWorkerId& id) {
         const auto version = Workers.at(id).Heartbeat;
         WorkersWithHeartbeat.erase(id);
@@ -594,14 +677,19 @@ private:
     ui64 Generation;
     bool SupportsIndexMetadata = false;
     bool SupportsSourceOffsets = false;
+    bool SupportsTxIdCookie = false;
+    ui64 TxIdCookie = 0;
     const ui64 ControllerTabletId;
     THashMap<TWorkerId, TWorkerInfo> Workers;
     THashMap<TActorId, TWorkerId> ActorIdToWorkerId;
     THashMap<TWorkerId, TMap<ui64, i64>> PendingStatsValues;
 
     THashSet<TWorkerId> IndexBuildWorkers;
-    THashSet<TWorkerId> SchemeObjectEventsWorkers;
-    THashMap<TWorkerId, TSet<TRowVersion>> PendingIndexTxIds;
+    THashMap<TWorkerId, TString> SchemeObjectEventsWorkers;
+    THashMap<TWorkerId, TSet<TRowVersion>> PendingWorkerTxIds;
+    THashMap<TWorkerId, ui64> ExactWorkerCookies;
+    // A replacement service may receive a late response at the same local id.
+    ui64 NextRequestCookie = RandomNumber<ui64>();
     THashMap<TWorkerId, NKikimrReplication::TEvWorkerDataEnd> DataEnded;
     TMap<TRowVersion, TVersionTxId> TxIds;
     TMap<TRowVersion, THashSet<TActorId>> PendingTxId;
@@ -747,11 +835,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         const auto& record = ev->Get()->Record;
         const auto& controller = record.GetController();
 
-        auto it = Sessions.find(controller.GetTabletId());
-        if (it == Sessions.end()) {
-            it = Sessions.emplace(controller.GetTabletId(), TSessionInfo{ev->Sender, controller.GetTabletId()}).first;
-        }
-
+        auto [it, created] = Sessions.try_emplace(controller.GetTabletId(), ev->Sender, controller.GetTabletId());
         auto& session = it->second;
 
         if (session.GetGeneration() > controller.GetGeneration()) {
@@ -761,7 +845,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             return;
         }
 
-        session.Handle(this, ev);
+        session.Handle(this, ev, !created);
     }
 
     template <typename... Args>
@@ -885,6 +969,11 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             return;
         }
 
+        if (record.GetCommand().HasLocalTableWriter()
+            && record.GetCommand().GetConsistencySettings().GetGlobal().GetExactSchemaVersions())
+        {
+            session.SetExactWorker(id);
+        }
         if (record.GetCommand().GetLocalTableWriter().GetIndexBuild()) {
             session.SetIndexBuildWorker(id);
         }
@@ -919,7 +1008,7 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
             poolId = AppData()->BatchPoolId;
             writerFn = TransferWriterFn(cmd.GetDatabase(), writerSettings, transferWriterFactory);
         } else if (cmd.HasSchemeObjectEventsWriter()) {
-            session.SetSchemeObjectEventsWorker(id);
+            session.SetSchemeObjectEventsWorker(id, cmd.GetDatabase());
             writerFn = [] {
                 return CreateSchemeObjectEventsWriter();
             };
@@ -1097,6 +1186,9 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         if (session != Sessions.end() && session->second.GetGeneration() == controller.GetGeneration()) {
             const auto id = TWorkerId::Parse(record.GetWorker());
             if (session->second.HasWorker(id)) {
+                if (record.GetSchema().ChangefeedIdsSize()) {
+                    session->second.InvalidateWriteTxIds();
+                }
                 Send(session->second.GetWorkerActorId(id), ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
             }
         }
@@ -1112,6 +1204,26 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         }
 
         session->Handle(this, ev);
+    }
+
+    void Handle(TEvApplyClassifier::TPtr& ev) {
+        const auto& request = ev->Get()->Record;
+        const auto session = Sessions.find(request.GetController().GetTabletId());
+        if (session == Sessions.end() || !session->second.CanApplyClassifier(ev->Sender, request)) {
+            auto result = MakeHolder<TEvApplyClassifierResult>();
+            result->Record.SetRetry(true);
+            Send(ev->Sender, result.Release());
+            return;
+        }
+
+        NWorkloadManager::ApplyClassifierEvent(request, [recipient = ev->Sender, sender = SelfId()](const TString& error, bool retry) {
+            auto result = MakeHolder<TEvApplyClassifierResult>();
+            if (error) {
+                result->Record.SetError(error);
+            }
+            result->Record.SetRetry(retry);
+            TActivationContext::Send(new IEventHandle(recipient, sender, result.Release()));
+        });
     }
 
     void Handle(TEvService::TEvSchemeObjectEventResult::TPtr& ev) {
@@ -1302,6 +1414,7 @@ public:
             hFunc(TEvService::TEvSchemaChangeResult, Handle);
             hFunc(TEvService::TEvSchemeObjectEventReport, Handle);
             hFunc(TEvService::TEvSchemeObjectEventResult, Handle);
+            hFunc(TEvApplyClassifier, Handle);
             hFunc(TEvWorker::TEvDataEnd, Handle);
             hFunc(TEvWorker::TEvStatsWakeup, Handle)
             hFunc(TEvWorker::TEvGone, Handle);

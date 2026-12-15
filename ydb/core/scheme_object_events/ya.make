@@ -1,6 +1,7 @@
 LIBRARY()
 
 SRCS(
+    column_tables.cpp
     events.cpp
     sender.cpp
 )

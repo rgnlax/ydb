@@ -3,6 +3,7 @@
 #include "schemeshard__operation_common_subdomain.h"
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
+#include <ydb/core/scheme_object_events/database.h>
 
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/persqueue/public/config.h>
@@ -130,6 +131,13 @@ public:
         const TString acl = Transaction.GetModifyACL().GetDiffACL();
 
         NSchemeShard::TPath dstPath = parentPath.Child(name);
+        if (dstPath.IsResolved() && !dstPath.IsDeleted()) {
+            const auto [status, reason] = context.SS->CheckDatabaseReplicationOwner(Transaction, dstPath);
+            if (status != NKikimrScheme::StatusSuccess) {
+                result->SetError(status, reason);
+                return result;
+            }
+        }
         {
             NSchemeShard::TPath::TChecker checks = dstPath.Check();
             checks.IsAtLocalSchemeShard();
@@ -337,6 +345,10 @@ public:
         Y_ABORT_UNLESS(!context.SS->SubDomains.contains(newNode->PathId));
         auto& subDomainInfo = context.SS->SubDomains.Emplace(newNode->PathId);
         subDomainInfo = new TSubDomainInfo();
+        if (const auto* guard = NSchemeObjectEvents::GetDatabaseReplicationGuard(Transaction)) {
+            subDomainInfo->DatabaseReplicationOwner = guard->GetReplicationOwner();
+            subDomainInfo->ConfirmedDatabaseOwner = newNode->Owner;
+        }
         subDomainInfo->SetAlter(alter);
 
         PersistShards(db, txState, context.SS);

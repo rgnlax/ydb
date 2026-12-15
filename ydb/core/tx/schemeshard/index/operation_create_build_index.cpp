@@ -1,5 +1,6 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
+#include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 
 #include <ydb/core/base/table_index.h>
@@ -31,7 +32,7 @@ ISubOperation::TPtr CreateBuildColumn(TOperationId opId, const TTxTransaction& t
             .IsTable()
             .NotUnderDeleting()
             .NotUnderOperation()
-            .NotAsyncReplicaTable()
+            .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(tx), false)
             .IsCommonSensePath();
 
         if (!checks) {
@@ -115,10 +116,20 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
     auto tableInfo = context.SS->Tables.at(table.Base()->PathId);
     const bool forReplication = op.GetForReplication();
     if (forReplication && (!tx.GetInternal() || !table.IsAsyncReplicaTable()
-        || GetIndexType(indexDesc) != NKikimrSchemeOp::EIndexTypeGlobal || op.GetIsRebuild()))
+        || !NTableIndex::HasReplicatedImplTables(GetIndexType(indexDesc)) || op.GetIsRebuild()
+        || (GetIndexType(indexDesc) != NKikimrSchemeOp::EIndexTypeGlobal && !tx.HasExpectedReplicationOwnerPathId())))
     {
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter,
-            "Replication index creation requires an internal SYNC index on a replica")};
+            "Replication index creation requires an internal index with replicated implementation tables")};
+    }
+    if (tx.HasExpectedReplicationOwnerPathId()) {
+        const auto checks = table.Check();
+        checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(tx), false);
+        if (!checks || !table.IsAsyncReplicaTable() || op.GetIsRebuild()
+            || (!forReplication && GetIndexType(indexDesc) != NKikimrSchemeOp::EIndexTypeGlobalAsync))
+        {
+            return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "Invalid replica index owner or type")};
+        }
     }
 
     auto domainInfo = table.DomainInfo();
@@ -294,6 +305,9 @@ TVector<ISubOperation::TPtr> CreateBuildIndex(TOperationId opId, const TTxTransa
             implTableDesc.MutablePartitionConfig()->MutableCompactionPolicy()->SetKeepEraseMarkers(needShadow);
         }
 
+        if (forReplication) {
+            implTableDesc.MutablePartitionConfig()->MutableCompactionPolicy()->SetKeepEraseMarkers(false);
+        }
         auto outTx = TransactionTemplate(index.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpInitiateBuildIndexImplTable);
         *outTx.MutableCreateTable() = std::move(implTableDesc);
         outTx.SetInternal(tx.GetInternal());

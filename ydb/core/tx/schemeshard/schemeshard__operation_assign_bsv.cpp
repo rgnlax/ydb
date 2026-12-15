@@ -1,4 +1,6 @@
+#include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -17,9 +19,10 @@ class TAssignBlockStoreVolume: public TSubOperationBase {
 
     THolder<TProposeResponse> Propose(const TString&, TProposeContext& context) override {
         const TString& parentPathStr = Transaction.GetWorkingDir();
-        const TString& name = Transaction.GetAssignBlockStoreVolume().GetName();
-        const TString mountToken = Transaction.GetAssignBlockStoreVolume().GetNewMountToken();
-        const auto version = Transaction.GetAssignBlockStoreVolume().GetTokenVersion();
+        const auto& assignment = Transaction.GetAssignBlockStoreVolume();
+        const auto& name = assignment.GetName();
+        const auto& mountToken = assignment.GetNewMountToken();
+        const auto version = assignment.GetTokenVersion();
 
         YDB_LOG_NOTICE_CTX(context.Ctx, "",
             {"path", TStringBuilder() << parentPathStr << "/" << name},
@@ -38,6 +41,7 @@ class TAssignBlockStoreVolume: public TSubOperationBase {
                 .IsResolved()
                 .NotDeleted()
                 .IsBlockStoreVolume()
+                .NotUnderDeleting()
                 .IsCommonSensePath(); //forbid alter impl index tables
 
             if (!checks) {
@@ -57,10 +61,19 @@ class TAssignBlockStoreVolume: public TSubOperationBase {
             return result;
         }
 
-
-        if (version &&
-            version != volume->TokenVersion)
+        if (context.IsSchemeObjectEvent && !NBSVState::CheckDirectReplica(*volume, *result)) {
+            return result;
+        }
+        if (context.IsSchemeObjectEvent && (!volume->MountToken.empty() || !mountToken.empty()
+            || !assignment.HasTokenVersion() || Transaction.GetApplyIf().size() != 1
+            || Transaction.GetApplyIf(0).GetPathId() != path.Base()->PathId.LocalPathId))
         {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot change a local BlockStore assignment through replication");
+            return result;
+        }
+
+        const bool checkVersion = version || (Transaction.GetInternal() && assignment.HasTokenVersion());
+        if (checkVersion && version != volume->TokenVersion) {
             result->SetError(
                 NKikimrScheme::StatusPreconditionFailed,
                 "Wrong version in Assign Volume");
@@ -78,6 +91,11 @@ class TAssignBlockStoreVolume: public TSubOperationBase {
         volume->MountToken = mountToken;
         ++volume->TokenVersion;
         context.SS->PersistBlockStoreVolumeMountToken(db, path.Base()->PathId, volume);
+
+        NKikimrSchemeObjectEvents::TBlockStoreVolumeAssigned change;
+        change.SetAssigned(!mountToken.empty());
+        change.SetTokenVersion(volume->TokenVersion);
+        PublishSchemeObjectEvent(context, db, path, volume->TokenVersion, std::move(change));
 
         context.OnComplete.PublishToSchemeBoard(OperationId, path.Base()->PathId);
 

@@ -54,7 +54,7 @@ NJson::TJsonValue SerializeChecksumRecord(TChangeRecord::EKind kind, const googl
     return json;
 }
 
-auto MakeIndexSchemaChangeRecord(TStringBuf indexes = {}) {
+auto MakeIndexSchemaChangeRecord(TStringBuf indexes = {}, TStringBuf replacement = {}) {
     TStringBuilder body;
     body << R"json({
         "ts": [10, 20],
@@ -71,6 +71,9 @@ auto MakeIndexSchemaChangeRecord(TStringBuf indexes = {}) {
         body << ", \"indexes\": " << indexes;
     }
 
+    if (replacement) {
+        body << R"(, "replacedIndex": )" << replacement;
+    }
     body << "}}]}";
 
     return TChangeRecordBuilder()
@@ -538,6 +541,16 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_VALUES_EQUAL(record->GetTxId(), 20);
     }
 
+    Y_UNIT_TEST(DataChangeWithStaleKeyWidth) {
+        auto schema = MakeIntrusive<TLightweightSchema>();
+        schema->KeyColumns.emplace_back(NScheme::NTypeIds::Uint32);
+        schema->KeyColumns.emplace_back(NScheme::NTypeIds::Uint32);
+        auto record = TChangeRecordBuilder().WithSchema(schema).WithBody(R"({"key":[1],"erase":{}})").Build();
+        TString error;
+        UNIT_ASSERT(!record->IsValidJson(error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "primary key width");
+    }
+
     Y_UNIT_TEST(DataChangeDoubleKeyPrecision) {
         auto schema = MakeIntrusive<TLightweightSchema>();
         schema->KeyColumns.emplace_back(NScheme::NTypeIds::Double);
@@ -779,6 +792,30 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
+    Y_UNIT_TEST(ChangefeedBarrierRequiresOrderedSourcePathIds) {
+        // given
+        const auto parse = [](TStringBuf ids, NKikimrReplication::TSchemaChange& schema) {
+            TStringBuilder body;
+            body << R"json({"ts":[10,20],"tableChanges":[{"table":{"schemaVersion":2,
+                "columns":{"key":{"type":"Uint64"}},"primaryKeyColumnNames":["key"],"changefeedIds":)json"
+                << ids << "}}]}";
+            TString error;
+            return TChangeRecordBuilder().WithBody(body).Build()->TryGetSchemaChange(schema, error);
+        };
+        NKikimrReplication::TSchemaChange schema;
+
+        // when
+        UNIT_ASSERT(parse("[41,42]", schema));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(schema.ChangefeedIdsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetChangefeedIds(0), 41);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetChangefeedIds(1), 42);
+        for (const auto* ids : {"[]", "false", "[0]", "[42,41]", "[42,42]", "[null]"}) {
+            UNIT_ASSERT_C(!parse(ids, schema), ids);
+        }
+    }
+
     Y_UNIT_TEST(ChecksumFailureStatuses) {
         for (const auto status : {
             Ydb::StatusIds::ABORTED,
@@ -913,6 +950,26 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_VALUES_EQUAL(index.GetDataColumns(0), "value");
     }
 
+    Y_UNIT_TEST(IndexReplacementBarrier) {
+        // given
+        constexpr TStringBuf indexes = R"({"idx":{"type":"GlobalHnsw","indexColumns":["value"],"dataColumns":[]}})";
+        auto record = MakeIndexSchemaChangeRecord(indexes, R"("idx")");
+        NKikimrReplication::TSchemaChange schema;
+        TString error;
+
+        // when
+        const bool parsed = record->TryGetSchemaChange(schema, error);
+
+        // then
+        UNIT_ASSERT_C(parsed, error);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetReplacedIndex(), "idx");
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetIndexes().GetItems(0).GetName(), "idx");
+        for (const auto& invalid : {"false", R"("")", R"("table/idx")", R"(".")", R"("..")"}) {
+            UNIT_ASSERT_C(!MakeIndexSchemaChangeRecord(indexes, invalid)->TryGetSchemaChange(schema, error), invalid);
+        }
+        UNIT_ASSERT(!MakeIndexSchemaChangeRecord({}, R"("idx")")->TryGetSchemaChange(schema, error));
+    }
+
     Y_UNIT_TEST(MalformedSchemaChange) {
         auto record = TChangeRecordBuilder()
             .WithBody(R"json({
@@ -1020,6 +1077,20 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
+    Y_UNIT_TEST(SchemaChangeRejectsInvalidPreviousPrimaryKeySize) {
+        for (const auto* size : {"0", "2", "3", "null", "-1"}) {
+            auto record = TChangeRecordBuilder().WithBody(TStringBuilder()
+                << R"({"ts":[10,20],"tableChanges":[{"table":{"schemaVersion":2,)"
+                << R"("columns":{"key":{"type":"Uint32"},"suffix":{"type":"Uint32"}},)"
+                << R"("primaryKeyColumnNames":["key","suffix"],"previousPrimaryKeySize":)"
+                << size << "}}]}").Build();
+            NKikimrReplication::TSchemaChange schema;
+            TString error;
+            UNIT_ASSERT(!record->TryGetSchemaChange(schema, error));
+            UNIT_ASSERT_STRING_CONTAINS(error, "invalid previous primary key size");
+        }
+    }
+
     Y_UNIT_TEST(SchemaChangeCompositeKeyAndParameterizedType) {
         auto record = TChangeRecordBuilder()
             .WithBody(R"json({
@@ -1027,6 +1098,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
                 "tableChanges": [{
                     "table": {
                         "primaryKeyColumnNames": ["tenant", "id"],
+                        "previousPrimaryKeySize": 1,
                         "columns": {
                             "amount": {"type": "Decimal(35,10)"},
                             "id": {"type": "Uint64"},
@@ -1043,6 +1115,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_C(record->TryGetSchemaChange(schema, error), error);
         UNIT_ASSERT_VALUES_EQUAL(schema.GetVersion().GetStep(), 11);
         UNIT_ASSERT_VALUES_EQUAL(schema.GetVersion().GetTxId(), 21);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetPreviousPrimaryKeySize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(schema.GetPrimaryKeyColumnNames(0), "tenant");
         UNIT_ASSERT_VALUES_EQUAL(schema.GetPrimaryKeyColumnNames(1), "id");
         UNIT_ASSERT_VALUES_EQUAL(schema.ColumnsSize(), 3);
@@ -1185,6 +1258,24 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
             UNIT_ASSERT(!record->TryGetSchemaChange(schema, error));
             UNIT_ASSERT_STRING_CONTAINS(error, "compression level in column family default");
             UNIT_ASSERT_STRING_CONTAINS(error, expectedError);
+        }
+    }
+
+    Y_UNIT_TEST(SchemaChangesKeepColumnConstraintsBarrier) {
+        for (const TString marker : {"true", "false", "42", "\"true\""}) {
+            const TString body = TStringBuilder() << R"json({"ts":[10,20],"tableChanges":[{"table":{
+                "schemaVersion":3,"primaryKeyColumnNames":["key"],
+                "columns":{"key":{"type":"Uint64"}},"columnConstraintsChanged":)json" << marker << "}}]}";
+            auto record = TChangeRecordBuilder().WithBody(body).Build();
+            NKikimrReplication::TSchemaChange schema;
+            TString error;
+            if (marker == "true") {
+                UNIT_ASSERT_C(record->TryGetSchemaChange(schema, error), error);
+                UNIT_ASSERT(schema.GetColumnConstraintsChanged());
+            } else {
+                UNIT_ASSERT(!record->TryGetSchemaChange(schema, error));
+                UNIT_ASSERT_STRING_CONTAINS(error, "invalid column constraints barrier");
+            }
         }
     }
 

@@ -400,6 +400,8 @@ message TPQTabletConfig {
         optional uint32 MinPartitionCount = 1;
         optional uint32 MaxPartitionCount = 2;
         optional TMirrorPartitionConfig MirrorFrom = 3;
+        reserved 4;
+        optional NKikimrProto.TPathID SourcePathId = 5;
     }
     // Original source settings from the snapshot identified by ReplicatedConfigVersion.
     // A present message without MirrorFrom means the source is not a mirror.
@@ -478,6 +480,7 @@ message TPQTabletConfig {
         optional string MonitoringProjectId = 22;
 
         optional bool ReplicateOffsets = 23 [default = true];
+        optional uint64 ReplicaSchemaReadyFor = 24;
     }
 
     repeated TConsumer Consumers = 37;
@@ -577,6 +580,7 @@ message TPQTabletConfig {
 
     // Original topic Id used for producer partition mapping across successive replications.
     optional TTopicId ReplicatedTopicId = 55;
+    optional NKikimrProto.TPathID TopicPathId = 56;
 }
 
 message THeartbeat {

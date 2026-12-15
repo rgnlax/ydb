@@ -67,6 +67,8 @@ namespace TEvPrivate {
         EvKesusSemaphoresDescribeResult,
         EvImportKesusResult,
         EvProgressHnswIndexBuild,
+        EvDatabaseOwnerTimeout,
+        EvRetryColumnBuild,
         EvEnd
     };
 
@@ -117,6 +119,11 @@ namespace TEvPrivate {
 
     struct TEvProgressHnswIndexBuild : TEventLocal<TEvProgressHnswIndexBuild, EvProgressHnswIndexBuild> {
         explicit TEvProgressHnswIndexBuild(ui64 buildId) : BuildId(buildId) {}
+        const ui64 BuildId;
+    };
+
+    struct TEvRetryColumnBuild : TEventLocal<TEvRetryColumnBuild, EvRetryColumnBuild> {
+        explicit TEvRetryColumnBuild(ui64 buildId) : BuildId(buildId) {}
         const ui64 BuildId;
     };
 
@@ -344,6 +351,14 @@ namespace TEvPrivate {
     };
 
     struct TEvConsoleConfigsTimeout: public TEventLocal<TEvConsoleConfigsTimeout, EvConsoleConfigsTimeout> {
+    };
+
+    struct TEvDatabaseOwnerTimeout: public TEventLocal<TEvDatabaseOwnerTimeout, EvDatabaseOwnerTimeout> {
+        const ui64 Revision;
+
+        explicit TEvDatabaseOwnerTimeout(ui64 revision)
+            : Revision(revision)
+        {}
     };
 
     struct TEvRunCdcStreamScan: public TEventLocal<TEvRunCdcStreamScan, EvRunCdcStreamScan> {

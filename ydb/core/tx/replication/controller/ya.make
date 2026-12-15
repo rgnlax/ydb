@@ -4,10 +4,12 @@ PEERDIR(
     contrib/libs/zstd
     ydb/core/backup/common
     ydb/core/base
+    ydb/core/cms/console/events
     ydb/core/discovery
     ydb/core/engine/minikql
     ydb/core/kesus/tablet
     ydb/core/kqp/common/events
+    ydb/core/kqp/common/simple
     ydb/services/scheme_secret
     ydb/core/persqueue/public/schema
     ydb/core/protos
@@ -28,6 +30,7 @@ PEERDIR(
     ydb/library/yql/public/ydb_issue
     ydb/public/api/protos
     ydb/public/sdk/cpp/src/client/proto
+    ydb/public/sdk/cpp/src/client/value
     ydb/services/metadata
     yql/essentials/public/issue
     library/cpp/json
@@ -37,6 +40,7 @@ PEERDIR(
 
 SRCS(
     allocated_tx_ids.cpp
+    column_snapshot.cpp
     controller.cpp
     dst_alterer.cpp
     dst_creator.cpp
@@ -87,6 +91,7 @@ SRCS(
     tx_drop_stream_result.cpp
     tx_heartbeat.cpp
     tx_index_build.cpp
+    tx_index_retirement.cpp
     tx_init.cpp
     tx_checksum.cpp
     tx_schema_change.cpp

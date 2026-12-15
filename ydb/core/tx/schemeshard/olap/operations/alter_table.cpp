@@ -4,6 +4,8 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard__scheme_object_events.h>
+#include <ydb/core/scheme_object_events/column_tables.h>
 
 #include <ydb/core/scheme/scheme_types_proto.h>
 
@@ -117,6 +119,14 @@ public:
         std::shared_ptr<ISSEntity> originalEntity = ISSEntity::GetEntityVerified(context, objPath);
         TUpdateRestoreContext urContext(originalEntity.get(), &context, (ui64)OperationId.GetTxId());
         std::shared_ptr<ISSEntityUpdate> update = originalEntity->RestoreUpdateVerified(urContext);
+
+        if (context.SS->AreSchemeObjectEventsEnabledFor(objPath)) {
+            const auto alterData = context.SS->ColumnTables.GetVerified(pathId)->AlterData;
+            const auto& alter = *alterData->AlterBody;
+            if (alter.HasAlterSchema() || alter.HasAlterTtlSettings()) {
+                PublishSchemeObjectEvent(context, db, objPath, alterData->AlterVersion, NSchemeObjectEvents::MakeColumnTableAltered(alter));
+            }
+        }
 
         TUpdateFinishContext fContext(&objPath, &context, NKikimr::NOlap::TSnapshot(ev->Get()->StepId, ev->Get()->TxId));
         update->Finish(fContext).Validate();
@@ -361,6 +371,12 @@ public:
                     return result;
                 }
             }
+            const auto alterData = context.SS->ColumnTables.GetVerified(path->PathId)->AlterData;
+            const bool statisticsChange = alterData && alterData->AlterBody
+                && (alterData->AlterBody->UpsertMultiColumnStatisticsSize() || alterData->AlterBody->DropMultiColumnStatisticsSize());
+            if (statisticsChange && context.SS->AreSchemeObjectEventsEnabledFor(path)) {
+                context.DbChanges.PersistColumnTableStatisticsEvent(path->PathId, alterData->AlterVersion, *alterData->AlterBody);
+            }
             {
                 TUpdateFinishContext fContext(&path, &context, {});
                 auto status = update->Finish(fContext);
@@ -369,11 +385,6 @@ public:
                     return result;
                 }
             }
-            const auto& alter = Transaction.GetAlterColumnTable();
-            const auto& genericAlter = Transaction.GetAlterTable();
-            const bool statisticsChange = Transaction.HasAlterColumnTable()
-                ? (alter.UpsertMultiColumnStatisticsSize() || alter.DropMultiColumnStatisticsSize())
-                : (genericAlter.MultiColumnStatisticsSize() || genericAlter.DropMultiColumnStatisticsSize());
             if (statisticsChange) {
                 // Statistics-only updates must be published before notifying completion.
                 context.OnComplete.PublishToSchemeBoard(OperationId, path->PathId);

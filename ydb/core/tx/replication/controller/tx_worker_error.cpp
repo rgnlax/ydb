@@ -162,7 +162,7 @@ public:
             if (auto replication = Self->Find(WorkerId.ReplicationId())) {
                 if (StopEventsWorkers) {
                     if (const auto* target = replication->FindTarget(WorkerId.TargetId())) {
-                        Self->StopTargetWorkers(WorkerId.ReplicationId(), *target);
+                        Self->StopFailedEventsTarget(WorkerId.ReplicationId(), *target, ctx);
                     }
                     return;
                 }

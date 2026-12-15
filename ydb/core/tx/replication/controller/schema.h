@@ -36,6 +36,7 @@ struct TControllerSchema: NIceDb::Schema {
         struct CommittedTxId: Column<12, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
 
         struct SourceOffsetMismatch: Column<15, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+        struct DoneDrainStep: Column<16, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -51,7 +52,8 @@ struct TControllerSchema: NIceDb::Schema {
             DeferredAlter,
             CommittedStep,
             CommittedTxId,
-            SourceOffsetMismatch
+            SourceOffsetMismatch,
+            DoneDrainStep
         >;
     };
 
@@ -104,6 +106,12 @@ struct TControllerSchema: NIceDb::Schema {
         struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
         // Set while a schema-sync round has to decide on this worker error.
         struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
+        struct ObjectEvent: Column<23, NScheme::NTypeIds::String> {};
+        struct AppliedChangefeeds: Column<24, NScheme::NTypeIds::Uint32> {};
+        struct BootstrapTableId: Column<25, NScheme::NTypeIds::Uint64> {};
+        struct IndexDropTxId: Column<26, NScheme::NTypeIds::Uint64> {};
+        struct IndexRetirementStep: Column<27, NScheme::NTypeIds::Uint64> {};
+        struct IndexRetirementTxId: Column<28, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -128,7 +136,13 @@ struct TControllerSchema: NIceDb::Schema {
             PendingDstPathLocalId,
             IndexBuild,
             SrcIsImpl,
-            HeldError
+            HeldError,
+            ObjectEvent,
+            AppliedChangefeeds,
+            BootstrapTableId,
+            IndexDropTxId,
+            IndexRetirementStep,
+            IndexRetirementTxId
         >;
     };
 
@@ -139,9 +153,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct State: Column<4, NScheme::NTypeIds::Uint8> { using Type = TReplication::EStreamState; };
         struct ConsumerName: Column<5, NScheme::NTypeIds::Utf8> {};
         struct SchemaChanges: Column<6, NScheme::NTypeIds::Bool> {};
+        struct CreateStep: Column<7, NScheme::NTypeIds::Uint64> {};
+        struct CreateTxId: Column<8, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<ReplicationId, TargetId>;
-        using TColumns = TableColumns<ReplicationId, TargetId, Name, State, ConsumerName, SchemaChanges>;
+        using TColumns = TableColumns<ReplicationId, TargetId, Name, State, ConsumerName, SchemaChanges, CreateStep, CreateTxId>;
     };
 
     struct TxIds: Table<5> {
@@ -150,9 +166,12 @@ struct TControllerSchema: NIceDb::Schema {
         struct WriteTxId: Column<3, NScheme::NTypeIds::Uint64> {};
         struct FromVersionStep: Column<4, NScheme::NTypeIds::Uint64> {};
         struct FromVersionTxId: Column<5, NScheme::NTypeIds::Uint64> {};
+        struct CommitProposed: Column<6, NScheme::NTypeIds::Bool> {};
+        struct CommitProposal: Column<7, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<VersionStep, VersionTxId>;
-        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId, FromVersionStep, FromVersionTxId>;
+        using TColumns = TableColumns<VersionStep, VersionTxId, WriteTxId, FromVersionStep, FromVersionTxId,
+            CommitProposed, CommitProposal>;
     };
 
     struct Workers: Table<6> {
@@ -243,9 +262,11 @@ struct TControllerSchema: NIceDb::Schema {
         struct InitialRoundDone: Column<5, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
         struct RoundIssue: Column<6, NScheme::NTypeIds::Utf8> {};
         struct NextObjectId: Column<7, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
+        struct PendingCommitWalk: Column<8, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<ReplicationId>;
-        using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue, NextObjectId>;
+        using TColumns = TableColumns<ReplicationId, Version, LastRoundTime, LastWalkTime, InitialRoundDone, RoundIssue,
+            NextObjectId, PendingCommitWalk>;
     };
 
     struct ChecksumResults: Table<14> {
@@ -277,9 +298,15 @@ struct TControllerSchema: NIceDb::Schema {
         struct ProducerId: Column<3, NScheme::NTypeIds::Uint64> {};
         struct SrcPathId: Column<4, NScheme::NTypeIds::Uint64> {};
         struct DstPathId: Column<5, NScheme::NTypeIds::Uint64> {};
+        struct ObservedDirectoryId: Column<6, NScheme::NTypeIds::Uint64> {};
+        struct ColumnCreateTxId: Column<7, NScheme::NTypeIds::Uint64> {};
+        struct ColumnSrcPath: Column<8, NScheme::NTypeIds::String> {};
+        struct ColumnDstPath: Column<9, NScheme::NTypeIds::String> {};
+        struct ColumnSessionId: Column<10, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<ReplicationId, TargetId, ProducerId, SrcPathId>;
-        using TColumns = TableColumns<ReplicationId, TargetId, ProducerId, SrcPathId, DstPathId>;
+        using TColumns = TableColumns<ReplicationId, TargetId, ProducerId, SrcPathId, DstPathId,
+            ObservedDirectoryId, ColumnCreateTxId, ColumnSrcPath, ColumnDstPath, ColumnSessionId>;
     };
 
     using TTables = SchemaTables<

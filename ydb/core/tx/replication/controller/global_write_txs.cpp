@@ -85,6 +85,47 @@ TGlobalWriteTxs::TGlobalWriteTxs(
     Y_ABORT_UNLESS(Config.MaxOpenWriteTxs > 0);
 }
 
+bool TGlobalWriteTxs::CanReserveExactVersions(
+    ui64 limit, const TPendingWriteVersions& pending, const TSet<TRowVersion>& requested) const
+{
+    // One slot per exclusive end, regardless of how many table and index
+    // writers request it. Avoid scanning the pending queue below the limit.
+    if (AssignedTxIds.size() + pending.size() + requested.size() <= limit) {
+        return true;
+    }
+
+    auto count = AssignedTxIds.size();
+    for (const auto& [end, _] : pending) {
+        if (!AssignedTxIds.contains(end) && ++count > limit) {
+            return false;
+        }
+    }
+    for (const auto& end : requested) {
+        if (!AssignedTxIds.contains(end) && !pending.contains(end) && ++count > limit) {
+            return false;
+        }
+    }
+    return count <= limit;
+}
+
+bool TGlobalWriteTxs::StartExactIndexJoin(const TRowVersion& joinVersion, ui64 limit, const TPendingWriteVersions& pending) {
+    return CanReserveExactVersions(limit, pending, {joinVersion}) && StartIndexJoin(joinVersion);
+}
+
+std::optional<TAssignedWriteTx> TGlobalWriteTxs::AssignExactWriteTx(const TRowVersion& end, ui64 committingWriteTxId) {
+    // All participants share exactly [end.Prev(), end). Never extend a range:
+    // a DDL marker may still be in another partition's unread suffix.
+    if (const auto assigned = FindWriteTxCoveringVersion(AssignedTxIds, end)) {
+        if (assigned->WriteTxId == committingWriteTxId) {
+            return std::nullopt;
+        }
+        return assigned;
+    }
+    // A writer sends its resolved timestamp only after its whole batch is
+    // staged. Limiting open versions to the allocator batch would deadlock.
+    return OpenWriteTx(end);
+}
+
 TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     const TPendingWriteVersions& pendingVersions,
     const TIndexBuilds& indexBuilds,
@@ -186,6 +227,12 @@ void TGlobalWriteTxs::ConfirmWriteTxCommit(ui64 writeTxId) {
     const auto it = FindWriteTxById(AssignedTxIds, writeTxId);
     Y_ABORT_UNLESS(it != AssignedTxIds.end());
     EraseWriteTx(it);
+}
+
+void TGlobalWriteTxs::DiscardAssignments() {
+    while (!AssignedTxIds.empty()) {
+        EraseWriteTx(AssignedTxIds.begin());
+    }
 }
 
 const TAssignedTxIds& TGlobalWriteTxs::GetAssignedTxIds() const {

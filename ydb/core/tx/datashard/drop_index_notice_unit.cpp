@@ -48,7 +48,8 @@ public:
 
             const auto& indexes = userTables.at(pathId.LocalPathId)->Indexes;
             if (const auto it = indexes.find(indexPathId); it != indexes.end()) {
-                readyIndexDropped = it->second.State == NKikimrSchemeOp::EIndexStateReady;
+                readyIndexDropped = it->second.State == NKikimrSchemeOp::EIndexStateReady
+                    && !it->second.IsRebuild;
             }
 
             userTables.at(pathId.LocalPathId)->ForAsyncIndex(indexPathId, [&](const auto&) {

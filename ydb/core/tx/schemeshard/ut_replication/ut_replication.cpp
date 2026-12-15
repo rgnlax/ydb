@@ -718,7 +718,13 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         UNIT_ASSERT(create("Scan", SchemaSyncScheme("Scan", "Bootstrap: BOOTSTRAP_MODE_SCAN")));
         UNIT_ASSERT(create("ScanRow", SchemaSyncScheme("ScanRow", "InitialScan: true ConsistencySettings { Row {} }")));
 
+        flags.SetEnableSchemeObjectEvents(false);
         UNIT_ASSERT(!create("Global", SchemaSyncScheme("Global", "ConsistencySettings { Global {} } " + forced)));
+        flags.SetEnableSchemeObjectEvents(true);
+        flags.SetEnableTopicReplication(true);
+        UNIT_ASSERT(create("GlobalEvents", SchemaSyncScheme("GlobalEvents", "ConsistencySettings { Global {} }")));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/GlobalEvents"));
+        flags.SetEnableTopicReplication(false);
         UNIT_ASSERT(!create("NoScan", SchemaSyncScheme("NoScan", "InitialScan: false " + forced)));
         UNIT_ASSERT(!create("Import", SchemaSyncScheme("Import", "Bootstrap: BOOTSTRAP_MODE_IMPORT " + forced)));
         {
@@ -754,6 +760,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/Qualified"));
         UNIT_ASSERT(!IsSchemaSyncStored(runtime, "/MyRoot/Global"));
+        UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/GlobalEvents"));
     }
 
     Y_UNIT_TEST(SchemaSyncFollowTopicsAtCreate) {
@@ -797,6 +804,45 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Topics"));
         UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/TablesOnly"));
+    }
+
+    Y_UNIT_TEST(ShouldPersistIndependentTopicMirrorsOnlyWhenGlobalCatalogOptsInAtCreate) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.SetEnableSchemeObjectEvents(true);
+        flags.SetEnableTopicReplication(true);
+        flags.SetEnableTopicSchemaReplication(true);
+        auto& defaults = runtime.GetAppData().ReplicationConfig;
+        ui64 txId = 100;
+        auto create = [&](const TString& name) {
+            TestCreateReplication(runtime, ++txId, "/MyRoot", SchemaSyncScheme(name,
+                "ConsistencySettings { Global {} } SchemaSync { Enabled: true FollowTopics: true }"));
+            env.TestWaitNotification(runtime, txId);
+            UNIT_ASSERT(IsSchemaSyncStored(runtime, "/MyRoot/" + name));
+        };
+        create("Default");
+        defaults.SetEnableIndependentTopicMirrorsInGlobalCatalog(true);
+        flags.SetEnableTopicSchemaReplication(false);
+        create("NoNativeSchema");
+        flags.SetEnableTopicSchemaReplication(true);
+        flags.SetEnableTopicReplication(false);
+        create("NoReplication");
+        flags.SetEnableTopicReplication(true);
+        create("Independent");
+        defaults.SetEnableIndependentTopicMirrorsInGlobalCatalog(false);
+
+        // when
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        // then
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/Default"));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/NoNativeSchema"));
+        UNIT_ASSERT(!IsFollowTopicsStored(runtime, "/MyRoot/NoReplication"));
+        UNIT_ASSERT(IsFollowTopicsStored(runtime, "/MyRoot/Independent"));
     }
 
     Y_UNIT_TEST(SchemaSyncFallbackClearsFollowTopics) {

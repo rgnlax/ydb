@@ -368,72 +368,8 @@ ISubOperation::TPtr CreateDropTableIndexAtMainTable(TOperationId id, const TTxTr
     return MakeSubOperation<TDropIndexAtMainTable>(id, tx);
 }
 
-TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context) {
-    Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpDropIndex);
-
-    YDB_LOG_DEBUG_CTX(context.Ctx, "CreateDropIndex",
-        {"message", tx.ShortDebugString()},
-        {"schemeshard", context.SS->TabletID()},
-    );
-
-    auto dropOperation = tx.GetDropIndex();
-
-    const TString workingDir = tx.GetWorkingDir();
-    const TString mainTableName = dropOperation.GetTableName();
-    const TString indexName = dropOperation.GetIndexName();
-
-    TPath workingDirPath = TPath::Resolve(workingDir, context.SS);
-
-    TPath mainTablePath = workingDirPath.Child(mainTableName);
-    {
-        TPath::TChecker checks = mainTablePath.Check();
-        checks
-            .NotEmpty()
-            .NotUnderDomainUpgrade()
-            .IsAtLocalSchemeShard()
-            .IsResolved()
-            .NotDeleted()
-            .IsTable()
-            .NotUnderDeleting()
-            .NotUnderOperation()
-            .IsCommonSensePath();
-
-        if (!tx.GetInternal()) {
-            checks.NotAsyncReplicaTable();
-        }
-
-        if (!checks) {
-            return {CreateReject(nextId, checks.GetStatus(), checks.GetError())};
-        }
-    }
-
-    TPath indexPath = mainTablePath.Child(indexName);
-    {
-        TPath::TChecker checks = indexPath.Check();
-        checks
-            .NotEmpty()
-            .NotUnderDomainUpgrade()
-            .IsAtLocalSchemeShard()
-            .IsResolved()
-            .NotDeleted()
-            .IsTableIndex()
-            .NotUnderDeleting()
-            .NotUnderOperation();
-
-        if (!checks) {
-            return {CreateReject(nextId, checks.GetStatus(), checks.GetError())};
-        }
-    }
-
-    TString errStr;
-    if (!context.SS->CheckApplyIf(tx, errStr)) {
-        return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, errStr)};
-    }
-
-    if (!context.SS->CheckLocks(mainTablePath.Base()->PathId, tx, errStr)) {
-        return {CreateReject(nextId, NKikimrScheme::StatusMultipleModifications, errStr)};
-    }
-
+ISubOperation::TPtr CheckRowIdIndexDrop(TOperationId nextId, const TPath& indexPath, TOperationContext& context) {
+    const auto mainTablePath = indexPath.Parent();
     // A fulltext index built on a table with a custom (non single-integer) primary key uses a
     // synthetic __ydb_row_id column as its doc_id and resolves it back to the primary key through a
     // single-column GlobalUnique secondary index over __ydb_row_id (auto-named __ydb_unique_row_id).
@@ -482,13 +418,86 @@ TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId nextId, const TTxTrans
             }
 
             if (fulltextDependsOnRowId && !anotherReadyRowIdUniqueIndex) {
-                return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                return CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
                     << "Cannot drop unique index '" << indexPath.LeafName() << "' over '"
                     << NTableIndex::NFulltext::RowIdColumn << "' of table '" << mainTablePath.PathString()
                     << "': it is required by a fulltext index to resolve documents back to the primary key;"
-                    << " drop the fulltext index(es) first")};
+                    << " drop the fulltext index(es) first");
             }
         }
+    }
+
+    return nullptr;
+}
+
+TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId nextId, const TTxTransaction& tx, TOperationContext& context) {
+    Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpDropIndex);
+
+    YDB_LOG_DEBUG_CTX(context.Ctx, "CreateDropIndex",
+        {"message", tx.ShortDebugString()},
+        {"schemeshard", context.SS->TabletID()},
+    );
+
+    auto dropOperation = tx.GetDropIndex();
+
+    const TString workingDir = tx.GetWorkingDir();
+    const TString mainTableName = dropOperation.GetTableName();
+    const TString indexName = dropOperation.GetIndexName();
+
+    TPath workingDirPath = TPath::Resolve(workingDir, context.SS);
+
+    TPath mainTablePath = workingDirPath.Child(mainTableName);
+    {
+        TPath::TChecker checks = mainTablePath.Check();
+        checks
+            .NotEmpty()
+            .NotUnderDomainUpgrade()
+            .IsAtLocalSchemeShard()
+            .IsResolved()
+            .NotDeleted()
+            .IsTable()
+            .NotUnderDeleting()
+            .NotUnderOperation()
+            .IsCommonSensePath();
+
+        if (!tx.GetInternal() || tx.HasExpectedReplicationOwnerPathId()) {
+            checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(tx), false);
+        }
+
+        if (!checks) {
+            return {CreateReject(nextId, checks.GetStatus(), checks.GetError())};
+        }
+    }
+
+    TPath indexPath = mainTablePath.Child(indexName);
+    {
+        TPath::TChecker checks = indexPath.Check();
+        checks
+            .NotEmpty()
+            .NotUnderDomainUpgrade()
+            .IsAtLocalSchemeShard()
+            .IsResolved()
+            .NotDeleted()
+            .IsTableIndex()
+            .NotUnderDeleting()
+            .NotUnderOperation();
+
+        if (!checks) {
+            return {CreateReject(nextId, checks.GetStatus(), checks.GetError())};
+        }
+    }
+
+    TString errStr;
+    if (!context.SS->CheckApplyIf(tx, errStr)) {
+        return {CreateReject(nextId, NKikimrScheme::StatusPreconditionFailed, errStr)};
+    }
+
+    if (!context.SS->CheckLocks(mainTablePath.Base()->PathId, tx, errStr)) {
+        return {CreateReject(nextId, NKikimrScheme::StatusMultipleModifications, errStr)};
+    }
+
+    if (auto reject = CheckRowIdIndexDrop(nextId, indexPath, context)) {
+        return {reject};
     }
 
     // The generic drop path only targets row tables. The only local index on a row table
@@ -496,6 +505,21 @@ TVector<ISubOperation::TPtr> CreateDropIndex(TOperationId nextId, const TTxTrans
     bool isPrefixBloomIndex = false;
     ui32 droppedPrefixLen = 0;
     if (auto it = context.SS->Indexes.find(indexPath.Base()->PathId); it != context.SS->Indexes.end()) {
+        if (tx.GetInternal() && mainTablePath.IsAsyncReplicaTable()
+            && it->second->State != NKikimrSchemeOp::EIndexStateReady
+            && NTableIndex::HasReplicatedImplTables(it->second->Type)
+            && context.SS->HasTableSnapshot(mainTablePath.Base()->PathId, indexPath.Base()->CreateTxId))
+        {
+            auto cancel = TransactionTemplate(workingDir, NKikimrSchemeOp::ESchemeOpCancelIndexBuild);
+            cancel.SetInternal(true);
+            auto& build = *cancel.MutableCancelIndexBuild();
+            build.SetTablePath(mainTablePath.PathString());
+            build.SetIndexName(indexName);
+            build.SetSnapshotTxId(ui64(indexPath.Base()->CreateTxId));
+            build.SetBuildIndexId(build.GetSnapshotTxId());
+            build.SetForReplication(true);
+            return CancelBuildIndex(nextId, cancel, context);
+        }
         isPrefixBloomIndex = it->second->Type == NKikimrSchemeOp::EIndexTypeLocalBloomFilter;
         droppedPrefixLen = it->second->IndexKeys.size();
     }

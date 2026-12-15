@@ -8,6 +8,9 @@ namespace NKikimr::NReplication::NController {
 
 namespace {
 
+constexpr const char* ExactVersionLimitError =
+    "Exact GLOBAL replication exceeded MaxExactGlobalWriteVersions before reaching a common resolved timestamp";
+
 void PersistAssignedTxIds(NIceDb::TNiceDb& db, const TGlobalWriteTxsDiff& changes) {
     using Schema = TControllerSchema;
     for (const auto& version : changes.Deleted) {
@@ -33,26 +36,77 @@ TRowVersion FindAlreadyCommittedVersion(
 
 }
 
+bool TController::DiscardOrphanedWrites(NIceDb::TNiceDb& db, const TReplication& replication) {
+    if (CommittingTxId || Replications.size() != 1 || !replication.HasGlobalCatalog() || replication.HasTableTargets()) {
+        return false;
+    }
+
+    // The last destination has been dropped. There are no writes to commit and
+    // no data workers to report a quorum. Do not advance the committed frontier.
+    PendingTxId.clear();
+    GlobalWriteTxs.DiscardAssignments();
+    SaveGlobalWriteTxs(db);
+    TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = 0;
+    TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = 0;
+    return true;
+}
+
+TString TController::QueueExactWriteTxIds(
+    const TEvService::TEvGetTxId::TPtr& request, const TWorkerId& worker, const TRowVersion& from)
+{
+    // Reserve the entire global part of a batch before opening its first
+    // transaction. The common queue retains unallocated ends across refills.
+    const auto replication = Find(worker.ReplicationId());
+    const bool draining = replication && replication->DrainsGlobalWrites();
+    TSet<TRowVersion> ends;
+    for (const auto& version : request->Get()->Record.GetVersions()) {
+        const auto source = TRowVersion::FromProto(version);
+        if (source < from || (draining && source.Step >= replication->GetDoneDrainStep())) {
+            continue;
+        }
+        if (source.IsMax()) {
+            return "Invalid maximum source version";
+        }
+        ends.insert(source.Next());
+    }
+
+    if (ends.empty()) {
+        return {};
+    }
+    if (!GlobalWriteTxs.CanReserveExactVersions(AppData()->ReplicationConfig.GetMaxExactGlobalWriteVersions(), PendingTxId, ends)) {
+        return ExactVersionLimitError;
+    }
+    for (const auto& end : ends) {
+        PendingTxId[end].emplace(request->Sender.NodeId(), request->Cookie, worker);
+    }
+    return {};
+}
+
 class TController::TTxAssignTxId: public TTxBase {
-    THashMap<ui32, THolder<TEvService::TEvTxIdResult>> Result;
+    THashMap<TWriteTxRequester, THolder<TEvService::TEvTxIdResult>> Result;
     bool TxIdsExhausted = false;
     size_t AllocatedTxIdsAfterExecute = 0;
     ui64 CommitIntervalMs = 0;
+    bool Exact = false;
+    ui64 WaitingForCommit = 0;
 
     void Reply(const TVector<ui64>& pendingWriteTxIds) {
         auto it = Self->PendingTxId.begin();
         for (const auto writeTxId : pendingWriteTxIds) {
             Y_ABORT_UNLESS(it != Self->PendingTxId.end());
 
-            for (const auto nodeId : it->second) {
-                auto& ev = Result[nodeId];
+            for (const auto& requester : it->second) {
+                auto& ev = Result[requester];
                 if (!ev) {
                     ev.Reset(new TEvService::TEvTxIdResult(Self->TabletID(), Self->Executor()->Generation()));
                 }
 
                 auto& item = *ev->Record.AddVersionTxIds();
                 it->first.ToProto(item.MutableVersion());
-                if (CommitIntervalMs) {
+                if (Exact) {
+                    std::get<2>(requester).Serialize(*ev->Record.MutableWorker());
+                    it->first.Prev().ToProto(item.MutableBegin());
+                } else if (CommitIntervalMs) {
                     TRowVersion(it->first.Step - CommitIntervalMs, 0).ToProto(item.MutableBegin());
                 }
                 item.SetTxId(writeTxId);
@@ -65,6 +119,9 @@ class TController::TTxAssignTxId: public TTxBase {
     bool ShouldAssignAgain() const {
         if (!Self->PendingTxId) {
             return false;
+        }
+        if (WaitingForCommit) {
+            return Self->CommittingTxId != WaitingForCommit;
         }
         if (!TxIdsExhausted) {
             return true;
@@ -102,8 +159,44 @@ public:
         const auto alreadyCommittedVersion = FindAlreadyCommittedVersion(Self->CommittedVersions, replication);
 
         NIceDb::TNiceDb db(txc.DB);
-        const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(
-            Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId, alreadyCommittedVersion);
+        if (replication && Self->DiscardOrphanedWrites(db, *replication)) {
+            return true;
+        }
+        Exact = replication && replication->HasExactSchemaVersions();
+        TWriteTxAssignment assignment;
+        if (Exact) {
+            // The configured limit may have changed since admission.
+            const auto limit = AppData()->ReplicationConfig.GetMaxExactGlobalWriteVersions();
+            if (!Self->GlobalWriteTxs.CanReserveExactVersions(limit, Self->PendingTxId)) {
+                for (const auto& [_, requesters] : Self->PendingTxId) {
+                    for (const auto& requester : requesters) {
+                        auto& reply = Result[requester];
+                        if (!reply) {
+                            reply.Reset(new TEvService::TEvTxIdResult(Self->TabletID(), Self->Executor()->Generation()));
+                            std::get<2>(requester).Serialize(*reply->Record.MutableWorker());
+                            reply->Record.SetError(ExactVersionLimitError);
+                        }
+                    }
+                }
+                Self->PendingTxId.clear();
+                return true;
+            }
+            for (const auto& [end, _] : Self->PendingTxId) {
+                const auto tx = Self->GlobalWriteTxs.AssignExactWriteTx(end, Self->CommittingTxId);
+                if (!tx) {
+                    if (Self->GlobalWriteTxs.GetAssignedTxIds().contains(end)) {
+                        WaitingForCommit = Self->CommittingTxId;
+                    } else {
+                        assignment.StopReason = EWriteTxAssignStop::TxIdsExhausted;
+                    }
+                    break;
+                }
+                assignment.PendingWriteTxIds.push_back(tx->WriteTxId);
+            }
+        } else {
+            assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(
+                Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId, alreadyCommittedVersion);
+        }
         Self->SaveGlobalWriteTxs(db);
         Reply(assignment.PendingWriteTxIds);
 
@@ -117,7 +210,7 @@ public:
         case EWriteTxAssignStop::None:
             break;
         }
-        TxIdsExhausted = !Self->PendingTxId.empty();
+        TxIdsExhausted = !Self->PendingTxId.empty() && !WaitingForCommit;
         AllocatedTxIdsAfterExecute = Self->AllocatedTxIds->Count();
         return true;
     }
@@ -135,12 +228,19 @@ public:
         Self->TabletCounters->Simple()[COUNTER_ASSIGNED_TX_IDS] = Self->GlobalWriteTxs.GetAssignedTxIds().size();
 
         if (Self->ReplicationsWithSourceOffsetMismatch.empty()) {
-            for (auto& [nodeId, ev] : Result) {
-                ctx.Send(MakeReplicationServiceId(nodeId), std::move(ev));
+            for (auto& [requester, ev] : Result) {
+                const auto& [nodeId, cookie, id] = requester;
+                if (Exact && !Self->HasWorkerSession(id, nodeId)) {
+                    continue;
+                }
+                ctx.Send(MakeReplicationServiceId(nodeId), std::move(ev), 0, cookie);
             }
         }
 
         Self->AllocateTxIds(ctx);
+        if (!Result.empty() && (Exact || !Self->DeferredAlters.empty())) {
+            Self->RunTxHeartbeat(ctx);
+        }
 
         if (ShouldAssignAgain()) {
             Self->Execute(new TTxAssignTxId(Self), ctx);
@@ -161,7 +261,8 @@ void TController::AllocateTxIds(const TActorContext& ctx) {
     }
 
     AllocateTxIdInFlight = true;
-    ctx.Send(TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(MaxOpenTxIds));
+    const auto count = replication && replication->HasExactSchemaVersions() ? 128 : MaxOpenTxIds;
+    ctx.Send(TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(count));
 }
 
 void TController::SaveGlobalWriteTxs(NIceDb::TNiceDb& db) {

@@ -54,11 +54,23 @@ struct TEvPrivate {
         EvSchemaRoundResult,
         EvRunSchemaSyncRound,
         EvSchemeObjectEventApplied,
+        EvColumnSession,
+        EvColumnSessionSaved,
+        EvIndexRetired,
 
         EvEnd,
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_PRIVATE)");
+
+    struct TEvIndexRetired: public TEventLocal<TEvIndexRetired, EvIndexRetired> {
+        std::pair<ui64, TString> Key;
+        TVector<ui64> TargetIds;
+        TRowVersion Cutoff = TRowVersion::Min();
+        bool Prepare = false;
+        bool WasBuilding = false;
+        TString Error;
+    };
 
     struct TEvDiscoveryTargetsResult: public TEventLocal<TEvDiscoveryTargetsResult, EvDiscoveryTargetsResult> {
         struct TAddEntry {
@@ -128,6 +140,7 @@ struct TEvPrivate {
     struct TEvCreateStreamResult: public TGenericYdbProxyResult<TEvCreateStreamResult, EvCreateStreamResult> {
         using TBase::TBase;
         bool SchemaChanges = false;
+        TRowVersion CreatedAt = TRowVersion::Min();
     };
 
     struct TEvDropStreamResult: public TGenericYdbProxyResult<TEvDropStreamResult, EvDropStreamResult> {
@@ -259,8 +272,29 @@ struct TEvPrivate {
         TString ToString() const override;
     };
 
+    struct TEvColumnSession: public TEventLocal<TEvColumnSession, EvColumnSession> {
+        enum class EAction { Attach, Restart, Closed };
+
+        const EAction Action;
+        const ui64 ReplicationId;
+        const ui64 TargetId;
+        const TPathId Source;
+        const TString SessionId;
+
+        TEvColumnSession(EAction action, ui64 rid, ui64 tid, const TPathId& source, const TString& sessionId)
+            : Action(action)
+            , ReplicationId(rid)
+            , TargetId(tid)
+            , Source(source)
+            , SessionId(sessionId)
+        {}
+    };
+
+    struct TEvColumnSessionSaved: public TEventLocal<TEvColumnSessionSaved, EvColumnSessionSaved> {};
+
     struct TEvSchemeObjectEventApplied: public TGenericSchemeResult<TEvSchemeObjectEventApplied, EvSchemeObjectEventApplied> {
         std::optional<ui64> ChangedPathId;
+        bool ObservedDirectory = false;
 
         explicit TEvSchemeObjectEventApplied(ui64 rid, ui64 tid,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
@@ -272,6 +306,9 @@ struct TEvPrivate {
     {
         const ui64 DstAlterTxId;
         bool StoppedBeforeTableChange = false;
+        bool WaitingForIndexEvent = false;
+        ui64 DstIndexPathId = 0;
+        ui64 DstChangefeedPathId = 0;
         TVector<TString> NotReplicatedIndexes; // source indexes of kinds that are not followed
 
         explicit TEvSchemaChangeDstAlterResult(ui64 rid, ui64 tid, ui64 dstAlterTxId,
@@ -285,6 +322,7 @@ struct TEvPrivate {
         const ui64 ReplicationId;
         const ui64 TargetId;
         const ui64 TxId;
+        bool IndexDrop = false;
 
         TEvSchemaChangeDstAlterTxId(ui64 rid, ui64 tid, ui64 txId);
         TString ToString() const override;
@@ -309,8 +347,9 @@ struct TEvPrivate {
     struct TEvRunSchemaSyncRound: public TEventLocal<TEvRunSchemaSyncRound, EvRunSchemaSyncRound> {
         const ui64 ReplicationId;
         const bool Request;
+        const ui64 StreamTargetId;
 
-        explicit TEvRunSchemaSyncRound(ui64 rid, bool request = false);
+        explicit TEvRunSchemaSyncRound(ui64 rid, bool request = false, ui64 streamTargetId = 0);
         TString ToString() const override;
     };
 
@@ -324,6 +363,7 @@ struct TEvPrivate {
     struct TEvCompleteWorkerSet: public TEventLocal<TEvCompleteWorkerSet, EvCompleteWorkerSet> {
         ui64 ReplicationId;
         ui64 TargetId;
+        bool StreamMismatch = false;
 
         TEvCompleteWorkerSet(ui64 rid, ui64 tid);
         TString ToString() const override;

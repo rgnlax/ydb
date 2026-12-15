@@ -1403,13 +1403,22 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         }
 
         ui32 colId = colName2Id[keyName];
+        if (source && keyOrder < source->KeyColumnIds.size()) {
+            if (source->KeyColumnIds[keyOrder] != colId) {
+                errStr = Sprintf("Can't remove/reorder key columns");
+                return nullptr;
+            }
+            keyColIds.push_back(colId);
+            ++keyOrder;
+            continue;
+        }
+        if (source && colId < source->NextColumnId) {
+            errStr = Sprintf("Cannot add existing column '%s' to key", keyName.data());
+            return nullptr;
+        }
         TTableInfo::TColumn& column = alterData->Columns[colId];
         if (column.KeyOrder != (ui32)-1) {
             errStr = Sprintf("Column '%s' specified more than once in key column list", keyName.data());
-            return nullptr;
-        }
-        if (source && colId < source->NextColumnId && !keys.contains(colId)) {
-            errStr = Sprintf("Cannot add existing column '%s' to key", keyName.data());
             return nullptr;
         }
         if (column.Family != 0) {
@@ -1442,19 +1451,9 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
         return nullptr;
     }
 
-    if (source) {
-        // key columns reorder or deletion is not supported
-        const TVector<ui32>& oldColIds = source->KeyColumnIds;
-        if (keyColIds.size() < oldColIds.size()) {
-            errStr = Sprintf("Can't remove key column");
-            return nullptr;
-        }
-        for (ui32 i = 0; i < oldColIds.size(); ++i) {
-            if (oldColIds[i] != keyColIds[i]) {
-                errStr = Sprintf("Can't remove/reorder key columns");
-                return nullptr;
-            }
-        }
+    if (source && keyColIds.size() < source->KeyColumnIds.size()) {
+        errStr = Sprintf("Can't remove key column");
+        return nullptr;
     }
 
     return alterData;
@@ -2345,7 +2344,8 @@ bool IsEquivalent(
 bool TPartitionConfigMerger::VerifyAlterParams(
     const NKikimrSchemeOp::TPartitionConfig &srcConfig,
     const NKikimrSchemeOp::TPartitionConfig &dstConfig,
-    const TAppData *appData, const bool shadowDataAllowed, TString &errDescr)
+    const TAppData *appData, const bool shadowDataAllowed, TString &errDescr,
+    const std::array<TStringBuf, 2>& verifiedLogKinds)
 {
     if (!VerifyCreateParams(dstConfig, appData, shadowDataAllowed, errDescr)) {
         return false;
@@ -2379,15 +2379,23 @@ bool TPartitionConfigMerger::VerifyAlterParams(
         auto& srcStorage = *wasStorageConfig;
         auto& cfgStorage = *isStorageConfig;
 
-        // SysLog and Log cannot be reassigned
+        // A preference can become mandatory only when every existing shard already
+        // satisfies it. A preference alone is not proof: creation permits fallback.
+        const auto compatibleLog = [&](ui32 channel, const auto& before, const auto& after) {
+            return IsEquivalent(before, after)
+                || (before.GetAllowOtherKinds() && !after.GetAllowOtherKinds()
+                    && !after.GetPreferredPoolKind().empty()
+                    && (!before.HasPreferredPoolKind() || before.GetPreferredPoolKind() == after.GetPreferredPoolKind())
+                    && verifiedLogKinds[channel] == after.GetPreferredPoolKind());
+        };
         if (srcStorage.HasSysLog() != cfgStorage.HasSysLog() ||
                 srcStorage.HasLog() != cfgStorage.HasLog() ||
-                !IsEquivalent(srcStorage.GetSysLog(), cfgStorage.GetSysLog()) ||
-                !IsEquivalent(srcStorage.GetLog(), cfgStorage.GetLog()))
+                !compatibleLog(0, srcStorage.GetSysLog(), cfgStorage.GetSysLog()) ||
+                !compatibleLog(1, srcStorage.GetLog(), cfgStorage.GetLog()))
         {
             errDescr = TStringBuilder()
                     << "Incompatible alter of storage config in default column family denied."
-                    << " Data either missing or different in request."
+                    << " A commit log can only be made mandatory for its current pool kind on every shard."
                     << " Was '" << srcStorage.ShortDebugString()
                     << "', in request '" << cfgStorage.ShortDebugString() << "'";
             return false;

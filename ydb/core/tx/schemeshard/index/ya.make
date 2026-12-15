@@ -45,6 +45,7 @@ PEERDIR(
     ydb/core/base
     ydb/core/protos
     ydb/core/scheme
+    ydb/core/scheme_object_events
     ydb/core/statistics
     ydb/core/tablet_flat
     ydb/core/tx

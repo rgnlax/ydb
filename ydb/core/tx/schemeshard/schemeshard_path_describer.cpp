@@ -8,6 +8,7 @@
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/scheme_object_events/events.h>
 
 #include <util/stream/format.h>
 
@@ -1738,6 +1739,11 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
         Result->Record.MutablePathDescription()->MutableDomainDescription()->SetDatabaseSchemaVersion(Self->DatabaseSchemaVersion);
     }
     DescribeUserAttributes(base);
+    if (path.IsMovingReplicationSource()) {
+        auto* attr = Result->Record.MutablePathDescription()->AddUserAttributes();
+        attr->SetKey(NSchemeObjectEvents::TableMoveAttribute);
+        attr->SetValue(ToString(ui64(base->LastTxId)));
+    }
     DescribePathVersion(path);
 
     if (base->IsCreateFinished()) {
@@ -1840,6 +1846,21 @@ THolder<TEvSchemeShard::TEvDescribeSchemeResultBuilder> TPathDescriber::Describe
         DescribeChildren(path);
     }
 
+    if (Params.HasExpectedDatabaseReplicationOwner() || Params.HasExpectedDatabaseMapping()) {
+        NKikimrSchemeOp::TReplicateDatabase guard;
+        if (Params.HasExpectedDatabaseReplicationOwner()) {
+            guard.SetReplicationOwner(Params.GetExpectedDatabaseReplicationOwner());
+        } else {
+            guard.CopyFrom(Params.GetExpectedDatabaseMapping());
+        }
+        const auto [status, reason] = Self->CheckDatabaseReplicationOwner(guard, path);
+        if (status == NKikimrScheme::StatusMultipleModifications) {
+            Result->Record.SetStatus(status);
+            Result->Record.SetReason(reason);
+            return std::move(Result);
+        }
+        Result->Record.SetDatabaseReplicationOwnerConfirmed(status == NKikimrScheme::StatusSuccess);
+    }
     Result->Record.SetStatus(NKikimrScheme::StatusSuccess);
     return std::move(Result);
 }

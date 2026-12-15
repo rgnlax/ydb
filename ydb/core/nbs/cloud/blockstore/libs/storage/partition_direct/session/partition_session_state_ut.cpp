@@ -76,7 +76,7 @@ Y_UNIT_TEST_SUITE(TPartitionSessionStateTest)
                                .ExtractResult();
         config.SetDiskId("changed");
         UNIT_ASSERT_VALUES_EQUAL(
-            state->GetVolumeMetadata().GetDiskId(),
+            state->GetVolumeMetadata()->GetDiskId(),
             "disk1");
         THotSwap<TPartitionSessionState> holder(state);
         auto mounted =
@@ -91,7 +91,7 @@ Y_UNIT_TEST_SUITE(TPartitionSessionStateTest)
             mounted->GetRegistrationId(),
             state->GetRegistrationId());
         UNIT_ASSERT(
-            &mounted->GetVolumeMetadata() == &state->GetVolumeMetadata());
+            mounted->GetVolumeMetadata() == state->GetVolumeMetadata());
         const auto backend = holder.AtomicLoad()
                                  ->AcquireIoBackend("client", first)
                                  .ExtractResult();
@@ -154,7 +154,7 @@ Y_UNIT_TEST_SUITE(TPartitionSessionStateTest)
                                  MakeGeometry(config))
                                  .ExtractResult();
         const auto registrationId = session->GetRegistrationId();
-        const auto* metadata = &session->GetVolumeMetadata();
+        const auto metadata = session->GetVolumeMetadata();
         const auto mounted = session->Mount(clientId).ExtractResult();
         const auto backend =
             session->AcquireIoBackend(clientId, mounted).ExtractResult();
@@ -189,7 +189,41 @@ Y_UNIT_TEST_SUITE(TPartitionSessionStateTest)
                 .GetCode(),
             E_REJECTED);
         UNIT_ASSERT_VALUES_EQUAL(session->GetRegistrationId(), registrationId);
-        UNIT_ASSERT(&session->GetVolumeMetadata() == metadata);
+        UNIT_ASSERT(session->GetVolumeMetadata() == metadata);
+    }
+
+    Y_UNIT_TEST(ShouldGrowMountedVolumeWithoutChangingTheWriter)
+    {
+        // given
+        auto config = MakeMetadata();
+        const auto session = TPartitionSession::Create(
+                                 config,
+                                 std::make_shared<TTestStorage>(),
+                                 MakeGeometry(config))
+                                 .ExtractResult();
+        const auto writer = session->Mount("client").ExtractResult();
+        const auto oldMetadata = session->GetVolumeMetadata();
+        const auto oldBackend =
+            session->AcquireIoBackend("client", writer).ExtractResult();
+
+        // when
+        const auto newSize = oldBackend.IoGeometry->BlockCount * 2;
+        config.MutablePartitions(0)->SetBlockCount(newSize);
+        session->UpdateVolume(config, MakeGeometry(config));
+
+        // then
+        const auto backend =
+            session->AcquireIoBackend("client", writer).ExtractResult();
+        UNIT_ASSERT_VALUES_EQUAL(backend.IoGeometry->BlockCount, newSize);
+        UNIT_ASSERT_VALUES_EQUAL(
+            session->GetVolumeMetadata()->GetPartitions(0).GetBlockCount(),
+            newSize);
+        UNIT_ASSERT_VALUES_EQUAL(
+            oldMetadata->GetPartitions(0).GetBlockCount(),
+            oldBackend.IoGeometry->BlockCount);
+        UNIT_ASSERT_VALUES_EQUAL(
+            session->Mount("other").GetError().GetCode(),
+            E_BS_MOUNT_CONFLICT);
     }
 
     Y_UNIT_TEST(ShouldValidateIdentityAndRevokeOnlyMatchingSession)

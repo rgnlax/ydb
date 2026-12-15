@@ -173,6 +173,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     }
 
     const auto key = std::make_pair(rid, targetId);
+    PendingIndexReplacements.erase(key);
     CompleteWorkerSets.erase(key);
     if (auto it = ChecksumStates.find(key); it != ChecksumStates.end()) {
         it->second.Remove(key, db);
@@ -206,6 +207,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         }
     }
     replication.RemoveTarget(targetId);
+    DiscardOrphanedWrites(db, replication);
 
     if (parkedBaseId && !HasIndexTargets(replication, *replication.FindTarget(parkedBaseId))) {
         RemoveTarget(db, replication, parkedBaseId);

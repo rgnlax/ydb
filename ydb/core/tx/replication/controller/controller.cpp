@@ -83,6 +83,7 @@ STFUNC(TController::StateWork) {
         HFunc(TEvPrivate::TEvCreateDstResult, Handle);
         HFunc(TEvPrivate::TEvAlterDstResult, Handle);
         HFunc(TEvPrivate::TEvSchemaChangeDstAlterResult, Handle);
+        HFunc(TEvPrivate::TEvIndexRetired, Handle);
         HFunc(TEvPrivate::TEvSchemaChangeDstAlterTxId, Handle);
         HFunc(TEvPrivate::TEvDropDstResult, Handle);
         HFunc(TEvPrivate::TEvResolveSecretResult, Handle);
@@ -111,6 +112,7 @@ STFUNC(TController::StateWork) {
         HFunc(TEvService::TEvSourceOffsetReport, Handle);
         HFunc(TEvService::TEvSchemeObjectEventReport, Handle);
         HFunc(TEvPrivate::TEvSchemeObjectEventApplied, Handle);
+        HFunc(TEvPrivate::TEvColumnSession, Handle);
         HFunc(TEvTxAllocatorClient::TEvAllocateResult, Handle);
         HFunc(TEvTxUserProxy::TEvProposeTransactionStatus, Handle);
         HFunc(TEvPrivate::TEvRetryCommit, Handle);
@@ -140,6 +142,11 @@ void TController::Cleanup(const TActorContext& ctx) {
         Send(actorId, new TEvents::TEvPoison());
     }
     IndexReadyActors.clear();
+
+    for (const auto& [_, actor] : IndexRetirements) {
+        Send(actor, new TEvents::TEvPoison());
+    }
+    IndexRetirements.clear();
 
     SchemeObjectEventDispatcher.Shutdown(ctx);
 
@@ -195,7 +202,14 @@ void TController::SwitchToWork(const TActorContext& ctx) {
 
     ProgressChecksumsAndAlters(ctx);
     RunTxIndexBuild(ctx);
-    if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
+    if (CommittingTxId && ReplicationsWithSourceOffsetMismatch.empty()) {
+        // The catalog must stay on the old set of tables until this proposal is acknowledged.
+        const auto tx = GlobalWriteTxs.FindWriteTx(CommittingTxId);
+        Y_ABORT_UNLESS(tx);
+        ctx.Send(MakeTxProxyID(), RetryGlobalCommit(tx->Version), 0, CommittingTxId);
+    } else if (const auto replication = GetSingle(); !GlobalWriteTxs.GetAssignedTxIds().empty()
+        || !DeferredAlters.empty() || (replication && replication->HasExactSchemaVersions() && FirstSchemaCut()))
+    {
         RunTxHeartbeat(ctx);
     }
 }
@@ -212,6 +226,9 @@ void TController::Reset() {
     UpdateLagCounters();
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
+    CommittingTxId = 0;
+    CatalogCommit.Clear();
+    DeferredSchemaRound.Reset();
     Workers.clear();
     SplitMergeTransitions.Clear();
     LagExpiryQueue.Clear();
@@ -221,6 +238,7 @@ void TController::Reset() {
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();
     SchemaBarriers.clear();
+    PendingIndexReplacements.clear();
     ChecksumStates.clear();
     DeferredAlters.clear();
     SchemeObjectEventDispatcher.Clear();
@@ -241,6 +259,46 @@ bool TController::HasActiveSchemaBarrier(ui64 replicationId) const {
     });
 }
 
+void TController::FreezeDoneDrainStep(NIceDb::TNiceDb& db, TReplication& replication) {
+    if (replication.GetDoneDrainStep() || replication.GetState() != TReplication::EState::Ready) {
+        return;
+    }
+
+    const auto upperStep = [](const TRowVersion& end) { return end.Step + (end.TxId != 0); };
+    const auto& assigned = GlobalWriteTxs.GetAssignedTxIds();
+    ui64 step = assigned.empty() ? 0 : upperStep(assigned.rbegin()->first.To);
+    if (!PendingTxId.empty()) {
+        step = Max(step, upperStep(PendingTxId.rbegin()->first));
+    }
+    const auto interval = replication.GetConfig().GetConsistencySettings().GetGlobal().GetCommitIntervalMilliSeconds();
+    const auto intervalEnd = [interval, exact = replication.HasExactSchemaVersions()](ui64 versionStep) {
+        return exact ? versionStep + 1 : interval * (1 + versionStep / interval);
+    };
+    for (const auto& event : PendingIndexTxIds) {
+        const auto& request = event->Get()->Record;
+        const auto id = TWorkerId::Parse(request.GetWorker());
+        const auto build = IndexBuilds.find({replication.GetId(), id.TargetId()});
+        if (id.ReplicationId() != replication.GetId() || build == IndexBuilds.end()) {
+            continue;
+        }
+        for (const auto& version : request.GetVersions()) {
+            if (IsJoinedIndexBuild(build->second, TRowVersion::FromProto(version))) {
+                step = Max(step, intervalEnd(version.GetStep()));
+            }
+        }
+    }
+    for (const auto& [key, barrier] : SchemaBarriers) {
+        if (key.first == replication.GetId() && barrier.IsActive()) {
+            step = Max(step, intervalEnd(barrier.Schema.GetVersion().GetStep()));
+        }
+    }
+    if (step) {
+        replication.SetDoneDrainStep(step);
+        db.Table<Schema::Replications>().Key(replication.GetId()).Update(
+            NIceDb::TUpdate<Schema::Replications::DoneDrainStep>(step));
+    }
+}
+
 bool TController::HasPendingAlter(ui64 replicationId) const {
     if (HasActiveSchemaBarrier(replicationId) || AnyOf(ChecksumStates, [this, replicationId](const auto& item) {
         return item.first.first == replicationId && HasChecksumReads(item.first);
@@ -251,6 +309,14 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     const auto replication = Find(replicationId);
     if (!replication || replication->GetDesiredState() != TReplication::EState::Done) {
         return false;
+    }
+    if (replication->GetState() == TReplication::EState::Ready
+        && ((replication->DrainsGlobalWrites() && HasPendingGlobalWrites(*replication))
+            || AnyOf(PendingIndexReplacements, [replicationId](const auto& item) {
+                return item.first.first == replicationId;
+            })))
+    {
+        return true;
     }
     if (AnyOf(IndexBuilds, [replicationId](const auto& item) {
             return item.first.first == replicationId
@@ -323,7 +389,29 @@ void TController::Handle(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActo
 void TController::Handle(TEvPrivate::TEvRunSchemaSyncRound::TPtr& ev, const TActorContext& ctx) {
     if (auto replication = Find(ev->Get()->ReplicationId)) {
         if (ev->Get()->Request) {
-            replication->OnHeldRecheck();
+            if (const auto tid = ev->Get()->StreamTargetId) {
+                if (replication->GetDesiredState() == TReplication::EState::Done) {
+                    return;
+                }
+                const auto* target = replication->FindTarget(tid);
+                auto* object = replication->GetSchemaSync().FindByTargetId(tid);
+                if (!target || !target->IsExpectedWorkerRegistar(ev->Sender) || target->CanStartWorkers()
+                    || !object || object->State != ESchemaObjectState::Active)
+                {
+                    return;
+                }
+                auto& check = object->StreamCheck;
+                using TCheck = TSchemaObject::TStreamCheck;
+                if (!check || check->Registrar != ev->Sender) {
+                    check = TCheck{.Registrar = ev->Sender};
+                } else if (check->Phase == TCheck::EPhase::TableConfirmed) {
+                    // The next walk must start after the second failed Describe.
+                    check->Phase = TCheck::EPhase::SecondMismatch;
+                    check->RoundId = 0;
+                }
+            } else {
+                replication->OnHeldRecheck();
+            }
             replication->RequestSchemaRound();
         } else {
             replication->OnSchemaRoundTimer();
@@ -485,6 +573,7 @@ void TController::CreateSession(ui32 nodeId, const TActorContext& ctx) {
     auto ev = MakeHolder<TEvService::TEvHandshake>(TabletID(), Executor()->Generation());
     ev->Record.SetSupportsIndexMetadata(true);
     ev->Record.SetSupportsSourceOffsets(true);
+    ev->Record.SetSupportsTxIdCookie(true);
     ui32 flags = 0;
     if (SelfId().NodeId() != nodeId) {
         flags = IEventHandle::FlagSubscribeOnSession;
@@ -516,6 +605,9 @@ void TController::DeleteSession(ui32 nodeId, const TActorContext& ctx) {
         if (RemoveQueue.contains(id)) {
             RemoveWorker(id, ctx);
         } else {
+            if (IsValidWorker(id)) {
+                Find(id.ReplicationId())->FindTarget(id.TargetId())->RecheckStreamOnRestart(ctx);
+            }
             BootQueue.insert(id);
         }
     }
@@ -548,11 +640,21 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
     auto& session = Sessions[nodeId];
     session.SetReady();
     session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
+    session.SupportsGlobalDrain = ev->Get()->Record.GetSupportsTxIdCookie() && ev->Get()->Record.GetSupportsGlobalDrain();
+    session.SupportsExactSchemaVersions = ev->Get()->Record.GetSupportsExactSchemaVersions()
+        && session.SupportsGlobalDrain && session.SupportsSourceOffsets;
+    const auto replication = GetSingle();
+    const bool incompatible = replication && ((replication->HasGlobalCatalog() && !session.SupportsGlobalDrain)
+        || (replication->HasExactSchemaVersions() && !session.SupportsExactSchemaVersions));
+    if (incompatible) {
+        YDB_LOG_WARN_CTX(ctx, "Service does not support the GLOBAL write transaction protocol",
+            {"nodeId", nodeId});
+    }
 
     for (const auto& protoId : ev->Get()->Record.GetWorkers()) {
         const auto id = TWorkerId::Parse(protoId);
         // Storage rollback requires restarting destination processes.
-        if (!IsValidWorker(id)
+        if (incompatible || !IsValidWorker(id)
             || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets))
         {
             StopQueue.emplace(id, nodeId);
@@ -576,7 +678,13 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
 
         session.AttachWorker(id);
         worker->AttachSession(nodeId);
-        ReplaySchemaChangeRecovery(nodeId, id);
+        if (!Find(id.ReplicationId())->FindTarget(id.TargetId())->CanStartWorkers()) {
+            // Keep the session until STOPPED so a new reader cannot race the
+            // old one. A reconnect alone does not confirm the source feed.
+            StopWorker(nodeId, id);
+        } else {
+            ReplaySchemaChangeRecovery(nodeId, id);
+        }
     }
 
     ScheduleProcessQueues();
@@ -614,7 +722,9 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
             UpdateStats(id, record.GetStats());
         } else if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_ACK) {
             UpdateStats(id, record.GetStatus());
-            ReplaySchemaChangeRecovery(nodeId, id);
+            if (!StoppingWorkers.contains(id)) {
+                ReplaySchemaChangeRecovery(nodeId, id);
+            }
         }
         break;
     case NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED:
@@ -637,6 +747,7 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
                         worker->second.ClearSession();
                     }
                     if (IsValidWorker(id) && !worker->second.HasSession()) {
+                        Find(id.ReplicationId())->FindTarget(id.TargetId())->RecheckStreamOnRestart(ctx);
                         BootQueue.insert(id);
                     }
                 }
@@ -945,9 +1056,9 @@ void TController::ProcessBootQueue(const TActorContext&) {
         const auto* base = replication->FindBaseTableTarget(*target);
         const bool awaitingBaseStream = base && base->GetStreamState() == TReplication::EStreamState::Creating;
         const bool awaitingBaseCapabilities = base && !base->GetStreamSchemaChanges().has_value();
-        if (awaitingBaseStream || awaitingBaseCapabilities) {
-            // Wait for the persisted base-stream capability before starting
-            // an index reader, which may encounter a concurrent source DROP.
+        if (!target->CanStartWorkers() || awaitingBaseStream || awaitingBaseCapabilities) {
+            // A recovered worker can enter this queue before its source was
+            // checked. Index readers also need the base stream's capabilities.
             ++iter;
             continue;
         }
@@ -964,7 +1075,10 @@ void TController::ProcessBootQueue(const TActorContext&) {
             continue;
         }
 
-        if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets) {
+        if ((replication->HasGlobalCatalog() && !Sessions[nodeId].SupportsGlobalDrain)
+            || (replication->HasExactSchemaVersions() && !Sessions[nodeId].SupportsExactSchemaVersions)
+            || (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets))
+        {
             ++iter;
             continue;
         }
@@ -1158,7 +1272,10 @@ void TController::Handle(TEvService::TEvGetTxId::TPtr& ev, const TActorContext& 
         return;
     }
 
-    if (ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
+    if (ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())
+        || (replication->HasGlobalCatalog() && !Sessions[nodeId].SupportsGlobalDrain)
+        || (replication->HasExactSchemaVersions() && !Sessions[nodeId].SupportsExactSchemaVersions))
+    {
         return;
     }
     const auto& config = replication->GetConfig().GetConsistencySettings();
@@ -1171,26 +1288,67 @@ void TController::Handle(TEvService::TEvGetTxId::TPtr& ev, const TActorContext& 
         return;
     }
 
-    if (ev->Get()->Record.HasWorker()) {
-        const auto id = TWorkerId::Parse(ev->Get()->Record.GetWorker());
-        const auto* target = FindTarget(id);
-        if (target && target->IsIndexBuild() && HasWorkerSession(id, nodeId)) {
-            PendingIndexTxIds.push_back(std::move(ev));
-            RunTxIndexBuild(ctx);
-        }
-
+    const bool draining = replication->DrainsGlobalWrites();
+    if (draining && !DeferredAlters.contains(replication->GetId())) {
         return;
     }
 
-    const auto intervalMs = config.GetGlobal().GetCommitIntervalMilliSeconds();
-    for (const auto& version : ev->Get()->Record.GetVersions()) {
-        const ui64 intervalNo = version.GetStep() / intervalMs;
-        const auto adjustedVersion = TRowVersion(intervalMs * (intervalNo + 1), 0);
-        PendingTxId[adjustedVersion].insert(nodeId);
+    const bool exact = replication->HasExactSchemaVersions();
+    const auto& request = ev->Get()->Record;
+    const auto id = TWorkerId::Parse(request.GetWorker());
+    if (request.HasWorker()) {
+        const auto* target = FindTarget(id);
+        if (!target || !HasWorkerSession(id, nodeId)) {
+            return;
+        }
+        if (target->IsIndexBuild()) {
+            PendingIndexTxIds.push_back(std::move(ev));
+            RunTxIndexBuild(ctx);
+            return;
+        }
+        if (!exact || !IsValidWorker(id) || !IsHeartbeatParticipant(id)) {
+            return;
+        }
+    } else if (exact) {
+        return;
     }
 
-    TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = PendingTxId.size();
-    RunTxAssignTxId(ctx);
+    bool skipped = false;
+    if (exact) {
+        if (const auto error = QueueExactWriteTxIds(ev, id, TRowVersion::Min())) {
+            auto reply = MakeHolder<TEvService::TEvTxIdResult>(TabletID(), Executor()->Generation());
+            id.Serialize(*reply->Record.MutableWorker());
+            reply->Record.SetError(error);
+            ctx.Send(ev->Sender, reply.Release(), 0, ev->Cookie);
+            return;
+        }
+        skipped = draining && AnyOf(request.GetVersions(), [&](const auto& version) {
+            return version.GetStep() >= replication->GetDoneDrainStep();
+        });
+    } else {
+        const auto intervalMs = config.GetGlobal().GetCommitIntervalMilliSeconds();
+        for (const auto& version : request.GetVersions()) {
+            if (draining && version.GetStep() >= replication->GetDoneDrainStep()) {
+                skipped = true;
+                continue;
+            }
+            const TRowVersion end(intervalMs * (version.GetStep() / intervalMs + 1), 0);
+            PendingTxId[end].emplace(nodeId, ev->Cookie, id);
+        }
+    }
+
+    if (skipped) {
+        auto reply = MakeHolder<TEvService::TEvTxIdResult>(TabletID(), Executor()->Generation());
+        if (exact) {
+            id.Serialize(*reply->Record.MutableWorker());
+        }
+        reply->Record.SetDrainAtStep(replication->GetDoneDrainStep());
+        ctx.Send(MakeReplicationServiceId(nodeId), std::move(reply), 0, ev->Cookie);
+    }
+    if (!PendingTxId.empty()) {
+        TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = PendingTxId.size();
+        RunTxAssignTxId(ctx);
+    }
 }
 
 void TController::Handle(TEvService::TEvHeartbeat::TPtr& ev, const TActorContext& ctx) {
@@ -1205,6 +1363,15 @@ void TController::Handle(TEvService::TEvHeartbeat::TPtr& ev, const TActorContext
     const auto& record = ev->Get()->Record;
     const auto id = TWorkerId::Parse(record.GetWorker());
     if (ReplicationsWithSourceOffsetMismatch.contains(id.ReplicationId())) {
+        return;
+    }
+    const auto replication = Find(id.ReplicationId());
+    if (replication && replication->HasExactSchemaVersions() && (!HasWorkerSession(id, nodeId) || !IsValidWorker(id))) {
+        return;
+    }
+    if (const auto* target = FindTarget(id); target && !target->CanStartWorkers()
+        && (StoppingWorkers.contains(id) || !HasWorkerSession(id, nodeId)))
+    {
         return;
     }
     const auto version = TRowVersion::FromProto(record.GetVersion());

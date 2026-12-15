@@ -7,6 +7,11 @@
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/persqueue/public/config.h>
 
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+#include <ydb/core/nbs/cloud/storage/core/protos/media.pb.h>
+#include <util/generic/guid.h>
+#endif
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace {
@@ -140,6 +145,7 @@ TTxState& PrepareChanges(TOperationId operationId, TPathElement::TPtr parentDir,
     }
 
     TBlockStoreVolumeInfo::TPtr emptyVolume = new TBlockStoreVolumeInfo();
+    emptyVolume->ReplicaDiskId = volume->ReplicaDiskId;
     emptyVolume->Shards.swap(volume->Shards);
     emptyVolume->AlterData = volume;
     context.SS->BlockStoreVolumes.Set(pathId, emptyVolume);
@@ -289,6 +295,31 @@ public:
         TBlockStoreVolumeInfo::TPtr volume = CreateBlockStoreVolumeInfo(operation, status, errStr);
         if (!volume) {
             result->SetError(status, errStr);
+            return result;
+        }
+
+        auto& config = volume->VolumeConfig;
+        if (!NBSVState::ValidateDirectGeometry(config, errStr)) {
+            result->SetError(context.IsSchemeObjectEvent
+                ? NKikimrScheme::StatusPreconditionFailed
+                : NKikimrScheme::StatusInvalidParameter, errStr);
+            return result;
+        }
+        if (context.IsSchemeObjectEvent && config.GetTabletVersion() == 3) {
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+            if (config.GetStorageMediaKind() != NYdb::NBS::NProto::STORAGE_MEDIA_SSD) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Direct BlockStore replicas require SSD media");
+                return result;
+            }
+            volume->ReplicaDiskId = TStringBuilder() << NBSVState::ReplicaDiskIdPrefix << ui64(OperationId.GetTxId())
+                << "-" << TGUID::Create().AsUuidString();
+            config.SetDiskId(volume->ReplicaDiskId);
+#else
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "Direct BlockStore replication requires embedded NBS");
+            return result;
+#endif
+        } else if (config.GetTabletVersion() == 3 && NBSVState::IsReplicaDiskId(config.GetDiskId())) {
+            result->SetError(NKikimrScheme::StatusPreconditionFailed, "The disk id is reserved for BlockStore replicas");
             return result;
         }
 

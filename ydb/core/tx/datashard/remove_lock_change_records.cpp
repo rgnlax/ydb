@@ -1,5 +1,7 @@
 #include "datashard_impl.h"
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NDataShard {
 
 class TDataShard::TTxRemoveLockChangeRecords
@@ -38,6 +40,15 @@ public:
 
             if (Self->GetVolatileTxManager().FindByCommitTxId(lockId)) {
                 // Don't remove records that are managed by volatile tx manager
+                Self->PendingLockChangeRecordsToRemove.pop_back();
+                continue;
+            }
+
+            if (AnyOf(Self->GetUserTables(), [&](const auto& entry) {
+                const auto& table = *entry.second;
+                return table.IsReplicated() && txc.DB.GetScheme().GetTableInfo(table.LocalTid)
+                    && txc.DB.GetOpenTxs(table.LocalTid).contains(lockId);
+            })) {
                 Self->PendingLockChangeRecordsToRemove.pop_back();
                 continue;
             }

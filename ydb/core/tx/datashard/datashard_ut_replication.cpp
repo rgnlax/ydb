@@ -403,6 +403,79 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         }
     }
 
+    Y_UNIT_TEST(ExtendPrimaryKeyPreservesRowsAndOffsetsAcrossSplit) {
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+
+        const auto [shards, initialId] = CreateShardedTable(server, sender, "/Root", "table-1",
+            TShardedTableOptions().Replicated(true).ReplicationConsistencyLevel(EConsistencyLevel::Row));
+        const auto shard = shards.at(0);
+        ApplyChanges(server, shard, initialId, "source", {
+            TChange{.Offset = 7, .WriteTxId = 0, .Key = 1, .Value = 11},
+        });
+
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetWorkingDir("/Root");
+        tx.SetInternal(true);
+        auto& table = *tx.MutableAlterTable();
+        table.SetName("table-1");
+        auto& column = *table.AddColumns();
+        column.SetName("suffix");
+        column.SetType("Uint32");
+        table.AddKeyColumnNames("key");
+        table.AddKeyColumnNames("suffix");
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(runtime, [](const auto& event) {
+            return event->Get()->Record.GetTxKind() == NKikimrTxDataShard::TX_KIND_SCHEME;
+        });
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        const auto result = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(),
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress, result->Get()->Record.ShortDebugString());
+        runtime.WaitFor("primary key proposal", [&] { return !proposals.empty(); });
+        proposals.Stop();
+        proposals.clear();
+        RebootTablet(runtime, initialId.PathId.OwnerId, runtime.AllocateEdgeActor());
+        WaitTxNotification(server, sender, result->Get()->Record.GetTxId());
+
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        const auto apply = [&](ui64 tablet, ui64 offset, std::optional<ui32> suffix, ui32 value) {
+            auto batch = MakeApplyRequest(tableId, offset, 2, value);
+            const TCell key[] = {TCell::Make<ui32>(1), suffix ? TCell::Make(*suffix) : TCell()};
+            batch->Record.MutableChanges(0)->SetKey(TSerializedCellVec::Serialize(key));
+            runtime.SendToPipe(tablet, sender, batch.Release(), 0, GetPipeConfigWithRetries());
+            const auto response = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvApplyReplicationChangesResult>(sender);
+            UNIT_ASSERT_C(response->Get()->Record.GetStatus() == NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_OK,
+                response->Get()->Record.ShortDebugString());
+        };
+        apply(shard, 7, std::nullopt, 99);
+        apply(shard, 8, 5, 22);
+        RebootTablet(runtime, shard, sender);
+        TVector<NKikimrMiniKQL::TValue> boundary(2);
+        boundary[0].SetUint32(1);
+        boundary[1].SetUint32(5);
+        const auto split = AsyncSplitTable(server, sender, "/Root/table-1", shard, std::move(boundary));
+        WaitTxNotification(server, sender, split);
+        const auto parts = GetTableShards(server, sender, "/Root/table-1");
+        UNIT_ASSERT_VALUES_EQUAL(parts.size(), 2);
+        apply(parts.at(0), 8, std::nullopt, 99);
+        apply(parts.at(1), 8, 5, 99);
+        apply(parts.at(0), 9, 3, 33);
+        apply(parts.at(1), 10, 7, 44);
+        UNIT_ASSERT_VALUES_EQUAL(KqpSimpleExec(runtime,
+            "SELECT value FROM `/Root/table-1` WHERE key = 1u AND "
+            "((suffix IS NULL AND value = 11u) OR (suffix = 5u AND value = 22u) OR "
+            "(suffix = 3u AND value = 33u) OR (suffix = 7u AND value = 44u)) ORDER BY value;"),
+            "{ items { uint32_value: 11 } }, { items { uint32_value: 22 } }, "
+            "{ items { uint32_value: 33 } }, { items { uint32_value: 44 } }");
+    }
+
     Y_UNIT_TEST_TWIN(SplitReplicationSourceOffsets, RebootSrc) {
         TPortManager pm;
         TServerSettings serverSettings(pm.GetPort(2134));
@@ -1735,6 +1808,75 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
 
     Y_UNIT_TEST(ApplyAdvancesSmallSerialSequence) {
         DoTestApplyAdvancesSequence("Int16");
+    }
+
+    Y_UNIT_TEST_TWIN(ApplyStopsAdvancingRemovedSequenceDefault, ReplaceWithLiteral) {
+        TPortManager pm;
+        TServerSettings serverSettings(pm.GetPort(2134));
+        serverSettings.SetDomainName("Root").SetUseRealThreads(false);
+
+        Tests::TServer::TPtr server = new TServer(serverSettings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto [shards, initialId] = CreateShardedTable(server, sender, "/Root", "table-1", SequenceTableOptions());
+        const auto shard = shards.at(0);
+
+        ui32 advances = 0;
+        auto observer = runtime.AddObserver<NSequenceProxy::TEvSequenceProxy::TEvAdvanceSequence>(
+            [&](auto&) { ++advances; });
+        const auto apply = [&](const TTableId& tableId, ui64 offset, ui32 value) {
+            runtime.SendToPipe(shard, sender, MakeApplyRequest(tableId, offset, 2, value).Release(),
+                0, GetPipeConfigWithRetries());
+            const auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvApplyReplicationChangesResult>(sender);
+            UNIT_ASSERT_C(result->Get()->Record.GetStatus() ==
+                NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_OK,
+                result->Get()->Record.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"),
+                TStringBuilder() << "key = 1, value = " << value << "\n");
+        };
+        apply(initialId, 1, 41);
+        UNIT_ASSERT_VALUES_EQUAL(advances, 1);
+
+        const auto runScheme = [&](const NKikimrSchemeOp::TModifyScheme& operation) {
+            auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+            auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+            tx = operation;
+            tx.SetInternal(true);
+            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+            const auto result = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(),
+                TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress,
+                result->Get()->Record.ShortDebugString());
+            WaitTxNotification(server, sender, result->Get()->Record.GetTxId());
+        };
+
+        NKikimrSchemeOp::TModifyScheme alter;
+        alter.SetWorkingDir("/Root");
+        alter.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        alter.MutableAlterTable()->SetName("table-1");
+        auto* column = alter.MutableAlterTable()->AddColumns();
+        column->SetName("value");
+        if (ReplaceWithLiteral) {
+            auto* literal = column->MutableDefaultFromLiteral();
+            literal->mutable_type()->set_type_id(Ydb::Type::UINT32);
+            literal->mutable_value()->set_uint32_value(7);
+        } else {
+            column->SetEmptyDefault(google::protobuf::NULL_VALUE);
+        }
+        runScheme(alter);
+
+        NKikimrSchemeOp::TModifyScheme drop;
+        drop.SetWorkingDir("/Root/table-1");
+        drop.SetOperationType(NKikimrSchemeOp::ESchemeOpDropSequence);
+        drop.MutableDrop()->SetName("seq");
+        runScheme(drop);
+
+        const auto alteredId = ResolveTableId(server, sender, "/Root/table-1");
+        apply(alteredId, 2, 42);
+        RebootTablet(runtime, shard, sender);
+        apply(alteredId, 3, 43);
+        UNIT_ASSERT_VALUES_EQUAL(advances, 1);
     }
 
     // If the advance does not complete in time, the batch is rejected (and retried by the

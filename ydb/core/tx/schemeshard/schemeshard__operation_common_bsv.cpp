@@ -1,12 +1,65 @@
 #include "schemeshard__operation_common.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_private.h"
 
 #include <ydb/core/base/hive.h>
 #include <ydb/core/blockstore/core/blockstore.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/common/constants.h>
+
+#include <util/generic/guid.h>
+#include <util/string/cast.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace NKikimr::NSchemeShard::NBSVState {
+
+bool IsReplicaDiskId(TStringBuf diskId) {
+    auto name = diskId.RAfter('/');
+    TStringBuf generation;
+    TStringBuf uuid;
+    ui64 txId;
+    TGUID guid;
+    return name.SkipPrefix(ReplicaDiskIdPrefix) && name.TrySplit('-', generation, uuid)
+        && TryFromString(generation, txId) && GetUuid(uuid, guid);
+}
+
+bool ValidateDirectGeometry(const NKikimrBlockStore::TVolumeConfig& config, TString& error) {
+    if (config.GetTabletVersion() != 3) {
+        return true;
+    }
+    if (config.PartitionsSize() != 1 || config.GetPartitions(0).GetType() != NKikimrBlockStore::Default) {
+        error = "Direct BlockStore requires exactly one default partition";
+        return false;
+    }
+    const ui32 blockSize = config.GetBlockSize();
+    if (!NYdb::NBS::NBlockStore::IsSupportedBlockSize(blockSize)) {
+        error = TStringBuilder() << "Unsupported Direct BlockStore block size " << blockSize;
+        return false;
+    }
+    const ui64 maxBlocks = NYdb::NBS::NBlockStore::MaxVolumeSize / blockSize;
+    const ui64 blocks = config.GetPartitions(0).GetBlockCount();
+    if (!blocks || blocks > maxBlocks) {
+        error = TStringBuilder() << "Direct BlockStore block count must be between 1 and " << maxBlocks;
+        return false;
+    }
+    return true;
+}
+
+bool CheckDirectReplica(const TBlockStoreVolumeInfo& volume, TProposeResponse& result) {
+    if (volume.VolumeConfig.GetTabletVersion() != 3) {
+        return true;
+    }
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+    if (volume.ReplicaDiskId.empty() || volume.ReplicaDiskId != volume.VolumeConfig.GetDiskId()) {
+        result.SetError(NKikimrScheme::StatusPreconditionFailed, "Direct BlockStore volume has no matching replica disk identity");
+        return false;
+    }
+    return true;
+#else
+    result.SetError(NKikimrScheme::StatusPreconditionFailed, "Direct BlockStore replication requires embedded NBS");
+    return false;
+#endif
+}
 
 // NBSVState::TConfigureParts
 //
@@ -151,6 +204,18 @@ bool TPropose::HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationCon
 
     TBlockStoreVolumeInfo::TPtr volume = context.SS->BlockStoreVolumes.at(pathId);
 
+    bool poolKindChanged = false;
+    if (txState->TxType == TTxState::TxAlterBlockStoreVolume) {
+        const auto& before = volume->VolumeConfig.GetExplicitChannelProfiles();
+        const auto& after = volume->AlterData->VolumeConfig.GetExplicitChannelProfiles();
+        for (int channel = 0; channel < before.size() && channel < after.size(); ++channel) {
+            if (before.Get(channel).GetPoolKind() != after.Get(channel).GetPoolKind()) {
+                poolKindChanged = true;
+                break;
+            }
+        }
+    }
+
     auto oldVolumeSpace = volume->GetVolumeSpace();
     volume->FinishAlter();
     auto newVolumeSpace = volume->GetVolumeSpace();
@@ -162,12 +227,24 @@ bool TPropose::HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationCon
     context.SS->PersistBlockStoreVolume(db, pathId, volume);
     context.SS->PersistRemoveBlockStoreVolumeAlter(db, pathId);
 
+    const auto publish = [&](auto change) {
+        if (auto config = NSchemeObjectEvents::MakePortableBlockStoreConfig(volume->VolumeConfig)) {
+            if (poolKindChanged) {
+                config->SetPoolKindChangeAllowed(true);
+            }
+            *change.MutableConfig() = std::move(*config);
+        }
+        PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step), std::move(change));
+    };
     if (txState->TxType == TTxState::TxCreateBlockStoreVolume) {
+        publish(NKikimrSchemeObjectEvents::TBlockStoreVolumeCreated{});
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
         ++parentDir->DirAlterVersion;
         context.SS->PersistPathDirAlterVersion(db, parentDir);
         context.SS->ClearDescribePathCaches(parentDir);
         context.OnComplete.PublishToSchemeBoard(OperationId, parentDir->PathId);
+    } else {
+        publish(NKikimrSchemeObjectEvents::TBlockStoreVolumeAltered{});
     }
 
     context.SS->ClearDescribePathCaches(path);

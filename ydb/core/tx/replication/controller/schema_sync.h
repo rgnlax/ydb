@@ -29,6 +29,14 @@ enum class ESchemaObjectState: ui8 {
 };
 
 struct TSchemaObject {
+    // Transient: a new registrar must check the persisted feed identity itself.
+    struct TStreamCheck {
+        enum class EPhase { FirstMismatch, TableConfirmed, SecondMismatch };
+        TActorId Registrar;
+        EPhase Phase = EPhase::FirstMismatch;
+        ui64 RoundId = 0;
+    };
+
     ui64 Id = 0;
     TString SrcPath;
     TString DstPath;
@@ -43,17 +51,29 @@ struct TSchemaObject {
     // Not persisted: a blocked join is retried with a growing delay.
     TInstant RetryAfter;
     TDuration RetryDelay;
+    std::optional<TStreamCheck> StreamCheck;
 };
 
 struct TSchemaSyncState {
+    struct TEventProbe {
+        TString SrcPath;
+        TString SrcIdentity;
+        TReplication::ETargetKind Kind;
+        ui64 RoundId = 0;
+        bool Gone = false;
+        bool Unsupported = false;
+    };
+
     std::optional<ui64> Version;
     TInstant LastRoundTime;
     TInstant LastWalkTime;
     bool InitialRoundDone = false;
+    bool PendingCommitWalk = false;
     TString RoundIssue;
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
     TVector<TString> NotReplicated; // last round only, not persisted
+    std::optional<TEventProbe> EventProbe;
 
     TSchemaObject* FindBySrcPath(const TString& path);
     TSchemaObject* FindByDstPath(const TString& path);

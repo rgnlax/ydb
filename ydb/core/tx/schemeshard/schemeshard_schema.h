@@ -848,6 +848,9 @@ struct Schema : NIceDb::Schema {
         struct TablesMetricsLevel : Column<34, NScheme::NTypeIds::Uint32> { using Type = ETablesMetricsLevel; };
         struct StorageSpaceExhausted : Column<35, NScheme::NTypeIds::Bool> {};
         struct TiersLimit : Column<36, NScheme::NTypeIds::Uint64> {};
+        struct DatabaseReplicationOwner : Column<37, NScheme::NTypeIds::String> {};
+        struct ConfirmedDatabaseOwner : Column<38, NScheme::NTypeIds::String> {};
+        struct DatabaseOwnerState : Column<39, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<PathId>;
         using TColumns = TableColumns<
@@ -886,7 +889,10 @@ struct Schema : NIceDb::Schema {
             SmallBlobsQuotaExceeded,
             TablesMetricsLevel,
             StorageSpaceExhausted,
-            TiersLimit
+            TiersLimit,
+            DatabaseReplicationOwner,
+            ConfirmedDatabaseOwner,
+            DatabaseOwnerState
         >;
     };
 
@@ -1022,9 +1028,10 @@ struct Schema : NIceDb::Schema {
         struct AlterVersion : Column<3, NScheme::NTypeIds::Uint64> {};
         struct MountToken : Column<4, NScheme::NTypeIds::Utf8> {};
         struct TokenVersion : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct ReplicaDiskId : Column<6, NScheme::NTypeIds::String> {};
 
         using TKey = TableKey<PathId>;
-        using TColumns = TableColumns<PathId, VolumeConfig, AlterVersion, MountToken, TokenVersion>;
+        using TColumns = TableColumns<PathId, VolumeConfig, AlterVersion, MountToken, TokenVersion, ReplicaDiskId>;
     };
 
     struct BlockStoreVolumeAlters : Table<24> {
@@ -1060,9 +1067,11 @@ struct Schema : NIceDb::Schema {
         struct Config : Column<2, NScheme::NTypeIds::String> {};
         struct Version : Column<3, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 1; };
         struct CreationEventSeqNo : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct CreationTopicOwnerId : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct CreationTopicLocalId : Column<6, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<PathId>;
-        using TColumns = TableColumns<PathId, Config, Version, CreationEventSeqNo>;
+        using TColumns = TableColumns<PathId, Config, Version, CreationEventSeqNo, CreationTopicOwnerId, CreationTopicLocalId>;
     };
 
     struct MigratedKesusInfos : Table<83> {
@@ -1228,6 +1237,10 @@ struct Schema : NIceDb::Schema {
         // (propagates LoadSplitLineageDepth at op completion). Absent (pre-upgrade
         // rows) = false = does not deepen.
         struct LoadSplitLineage : Column<18, NScheme::NTypeIds::Bool> {};
+        struct EventDomainOwnerId : Column<19, NScheme::NTypeIds::Uint64> {};
+        struct EventDomainLocalId : Column<20, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicOwnerId : Column<21, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicLocalId : Column<22, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<TxId, TxPartId>;
         using TColumns = TableColumns<
@@ -1248,7 +1261,11 @@ struct Schema : NIceDb::Schema {
             PlanStep,
             NeedUpdateObject,
             NeedSyncHive,
-            LoadSplitLineage
+            LoadSplitLineage,
+            EventDomainOwnerId,
+            EventDomainLocalId,
+            EventTopicOwnerId,
+            EventTopicLocalId
         >;
     };
 
@@ -1521,6 +1538,12 @@ struct Schema : NIceDb::Schema {
         struct HnswWaitStartedAt : Column<61, NScheme::NTypeIds::Uint64> {};
         struct HnswPhase : Column<62, NScheme::NTypeIds::Uint32> {};
         struct HnswProbeRound : Column<63, NScheme::NTypeIds::Uint64> {};
+        struct ReplicationOwnerId : Column<64, NScheme::NTypeIds::Uint64> {};
+        struct ReplicationLocalId : Column<65, NScheme::NTypeIds::Uint64> {};
+        struct EventDomainOwnerId : Column<66, NScheme::NTypeIds::Uint64> {};
+        struct EventDomainLocalId : Column<67, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicOwnerId : Column<68, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicLocalId : Column<69, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -1586,7 +1609,13 @@ struct Schema : NIceDb::Schema {
             RebuildIndexName,
             HnswWaitStartedAt,
             HnswPhase,
-            HnswProbeRound
+            HnswProbeRound,
+            ReplicationOwnerId,
+            ReplicationLocalId,
+            EventDomainOwnerId,
+            EventDomainLocalId,
+            EventTopicOwnerId,
+            EventTopicLocalId
         >;
     };
 
@@ -2713,6 +2742,12 @@ struct Schema : NIceDb::Schema {
 
         struct DomainOwnerId :          Column<16, NScheme::NTypeIds::Uint64> { using Type = TOwnerId; };
         struct DomainLocalId :          Column<17, NScheme::NTypeIds::Uint64> { using Type = TLocalPathId; };
+        struct ReplicationOwnerId :     Column<18, NScheme::NTypeIds::Uint64> { using Type = TOwnerId; };
+        struct ReplicationLocalId :     Column<19, NScheme::NTypeIds::Uint64> { using Type = TLocalPathId; };
+        struct EventDomainOwnerId :     Column<20, NScheme::NTypeIds::Uint64> {};
+        struct EventDomainLocalId :     Column<21, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicOwnerId :      Column<22, NScheme::NTypeIds::Uint64> {};
+        struct EventTopicLocalId :      Column<23, NScheme::NTypeIds::Uint64> {};
 
         using TKey = TableKey<OperationId>;
         using TColumns = TableColumns<
@@ -2732,7 +2767,13 @@ struct Schema : NIceDb::Schema {
             IsCancelled,
             CancellationReason,
             DomainOwnerId,
-            DomainLocalId
+            DomainLocalId,
+            ReplicationOwnerId,
+            ReplicationLocalId,
+            EventDomainOwnerId,
+            EventDomainLocalId,
+            EventTopicOwnerId,
+            EventTopicLocalId
         >;
     };
 
@@ -2773,9 +2814,14 @@ struct Schema : NIceDb::Schema {
     struct SchemeObjectEventsOutbox : Table<142> {
         struct SeqNo : Column<1, NScheme::NTypeIds::Uint64> {};
         struct Body : Column<2, NScheme::NTypeIds::String> {};
+        struct DomainOwnerId : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct DomainLocalId : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct TopicOwnerId : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct TopicLocalId : Column<6, NScheme::NTypeIds::Uint64> {};
+        struct Rejected : Column<7, NScheme::NTypeIds::Bool> {};
 
         using TKey = TableKey<SeqNo>;
-        using TColumns = TableColumns<SeqNo, Body>;
+        using TColumns = TableColumns<SeqNo, Body, DomainOwnerId, DomainLocalId, TopicOwnerId, TopicLocalId, Rejected>;
     };
 
     struct SchemeObjectEventsOutboxState : Table<143> {
@@ -2784,6 +2830,22 @@ struct Schema : NIceDb::Schema {
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<Id, NextSeqNo>;
+    };
+
+    struct SchemeObjectEventReceipts : Table<144> {
+        struct ReplicationOwnerId : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct ReplicationPathId : Column<2, NScheme::NTypeIds::Uint64> {};
+        struct TargetId : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct ProducerId : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct SeqNo : Column<5, NScheme::NTypeIds::Uint64> {};
+        struct Fingerprint : Column<6, NScheme::NTypeIds::Uint64> {};
+        struct TxId : Column<7, NScheme::NTypeIds::Uint64> {};
+        struct PathId : Column<8, NScheme::NTypeIds::Uint64> {};
+        struct Status : Column<9, NScheme::NTypeIds::Uint32> { using Type = NKikimrScheme::EStatus; };
+
+        using TKey = TableKey<ReplicationOwnerId, ReplicationPathId, TargetId, ProducerId>;
+        using TColumns = TableColumns<ReplicationOwnerId, ReplicationPathId, TargetId, ProducerId,
+            SeqNo, Fingerprint, TxId, PathId, Status>;
     };
 
     using TTables = SchemaTables<
@@ -2927,7 +2989,8 @@ struct Schema : NIceDb::Schema {
         SetColumnConstraintShardStatus,
         TestShardSet,
         SchemeObjectEventsOutbox,
-        SchemeObjectEventsOutboxState
+        SchemeObjectEventsOutboxState,
+        SchemeObjectEventReceipts
     >;
 
     static constexpr ui64 SysParam_NextPathId = 1;

@@ -196,7 +196,7 @@ namespace NKikimr::NBsController {
 
                 if (currentNumChunks < newNumChunks) {
                     const ui32 incr = newNumChunks - currentNumChunks;
-                    if (incr > chunksMax - chunksClaimed) {
+                    if (chunksClaimed > chunksMax || incr > chunksMax - chunksClaimed) {
                         ythrow yexception() << "not enough capacity for DDiskId# " << ddiskId.ToString();
                     }
                     chunksClaimed += incr;
@@ -439,7 +439,7 @@ namespace NKikimr::NBsController {
             rr.SetStatus(NKikimrProto::OK);
 
             std::vector<std::tuple<Table::TKey::Type, NKikimrBlobStorage::NDDisk::TDirectBlockGroupAllocation>> updates;
-            THashMap<TVSlotId, std::tuple<i32, i32>> vslotUpdates;
+            THashMap<TVSlotId, std::tuple<i64, i32>> vslotUpdates;
 
             try {
                 std::optional<TStoragePoolRecord> ddiskPool;
@@ -456,9 +456,19 @@ namespace NKikimr::NBsController {
                         : persistentBufferPool.emplace(ProcessStoragePool(record.GetPersistentBufferDDiskPoolName()));
                 };
 
-                // process operations
+                const bool grow = record.DirectBlockGroupOperationsSize()
+                    && record.GetDirectBlockGroupOperations(0).HasGrowDirectBlockGroup();
+                THashSet<ui64> growingGroups;
                 for (const auto& op : record.GetDirectBlockGroupOperations()) {
                     const ui64 directBlockGroupId = op.GetDirectBlockGroupId();
+                    if (op.HasGrowDirectBlockGroup() != grow || (grow && (
+                        !op.HasDirectBlockGroupId() || !growingGroups.insert(directBlockGroupId).second
+                        || op.HasDefineDirectBlockGroup() || op.DefineDirectBlockGroupDisksSize()
+                        || op.ReassignDirectBlockGroupDisksSize() || op.ReassignPersistentBuffersSize()
+                        || op.DeletePersistentBuffersSize() || op.DeleteDDisksSize())))
+                    {
+                        ythrow yexception() << "invalid combination of direct block group operations";
+                    }
                     const Table::TKey::Type key(tabletId, directBlockGroupId);
 
                     auto row = db.Table<Table>().Key(key).Select();
@@ -541,11 +551,36 @@ namespace NKikimr::NBsController {
                             // update claim on VDisk
                             Y_ABORT_UNLESS(ddiskId);
                             auto& [chunks, refs] = vslotUpdates[TVSlotId(ddiskId->GetKey())];
-                            chunks += numChunks - currentNumChunks;
+                            chunks += i64(numChunks) - currentNumChunks;
 
                             changes = true;
                         }
                     };
+
+                    if (grow) {
+                        const auto& request = op.GetGrowDirectBlockGroup();
+                        const ui32 target = request.GetNumChunksPerDDisk();
+                        if (!target || !ddiskRecord->size() || !persistentBufferDDiskId->size()
+                            || request.GetExpectedDDiskId().size() != ddiskRecord->size()
+                            || request.GetExpectedPersistentBufferDDiskId().size() != persistentBufferDDiskId->size())
+                        {
+                            ythrow yexception() << "missing or changed direct block group " << directBlockGroupId;
+                        }
+                        for (int index = 0; index < persistentBufferDDiskId->size(); ++index) {
+                            if (TDDiskId(request.GetExpectedPersistentBufferDDiskId(index)) != persistentBufferIds[index]) {
+                                ythrow yexception() << "persistent buffer changed for direct block group " << directBlockGroupId;
+                            }
+                        }
+                        for (int index = 0; index < ddiskRecord->size(); ++index) {
+                            const auto& disk = ddiskRecord->Get(index);
+                            if (!disk.HasDDiskId() || !disk.GetNumChunksClaimed() || target < disk.GetNumChunksClaimed()
+                                || TDDiskId(request.GetExpectedDDiskId(index)) != TDDiskId(disk.GetDDiskId()))
+                            {
+                                ythrow yexception() << "DDisk changed or would shrink in direct block group " << directBlockGroupId;
+                            }
+                            defineDirectBlockGroupDisk(index, target);
+                        }
+                    }
 
                     // define initial direct block group
                     if (op.HasDefineDirectBlockGroup()) {
@@ -695,6 +730,9 @@ namespace NKikimr::NBsController {
                     } else {
                         auto *res = rr.AddDirectBlockGroups();
                         res->SetDirectBlockGroupId(directBlockGroupId);
+                        if (grow) {
+                            res->SetConfirmedNumChunksPerDDisk(op.GetGrowDirectBlockGroup().GetNumChunksPerDDisk());
+                        }
                         for (const auto& item : *ddiskRecord) {
                             res->AddDDiskId()->CopyFrom(item.GetDDiskId());
                         }

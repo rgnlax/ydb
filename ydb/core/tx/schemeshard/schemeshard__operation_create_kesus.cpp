@@ -148,8 +148,10 @@ public:
             auto event = MakeHolder<NKesus::TEvKesus::TEvSetConfig>(ui64(OperationId.GetTxId()), kesus->Config, kesus->Version);
             event->Record.MutableConfig()->set_path(kesusPath.PathString()); // TODO: remove legacy field eventually
             event->Record.SetPath(kesusPath.PathString());
-            if (context.SS->AreSchemeObjectEventsEnabledFor(kesusPath)) {
+            if (const auto topic = context.SS->GetSchemeObjectEventTopic(kesusPath); topic && topic.Topic == kesus->CreationEventTopic) {
                 event->Record.SetSchemeObjectEventsTopic(NSchemeObjectEvents::MakeEventsTopicPath(CanonizePath(context.SS->RootPathElements)));
+                topic.Domain.ToProto(event->Record.MutableSchemeObjectEventsDomainId());
+                topic.Topic.ToProto(event->Record.MutableSchemeObjectEventsTopicId());
                 event->Record.SetSchemeShardId(context.SS->TabletID());
                 event->Record.SetNodePathId(kesusPath.Base()->PathId.LocalPathId);
             }
@@ -210,10 +212,13 @@ public:
         NKikimrSchemeObjectEvents::TCoordinationNodeCreated change;
         change.MutableConfig()->CopyFrom(kesus->Config);
         change.MutableConfig()->clear_path();
-        if (const auto seqNo = PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), kesus->Version, std::move(change))) {
+        if (kesus->CreationEventTopic && kesus->CreationEventTopic == context.SS->GetSchemeObjectEventTopic().Topic) {
+            const auto seqNo = PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), kesus->Version, std::move(change));
             kesus->CreationEventSeqNo = seqNo;
             db.Table<Schema::KesusInfos>().Key(pathId.LocalPathId).Update<Schema::KesusInfos::CreationEventSeqNo>(seqNo);
-            context.SS->PendingCoordinationNodeCreates.insert(seqNo);
+            if (seqNo) {
+                context.SS->PendingCoordinationNodeCreates.insert(seqNo);
+            }
         }
 
         auto parentDir = context.SS->PathsById.at(path->ParentPathId);
@@ -381,6 +386,8 @@ public:
         TKesusInfo::TPtr kesus = new TKesusInfo();
         kesus->Config.CopyFrom(config);
         kesus->Version = 1;
+        // SetConfig and PlanStep may run on opposite sides of a topic replacement.
+        kesus->CreationEventTopic = context.SS->GetSchemeObjectEventTopic(dstPath).Topic;
 
         const TTxState& txState = PrepareChanges(OperationId, parentPath.Base(), dstPath.Base(), kesus, acl, kesusChannelsBindings, context);
 

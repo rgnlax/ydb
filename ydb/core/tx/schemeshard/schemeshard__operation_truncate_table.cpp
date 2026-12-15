@@ -1,5 +1,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
+#include "schemeshard__table_events.h"
 
 #include "schemeshard_impl.h"
 
@@ -7,12 +9,21 @@
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/subdomain.h>
 
+#include <util/generic/algorithm.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace {
 
 using namespace NKikimr;
 using namespace NSchemeShard;
+
+bool HasCdcStream(TOperationContext& context, const TPath& path) {
+    return AnyOf(path.Base()->GetChildren(), [&](const auto& entry) {
+        const auto& child = context.SS->PathsById.at(entry.second);
+        return !child->Dropped() && child->IsCdcStream();
+    });
+}
 
 class TConfigureParts: public TSubOperationState {
     virtual const char* Name() const override final { return "TConfigureParts"; }
@@ -169,10 +180,21 @@ public:
         if (path->IsTable()) {
             auto table = context.SS->Tables.at(path.Base()->PathId);
             table->AlterVersion += 1;
-            context.SS->PersistTableAlterVersion(db, path.Base()->PathId, table);
+            if (table->IsAsyncReplica() && !path.Parent()->IsTableIndex()) {
+                table->MutableReplicationConfig().SetLastTruncateTxId(ui64(OperationId.GetTxId()));
+                context.SS->PersistTableAltered(db, path.Base()->PathId, table);
+            } else {
+                context.SS->PersistTableAlterVersion(db, path.Base()->PathId, table);
+            }
 
             // This check means that the table being processed is the main one.
             if (!path.Parent()->IsTableIndex()) {
+                if (txState->SchemeObjectEventTopic || (!table->IsAsyncReplica() && HasCdcStream(context, path))) {
+                    NKikimrSchemeObjectEvents::TTableTruncated change;
+                    change.SetBarrierTxId(ui64(OperationId.GetTxId()));
+                    change.SetSourceSchemaVersion(table->AlterVersion);
+                    EnqueueSchemeObjectEvent(context, db, path, ui64(step), std::move(change), txState->SchemeObjectEventTopic);
+                }
                 NTableIndexVersion::SyncChildIndexVersions(
                     path.Base(), table, table->AlterVersion,
                     OperationId, context, db
@@ -343,7 +365,16 @@ public:
         if (isColumnTable) {
             CreateColumnTableTransaction(tablePath, context);
         } else {
-            CreateRowTableTransaction(tablePath, context);
+            const auto& table = *context.SS->Tables.at(tablePath.Base()->PathId);
+            NSchemeObjectEvents::TEventTopicIdentity topic;
+            if (IsUserTablePath(tablePath) && !table.IsAsyncReplica() && !table.IsBackup && !table.IsRestore && !table.IsTemporary) {
+                topic = context.SS->GetSchemeObjectEventTopic(tablePath);
+            }
+            if (!topic && HasCdcStream(context, tablePath)) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Cannot truncate table with CDC streams without scheme object events");
+                return result;
+            }
+            CreateRowTableTransaction(tablePath, context, topic);
         }
 
         return result;
@@ -383,7 +414,7 @@ private:
         SetState(NextState());
     }
 
-    void CreateRowTableTransaction(TPath& tablePath, TProposeContext& context) {
+    void CreateRowTableTransaction(TPath& tablePath, TProposeContext& context, const NSchemeObjectEvents::TEventTopicIdentity& topic) {
         Y_ABORT_UNLESS(context.SS->Tables.contains(tablePath.Base()->PathId));
         TTableInfo::TPtr table = context.SS->Tables.at(tablePath.Base()->PathId);
         Y_ABORT_UNLESS(table->GetPartitions().size());
@@ -399,6 +430,7 @@ private:
 
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxTruncateTable, tablePath.Base()->PathId);
         txState.State = TTxState::ConfigureParts;
+        txState.SchemeObjectEventTopic = topic;
 
         for (const auto* shard : table->GetPartitions()) {
             auto shardIdx = shard->ShardIdx;
@@ -488,6 +520,12 @@ bool DfsOnTableChildrenTree(
 
         auto modifycheme = TransactionTemplate(workingDir, NKikimrSchemeOp::EOperationType::ESchemeOpTruncateTable);
         modifycheme.SetInternal(tx.GetInternal());
+        if (objectType == ESchemeObjectType::MainTable) {
+            modifycheme.MutableApplyIf()->CopyFrom(tx.GetApplyIf());
+            if (tx.HasExpectedReplicationOwnerPathId()) {
+                *modifycheme.MutableExpectedReplicationOwnerPathId() = tx.GetExpectedReplicationOwnerPathId();
+            }
+        }
         auto truncateTable = modifycheme.MutableTruncateTable();
         truncateTable->SetTableName(tableName);
         result.push_back(CreateTruncateTable(NextPartId(opId, result), modifycheme));
@@ -566,8 +604,15 @@ bool DfsOnTableChildrenTree(
                     }
 
                     case NKikimrSchemeOp::EPathType::EPathTypeCdcStream: {
-                        result = {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "Cannot truncate table with CDC streams")};
-                        return false;
+                        const auto& attrs = srcChildPath.Base()->AsyncReplication;
+                        const auto& stream = *context.SS->CdcStreams.at(childPathId);
+                        if (!attrs.IsMap() || !attrs["supports_truncate"].IsBoolean() || !attrs["supports_truncate"].GetBoolean()
+                            || !stream.SchemaChanges || stream.State != NKikimrSchemeOp::ECdcStreamStateReady)
+                        {
+                            result = {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "Cannot truncate table with CDC streams")};
+                            return false;
+                        }
+                        break;
                     }
 
                     case NKikimrSchemeOp::EPathType::EPathTypeSequence: {
@@ -677,6 +722,9 @@ TVector<ISubOperation::TPtr> CreateConsistentTruncateTable(TOperationId opId, co
     const bool isTable = mainTablePath.Base()->IsTable();
 
     if (isColumnTable) {
+        if (tx.HasExpectedReplicationOwnerPathId()) {
+            return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "Expected a row replica for TRUNCATE")};
+        }
         return {CreateTruncateTable(opId, tx)};
 
     } else if (isTable) {
@@ -684,8 +732,27 @@ TVector<ISubOperation::TPtr> CreateConsistentTruncateTable(TOperationId opId, co
             return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed, "Cannot truncate index")};
         }
 
+        const auto id = mainTablePath.Base()->PathId;
+        const auto& table = *context.SS->Tables.at(id);
+        if (table.IsAsyncReplica() || tx.HasExpectedReplicationOwnerPathId()) {
+            const auto& config = table.ReplicationConfig();
+            const auto owner = TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId());
+            if (!tx.GetInternal() || !owner.OwnerId || !owner.LocalPathId || !config.HasOwnerPathId()
+                || TPathId::FromProto(config.GetOwnerPathId()) != owner || !table.IsAsyncReplica()
+                || config.GetConsistencyLevel() != NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW
+                || table.IsWaitingImportReplica() || table.IsImportingReplica()
+                || !AnyOf(tx.GetApplyIf(), [&](const auto& guard) {
+                    return guard.GetPathOwnerId() == id.OwnerId && guard.GetPathId() == id.LocalPathId
+                        && guard.GetCheckEntityVersion() && guard.HasPathVersion();
+                }))
+            {
+                return {CreateReject(opId, NKikimrScheme::StatusPreconditionFailed,
+                    "Truncating a replica requires its owner, table id and schema version")};
+            }
+        }
+
         TVector<ISubOperation::TPtr> result;
-        DfsOnTableChildrenTree(opId, tx, context, mainTablePath.Base()->PathId, result, ESchemeObjectType::MainTable);
+        DfsOnTableChildrenTree(opId, tx, context, id, result, ESchemeObjectType::MainTable);
         return result;
 
     } else {

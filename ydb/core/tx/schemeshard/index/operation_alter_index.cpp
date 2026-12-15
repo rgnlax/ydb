@@ -1,6 +1,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard__table_events.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -44,6 +45,11 @@ public:
         TTableIndexInfo::TPtr indexData = context.SS->Indexes.at(path->PathId);
         context.SS->PersistTableIndex(db, path->PathId);
         context.SS->Indexes.Set(path->PathId, indexData->AlterData);
+        if (indexData->State != NKikimrSchemeOp::EIndexStateReady
+            && indexData->AlterData->State == NKikimrSchemeOp::EIndexStateReady)
+        {
+            PublishIndexCreated(context, db, TPath::Init(pathId, context.SS), step, OperationId.GetTxId());
+        }
 
         context.SS->ClearDescribePathCaches(path);
         context.OnComplete.PublishToSchemeBoard(OperationId, path->PathId);
@@ -157,7 +163,7 @@ public:
                 .IsTableIndex()
                 .NotUnderOperation();
 
-            if (!context.IsAllowedPrivateTables) {
+            if (!context.IsAllowedPrivateTables && !Transaction.HasExpectedReplicationOwnerPathId()) {
                 checks.IsCommonSensePath();
             }
 

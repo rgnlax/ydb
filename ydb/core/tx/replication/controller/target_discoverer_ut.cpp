@@ -86,6 +86,38 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_VALUES_EQUAL(toAdd.at(0).Kind, TReplication::ETargetKind::Table);
     }
 
+    Y_UNIT_TEST(NestedDiscoveryRejectsTopicReplacingTable) {
+        // given
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableTopicReplication(true);
+        TEnv env(flags);
+        env.CreateTable("/Root", *MakeTableDescription(DummyTable()));
+        auto config = CreateConfig({{"/Root/Table", "/Root/Replica"}});
+        config.MutableConsistencySettings()->MutableRow();
+        config.SetInitialScan(true);
+        config.SetNestedTableOnly(true);
+        const auto discover = [&] {
+            env.GetRuntime().Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
+            return env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
+        };
+        UNIT_ASSERT(discover()->Get()->IsSuccess());
+
+        // when
+        const auto drop = env.Send<TEvYdbProxy::TEvDropTableResponse>(env.GetYdbProxy(),
+            new TEvYdbProxy::TEvDropTableRequest("/Root/Table", {}));
+        UNIT_ASSERT_C(drop->Get()->Result.IsSuccess(), drop->Get()->Result.GetIssues().ToString());
+        auto topic = DummyTopic();
+        topic.Name = "Table";
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *MakeTopicDescription(topic)), NMsgBusProxy::MSTATUS_OK);
+        const auto result = discover();
+
+        // then
+        UNIT_ASSERT(!result->Get()->IsSuccess());
+        UNIT_ASSERT(result->Get()->ToAdd.empty());
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Failed.size(), 1);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(), "requires a row table");
+    }
+
     Y_UNIT_TEST(IndexedTable) {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
@@ -290,6 +322,49 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
         UNIT_ASSERT_VALUES_EQUAL(toAdd.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(toAdd.at(0).Config->GetSrcPath(), "/Root/Dir/Table");
         UNIT_ASSERT_VALUES_EQUAL(toAdd.at(0).Config->GetDstPath(), "/Root/Replicated/Dir/Table");
+    }
+
+    Y_UNIT_TEST(DiscoveryDoesNotEnterMappedTenant) {
+        // given
+        TEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        auto& mapping = *runtime.GetAppData().ReplicationConfig.AddDatabaseMappings();
+        mapping.SetSourceEndpoint("localhost:2136");
+        mapping.SetSourceDirectory("/Root");
+        mapping.SetDestinationDirectory("/Root/dbdst");
+        auto config = CreateConfig({{"/Root", "/Root/dbdst"}});
+        config.MutableSrcConnectionParams()->SetEndpoint(mapping.GetSourceEndpoint());
+        config.MutableSrcConnectionParams()->SetDatabase("/Root");
+        UNIT_ASSERT_VALUES_EQUAL(env.CreateTable("/Root", *MakeTableDescription(DummyTable())),
+            NMsgBusProxy::MSTATUS_OK);
+
+        auto observer = runtime.AddObserver<TEvYdbProxy::TEvListDirectoryRequest>(
+            [&](TEvYdbProxy::TEvListDirectoryRequest::TPtr& ev) {
+                const auto& path = std::get<0>(ev->Get()->GetArgs());
+                UNIT_ASSERT_VALUES_EQUAL(path, "/Root");
+                std::vector<NYdb::NScheme::TSchemeEntry> children(2);
+                children[0].Name = "Table";
+                children[0].Type = NYdb::NScheme::ESchemeEntryType::Table;
+                children[1].Name = "tenant";
+                children[1].Type = NYdb::NScheme::ESchemeEntryType::SubDomain;
+                runtime.Send(new IEventHandle(ev->Sender, env.GetYdbProxy(),
+                    new TEvYdbProxy::TEvListDirectoryResponse(
+                        NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), NYdb::NScheme::TSchemeEntry(), std::move(children)),
+                    0, ev->Cookie));
+                ev.Reset();
+            });
+
+        // when
+        runtime.Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config,
+            "/Root/.metadata/scheme_object_events"));
+        const auto result = runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(
+            env.GetSender(), TDuration::Minutes(1));
+
+        // then
+        UNIT_ASSERT(result && result->Get()->IsSuccess());
+        const auto& targets = result->Get()->ToAdd;
+        UNIT_ASSERT_VALUES_EQUAL(targets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(targets.front().Config->GetDstPath(), "/Root/dbdst/Table");
     }
 
     Y_UNIT_TEST(InternalObjects) {
@@ -555,13 +630,17 @@ Y_UNIT_TEST_SUITE(TargetDiscoverer) {
 
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableTopicReplication(true);
+        flags.FeatureFlags.SetEnableTopicSchemaReplication(true);
         TEnv enabled(flags);
+        enabled.GetRuntime().GetAppData().ReplicationConfig.SetEnableIndependentTopicMirrorsInGlobalCatalog(true);
         enabled.CreateTopic("/Root", *MakeTopicDescription(DummyTopic()));
         result = discover(enabled, false);
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.front().Kind, TReplication::ETargetKind::Topic);
         result = discover(enabled, true);
         UNIT_ASSERT(!result->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Failed.front().Error.GetIssues().ToOneLineString(),
+            "Topic replication supports row consistency only");
         result = discover(enabled, false, true);
         UNIT_ASSERT(result->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->ToAdd.front().Kind, TReplication::ETargetKind::Topic);

@@ -1,3 +1,4 @@
+#include "cdc_schema_change.h"
 #include "datashard_cdc_stream_common.h"
 #include "datashard_impl.h"
 #include "datashard_locks_db.h"
@@ -116,6 +117,8 @@ public:
         if (tableInfo->NeedSchemaSnapshots()) {
             DataShard.AddSchemaSnapshot(pathId, schemaVersion, op->GetStep(), op->GetTxId(), txc, ctx);
         }
+
+        PersistCdcSchemaChange(DataShard, txc, op, pathId, *tableInfo, &schemeTx.GetCreateCdcStreamNotice().GetChangefeedBarrier());
 
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
         op->Result()->SetStepOrderId(op->GetStepOrder().ToPair());

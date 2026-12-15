@@ -82,23 +82,24 @@ bool CheckColumnFamilySettings(
         return false;
     }
 
-    const auto& expectedData = expected.GetStorageConfig().GetData();
-    const auto& expectedMedia = expectedData.GetPreferredPoolKind();
-    if (!expectedMedia || expectedData.GetAllowOtherKinds()) {
-        return true;
-    }
-
-    const auto& actualData = actual.GetStorageConfig().GetData();
-    const auto& actualMedia = actualData.GetPreferredPoolKind();
-    if (expectedMedia == actualMedia && !actualData.GetAllowOtherKinds()) {
-        return true;
-    }
-
-    error = TStringBuilder() << "Column family media mismatch"
-        << ": name: " << name
-        << ", expected: " << expectedMedia
-        << ", got: " << actualMedia;
-    return false;
+    const auto checkMedia = [&](TStringBuf field, const auto& required, const auto& current) {
+        const auto& kind = required.GetPreferredPoolKind();
+        if (required.GetAllowOtherKinds() || kind.empty()
+            || (!current.GetAllowOtherKinds() && current.GetPreferredPoolKind() == kind))
+        {
+            return true;
+        }
+        error = TStringBuilder() << "Column family media mismatch"
+            << ": name: " << name << ", field: " << field
+            << ", expected: " << kind << ", got: " << current.GetPreferredPoolKind()
+            << ", allows other kinds: " << current.GetAllowOtherKinds();
+        return false;
+    };
+    const auto& required = expected.GetStorageConfig();
+    const auto& current = actual.GetStorageConfig();
+    return checkMedia("data", required.GetData(), current.GetData())
+        && checkMedia("tablet_commit_log0", required.GetSysLog(), current.GetSysLog())
+        && checkMedia("tablet_commit_log1", required.GetLog(), current.GetLog());
 }
 
 bool AreLiteralDefaultsEqual(
@@ -295,6 +296,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         Ydb::Table::CreateTableRequest scheme;
         const auto description = result.GetTableDescription();
+        // A table target was admitted as a row table. Its path may have been
+        // replaced between discovery and the controller's create attempt.
+        if (Kind == TReplication::ETargetKind::Table && description.GetStoreType() != NYdb::NTable::EStoreType::Row) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Replication source is no longer a row table");
+        }
         description.SerializeTo(scheme);
 
         // SDK table descriptions do not retain literal defaults when serialized.
@@ -727,8 +733,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {
         const auto& config = table.GetReplicationConfig();
-        if (StrictOwnership && Kind == TReplication::ETargetKind::Table) {
-            // Schema sync creates and never adopts: only a table carrying this replication's mark is ours.
+        if (StrictOwnership && Kind == TReplication::ETargetKind::Table && !NeedsSwitchover(table)) {
+            // Strict targets may only resume a table with this replication's mark.
             return HasOwnMark(table);
         }
         // Tables without an owner keep the legacy behavior.
@@ -1573,7 +1579,9 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
         IsSwitchover(replication->GetConfig()),
         target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString(),
-        IsSchemaSync(replication->GetConfig()), probeOnly);
+        IsSchemaSync(replication->GetConfig()) || replication->GetConfig().GetNestedTableOnly()
+            || (target->GetKind() == TReplication::ETargetKind::Table && replication->CanReplicateColumnConstraints()),
+        probeOnly);
 }
 
 IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,

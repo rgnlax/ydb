@@ -301,6 +301,7 @@ void TSSProxyActor::HandleModifyScheme(
 std::unique_ptr<TEvSSProxy::TEvModifySchemeRequest>
 CreateModifySchemeRequestForAlterVolume(
     TString path,
+    ui64 pathOwnerId,
     ui64 pathId,
     ui64 version,
     const NKikimrBlockStore::TVolumeConfig& volumeConfig)
@@ -326,6 +327,7 @@ CreateModifySchemeRequestForAlterVolume(
 
     op->MutableVolumeConfig()->CopyFrom(volumeConfig);
     auto* applyIf = modifyScheme.MutableApplyIf()->Add();
+    applyIf->SetPathOwnerId(pathOwnerId);
     applyIf->SetPathId(pathId);
     applyIf->SetPathVersion(version);
 

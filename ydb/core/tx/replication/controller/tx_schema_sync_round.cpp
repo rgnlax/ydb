@@ -4,6 +4,7 @@
 #include <ydb/core/protos/replication.pb.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/is_in.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -15,6 +16,7 @@ class TController::TTxSchemaSyncRoundResult: public TTxBase {
     TInstant Now;
     bool WalkAgain = false;
     bool FellBack = false;
+    bool ResumeCommits = false;
 
 public:
     explicit TTxSchemaSyncRoundResult(TController* self, TEvPrivate::TEvSchemaRoundResult::TPtr& ev)
@@ -46,6 +48,18 @@ public:
             return true;
         }
 
+        // A successful walk can add or remove a table and its index targets. Keep the
+        // poller outstanding until CommitWrites (including retries) finishes with the old set.
+        NIceDb::TNiceDb db(txc.DB);
+        auto& state = Replication->GetSchemaSync();
+        if (result.Success && result.Walked && Self->CommittingTxId) {
+            state.PendingCommitWalk = true;
+            db.Table<Schema::SchemaSync>().Key(rid).Update<Schema::SchemaSync::PendingCommitWalk>(true);
+            Self->DeferredSchemaRound = std::move(Ev);
+            Replication.Reset();
+            return true;
+        }
+
         const auto now = ctx.Now();
         Now = now;
         Replication->FinishSchemaRound(now, result.Success);
@@ -55,9 +69,6 @@ public:
         {
             return true;
         }
-
-        NIceDb::TNiceDb db(txc.DB);
-        auto& state = Replication->GetSchemaSync();
 
         if (!result.Success) {
             YDB_LOG_ERROR_CTX(ctx, "Schema sync round failed", {"rid", rid}, {"error", result.Error});
@@ -81,6 +92,9 @@ public:
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
             state.NotReplicated = result.NotReplicated;
+            // Keep the fence even across another restart between the commit ACK
+            // and the replacement walk. Only a successful walk can release it.
+            ResumeCommits = std::exchange(state.PendingCommitWalk, false);
         }
 
         state.RoundIssue.clear();
@@ -107,6 +121,9 @@ public:
             }
             Replication->Progress(ctx);
             Self->MaybeResumeDeferredAlter(Replication->GetId(), ctx);
+            if (ResumeCommits) {
+                Self->RunTxHeartbeat(ctx);
+            }
         }
     }
 
@@ -196,8 +213,8 @@ private:
         }
     }
 
-    // Never Block: that would remove the target and drop the destination topic.
-    void FailTopicTarget(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
+    // Blocking a join removes its target. An established replica must keep its data.
+    void FailCatalogTarget(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
         auto* target = Replication->FindTarget(object.TargetId);
         if (!target || target->GetDstState() == TReplication::EDstState::Error
             || target->GetDstState() == TReplication::EDstState::Removing)
@@ -206,7 +223,7 @@ private:
         }
         const auto rid = Replication->GetId();
         target->SetDstState(TReplication::EDstState::Error);
-        target->SetIssue(TStringBuilder() << "Source topic cannot be followed: " << reason);
+        target->SetIssue(TStringBuilder() << "Source " << ObjectNoun(object) << " cannot be followed: " << reason);
         Self->SetReplicationError(*Replication, *target);
         object.Issue = target->GetIssue();
         PersistSchemaObject(db, rid, object);
@@ -216,14 +233,34 @@ private:
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
-        YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed", {"rid", rid}, {"tid", target->GetId()},
+        YDB_LOG_ERROR_CTX(ctx, "Source object cannot be followed", {"rid", rid}, {"tid", target->GetId()},
             {"srcPath", object.SrcPath}, {"reason", reason});
+    }
+
+    void ConfirmStreamCheck(NIceDb::TNiceDb& db, TSchemaObject& object, ui64 roundId, const TActorContext& ctx) {
+        auto& check = object.StreamCheck;
+        if (!check || check->RoundId != roundId) {
+            return;
+        }
+        const auto* target = Replication->FindTarget(object.TargetId);
+        if (!target || !target->IsExpectedWorkerRegistar(check->Registrar) || target->CanStartWorkers()) {
+            check.reset();
+            return;
+        }
+
+        using EPhase = TSchemaObject::TStreamCheck::EPhase;
+        if (check->Phase == EPhase::SecondMismatch) {
+            check.reset();
+            FailCatalogTarget(db, object, "Replication changefeed missing or replaced on the same table generation", ctx);
+        } else {
+            check->Phase = EPhase::TableConfirmed;
+        }
     }
 
     // The stored count is the one acted on: a restart re-runs the alter, which only adds up to it.
     void FollowPartitions(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
         if (object.Kind != TReplication::ETargetKind::Topic || seen.PartitionCount <= object.PartitionCount
-            || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
+            || Replication->HasGlobalCatalog() || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
         {
             return;
         }
@@ -285,6 +322,12 @@ private:
         for (const auto& check : result.Absent) {
             gone[check.SrcPath] = check.Gone;
         }
+        if (auto& probe = state.EventProbe; probe && probe->RoundId == result.RoundId) {
+            const auto* seen = seenByPath.Value(probe->SrcPath, nullptr);
+            probe->Gone = gone.Value(probe->SrcPath, false) || (seen && seen->Finished
+                && (seen->Kind != probe->Kind || seen->Identity != probe->SrcIdentity));
+            probe->Unsupported = IsIn(result.NotReplicated, probe->SrcPath);
+        }
 
         // Rows leaving: erase the finished ones, push the others on (a create may have finished meanwhile).
         TVector<ui64> leaving;
@@ -314,6 +357,9 @@ private:
             const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
             if (seen && seen->Identity == object.SrcIdentity) {
                 FailHeldTargets(db, object, result.RoundId, ctx);
+                if (seen->Kind == TReplication::ETargetKind::Table && seen->Finished && !seen->Targets.empty()) {
+                    ConfirmStreamCheck(db, object, result.RoundId, ctx);
+                }
                 matched.insert(object.SrcPath);
                 if (object.MissingCount) {
                     object.MissingCount = 0;
@@ -322,7 +368,7 @@ private:
                 if (!object.TargetId) {
                     retry.push_back(id);
                 } else if (seen->Issue) {
-                    FailTopicTarget(db, object, seen->Issue, ctx);
+                    FailCatalogTarget(db, object, seen->Issue, ctx);
                 } else {
                     FollowPartitions(db, object, *seen, ctx);
                 }

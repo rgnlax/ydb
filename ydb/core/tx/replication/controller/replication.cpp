@@ -22,6 +22,7 @@
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/ptr.h>
@@ -113,7 +114,8 @@ class TReplication::TImpl: public TLagProvider {
 
     bool CanApplyResolvedCredentials() const {
         // DROP still needs source credentials to remove retained streams after DONE.
-        return State != EState::Done && (DesiredState != EState::Done || State == EState::Removing)
+        return State != EState::Done && (DesiredState != EState::Done || State == EState::Removing
+            || (State == EState::Ready && ResolvingGlobalDrain))
             && (State != EState::Removing || HasSourceStreams());
     }
 
@@ -173,7 +175,8 @@ class TReplication::TImpl: public TLagProvider {
 
     // The version alone may skip the walk only when nothing waits for a round's decision.
     bool IsWalkDue(TInstant now) const {
-        if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaRoundRequested || !HeldTargets.empty()
+        if (!SchemaSync.InitialRoundDone || !SchemaSync.Version || SchemaSync.PendingCommitWalk
+            || SchemaRoundRequested || !HeldTargets.empty()
             || VersionCoversScope != true)
         {
             return true;
@@ -199,7 +202,11 @@ class TReplication::TImpl: public TLagProvider {
         if (SchemaPoller || !YdbProxy || DesiredState == EState::Done) {
             return;
         }
-        if (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused)) {
+        // A deferred PAUSE can still need a walk lost during a controller reboot
+        // to unblock a write committed before an outstanding schema barrier.
+        if (SchemaSync.InitialRoundDone && (State == EState::Paused
+            || (DesiredState == EState::Paused && !SchemaSync.PendingCommitWalk)))
+        {
             return;
         }
 
@@ -216,17 +223,23 @@ class TReplication::TImpl: public TLagProvider {
         for (const auto& target : Config.GetSpecific().GetTargets()) {
             request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
         }
-        for (const auto& [_, object] : SchemaSync.Objects) {
+        for (auto& [_, object] : SchemaSync.Objects) {
             if (object.State == ESchemaObjectState::Active) {
-                request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
+                if (object.StreamCheck) {
+                    object.StreamCheck->RoundId = SchemaRoundId + 1;
+                }
+                request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind,
+                    object.Kind == ETargetKind::Table && (object.StreamCheck || HeldTargets.contains(object.TargetId))});
             }
         }
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
+        if (auto& probe = SchemaSync.EventProbe; probe && !(probe->Gone && probe->Kind == ETargetKind::Topic)) {
+            probe->RoundId = SchemaRoundId + 1;
+            request.Probe.emplace(probe->SrcPath, probe->Kind);
+        }
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
-        request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
-            == NKikimrReplication::TConsistencySettings::kRow;
         if (request.FollowTopics) {
             // The consumer name does not affect the check.
             request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
@@ -305,7 +318,7 @@ public:
         paths.reserve(Targets.size());
         for (const auto& [_, target] : Targets) {
             // State changes must take effect in retries of an in-flight commit.
-            if (target->GetDstState() != EDstState::Removing) {
+            if (target->ParticipatesInGlobalWrites()) {
                 paths.push_back(target->GetDstPath());
             }
         }
@@ -313,11 +326,11 @@ public:
     }
 
     void Progress(const TActorContext& ctx) {
-        if (State == EState::Done) {
+        if (State == EState::Done || (State == EState::Error && DesiredState == EState::Done)) {
             return;
         }
 
-        if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused)) {
+        if (DesiredState == EState::Done && (State == EState::Ready || State == EState::Paused) && !ResolvingGlobalDrain) {
             // Forced DONE only needs local destination cleanup. In particular,
             // unresolved source credentials must not prevent it after restart.
             if (!YdbProxy && HasSchemaSyncStreamWork()) {
@@ -376,11 +389,24 @@ public:
             }
         }
 
+        if (ResolvingGlobalDrain) {
+            ResolvingGlobalDrain = false;
+            return ProgressTargets(ctx);
+        }
+
         switch (State) {
         case EState::Ready:
         case EState::Paused:
             if (IsSchemaSync(Config)) {
-                // The catalog is the only source of targets: the discoverer never runs.
+                if (SchemaSync.InitialRoundDone && !TargetDiscoveryComplete && !TargetDiscoverer) {
+                    if (!MakeEventsTargetSrcPath(Config, Database) || AnyOf(Targets, [](const auto& item) {
+                        return item.second->GetKind() == ETargetKind::SchemeObjectEvents;
+                    })) {
+                        TargetDiscoveryComplete = true;
+                    } else {
+                        DiscoverTargets(ctx);
+                    }
+                }
                 ProgressSchemaSync(ctx);
                 return ProgressTargets(ctx);
             }
@@ -415,6 +441,9 @@ public:
     }
 
     void SetState(EState state, TString issue = {}) {
+        if (state != EState::Ready) {
+            ResolvingGlobalDrain = false;
+        }
         State = state;
         Issue = TruncatedIssue(issue);
     }
@@ -449,6 +478,18 @@ public:
     void SetConfig(NKikimrReplication::TReplicationConfig&& config) {
         KeepResourceId(Config, config);
         config.SetInitialScan(Config.GetInitialScan());
+        if (Config.GetNestedTableOnly()) {
+            config.SetNestedTableOnly(true);
+        } else {
+            config.ClearNestedTableOnly();
+        }
+        // A rolling upgrade, credentials change or PAUSE must not change the
+        // interpretation of in-flight TxIds or existing stream capabilities.
+        if (Config.GetConsistencySettings().GetGlobal().GetExactSchemaVersions()) {
+            config.MutableConsistencySettings()->MutableGlobal()->SetExactSchemaVersions(true);
+        } else if (config.GetConsistencySettings().HasGlobal()) {
+            config.MutableConsistencySettings()->MutableGlobal()->ClearExactSchemaVersions();
+        }
         if (Config.HasSchemaSync()) {
             config.MutableSchemaSync()->CopyFrom(Config.GetSchemaSync());
         } else {
@@ -472,6 +513,7 @@ public:
     }
 
     void ResetCredentials(const TActorContext& ctx) {
+        ResolvingGlobalDrain = false;
         ++CredentialsRevision;
         TargetDiscoveryComplete = false;
         StopTargetDescribers(ctx);
@@ -535,6 +577,8 @@ private:
     EState State = EState::Ready;
     TString Issue;
     EState DesiredState = EState::Ready;
+    ui64 DoneDrainStep = 0;
+    bool ResolvingGlobalDrain = false;
     ui64 NextTargetId = 1;
     THashMap<ui64, TTarget> Targets;
     THashSet<ui64> PendingAlterTargets;
@@ -631,6 +675,45 @@ TVector<TReplication::ITarget*> TReplication::GetTargets() const {
     return Impl->GetTargets();
 }
 
+bool TReplication::HasTableTargets() const {
+    return AnyOf(Impl->Targets, [](const auto& item) {
+        return item.second->GetKind() == ETargetKind::Table || item.second->GetKind() == ETargetKind::IndexTable;
+    });
+}
+
+bool TReplication::HasGlobalCatalog() const {
+    return IsSchemaSync(Impl->Config) && Impl->Config.GetConsistencySettings().HasGlobal();
+}
+
+bool TReplication::HasExactSchemaVersions() const {
+    return Impl->Config.GetConsistencySettings().GetGlobal().GetExactSchemaVersions();
+}
+
+bool TReplication::DrainsGlobalWrites() const {
+    return Impl->DesiredState == EState::Done && (HasGlobalCatalog() || HasExactSchemaVersions());
+}
+
+ui64 TReplication::GetDoneDrainStep() const {
+    return Impl->DoneDrainStep;
+}
+
+void TReplication::SetDoneDrainStep(ui64 step) {
+    Impl->DoneDrainStep = step;
+}
+
+void TReplication::ResolveGlobalDrainSource(const TActorContext& ctx) {
+    if (!Impl->YdbProxy && Impl->DesiredState == EState::Done && Impl->State == EState::Ready) {
+        Impl->ResolvingGlobalDrain = true;
+        Impl->Progress(ctx);
+    }
+}
+
+bool TReplication::WaitsForCatalogWalk() const {
+    // DONE retires source lookups. Drain writes for the existing targets and
+    // leave the walk pending until DONE erases the catalog or STANDBY resumes it.
+    return Impl->SchemaSync.PendingCommitWalk && Impl->DesiredState != EState::Done;
+}
+
 TVector<TString> TReplication::GetTargetTablePaths() const {
     return Impl->GetTargetTablePaths();
 }
@@ -648,7 +731,11 @@ bool TReplication::IsExpectedTargetDiscoverer(const TActorId& actorId) const {
         return false;
     }
 
-    return Impl->Targets.empty() && Impl->DesiredState != EState::Done;
+    return Impl->DesiredState != EState::Done && (Impl->Targets.empty() || IsSchemaSync(Impl->Config));
+}
+
+bool TReplication::IsDiscoveringTargets() const {
+    return bool(Impl->TargetDiscoverer);
 }
 
 void TReplication::FinishTargetDiscovery() {
@@ -723,6 +810,9 @@ void TReplication::SetDesiredState(EState state) {
         // Even a deferred DONE retires source lookups immediately. A subsequent
         // DROP may need fresh lookups before the deferred reset has run.
         ++Impl->CredentialsRevision;
+    }
+    if (state != EState::Done) {
+        Impl->ResolvingGlobalDrain = false;
     }
     Impl->DesiredState = state;
 }
@@ -972,6 +1062,21 @@ bool IsSwitchover(const NKikimrReplication::TReplicationConfig& config) {
 
 bool IsSchemaSync(const NKikimrReplication::TReplicationConfig& config) {
     return config.GetSchemaSync().GetEnabled();
+}
+
+bool TReplication::CanReplicateColumnConstraints() const {
+    const auto& flags = AppData()->FeatureFlags;
+    return flags.GetEnableAsyncReplicationColumnConstraints()
+        && flags.GetEnableAsyncReplicationSchemaChanges()
+        && flags.GetEnableSchemeObjectEvents()
+        && flags.GetEnableAddColumsWithDefaults()
+        && flags.GetEnableSetColumnConstraint()
+        && (IsSchemaSync(GetConfig()) || GetConfig().GetNestedTableOnly() || flags.GetEnableAsyncReplicationTableOwnership())
+        && AnyOf(GetTargets(), [](const auto* target) {
+            return target->GetKind() == ETargetKind::SchemeObjectEvents
+                && target->GetDstState() != EDstState::Error
+                && target->GetStreamState() != EStreamState::Error;
+        });
 }
 
 TReplication::EState InitialReplicationState(const NKikimrReplication::TReplicationConfig& config) {

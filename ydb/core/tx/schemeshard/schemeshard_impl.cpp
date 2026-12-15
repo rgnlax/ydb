@@ -17,10 +17,14 @@
 #include <ydb/core/base/logoblob.h>
 #include <ydb/core/base/metadata.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/scheme_object_events/database.h>
 #include <ydb/core/base/tx_processing.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/api/service.h>
+#endif
 #include <ydb/core/protos/auth.pb.h>
 #include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
@@ -1714,10 +1718,95 @@ TString TSchemeShard::PathToString(TPathElement::TPtr item) {
     return path.PathString();
 }
 
+bool TSchemeShard::IsDatabaseReplica(const TPath& path) const {
+    if (!AppData()->FeatureFlags.GetEnableSchemeObjectEvents() || !path.Base()->IsDomainRoot()
+        || (IsDomainSchemeShard && path.Base()->IsRoot()))
+    {
+        return false;
+    }
+    if (SubDomains.at(path.Base()->PathId)->DatabaseReplicationOwner) {
+        return true;
+    }
+    return AnyOf(AppData()->ReplicationConfig.GetExistingDatabaseMappings(), [&](const auto& mapping) {
+        return mapping.GetDestinationDatabase() == path.PathString() && mapping.GetDestinationOwner()
+            && TPathId::FromProto(mapping.GetDestinationId()) == path.GetDomainKey();
+    });
+}
+
+void TSchemeShard::PersistDatabaseOwnerState(NIceDb::TNiceDb& db, const TPathId& pathId, const NKikimrScheme::TDatabaseOwnerState& state) {
+    auto& domain = *SubDomains.at(pathId);
+    domain.DatabaseOwnerState = state;
+    if (auto alter = domain.GetAlter()) {
+        alter->DatabaseOwnerState = state;
+    }
+    db.Table<Schema::SubDomains>().Key(pathId.LocalPathId).Update(
+        NIceDb::TUpdate<Schema::SubDomains::DatabaseOwnerState>(state.SerializeAsString()));
+}
+
+static constexpr char DatabaseOwnerMismatch[] = "Database replication owner or generation changed";
+
+std::pair<NKikimrScheme::EStatus, TString> TSchemeShard::CheckDatabaseReplicationOwner(
+        const NKikimrSchemeOp::TModifyScheme& scheme, const TPath& path) const
+{
+    const auto* guard = NSchemeObjectEvents::GetDatabaseReplicationGuard(scheme);
+    if (!guard) {
+        return {NKikimrScheme::StatusSuccess, {}};
+    }
+    if (path.IsResolved() && path.Base()->IsRoot()
+        && (!guard->HasDestinationId() || scheme.GetOperationType() != NKikimrSchemeOp::ESchemeOpModifyACL))
+    {
+        return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
+    }
+    return CheckDatabaseReplicationOwner(*guard, path);
+}
+
+std::pair<NKikimrScheme::EStatus, TString> TSchemeShard::CheckDatabaseReplicationOwner(
+        const NKikimrSchemeOp::TReplicateDatabase& guard, const TPath& path) const
+{
+    if (!path.IsResolved() || path.IsDeleted() || !path.Base()->IsDomainRoot() || (path.Base()->IsRoot() && IsDomainSchemeShard)
+        || !SubDomains.contains(path.Base()->PathId))
+    {
+        return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
+    }
+
+    const auto destinationId = GetDomainKey(path.Base()->PathId);
+    if (guard.HasDestinationId() && TPathId::FromProto(guard.GetDestinationId()) != destinationId) {
+        return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
+    }
+    const auto& domain = *SubDomains.at(path.Base()->PathId);
+    if (domain.DatabaseOwnerState.GetRevoked()) {
+        return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
+    }
+    // A transfer can start after a successful Describe. Until it commits
+    // or rolls back both Describe and Propose must tell the caller to retry.
+    if (domain.DatabaseOwnerState.GetPendingTxId() || (path.Base()->IsRoot() && PendingDatabaseOwnerTxId)) {
+        return {NKikimrScheme::StatusMultipleModifications, "Database ownership transfer is pending"};
+    }
+    if (domain.DatabaseReplicationOwner) {
+        if (domain.DatabaseReplicationOwner != guard.GetReplicationOwner() || !domain.ConfirmedDatabaseOwner
+            || domain.ConfirmedDatabaseOwner != path.Base()->Owner)
+        {
+            return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
+        }
+    } else {
+        const auto* mapping = NSchemeObjectEvents::FindExistingDatabaseMapping(AppData()->ReplicationConfig,
+            guard, path.PathString(), destinationId);
+        if (guard.GetReplicationOwner() || !mapping || path.Base()->Owner != (domain.ConfirmedDatabaseOwner
+            ? domain.ConfirmedDatabaseOwner : mapping->GetDestinationOwner()))
+        {
+            return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
+        }
+    }
+    return {NKikimrScheme::StatusSuccess, {}};
+}
+
 bool TSchemeShard::CheckApplyIf(const NKikimrSchemeOp::TModifyScheme& scheme, TString& errStr, std::optional<TPathElement::EPathType> pathType) {
     const auto& conditions = scheme.GetApplyIf();
 
     for (const auto& item: conditions) {
+        if (item.HasReplicateDatabase() && item.HasPathId() && !item.GetPathId()) {
+            continue;
+        }
         if (item.HasPathOwnerId() && !item.HasPathId()) {
             errStr = "fail user constraint in ApplyIf section: PathOwnerId requires PathId";
             return false;
@@ -2807,6 +2896,8 @@ void TSchemeShard::PersistSubDomain(NIceDb::TNiceDb& db, const TPathId& pathId, 
 
     db.Table<Schema::SubDomains>().Key(pathId.LocalPathId).Update(
         NIceDb::TUpdate<Schema::SubDomains::AlterVersion>(subDomain.GetVersion()),
+        NIceDb::TUpdate<Schema::SubDomains::DatabaseReplicationOwner>(subDomain.DatabaseReplicationOwner),
+        NIceDb::TUpdate<Schema::SubDomains::ConfirmedDatabaseOwner>(subDomain.ConfirmedDatabaseOwner),
         NIceDb::TUpdate<Schema::SubDomains::PlanResolution>(subDomain.GetPlanResolution()),
         NIceDb::TUpdate<Schema::SubDomains::TimeCastBuckets>(subDomain.GetTCB()),
         NIceDb::TUpdate<Schema::SubDomains::ResourcesDomainOwnerPathId>(subDomain.GetResourcesDomainId().OwnerId),
@@ -3082,7 +3173,9 @@ void TSchemeShard::PersistTxState(NIceDb::TNiceDb& db, const TOperationId opId) 
     Y_ABORT_UNLESS(txState.TxType != TTxState::TxInvalid);
     Y_ABORT_UNLESS(txState.State != TTxState::Invalid);
     TString extraData;
-    if (txState.TxType == TTxState::TxDropReplication || txState.TxType == TTxState::TxDropReplicationCascade) {
+    if (txState.TxType == TTxState::TxDropBlockStoreVolume || txState.TxType == TTxState::TxCreateSolomonVolume) {
+        extraData = txState.PendingServiceChange;
+    } else if (txState.TxType == TTxState::TxDropReplication || txState.TxType == TTxState::TxDropReplicationCascade) {
         if (txState.ReplicationSourceCleanup != NKikimrReplication::SOURCE_CLEANUP_POLICY_DROP) {
             NKikimrSchemeOp::TDrop drop;
             drop.SetReplicationSourceCleanup(txState.ReplicationSourceCleanup);
@@ -3153,6 +3246,14 @@ void TSchemeShard::PersistTxState(NIceDb::TNiceDb& db, const TOperationId opId) 
                 NIceDb::TUpdate<Schema::TxInFlightV2::NeedSyncHive>(txState.NeedSyncHive),
                 NIceDb::TUpdate<Schema::TxInFlightV2::LoadSplitLineage>(txState.LoadSplitLineage)
                 );
+
+    if (const auto& topic = txState.SchemeObjectEventTopic) {
+        db.Table<Schema::TxInFlightV2>().Key(opId.GetTxId(), opId.GetSubTxId()).Update(
+            NIceDb::TUpdate<Schema::TxInFlightV2::EventDomainOwnerId>(topic.Domain.OwnerId),
+            NIceDb::TUpdate<Schema::TxInFlightV2::EventDomainLocalId>(topic.Domain.LocalPathId),
+            NIceDb::TUpdate<Schema::TxInFlightV2::EventTopicOwnerId>(topic.Topic.OwnerId),
+            NIceDb::TUpdate<Schema::TxInFlightV2::EventTopicLocalId>(topic.Topic.LocalPathId));
+    }
 
     for (const auto& shardOp : txState.Shards) {
         PersistUpdateTxShard(db, opId, shardOp.Idx, shardOp.Operation);
@@ -3624,6 +3725,7 @@ void TSchemeShard::PersistTableIsRestore(NIceDb::TNiceDb& db, const TPathId path
 }
 
 void TSchemeShard::PersistTableAltered(NIceDb::TNiceDb& db, const TPathId pathId, const TTableInfo::TPtr tableInfo) {
+    UpdateSequenceDefaults(pathId, *tableInfo);
     TString partitionConfig;
     Y_PROTOBUF_SUPPRESS_NODISCARD tableInfo->PartitionConfig().SerializeToString(&partitionConfig);
 
@@ -4700,7 +4802,8 @@ void TSchemeShard::PersistBlockStoreVolume(NIceDb::TNiceDb& db, TPathId pathId, 
     db.Table<Schema::BlockStoreVolumes>().Key(pathId.LocalPathId).Update(
         NIceDb::TUpdate<Schema::BlockStoreVolumes::VolumeConfig>(volumeConfig),
         NIceDb::TUpdate<Schema::BlockStoreVolumes::AlterVersion>(volume->AlterVersion),
-        NIceDb::TUpdate<Schema::BlockStoreVolumes::MountToken>(volume->MountToken));
+        NIceDb::TUpdate<Schema::BlockStoreVolumes::MountToken>(volume->MountToken),
+        NIceDb::TUpdate<Schema::BlockStoreVolumes::ReplicaDiskId>(volume->ReplicaDiskId));
 }
 
 void TSchemeShard::PersistBlockStoreVolumeMountToken(NIceDb::TNiceDb& db, TPathId pathId, const TBlockStoreVolumeInfo::TPtr volume)
@@ -5156,6 +5259,8 @@ void TSchemeShard::PersistKesusInfo(NIceDb::TNiceDb& db, TPathId pathId, const T
     if (IsLocalId((pathId))) {
         db.Table<Schema::KesusInfos>().Key(pathId.LocalPathId).Update(
             NIceDb::TUpdate<Schema::KesusInfos::Config>(config),
+            NIceDb::TUpdate<Schema::KesusInfos::CreationTopicOwnerId>(kesus->CreationEventTopic.OwnerId),
+            NIceDb::TUpdate<Schema::KesusInfos::CreationTopicLocalId>(kesus->CreationEventTopic.LocalPathId),
             NIceDb::TUpdate<Schema::KesusInfos::Version>(kesus->Version));
     } else {
         db.Table<Schema::MigratedKesusInfos>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
@@ -5346,6 +5451,7 @@ void TSchemeShard::PersistRemoveTable(NIceDb::TNiceDb& db, TPathId pathId, const
         OnShardRemoved(shardIdx);
     }
 
+    TablesWithSequenceDefaults.erase(pathId);
     Tables.erase(pathId);
 
     auto ev = MakeHolder<NSysView::TEvSysView::TEvRemoveTable>(GetDomainKey(pathId), pathId);
@@ -5938,6 +6044,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     if (SchemeObjectEventSender) {
         ctx.Send(SchemeObjectEventSender, new TEvents::TEvPoisonPill());
     }
+    if (DatabaseSnapshotSender) {
+        ctx.Send(DatabaseSnapshotSender, new TEvents::TEvPoison());
+    }
     for (TActorId schemeUploader : RunningExportSchemeUploaders) {
         ctx.Send(schemeUploader, new TEvents::TEvPoisonPill());
     }
@@ -6262,6 +6371,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvProcessingRequest, Handle);
 
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
+        HFunc(TEvPrivate::TEvDatabaseOwnerTimeout, Handle);
         HFuncTraced(TEvSchemeShard::TEvDatabaseFreeze, Handle);
         HFuncTraced(TEvSchemeShard::TEvDatabaseFreezeResult, Handle);
 
@@ -6270,6 +6380,28 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvCheckNodePublished, Handle);
 
         HFuncTraced(TEvBlockStore::TEvUpdateVolumeConfigResponse, Handle);
+#ifdef YDB_EMBEDDED_NBS_ENABLED
+        case NYdb::NBS::NBlockStore::TEvService::EvDeletePartitionResponse: {
+            const auto operationId = TOperationId(TTxId(ev->Cookie), 0);
+            auto* state = FindTx(operationId);
+            if (!state || state->TxType != TTxState::TxDropBlockStoreVolume || state->State != TTxState::DropParts
+                || state->ShardsInProgress.size() != 1)
+            {
+                break;
+            }
+            const auto partition = *state->ShardsInProgress.begin();
+            state->ShardsInProgress.clear();
+            const auto error = ev->Get<NYdb::NBS::NBlockStore::TEvService::TEvDeletePartitionResponse>()->GetError().GetCode();
+            if (error) {
+                YDB_LOG_WARN("Retrying direct partition cleanup", {"operation", operationId}, {"error", error});
+                ActorContext().Schedule(TDuration::Seconds(2), new TEvPrivate::TEvProgressOperation(ev->Cookie, 0));
+            } else {
+                state->ShardStatuses[partition].Success = true;
+                ActorContext().Send(SelfId(), new TEvPrivate::TEvProgressOperation(ev->Cookie, 0));
+            }
+            break;
+        }
+#endif
         HFuncTraced(TEvFileStore::TEvUpdateConfigResponse, Handle);
         HFuncTraced(NKesus::TEvKesus::TEvSetConfigResult, Handle);
         HFuncTraced(TEvPersQueue::TEvDropTabletReply, Handle);
@@ -6347,6 +6479,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvDataShard::TEvBuildIndexProgressResponse, Handle);
         HFuncTraced(TEvPrivate::TEvIndexBuildingMakeABill, Handle);
         HFuncTraced(TEvPrivate::TEvProgressHnswIndexBuild, Handle);
+        HFuncTraced(TEvPrivate::TEvRetryColumnBuild, Handle);
         HFuncTraced(TEvDataShard::TEvSampleKResponse, Handle);
         HFuncTraced(TEvDataShard::TEvReshuffleKMeansResponse, Handle);
         HFuncTraced(TEvDataShard::TEvRecomputeKMeansResponse, Handle);
@@ -7322,7 +7455,7 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev, co
     }
 
     if (SubDomainsLinks.Sync(ev, ctx)) {
-        Execute(CreateTxSyncTenant(pathId), ctx);
+        Execute(CreateTxSyncTenant(pathId, ev), ctx);
     }
 }
 
@@ -7334,7 +7467,23 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvUpdateTenantSchemeShard::TPtr& ev, 
     );
     Y_VERIFY_S(!IsDomainSchemeShard, "unexpected message: schemeshard: " << TabletID() << " msg: " << record.DebugString());
 
+    if (record.HasPreparedDatabaseOwner()) {
+        const auto& ack = record.GetPreparedDatabaseOwner();
+        if (PendingDatabaseOwnerRequest && record.GetTabletId() == ParentDomainId.OwnerId
+            && ack.GetGeneration() == Generation() && ack.GetRevision() == DatabaseOwnerRevision
+            && ack.GetPendingTxId() == PendingDatabaseOwnerTxId && record.HasDatabaseOwnerStatus())
+        {
+            Execute(CreateTxOperationPropose(PendingDatabaseOwnerRequest, record.GetDatabaseOwnerStatus()), ctx);
+        }
+        return;
+    }
     Execute(CreateTxUpdateTenant(ev), ctx);
+}
+
+void TSchemeShard::Handle(TEvPrivate::TEvDatabaseOwnerTimeout::TPtr& ev, const TActorContext& ctx) {
+    if (PendingDatabaseOwnerRequest && ev->Get()->Revision == DatabaseOwnerRevision) {
+        Execute(CreateTxOperationPropose(PendingDatabaseOwnerRequest, NKikimrScheme::StatusNotAvailable), ctx);
+    }
 }
 
 void TSchemeShard::Handle(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck::TPtr& ev, const TActorContext& ctx) {
@@ -8547,7 +8696,9 @@ void FillHnswPostingTableDescription(const TSchemeShard& ss, TPathId tableId,
 
 } // namespace
 
-TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, TMessageSeqNo seqNo) const {
+TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, TMessageSeqNo seqNo,
+        bool columnConstraintsChanged, ui64 replicaColumnBuildId) const
+{
     Y_VERIFY_S(Tables.contains(pathId), "Unknown table " << pathId);
     Y_VERIFY_S(PathsById.contains(pathId), "Unknown path " << pathId);
 
@@ -8559,6 +8710,9 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
 
     NKikimrTxDataShard::TFlatSchemeTransaction tx;
     FillSeqNo(tx, seqNo);
+    if (columnConstraintsChanged) {
+        tx.SetColumnConstraintsChanged(true);
+    }
     auto* proto = tx.MutableAlterTable();
     FillTableSchemaVersion(alterData->AlterVersion, proto);
     proto->SetName(path->Name);
@@ -8595,8 +8749,15 @@ TString TSchemeShard::FillAlterTableTxBody(TPathId pathId, TShardIdx shardIdx, T
             descr->SetNotNull(colInfo.NotNull);
             descr->SetSetNotNullInProgress(colInfo.SetNotNullInProgress);
             descr->SetIsBuildInProgress(colInfo.IsBuildInProgress);
+            if (replicaColumnBuildId && colInfo.IsBuildInProgress && colInfo.DefaultKind == ETableColumnDefaultKind::FromLiteral) {
+                descr->SetBuildIndexId(replicaColumnBuildId);
+                Y_ENSURE(descr->MutableDefaultFromLiteral()->ParseFromString(colInfo.DefaultValue));
+            }
             if (colInfo.DefaultKind == ETableColumnDefaultKind::FromSequence) {
                 descr->SetDefaultFromSequence(colInfo.DefaultValue);
+            } else if (const auto* previous = tableInfo->Columns.FindPtr(colInfo.Id);
+                       previous && previous->DefaultKind == ETableColumnDefaultKind::FromSequence) {
+                descr->SetEmptyDefault(google::protobuf::NULL_VALUE);
             }
         }
     }

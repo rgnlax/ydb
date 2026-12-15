@@ -1,3 +1,4 @@
+import "ydb/core/scheme/protos/pathid.proto";
 import "ydb/public/api/protos/ydb_issue_message.proto";
 import "ydb/public/api/protos/ydb_operation.proto";
 import "ydb/public/api/protos/ydb_status_codes.proto";
@@ -84,6 +85,8 @@ message TEvCreateRequest {
     // Internal flag is true for system-generated operations and is false for those initiated directly by the user.
     optional bool Internal = 5 [default = false];
     optional string UserSID = 6;
+    optional NKikimrProto.TPathID ExpectedReplicationOwnerPathId = 7;
+    optional NKikimrProto.TPathID ExpectedTablePathId = 8;
 }
 
 message TEvCreateResponse {

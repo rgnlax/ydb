@@ -1,6 +1,7 @@
 #pragma once
 #include "defs.h"
 
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/util/backoff.h>
 
 namespace Ydb {
@@ -21,7 +22,8 @@ enum class EUploadRowsMode {
 
 struct TColumnBuildTarget {
     ui64 BuildId;
-    ui32 ColumnId;
+    ui32 ColumnId = 0;
+    TPathId ReplicaTableId = {};
 };
 
 using TUploadTypes = TVector<std::pair<TString, Ydb::Type>>;
@@ -39,7 +41,7 @@ IActor* CreateUploadRowsInternal(const TActorId& sender,
                                  ui64 cookie = 0,
                                  TBackoff backoff = TBackoff(0));
 
-// Fill one building column only where its value is still unset. This mode
+// Fill building columns only where their values are still unset. This mode
 // updates existing rows and suppresses change collection as one operation.
 IActor* CreateUploadColumnBuild(const TActorId& sender,
                                const TString& database,

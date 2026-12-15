@@ -501,6 +501,9 @@ class TLocalTableWriter
             {"ev", ev->Get()->ToString()});
 
         Y_ABORT_UNLESS(PendingRecords.empty());
+        if (IndexBuild) {
+            BuildBatchOffset = BuildProgress.GetOffset();
+        }
         TVector<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TRecordInfo> records(::Reserve(ev->Get()->Records.size()));
         TSet<TRowVersion> versionsWithoutTxId;
 
@@ -555,6 +558,10 @@ class TLocalTableWriter
                     continue;
                 } else if (record->GetKind() != NChangeExchange::IChangeRecord::EKind::CdcDataChange) {
                     Y_ABORT("Unexpected record kind");
+                }
+
+                if (DrainAtStep && version.Step >= *DrainAtStep) {
+                    continue;
                 }
 
                 if (IndexBuild && (!BuildProgress.HasSwitchOffset() || offset < BuildProgress.GetSwitchOffset())) {
@@ -619,30 +626,34 @@ class TLocalTableWriter
         YDB_LOG_DEBUG("Handle",
             {"ev", ev->Get()->ToString()});
 
-        TVector<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TRecordInfo> records;
-        if (IndexBuild) {
-            RewritePendingTxIds(ev->Get()->Record);
-            if (PendingTxId.empty()) {
-                // Replies can cross in flight at C. Preserve topic order by
-                // draining the batch only after both scopes have answered.
-                for (const auto offset : BlockedRecords) {
-                    const auto& record = PendingRecords.at(offset);
-                    records.emplace_back(offset, TablePathId, record->GetBody().size());
-                }
-                BlockedRecords.clear();
-                if (!records.empty()) {
-                    EnqueueRecords(std::move(records));
-                }
-            }
-
-            return;
+        if (ev->Get()->Record.HasError()) {
+            return LogCritAndLeave(ev->Get()->Record.GetError());
         }
-
-        if (ev->Get()->Record.VersionTxIdsSize() && ev->Get()->Record.GetVersionTxIds(0).HasBegin()) {
-            for (const auto& kv : ev->Get()->Record.GetVersionTxIds()) {
-                TxIds.emplace(TRowVersion::FromProto(kv.GetVersion()), kv);
+        TVector<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TRecordInfo> records;
+        const auto& result = ev->Get()->Record;
+        const bool draining = result.HasDrainAtStep();
+        if (IndexBuild || draining || (result.VersionTxIdsSize() && result.GetVersionTxIds(0).HasBegin())) {
+            const bool hadPending = !PendingTxId.empty();
+            if (draining) {
+                DrainAtStep = result.GetDrainAtStep();
+                for (auto it = PendingTxId.begin(); it != PendingTxId.end();) {
+                    if (PendingRecords.at(*it)->GetStep() >= *DrainAtStep) {
+                        PendingRecords.erase(*it);
+                        it = PendingTxId.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
             }
-            RewritePendingTxIds(ev->Get()->Record);
+            if (!IndexBuild && !result.HasWorker()) {
+                for (const auto& kv : result.GetVersionTxIds()) {
+                    TxIds.emplace(TRowVersion::FromProto(kv.GetVersion()), kv);
+                }
+            }
+            RewritePendingTxIds(result);
+            if (IndexBuild && !PendingTxId.empty()) {
+                return;
+            }
 
             for (auto it = BlockedRecords.begin();
                 it != BlockedRecords.end()
@@ -655,6 +666,8 @@ class TLocalTableWriter
 
             if (records) {
                 EnqueueRecords(std::move(records));
+            } else if (draining && hadPending && PendingRecords.empty()) {
+                FinishBatch();
             }
 
             return;
@@ -781,6 +794,9 @@ class TLocalTableWriter
     void FinishBatch() {
         if (IndexBuild) {
             PendingHeartbeat = TRowVersion::Min();
+            if (DrainAtStep) {
+                BuildProgress.SetOffset(BuildBatchOffset);
+            }
             auto progress = MakeHolder<TEvService::TEvIndexBuildProgress>();
             progress->Record.MutableProgress()->CopyFrom(BuildProgress);
             Send(Worker, std::move(progress));
@@ -794,7 +810,7 @@ class TLocalTableWriter
         if (PendingSchemaChange) {
             Send(Worker, new TEvWorker::TEvSchemaChange(PendingSchemaChange->Schema, PendingSchemaChange->Offset));
         } else {
-            Send(Worker, new TEvWorker::TEvPoll());
+            Send(Worker, new TEvWorker::TEvPoll(DrainAtStep.Defined()));
         }
     }
 
@@ -829,6 +845,9 @@ class TLocalTableWriter
         }
 
         RefreshingSchema = true;
+        if (schema.ChangefeedIdsSize()) {
+            TxIds.clear();
+        }
         // A restarted worker may already have the post-DDL destination
         // version. Exact schema verification below is then the safety check;
         // requiring a newer version would park replay forever.
@@ -937,6 +956,7 @@ private:
     const EWriteMode Mode;
     bool IndexBuild = false;
     NKikimrReplication::TIndexBuildProgress BuildProgress;
+    ui64 BuildBatchOffset = 0;
     const TString Database;
     const TPathId TablePathId;
     THolder<IChangeRecordParser> Parser;
@@ -958,6 +978,7 @@ private:
     TSet<ui64> PendingTxId;
     TSet<ui64> BlockedRecords;
     TRowVersion PendingHeartbeat = TRowVersion::Min();
+    TMaybe<ui64> DrainAtStep;
     THolder<TEvWorker::TEvSchemaChange> PendingSchemaChange;
     THolder<NKikimrReplication::TSchemaChange> LastAppliedSchema;
 

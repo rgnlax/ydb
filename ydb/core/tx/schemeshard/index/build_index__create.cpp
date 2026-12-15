@@ -2,12 +2,15 @@
 #include <ydb/core/tx/schemeshard/index/build_index_helpers.h>
 #include <ydb/core/tx/schemeshard/index/build_index_tx_base.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
+#include <ydb/core/tx/schemeshard/schemeshard__table_events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_xxport__helpers.h>
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/ydb_convert/table_settings.h>
+
+#include <util/generic/algorithm.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
 
@@ -85,6 +88,23 @@ public:
                 "Request exceeded a limit on the number of schema operations, try again later.");
         }
 
+        TPathId replicationOwner;
+        if (request.HasExpectedReplicationOwnerPathId()) {
+            const auto& columns = settings.column_build_operation().column();
+            const bool literalBuild = !columns.empty() && !settings.has_index() && AllOf(columns, [](const auto& column) {
+                return column.has_default_from_literal() && column.default_from_sequence().empty();
+            });
+            const bool asyncIndex = !settings.has_column_build_operation()
+                && settings.index().type_case() == Ydb::Table::TableIndex::kGlobalAsyncIndex
+                && AppData()->FeatureFlags.GetEnableAsyncIndexReplication();
+            if (!request.GetInternal() || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents()
+                || !request.HasExpectedTablePathId() || settings.is_rebuild() || (!literalBuild && !asyncIndex))
+            {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Expected an internal replica column or asynchronous index build");
+            }
+            replicationOwner = TPathId::FromProto(request.GetExpectedReplicationOwnerPathId());
+        }
+
         const auto tablePath = TPath::Resolve(settings.source_path(), Self);
         {
             const auto checks = tablePath.Check();
@@ -97,7 +117,12 @@ public:
                 .IsCommonSensePath()
                 .IsTheSameDomain(domainPath);
 
-            if (checks && (!request.GetInternal() || !tablePath.IsImportingReplica())) {
+            if (checks && request.HasExpectedReplicationOwnerPathId()) {
+                if (!tablePath.IsAsyncReplicaTable() || tablePath.Base()->PathId != TPathId::FromProto(request.GetExpectedTablePathId())) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Replica table changed before the index build");
+                }
+                checks.NotAsyncReplicaTableUnlessOwnedBy(replicationOwner, false);
+            } else if (checks && (!request.GetInternal() || !tablePath.IsImportingReplica())) {
                 checks.NotAsyncReplicaTable();
             }
 
@@ -111,6 +136,7 @@ public:
         buildInfo->Uid = uid;
         buildInfo->DomainPathId = domainPath.Base()->PathId;
         buildInfo->TablePathId = tablePath.Base()->PathId;
+        buildInfo->ReplicationOwner = replicationOwner;
 
         auto makeReply = [&] (std::string_view explain) {
             return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Failed item check: " << explain);
@@ -144,7 +170,7 @@ public:
                 if (Self->Indexes.at(indexPath.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateReady) {
                     return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX requires a Ready index");
                 }
-                if (NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath)) {
+                if (!NCdcStreamAtTable::CanMoveIndexStreams(*Self, indexPath)) {
                     return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Cannot rebuild index with cdc streams");
                 }
             } else {
@@ -299,6 +325,11 @@ public:
             }
             if (!Self->EnableAddColumsWithDefaults && !allFromSequence) {
                 return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Adding columns with defaults is disabled");
+            }
+
+            if (!ResolveColumnConstraintTopic(*Self, tablePath, buildInfo->SchemeObjectEventTopic)) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
+                    "Cannot alter column defaults or NOT NULL on replicated table");
             }
 
             buildInfo->TargetName = tablePath.PathString();

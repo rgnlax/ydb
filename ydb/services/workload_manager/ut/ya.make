@@ -15,6 +15,7 @@ SRCS(
     bulk_upsert_rpc_ut.cpp
     bulk_upsert_serverless_ut.cpp
     bulk_upsert_ut.cpp
+    classifier_replication_ut.cpp
     classifier_representation_ut.cpp
     gateway_ut.cpp
     has_app_name_ut.cpp
@@ -52,11 +53,14 @@ PEERDIR(
     ydb/core/protos
     ydb/core/protos/schemeshard
     ydb/core/resource_pools
+    ydb/core/scheme_object_events
+    ydb/core/scheme_object_events/protos
     ydb/core/statistics/ut_common
     ydb/core/testlib/basics
     ydb/core/tx/data_events
     ydb/core/tx/scheme_cache
     ydb/core/tx/tx_proxy
+    ydb/library/query_actor
     ydb/library/yql/providers/pq/common
     ydb/library/yql/providers/pq/proto
     ydb/public/api/grpc
@@ -74,6 +78,7 @@ PEERDIR(
     ydb/services/metadata/ds_table
     ydb/services/workload_manager/actors
     ydb/services/workload_manager/common
+    ydb/services/workload_manager/metadata_subscription
     ydb/services/workload_manager/metadata_subscription/resource_pool_classifier
     ydb/services/workload_manager/service
     ydb/services/workload_manager/tables

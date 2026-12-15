@@ -1,6 +1,8 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
+#include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard__table_events.h>
 
 #include <ydb/core/mind/hive/hive.h>
 
@@ -72,6 +74,7 @@ public:
         dstPath.DomainInfo()->IncPathsInside(context.SS);
 
         dstPath.Activate();
+        PublishIndexRenamed(context, db, srcPath, dstPath, step);
         IncParentDirAlterVersionWithRepublish(OperationId, dstPath, context);
 
         NextState = TTxState::WaitShadowPathPublication;
@@ -342,7 +345,7 @@ public:
                 .NotUnderDeleting()
                 .IsCommonSensePath()
                 .IsTable()
-                .NotAsyncReplicaTable()
+                .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction), false)
                 .IsUnderTheSameOperation(OperationId.GetTxId());
 
             if (!checks) {

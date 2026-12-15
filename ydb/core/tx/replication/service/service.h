@@ -34,6 +34,8 @@ struct TEvService {
         EvSourceOffsetResult,
         EvSchemeObjectEventReport,
         EvSchemeObjectEventResult,
+        EvApplyClassifier,
+        EvApplyClassifierResult,
 
         EvEnd,
     };

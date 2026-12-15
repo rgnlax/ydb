@@ -31,9 +31,23 @@ public:
             return true;
         }
 
-        if (Tenant->State == TTenant::CONFIGURING_SUBDOMAIN)
+        if (Tenant->Worker != Worker || Tenant->IsRemoving()) {
+            Tenant = nullptr;
+            return true;
+        }
+
+        // An alter may have advanced the desired version while this worker
+        // was in flight. Let ProcessTenantActions configure it before CREATE.
+        if (Tenant->State == TTenant::CONFIGURING_SUBDOMAIN && Version != Tenant->SubdomainVersion) {
+            return true;
+        }
+
+        if (Tenant->State == TTenant::CONFIGURING_SUBDOMAIN) {
             Self->DbUpdateTenantState(Tenant, TTenant::RUNNING, txc, ctx);
+            Events = Self->PublishDatabaseEvent(txc, Tenant, TTenant::CREATE);
+        }
         Self->DbUpdateConfirmedSubdomain(Tenant, Version, txc, ctx);
+        Confirmed = true;
 
         return true;
     }
@@ -47,9 +61,12 @@ public:
         if (Tenant) {
             if (Tenant->Worker == Worker)
                 Tenant->Worker = TActorId();
-            Tenant->ConfirmedSubdomain = Version;
-            if (Tenant->State == TTenant::CONFIGURING_SUBDOMAIN) {
+            if (Confirmed) {
+                Tenant->ConfirmedSubdomain = Version;
+            }
+            if (Confirmed && Tenant->State == TTenant::CONFIGURING_SUBDOMAIN) {
                 Tenant->State = TTenant::RUNNING;
+                Self->EnqueueDatabaseEvents(std::move(Events), ctx);
                 Self->SendTenantNotifications(Tenant, TTenant::CREATE,
                                               Ydb::StatusIds::SUCCESS, ctx);
             }
@@ -60,10 +77,12 @@ public:
     }
 
 private:
+    TVector<NSchemeObjectEvents::TOutboxRecord> Events;
     TTenant::TPtr Tenant;
     TString Path;
     ui64 Version;
     TActorId Worker;
+    bool Confirmed = false;
 };
 
 ITransaction *TTenantsManager::CreateTxUpdateConfirmedSubdomain(const TString &path,

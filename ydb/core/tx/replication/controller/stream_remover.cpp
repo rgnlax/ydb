@@ -11,7 +11,10 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/status/status.h>
 
+#include <library/cpp/json/json_reader.h>
+
 #include <util/generic/algorithm.h>
+#include <util/string/cast.h>
 
 #include <optional>
 
@@ -42,6 +45,13 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
     }
 
     void DropStream() {
+        Failure.reset();
+        if (CatalogDstPath && !StreamCreateTxId) {
+            // The creator may have stopped before recording the feed's generation.
+            Verifying = true;
+            Become(&TThis::StateWork);
+            return DescribeTable();
+        }
         if (Kind == TReplication::ETargetKind::Topic && SrcIdentity) {
             // The path may name a replacement by now: only the followed topic holds the consumer.
             Verifying = true;
@@ -52,15 +62,26 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         SendDrop();
     }
 
-    void SendDrop() {
+    void SendDrop(const std::string& expectedMarker = {}) {
         switch (Kind) {
         case TReplication::ETargetKind::Table:
-        case TReplication::ETargetKind::IndexTable:
-            Send(YdbProxy, new TEvYdbProxy::TEvAlterTableRequest(SrcPath, NYdb::NTable::TAlterTableSettings()
-                .AppendDropChangefeeds(StreamName)),
-                0,
-                ProxyGeneration);
+        case TReplication::ETargetKind::IndexTable: {
+            NYdb::NTable::TAlterTableSettings settings;
+            if (CatalogDstPath) {
+                NYdb::NTable::TDropChangefeedIf drop;
+                drop.Name = StreamName;
+                drop.ExpectedCreateTxId = StreamCreateTxId;
+                drop.ExpectedTableCreateTxId = FromStringWithDefault<ui64>(SrcIdentity, 0);
+                if (!expectedMarker.empty()) {
+                    drop.ExpectedAttributes.emplace("__async_replication", expectedMarker);
+                }
+                settings.DropChangefeedIf(std::move(drop));
+            } else {
+                settings.AppendDropChangefeeds(StreamName);
+            }
+            Send(YdbProxy, new TEvYdbProxy::TEvAlterTableRequest(SrcPath, std::move(settings)), 0, ProxyGeneration);
             break;
+        }
         case TReplication::ETargetKind::Topic:
         case TReplication::ETargetKind::SchemeObjectEvents:
             Send(YdbProxy, new TEvYdbProxy::TEvAlterTopicRequest(SrcPath,
@@ -121,7 +142,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
             // Only a confirmed absence counts as removed: a failure keeps the stream for a retry.
             if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
                 Failure = std::move(result);
-                return CheckStreamAbsent();
+                return DescribeTable();
             }
         } else {
             YDB_LOG_INFO("Success",
@@ -131,7 +152,7 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
         Reply(std::move(result));
     }
 
-    void CheckStreamAbsent() {
+    void DescribeTable() {
         Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, {}), 0, ProxyGeneration);
     }
 
@@ -140,22 +161,39 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
     }
 
     void Handle(TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
-        if (ev->Cookie != ProxyGeneration || !Failure) {
+        if (ev->Cookie != ProxyGeneration || (!Failure && !(Verifying && CatalogDstPath))) {
             return;
         }
         const auto& result = ev->Get()->Result;
         if (result.IsSuccess()) {
             const auto changefeeds = result.GetTableDescription().GetChangefeedDescriptions();
-            const bool present = AnyOf(changefeeds, [&](const auto& changefeed) {
+            const auto feed = FindIf(changefeeds, [&](const auto& changefeed) {
                 return TStringBuf(changefeed.GetName()) == StreamName;
             });
-            if (!present) {
+            if (feed == changefeeds.end()) {
                 return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
+            }
+            if (Verifying && CatalogDstPath) {
+                const auto& attrs = feed->GetAttributes();
+                const auto owner = attrs.find("__async_replication");
+                NJson::TJsonValue marker;
+                if (owner == attrs.end() || !NJson::ReadJsonTree(TStringBuf(owner->second), &marker) || !marker.IsMap()
+                    || marker["id"].GetString() != ToString(ReplicationId) || marker["path"].GetString() != *CatalogDstPath)
+                {
+                    return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
+                }
+                // Compare the same marker inside the source transaction, even if the table was replaced meanwhile.
+                Verifying = false;
+                return SendDrop(owner->second);
             }
         } else if (EqualToOneOf(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, NYdb::EStatus::NOT_FOUND)) {
             return Reply(NYdb::TStatus(NYdb::EStatus::SUCCESS, {}));
         } else if (IsRetryableError(result)) {
             return Schedule(RetryInterval, new TEvents::TEvWakeup(ProxyGeneration));
+        }
+        if (!Failure) {
+            auto issues = result.GetIssues();
+            return Reply(NYdb::TStatus(result.GetStatus(), std::move(issues)));
         }
         Reply(std::move(*Failure));
     }
@@ -269,7 +307,6 @@ class TStreamRemover: public TActorBootstrapped<TStreamRemover> {
 
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
         if (ev->Get()->Tag == ProxyGeneration) {
-            Failure.reset();
             DropStream();
         }
     }
@@ -302,7 +339,9 @@ public:
             TReplication::ETargetKind kind,
             const TString& srcPath,
             const TString& streamName,
-            const TString& srcIdentity)
+            const TString& srcIdentity,
+            const std::optional<TString>& catalogDstPath,
+            ui64 streamCreateTxId)
         : Parent(parent)
         , YdbProxy(proxy)
         , ReplicationId(rid)
@@ -311,6 +350,8 @@ public:
         , SrcPath(srcPath)
         , StreamName(streamName)
         , SrcIdentity(srcIdentity)
+        , CatalogDstPath(catalogDstPath)
+        , StreamCreateTxId(streamCreateTxId)
         , LogPrefix(CreateActorLogPrefix("StreamRemover", ReplicationId, TargetId))
     {
     }
@@ -346,7 +387,9 @@ private:
     const TReplication::ETargetKind Kind;
     const TString SrcPath;
     const TString StreamName;
-    const TString SrcIdentity; // topics followed by schema sync: the creation the consumer was added to
+    const TString SrcIdentity;
+    const std::optional<TString> CatalogDstPath;
+    const ui64 StreamCreateTxId;
     TString ChildPath;
     bool Verifying = false; // listing the source before the drop
     std::optional<NYdb::TStatus> Failure; // a drop error waiting for the stream's absence to be checked
@@ -361,21 +404,31 @@ IActor* CreateStreamRemover(TReplication* replication, ui64 targetId, const TAct
     Y_ABORT_UNLESS(target);
     auto srcPath = target->GetSrcPath();
     TString srcIdentity;
-    if (target->GetKind() == TReplication::ETargetKind::Topic) {
+    std::optional<TString> catalogDstPath;
+    if (IsSchemaSync(replication->GetConfig())
+        && EqualToOneOf(target->GetKind(), TReplication::ETargetKind::Table, TReplication::ETargetKind::IndexTable))
+    {
+        catalogDstPath = target->GetDstPath();
+    }
+    if (catalogDstPath || target->GetKind() == TReplication::ETargetKind::Topic) {
         if (const auto* object = replication->GetSchemaSync().FindByTargetId(targetId)) {
             srcIdentity = object->SrcIdentity;
         }
+    }
+    if (target->GetKind() == TReplication::ETargetKind::Topic) {
         srcPath = CanonizePath(IsStartWithSlash(srcPath) ? srcPath
             : replication->GetConfig().GetSrcConnectionParams().GetDatabase() + "/" + srcPath);
     }
     return CreateStreamRemover(ctx.SelfID, replication->GetYdbProxy(),
-        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName(), srcIdentity);
+        replication->GetId(), target->GetId(), target->GetKind(), srcPath, target->GetStreamName(), srcIdentity,
+        catalogDstPath, target->GetStreamCreatedAt().value_or(TRowVersion::Min()).TxId);
 }
 
 IActor* CreateStreamRemover(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
-        TReplication::ETargetKind kind, const TString& srcPath, const TString& streamName, const TString& srcIdentity)
+        TReplication::ETargetKind kind, const TString& srcPath, const TString& streamName, const TString& srcIdentity,
+        const std::optional<TString>& catalogDstPath, ui64 streamCreateTxId)
 {
-    return new TStreamRemover(parent, proxy, rid, tid, kind, srcPath, streamName, srcIdentity);
+    return new TStreamRemover(parent, proxy, rid, tid, kind, srcPath, streamName, srcIdentity, catalogDstPath, streamCreateTxId);
 }
 
 }

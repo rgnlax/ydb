@@ -127,6 +127,8 @@ void TSchemeShard::PersistCreateSetColumnConstraint(NIceDb::TNiceDb& db, const T
     db.Table<Schema::SetColumnConstraint>().Key(ui64(operationInfo.Id)).Update(
         NIceDb::TUpdate<Schema::SetColumnConstraint::TableOwnerId>(operationInfo.TablePathId.OwnerId),
         NIceDb::TUpdate<Schema::SetColumnConstraint::TableLocalId>(operationInfo.TablePathId.LocalPathId),
+        NIceDb::TUpdate<Schema::SetColumnConstraint::ReplicationOwnerId>(operationInfo.ReplicationOwner.OwnerId),
+        NIceDb::TUpdate<Schema::SetColumnConstraint::ReplicationLocalId>(operationInfo.ReplicationOwner.LocalPathId),
         NIceDb::TUpdate<Schema::SetColumnConstraint::SerializedColumnNames>(serializedColumnNames),
         NIceDb::TUpdate<Schema::SetColumnConstraint::ValidationFailed>(operationInfo.ValidationFailed),
         NIceDb::TUpdate<Schema::SetColumnConstraint::OperationState>(ui32(operationInfo.OperationState)),
@@ -134,6 +136,7 @@ void TSchemeShard::PersistCreateSetColumnConstraint(NIceDb::TNiceDb& db, const T
         NIceDb::TUpdate<Schema::SetColumnConstraint::DomainOwnerId>(operationInfo.DomainPathId.OwnerId),
         NIceDb::TUpdate<Schema::SetColumnConstraint::DomainLocalId>(operationInfo.DomainPathId.LocalPathId)
     );
+    operationInfo.PersistEventTopic<Schema::SetColumnConstraint>(db);
     if (operationInfo.UserSID) {
         db.Table<Schema::SetColumnConstraint>().Key(ui64(operationInfo.Id)).Update(
             NIceDb::TUpdate<Schema::SetColumnConstraint::UserSID>(*operationInfo.UserSID)

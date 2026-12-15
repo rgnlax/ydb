@@ -31,6 +31,12 @@ void TPartitionActor::HandleDeletePartition(
     const TEvService::TEvDeletePartitionRequest::TPtr& ev,
     const NActors::TActorContext& ctx)
 {
+    if (VolumeUpdate) {
+        auto response = std::make_unique<TEvService::TEvDeletePartitionResponse>(
+            MakeError(E_REJECTED, "volume update in progress"));
+        ctx.Send(ev->Sender, response.release(), 0, ev->Cookie);
+        return;
+    }
     const bool teardownRunning = !InflightDeleteRequests.empty();
 
     LOG_INFO(
@@ -431,6 +437,7 @@ STFUNC(TPartitionActor::StateDelete)
         // The Run() future is not cancelled by Stop(); ignore a late ready
         // signal
         IgnoreFunc(TEvPartitionDirectPrivate::TEvFastPathServiceReady);
+        IgnoreFunc(TEvents::TEvWakeup);
         default:
             HandleCommonEvents(ev);
             break;

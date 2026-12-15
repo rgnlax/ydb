@@ -7,11 +7,13 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/scheme_object_events/events.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/deque.h>
@@ -316,8 +318,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
         }
 
-        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath,
-            result.GetTableDescription());
+        const auto& description = result.GetTableDescription();
+        const auto created = NYdb::TProtoAccessor::GetProto(description).self().created_at().tx_id();
+        if ((created && ToString(created) != Result->Objects[req->ObjectIdx].Identity)
+            || description.GetAttributes().contains(NSchemeObjectEvents::TableMoveAttribute))
+        {
+            // A replacement may have lost the MOVE marker. Neither snapshot confirms the old worker's error.
+            return Vanished(*req);
+        }
+        Result->Objects[req->ObjectIdx].Targets = ExpandTableTargets(req->SrcPath, req->DstPath, description);
         MaybeDone();
     }
 
@@ -364,7 +373,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // Left out of this round; the round is not a full walk, so the next poll walks again.
             return Vanished(*req);
         }
-        if (auto error = CheckTopic(Request.RowConsistency, description)) {
+        if (auto error = CheckTopicPartitions(description)) {
             YDB_LOG_INFO("Topic not replicated",
                 {"path", req->SrcPath},
                 {"reason", error});
@@ -527,6 +536,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
 
     void StartKnownChecks() {
         Checking = true;
+        if (Request.Probe) {
+            KnownKinds.emplace(*Request.Probe);
+        }
         THashSet<TString> checked;
         for (const auto& [path, kind] : KnownKinds) {
             if (SeenObjects.contains(path) || !MapToDst(path) || !checked.insert(path).second) {
@@ -623,7 +635,9 @@ public:
             Roots.emplace_back(CanonizePath(src), CanonizePath(dst));
         }
         for (const auto& known : Request.Known) {
-            Known.emplace(CanonizePath(known.SrcPath), known.Identity);
+            if (!known.CheckTableMove) {
+                Known.emplace(CanonizePath(known.SrcPath), known.Identity);
+            }
             KnownKinds.emplace(CanonizePath(known.SrcPath), known.Kind);
         }
         if (Request.FollowTopics) {

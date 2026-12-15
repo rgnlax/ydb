@@ -28,6 +28,9 @@ NKikimrSchemeOp::TModifyScheme AlterMainTableTemplate(
     modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
     modifyScheme.SetInternal(true);
     modifyScheme.MutableLockGuard()->SetOwnerTxId(ui64(operationInfo.LockTxId));
+    if (operationInfo.ReplicationOwner) {
+        operationInfo.ReplicationOwner.ToProto(modifyScheme.MutableExpectedReplicationOwnerPathId());
+    }
 
     TPath path = TPath::Init(operationInfo.TablePathId, ss);
     modifyScheme.SetWorkingDir(path.Parent().PathString());

@@ -2,6 +2,7 @@
 #include <ydb/core/tx/schemeshard/index/build_index_helpers.h>
 #include <ydb/core/tx/schemeshard/index/build_index_tx_base.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard__table_events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
 #include "schemeshard_xxport__helpers.h"
 
@@ -86,6 +87,7 @@ public:
         Self->PersistSubDomainSchemeQuotas(db, subDomainPathId, *subDomainInfo);
 
         const auto tablePath = TPath::Resolve(settings.GetTablePath(), Self);
+        TPathId replicationOwner;
         {
             const auto checks = tablePath.Check();
             checks
@@ -94,23 +96,31 @@ public:
                 .NotDeleted()
                 .NotUnderDeleting()
                 .IsTable()
-                .NotAsyncReplicaTable()
                 .IsCommonSensePath()
                 .IsTheSameDomain(domainPath);
+
+            if (checks && request.HasExpectedReplicationOwnerPathId()) {
+                if (!request.GetInternal() || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents()
+                    || !request.HasExpectedTablePathId() || !tablePath.IsAsyncReplicaTable()
+                    || TPathId::FromProto(request.GetExpectedTablePathId()) != tablePath.Base()->PathId)
+                {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Replica table changed before NOT NULL validation");
+                }
+                replicationOwner = TPathId::FromProto(request.GetExpectedReplicationOwnerPathId());
+                checks.NotAsyncReplicaTableUnlessOwnedBy(replicationOwner, false);
+            } else if (checks) {
+                checks.NotAsyncReplicaTable();
+            }
 
             if (!checks) {
                 return Reply(checks.GetStatus(), checks.GetError());
             }
         }
 
-        for (const auto& [_, childId] : tablePath.Base()->GetChildren()) {
-            const auto& child = Self->PathsById.at(childId);
-            if (child->IsCdcStream() && !child->Dropped() && child->AsyncReplication.IsDefined()
-                && Self->CdcStreams.at(childId)->SchemaChanges)
-            {
-                return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
-                    "Cannot alter column defaults or NOT NULL on replicated table");
-            }
+        NSchemeObjectEvents::TEventTopicIdentity topic;
+        if (!ResolveColumnConstraintTopic(*Self, tablePath, topic)) {
+            return Reply(Ydb::StatusIds::PRECONDITION_FAILED,
+                "Cannot alter column defaults or NOT NULL on replicated table");
         }
 
         if (settings.NotNullColumnsSize() == 0) {
@@ -149,6 +159,8 @@ public:
         operationInfo->Uid = uid;
         operationInfo->DomainPathId = domainPath.Base()->PathId;
         operationInfo->TablePathId = tablePath.Base()->PathId;
+        operationInfo->ReplicationOwner = replicationOwner;
+        operationInfo->SchemeObjectEventTopic = topic;
 
         operationInfo->CreateSender = Request->Sender;
         operationInfo->SenderCookie = Request->Cookie;

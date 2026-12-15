@@ -228,6 +228,8 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
     TPathId DomainPathId;
     TPathId TablePathId;
+    TPathId ReplicationOwner;
+    NSchemeObjectEvents::TEventTopicIdentity SchemeObjectEventTopic;
     NKikimrSchemeOp::EIndexType IndexType = NKikimrSchemeOp::EIndexTypeInvalid;
 
     EBuildKind BuildKind = EBuildKind::BuildKindUnspecified;
@@ -618,6 +620,27 @@ public:
         }
     }
 
+    template<class TTable>
+    void PersistEventTopic(NIceDb::TNiceDb& db) const {
+        if (const auto& topic = SchemeObjectEventTopic) {
+            db.Table<TTable>().Key(Id).Update(
+                NIceDb::TUpdate<typename TTable::EventDomainOwnerId>(topic.Domain.OwnerId),
+                NIceDb::TUpdate<typename TTable::EventDomainLocalId>(topic.Domain.LocalPathId),
+                NIceDb::TUpdate<typename TTable::EventTopicOwnerId>(topic.Topic.OwnerId),
+                NIceDb::TUpdate<typename TTable::EventTopicLocalId>(topic.Topic.LocalPathId));
+        }
+    }
+
+    template<class TTable, class TRow>
+    void LoadEventTopic(const TRow& row) {
+        SchemeObjectEventTopic = {
+            TPathId(row.template GetValueOrDefault<typename TTable::EventDomainOwnerId>(0),
+                    row.template GetValueOrDefault<typename TTable::EventDomainLocalId>(0)),
+            TPathId(row.template GetValueOrDefault<typename TTable::EventTopicOwnerId>(0),
+                    row.template GetValueOrDefault<typename TTable::EventTopicLocalId>(0)),
+        };
+    }
+
     template<class TRow>
     static void FillFromRow(const TRow& row, TIndexBuildInfo* indexInfo) {
         Y_ENSURE(indexInfo); // TODO: pass by ref
@@ -665,6 +688,11 @@ public:
         indexInfo->TablePathId =
             TPathId(row.template GetValue<Schema::IndexBuild::TableOwnerId>(),
                     row.template GetValue<Schema::IndexBuild::TableLocalId>());
+
+        indexInfo->ReplicationOwner = TPathId(
+            row.template GetValueOrDefault<Schema::IndexBuild::ReplicationOwnerId>(InvalidOwnerId),
+            row.template GetValueOrDefault<Schema::IndexBuild::ReplicationLocalId>(InvalidLocalPathId));
+        indexInfo->LoadEventTopic<Schema::IndexBuild>(row);
 
         indexInfo->IndexName = row.template GetValue<Schema::IndexBuild::IndexName>();
         indexInfo->RebuildIndexName = row.template GetValueOrDefault<Schema::IndexBuild::RebuildIndexName>();

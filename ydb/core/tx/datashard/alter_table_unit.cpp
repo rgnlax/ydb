@@ -308,6 +308,13 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
         }
     }
     auto newInfo = DataShard.AlterUserTable(ctx, txc, alterTableTx);
+    const bool keyExtended = newInfo->KeyColumnIds.size() > oldInfo->KeyColumnIds.size();
+    if (keyExtended) {
+        auto replica = DataShard.ReplicatedTables.find(tableId);
+        if (replica != DataShard.ReplicatedTables.end()) {
+            replica->second.KeyColumnTypes = newInfo->KeyColumnTypes;
+        }
+    }
     TDataShardLocksDb locksDb(DataShard, txc);
     DataShard.ReplaceUserTable(tableId, newInfo, locksDb);
 
@@ -317,11 +324,15 @@ EExecutionStatus TAlterTableUnit::Execute(TOperation::TPtr op,
         DataShard.AddSchemaSnapshot(tableId, version, op->GetStep(), op->GetTxId(), txc, ctx);
     }
 
-    const bool schemaChanged = FamilySchemaChanged(*oldInfo, *newInfo)
+    const bool schemaChanged = keyExtended || schemeTx.GetColumnConstraintsChanged()
+        || FamilySchemaChanged(*oldInfo, *newInfo)
         || HasNewVisibleColumns(*oldInfo, *newInfo)
         || HasNewVisibleColumns(*newInfo, *oldInfo);
     if (schemaChanged) {
-        PersistCdcSchemaChange(DataShard, txc, op, tableId, *newInfo);
+        PersistCdcSchemaChange(DataShard, txc, op, tableId, *newInfo, nullptr, {
+            .ColumnConstraintsChanged = schemeTx.GetColumnConstraintsChanged(),
+            .PreviousPrimaryKeySize = keyExtended ? static_cast<ui32>(oldInfo->KeyColumnIds.size()) : 0,
+        });
     }
 
     BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);

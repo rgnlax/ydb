@@ -72,6 +72,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
             if (path->IsTable() && path->Dropped() && !underOperation.contains(pathId)) {
                 TablesToClean.push_back(pathId);
+            } else {
+                Self->UpdateSequenceDefaults(pathId, *tItem.second);
             }
         }
 
@@ -1228,7 +1230,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
     }
 
     typedef std::tuple<TPathId, TString, ui64> TKesusInfosRec;
-    using TKesusInfosRows = TDeque<std::tuple<TPathId, TString, ui64, ui64>>;
+    using TKesusInfosRows = TDeque<std::tuple<TPathId, TString, ui64, ui64, TPathId>>;
 
     template <typename SchemaTable, typename TRowSet>
     static TKesusInfosRec MakeKesusInfosRec(const TPathId& pathId, TRowSet& rowSet) {
@@ -1247,7 +1249,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             while (!rowSet.EndOfSet()) {
                 const auto pathId = Self->MakeLocalId(rowSet.GetValue<Schema::KesusInfos::PathId>());
                 kesusInfosData.push_back(std::tuple_cat(MakeKesusInfosRec<Schema::KesusInfos>(pathId, rowSet),
-                    std::make_tuple(rowSet.GetValueOrDefault<Schema::KesusInfos::CreationEventSeqNo>(0))));
+                    std::make_tuple(rowSet.GetValueOrDefault<Schema::KesusInfos::CreationEventSeqNo>(0),
+                        TPathId(rowSet.GetValueOrDefault<Schema::KesusInfos::CreationTopicOwnerId>(InvalidOwnerId),
+                                rowSet.GetValueOrDefault<Schema::KesusInfos::CreationTopicLocalId>(InvalidLocalPathId)))));
 
                 if (!rowSet.Next()) {
                     return false;
@@ -1265,7 +1269,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     rowSet.GetValue<Schema::MigratedKesusInfos::LocalPathId>()
                 );
                 kesusInfosData.push_back(std::tuple_cat(MakeKesusInfosRec<Schema::MigratedKesusInfos>(pathId, rowSet),
-                    std::make_tuple(ui64{0})));
+                    std::make_tuple(ui64{0}, TPathId{})));
 
                 if (!rowSet.Next()) {
                     return false;
@@ -1702,6 +1706,11 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         timeCastBuckets,
                         resourcesDomainId);
                     Self->SubDomains.Set(pathId, domainInfo);
+                    domainInfo->DatabaseReplicationOwner = rowset.GetValueOrDefault<Schema::SubDomains::DatabaseReplicationOwner>(TString());
+                    domainInfo->ConfirmedDatabaseOwner = rowset.GetValueOrDefault<Schema::SubDomains::ConfirmedDatabaseOwner>(TString());
+                    if (rowset.HaveValue<Schema::SubDomains::DatabaseOwnerState>()) {
+                        Y_ABORT_UNLESS(domainInfo->DatabaseOwnerState.ParseFromString(rowset.GetValue<Schema::SubDomains::DatabaseOwnerState>()));
+                    }
 
                     TTabletId sharedHiveId = rowset.GetValue<Schema::SubDomains::SharedHiveId>();
                     domainInfo->SetSharedHive(sharedHiveId);
@@ -2362,6 +2371,14 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 colInfo.IsBuildInProgress = isBuildInProgress;
                 colInfo.SetNotNullInProgress = setNotNullInProgress;
                 tableInfo->AlterData->Columns[colId] = colInfo;
+                if (colInfo.IsKey() && keyOrder >= tableInfo->KeyColumnIds.size()) {
+                    auto& keys = tableInfo->AlterData->KeyColumnIds;
+                    if (keys.empty()) {
+                        keys = tableInfo->KeyColumnIds;
+                    }
+                    keys.resize(Max<ui32>(keys.size(), keyOrder + 1));
+                    keys[keyOrder] = colId;
+                }
             }
         }
 
@@ -3735,6 +3752,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 volume->AlterVersion = rowset.GetValue<Schema::BlockStoreVolumes::AlterVersion>();
                 volume->MountToken = rowset.GetValue<Schema::BlockStoreVolumes::MountToken>();
                 volume->TokenVersion = rowset.GetValue<Schema::BlockStoreVolumes::TokenVersion>();
+                volume->ReplicaDiskId = rowset.GetValueOrDefault<Schema::BlockStoreVolumes::ReplicaDiskId>();
                 Self->BlockStoreVolumes.Set(pathId, volume);
 
                 auto it = nbsVolumeShards.find(pathId);
@@ -3898,6 +3916,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     Y_ABORT_UNLESS(parseOk);
                     kesus->Version = version;
                     kesus->CreationEventSeqNo = std::get<3>(rec);
+                    kesus->CreationEventTopic = std::get<4>(rec);
                 }
                 Self->KesusInfos.Set(pathId, kesus);
 
@@ -3985,6 +4004,12 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 txState.NeedUpdateObject = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::NeedUpdateObject>(false);
                 txState.NeedSyncHive = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::NeedSyncHive>(false);
                 txState.LoadSplitLineage = txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::LoadSplitLineage>(false);
+                txState.SchemeObjectEventTopic = {
+                    TPathId(txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::EventDomainOwnerId>(0),
+                            txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::EventDomainLocalId>(0)),
+                    TPathId(txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::EventTopicOwnerId>(0),
+                            txInFlightRowset.GetValueOrDefault<Schema::TxInFlightV2::EventTopicLocalId>(0)),
+                };
 
                 if (Self->TolerateOrphanedPaths) {
                     const bool orphanTarget = !Self->PathsById.contains(txState.TargetPathId);
@@ -4093,6 +4118,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
                         txState.ShardStatuses[shardIdx] = TTxState::TShardStatus(success, error, bytes, rows);
                     }
+                } else if (txState.TxType == TTxState::TxDropBlockStoreVolume || txState.TxType == TTxState::TxCreateSolomonVolume) {
+                    txState.PendingServiceChange = std::move(extraData);
                 } else if (txState.TxType == TTxState::TxDropReplication || txState.TxType == TTxState::TxDropReplicationCascade) {
                     if (!extraData.empty()) {
                         NKikimrSchemeOp::TDrop drop;
@@ -5679,6 +5706,10 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                         operationInfo->AddIssue(TStringBuilder() << "Table path id not found: " << operationInfo->TablePathId.ToString());
                     }
 
+                    operationInfo->ReplicationOwner = TPathId(
+                        rowset.GetValueOrDefault<Schema::SetColumnConstraint::ReplicationOwnerId>(InvalidOwnerId),
+                        rowset.GetValueOrDefault<Schema::SetColumnConstraint::ReplicationLocalId>(InvalidLocalPathId));
+                    operationInfo->LoadEventTopic<Schema::SetColumnConstraint>(rowset);
                     TString serializedColumns = rowset.GetValue<Schema::SetColumnConstraint::SerializedColumnNames>();
                     operationInfo->SetNotNullColumns = DeserializeSetColumnConstraintColumnNames(serializedColumns);
 
