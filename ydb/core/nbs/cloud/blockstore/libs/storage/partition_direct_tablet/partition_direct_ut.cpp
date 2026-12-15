@@ -2513,6 +2513,12 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
                     case 5:
                         record.ClearStatus();
                         break;
+                    case 6:
+                        group->ClearActualNumVChunks();
+                        break;
+                    case 7:
+                        group->SetActualNumVChunks(2);
+                        break;
                 }
             }
             return true;
@@ -2533,7 +2539,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             scopedService,
             CreateNbsConfig(EWriteMode::DirectWrite));
         env.Sim(TDuration::Minutes(1));
-        UNIT_ASSERT_VALUES_EQUAL(6u, replies);
+        UNIT_ASSERT_VALUES_EQUAL(8u, replies);
         UNIT_ASSERT_VALUES_EQUAL(1u, starts);
         runtime->FilterFunction = {};
 
@@ -2544,7 +2550,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         StopFastPathService(env, PartitionTabletId, edge);
     }
 
-    Y_UNIT_TEST(ShouldRetryInitialAllocationAfterResizeAcrossRegionBoundary)
+    static void CheckInitialAllocationAfterResize(bool shrinkFirst)
     {
         TEnvironmentSetup env{{
             .NodeCount = 8,
@@ -2556,6 +2562,8 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         using TAllocationResult =
             TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult;
         auto& runtime = env.Runtime;
+        std::unique_ptr<IEventHandle> original;
+        ui32 originalNodeId = 0;
         std::unique_ptr<IEventHandle> held;
         ui32 heldNodeId = 0;
         bool busy = false;
@@ -2576,20 +2584,31 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             }
             auto* actor = runtime->GetActor(ev->GetRecipientRewrite());
             const auto& record = ev->Get<TAllocationResult>()->Record;
-            if (!heldNodeId && dynamic_cast<TBscProxy*>(actor)) {
+            if (dynamic_cast<TBscProxy*>(actor)) {
                 UNIT_ASSERT_VALUES_EQUAL(NKikimrProto::OK, record.GetStatus());
-                UNIT_ASSERT_VALUES_EQUAL(
-                    1u,
-                    record.GetResponses(0).GetActualNumVChunks());
-                heldNodeId = nodeId;
-                held = std::move(ev);
-                return false;
+                const auto chunks =
+                    record.GetResponses(0).GetActualNumVChunks();
+                if (!heldNodeId && chunks == 1) {
+                    heldNodeId = nodeId;
+                    held = std::move(ev);
+                    return false;
+                }
+                resized = busy && chunks == 2;
             }
             if (dynamic_cast<TPartitionActor*>(actor)) {
+                if (shrinkFirst && !originalNodeId) {
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        NKikimrProto::OK,
+                        record.GetStatus());
+                    UNIT_ASSERT_VALUES_EQUAL(
+                        2u,
+                        record.GetResponses(0).GetActualNumVChunks());
+                    originalNodeId = nodeId;
+                    original = std::move(ev);
+                    return false;
+                }
                 if (record.GetStatus() == NKikimrProto::TRYLATER) {
                     busy = true;
-                } else if (record.GetStatus() == NKikimrProto::OK) {
-                    resized = record.GetResponses(0).GetActualNumVChunks() == 2;
                 }
             }
             return true;
@@ -2597,18 +2616,32 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
 
         const auto boundary =
             GetRegionBlockCount(DefaultBlockSize, DefaultVChunkSize);
-        auto config = CreateVolumeConfig(boundary);
-        const auto first = SendUpdateVolumeConfig(env, config, 1);
-        UNIT_ASSERT(first.GetStatus() == NKikimrBlockStore::OK);
-        env.Sim(TDuration::Seconds(1));
+        ui32 version = 0;
+        const auto updateVolume = [&](ui64 blockCount) {
+            auto config = CreateVolumeConfig(blockCount);
+            config.SetSizeDecreaseAllowed(shrinkFirst);
+            config.SetVersion(++version);
+            const auto response = SendUpdateVolumeConfig(env, config, version);
+            UNIT_ASSERT(response.GetStatus() == NKikimrBlockStore::OK);
+            env.Sim(TDuration::Seconds(1));
+        };
+        if (shrinkFirst) {
+            updateVolume(boundary + 1);
+            UNIT_ASSERT(original);
+        }
+        updateVolume(boundary);
         UNIT_ASSERT(held);
-
-        config.SetVersion(1);
-        config.MutablePartitions(0)->SetBlockCount(boundary + 1);
-        const auto next = SendUpdateVolumeConfig(env, config, 2);
-        UNIT_ASSERT(next.GetStatus() == NKikimrBlockStore::OK);
-        env.Sim(TDuration::Seconds(1));
+        updateVolume(boundary + 1);
         UNIT_ASSERT(busy);
+        if (original) {
+            runtime->Schedule(
+                TDuration::Zero(),
+                original.release(),
+                nullptr,
+                originalNodeId);
+            env.Sim(TDuration::Seconds(1));
+            UNIT_ASSERT_VALUES_EQUAL(0u, starts);
+        }
         runtime->Schedule(
             TDuration::Zero(),
             held.release(),
@@ -2630,6 +2663,16 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             marker,
             ReadBlock(env, adapter, edge, boundary));
         StopFastPathService(env, PartitionTabletId, edge);
+    }
+
+    Y_UNIT_TEST(ShouldRetryInitialAllocationAfterResizeAcrossRegionBoundary)
+    {
+        CheckInitialAllocationAfterResize(false);
+    }
+
+    Y_UNIT_TEST(ShouldIgnoreOldAllocationAfterShrinkAndGrow)
+    {
+        CheckInitialAllocationAfterResize(true);
     }
 
     // A second UpdateVolumeConfig before the first allocation reply is applied
