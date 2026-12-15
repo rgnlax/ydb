@@ -538,6 +538,16 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_VALUES_EQUAL(record->GetTxId(), 20);
     }
 
+    Y_UNIT_TEST(DataChangeWithStaleKeyWidth) {
+        auto schema = MakeIntrusive<TLightweightSchema>();
+        schema->KeyColumns.emplace_back(NScheme::NTypeIds::Uint32);
+        schema->KeyColumns.emplace_back(NScheme::NTypeIds::Uint32);
+        auto record = TChangeRecordBuilder().WithSchema(schema).WithBody(R"({"key":[1],"erase":{}})").Build();
+        TString error;
+        UNIT_ASSERT(!record->IsValidJson(error));
+        UNIT_ASSERT_STRING_CONTAINS(error, "primary key width");
+    }
+
     Y_UNIT_TEST(DataChangeDoubleKeyPrecision) {
         auto schema = MakeIntrusive<TLightweightSchema>();
         schema->KeyColumns.emplace_back(NScheme::NTypeIds::Double);
@@ -1044,6 +1054,20 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
+    Y_UNIT_TEST(SchemaChangeRejectsInvalidPreviousPrimaryKeySize) {
+        for (const auto* size : {"0", "2", "3", "null", "-1"}) {
+            auto record = TChangeRecordBuilder().WithBody(TStringBuilder()
+                << R"({"ts":[10,20],"tableChanges":[{"table":{"schemaVersion":2,)"
+                << R"("columns":{"key":{"type":"Uint32"},"suffix":{"type":"Uint32"}},)"
+                << R"("primaryKeyColumnNames":["key","suffix"],"previousPrimaryKeySize":)"
+                << size << "}}]}").Build();
+            NKikimrReplication::TSchemaChange schema;
+            TString error;
+            UNIT_ASSERT(!record->TryGetSchemaChange(schema, error));
+            UNIT_ASSERT_STRING_CONTAINS(error, "invalid previous primary key size");
+        }
+    }
+
     Y_UNIT_TEST(SchemaChangeCompositeKeyAndParameterizedType) {
         auto record = TChangeRecordBuilder()
             .WithBody(R"json({
@@ -1051,6 +1075,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
                 "tableChanges": [{
                     "table": {
                         "primaryKeyColumnNames": ["tenant", "id"],
+                        "previousPrimaryKeySize": 1,
                         "columns": {
                             "amount": {"type": "Decimal(35,10)"},
                             "id": {"type": "Uint64"},
@@ -1067,6 +1092,7 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_C(record->TryGetSchemaChange(schema, error), error);
         UNIT_ASSERT_VALUES_EQUAL(schema.GetVersion().GetStep(), 11);
         UNIT_ASSERT_VALUES_EQUAL(schema.GetVersion().GetTxId(), 21);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetPreviousPrimaryKeySize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(schema.GetPrimaryKeyColumnNames(0), "tenant");
         UNIT_ASSERT_VALUES_EQUAL(schema.GetPrimaryKeyColumnNames(1), "id");
         UNIT_ASSERT_VALUES_EQUAL(schema.ColumnsSize(), 3);
