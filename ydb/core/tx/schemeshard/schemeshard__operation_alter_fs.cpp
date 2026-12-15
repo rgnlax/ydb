@@ -261,11 +261,6 @@ private:
         TOperationContext& context,
         TProposeResponse& result,
         TChannelsBindings& storeChannelsBinding);
-
-    void ApplyChannelBindings(
-        TFileStoreInfo::TPtr volume,
-        const TChannelsBindings& channelBindings,
-        TOperationContext& context);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -371,6 +366,11 @@ THolder<TProposeResponse> TAlterFileStore::Propose(
         return result;
     }
 
+    if (storeChannelsBinding.size() < context.SS->ShardInfos.at(fs->IndexShardIdx).BindedChannels.size()) {
+        result->SetError(NKikimrScheme::StatusInvalidParameter, "Cannot reduce the number of bound channels");
+        return result;
+    }
+
     if (!context.SS->CheckApplyIf(Transaction, errStr)) {
         result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
         return result;
@@ -442,11 +442,6 @@ TTxState& TAlterFileStore::PrepareChanges(
     TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxAlterFileStore, item->PathId);
     txState.State = TTxState::CreateParts;
 
-    ApplyChannelBindings(
-        fs,
-        channelBindings,
-        context);
-
     txState.Shards.reserve(1);
     {
         TShardIdx shardIdx = fs->IndexShardIdx;
@@ -455,6 +450,8 @@ TTxState& TAlterFileStore::PrepareChanges(
         Y_ABORT_UNLESS(context.SS->ShardInfos.contains(shardIdx));
         auto& shardInfo = context.SS->ShardInfos[shardIdx];
         Y_ABORT_UNLESS(shardInfo.TabletID == tabletId);
+        shardInfo.BindedChannels = channelBindings;
+        context.SS->PersistChannelsBinding(db, shardIdx, shardInfo.BindedChannels);
         txState.Shards.emplace_back(shardIdx, ETabletType::FileStore, TTxState::CreateParts);
         shardInfo.CurrentTxId = operationId.GetTxId();
         context.SS->PersistShardTx(db, shardIdx, operationId.GetTxId());
@@ -536,19 +533,6 @@ bool TAlterFileStore::ProcessChannelProfiles(
 
     context.SS->SetNfsChannelsParams(ecps, storeChannelsBinding);
     return true;
-}
-
-void TAlterFileStore::ApplyChannelBindings(
-        TFileStoreInfo::TPtr fs,
-        const TChannelsBindings& channelBindings,
-        TOperationContext& context)
-{
-    auto& shardInfo = context.SS->ShardInfos[fs->IndexShardIdx];
-    if (!shardInfo.BindedChannels.empty()) {
-        Y_ABORT_UNLESS(shardInfo.BindedChannels.size() <= channelBindings.size());
-        shardInfo.BindedChannels.resize(channelBindings.size());
-        Copy(channelBindings.begin(), channelBindings.end(), shardInfo.BindedChannels.begin());
-    }
 }
 
 }
