@@ -217,6 +217,85 @@ Y_UNIT_TEST_SUITE(TBSV) {
         env.TestWaitNotification(runtime, txId);
     }
 
+    Y_UNIT_TEST(DirectVolumeRejectsInvalidGeometryBeforeConfiguration) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        constexpr ui32 blockSize = 128 * 1024;
+        constexpr ui64 maxBlocks = (256ULL << 40) / blockSize;
+        NKikimrSchemeOp::TBlockStoreVolumeDescription volume;
+        volume.SetName("Direct");
+        auto& config = *volume.MutableVolumeConfig();
+        config.SetTabletVersion(3);
+        config.SetDiskId("direct");
+        config.SetStorageMediaKind(1);
+        config.SetSizeDecreaseAllowed(true);
+        config.AddPartitions()->SetBlockCount(16);
+        config.AddExplicitChannelProfiles()->SetPoolKind("pool-kind-1");
+        config.AddExplicitChannelProfiles()->SetPoolKind("pool-kind-2");
+        for (ui32 i = 0; i < 3; ++i) {
+            config.AddVolumeExplicitChannelProfiles()->SetPoolKind("pool-kind-2");
+        }
+        const auto rejectCreate = [&] {
+            TestCreateBlockStoreVolume(runtime, ++txId, "/MyRoot", volume.DebugString(), {NKikimrScheme::StatusInvalidParameter});
+        };
+
+        // when
+        for (ui32 size : {0u, 2048u, 6144u, blockSize * 2}) {
+            config.SetBlockSize(size);
+            rejectCreate();
+        }
+        config.SetBlockSize(blockSize);
+        config.MutablePartitions(0)->SetBlockCount(0);
+        rejectCreate();
+        config.MutablePartitions(0)->SetBlockCount(maxBlocks + 1);
+        rejectCreate();
+        config.MutablePartitions(0)->SetBlockCount(16);
+        config.MutablePartitions(0)->SetType(NKikimrBlockStore::NonReplicated);
+        rejectCreate();
+        config.MutablePartitions(0)->SetType(NKikimrBlockStore::Default);
+        config.AddPartitions()->SetBlockCount(16);
+        rejectCreate();
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Direct"), {NLs::PathNotExist});
+        config.MutablePartitions()->RemoveLast();
+        TestCreateBlockStoreVolume(runtime, ++txId, "/MyRoot", volume.DebugString());
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        config.Clear();
+        config.SetVersion(1);
+        const auto rejectAlter = [&] {
+            TestAlterBlockStoreVolume(runtime, ++txId, "/MyRoot", volume.DebugString(), {NKikimrScheme::StatusInvalidParameter});
+        };
+        config.SetDiskId("renamed");
+        TestAlterBlockStoreVolume(runtime, ++txId, "/MyRoot", volume.DebugString(), {NKikimrScheme::StatusPreconditionFailed});
+        config.ClearDiskId();
+        config.SetBlockSize(4096);
+        rejectAlter();
+        config.ClearBlockSize();
+        config.AddPartitions()->SetBlockCount(15);
+        rejectAlter();
+        config.MutablePartitions(0)->SetBlockCount(maxBlocks + 1);
+        rejectAlter();
+        config.MutablePartitions(0)->SetBlockCount(16);
+        config.AddPartitions()->SetBlockCount(16);
+        rejectAlter();
+
+        // then
+        config.MutablePartitions()->RemoveLast();
+        config.MutablePartitions(0)->SetBlockCount(maxBlocks);
+        TestAlterBlockStoreVolume(runtime, ++txId, "/MyRoot", volume.DebugString());
+        env.TestWaitNotification(runtime, txId);
+        const auto path = DescribePath(runtime, "/MyRoot/Direct");
+        const auto& result = path.GetPathDescription().GetBlockStoreVolumeDescription();
+        UNIT_ASSERT_VALUES_EQUAL(result.GetAlterVersion(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(result.GetVolumeConfig().GetDiskId(), "direct");
+        UNIT_ASSERT_VALUES_EQUAL(result.GetVolumeConfig().GetPartitions(0).GetBlockCount(), maxBlocks);
+    }
+
     Y_UNIT_TEST(CreateBlockStoreVolumeDirect) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);

@@ -72,8 +72,14 @@ void TLoadActorAdapter::HandleWriteBlocksRequest(
 
     totalSize = AlignUp(totalSize, static_cast<ui64>(blockSize));
 
-    Y_ABORT_UNLESS(totalSize > 0);
-    Y_ABORT_UNLESS(totalSize % blockSize == 0);
+    if (!totalSize || startIndex >= volumeConfig->BlockCount ||
+        totalSize / blockSize > volumeConfig->BlockCount - startIndex)
+    {
+        auto response = std::make_unique<TEvService::TEvWriteBlocksResponse>(
+            MakeError(E_ARGUMENT, "write outside partition bounds"));
+        ctx.Send(ev->Sender, response.release(), 0, ev->Cookie);
+        return;
+    }
 
     const TBlockRange64 range =
         TBlockRange64::WithLength(startIndex, totalSize / blockSize);
@@ -132,12 +138,18 @@ void TLoadActorAdapter::HandleReadBlocksRequest(
     const auto* msg = ev->Get();
 
     const ui32 blocksCount = msg->Record.GetBlocksCount();
-    Y_ABORT_UNLESS(blocksCount > 0);
-
     const auto volumeConfig = FastPathService->GetVolumeConfig();
+    const ui64 startIndex = msg->Record.GetStartIndex();
+    if (!blocksCount || startIndex >= volumeConfig->BlockCount ||
+        blocksCount > volumeConfig->BlockCount - startIndex)
+    {
+        auto response = std::make_unique<TEvService::TEvReadBlocksResponse>(
+            MakeError(E_ARGUMENT, "read outside partition bounds"));
+        ctx.Send(ev->Sender, response.release(), 0, ev->Cookie);
+        return;
+    }
     const ui32 blockSize = volumeConfig->BlockSize;
-    const TBlockRange64 range =
-        TBlockRange64::WithLength(msg->Record.GetStartIndex(), blocksCount);
+    const TBlockRange64 range = TBlockRange64::WithLength(startIndex, blocksCount);
     if (CrossesStripe(*volumeConfig, range)) {
         auto response = std::make_unique<TEvService::TEvReadBlocksResponse>(
             MakeError(E_ARGUMENT, "range crosses a stripe boundary"));
