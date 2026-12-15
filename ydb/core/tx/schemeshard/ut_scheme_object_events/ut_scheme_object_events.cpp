@@ -1093,8 +1093,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
             }
         )");
         env.TestWaitNotification(runtime, txId);
-        TestModifyACL(runtime, ++txId, "/MyRoot", "Table", MakeGrant("user1@builtin").SerializeAsString(), "");
+        TestUserAttrs(runtime, ++txId, "/MyRoot", "Table", AlterUserAttrs({{"AttrA", "1"}}));
         env.TestWaitNotification(runtime, txId);
+        TestModifyACL(runtime, ++txId, "/MyRoot", "Table", MakeGrant("user1@builtin").SerializeAsString(), "user1@builtin");
         const auto src = DescribeSelf(runtime, "/MyRoot/Table");
         const auto before = ReadEventsOutbox(runtime).size();
         UNIT_ASSERT(!enqueue.empty());
@@ -1123,7 +1124,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/dst/Moved/replication"), {NLs::PathNotExist});
         const auto dst = DescribeSelf(runtime, "/MyRoot/dst/Moved");
         const auto events = ReadEventsOutbox(runtime);
-        UNIT_ASSERT(events.size() >= before + 3);
+        UNIT_ASSERT(events.size() >= before + 5);
         UNIT_ASSERT(events[before].HasTableDropped());
         CheckPathEntity(events[before], src, "/MyRoot/Table");
         UNIT_ASSERT_VALUES_EQUAL(events[before].GetEntity().GetPath().GetCreateTxId(), src.GetCreateTxId());
@@ -1133,6 +1134,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardSchemeObjectEventsTest) {
         UNIT_ASSERT_UNEQUAL(src.GetPathId(), dst.GetPathId());
         CheckPathEntity(events[before + 2], dst, "/MyRoot/dst/Moved");
         CheckGrantsAltered(events[before + 2], dst, {});
+        CheckPathEntity(events[before + 3], dst, "/MyRoot/dst/Moved");
+        CheckOwnerAltered(events[before + 3], dst);
+        CheckPathEntity(events[before + 4], dst, "/MyRoot/dst/Moved");
+        UNIT_ASSERT(events[before + 4].HasUserAttributesAltered());
+        UNIT_ASSERT_VALUES_EQUAL(FormatAttributes(events[before + 4].GetUserAttributesAltered().GetAttributes()), "AttrA=1");
 
         const auto result = LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"(
             (
