@@ -260,6 +260,11 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     if (!replication || replication->GetDesiredState() != TReplication::EState::Done) {
         return false;
     }
+    if (replication->HasGlobalCatalog() && replication->GetState() == TReplication::EState::Ready
+        && (CommittingTxId || !GlobalWriteTxs.GetAssignedTxIds().empty() || !PendingTxId.empty()))
+    {
+        return true;
+    }
     if (AnyOf(IndexBuilds, [replicationId](const auto& item) {
             return item.first.first == replicationId
                 && item.second.GetPhase() != NKikimrReplication::TIndexBuildState::READY
@@ -557,11 +562,18 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
     auto& session = Sessions[nodeId];
     session.SetReady();
     session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
+    session.SupportsTxIdCookie = ev->Get()->Record.GetSupportsTxIdCookie();
+    const auto replication = GetSingle();
+    const bool incompatible = replication && replication->HasGlobalCatalog() && !session.SupportsTxIdCookie;
+    if (incompatible) {
+        YDB_LOG_WARN_CTX(ctx, "GLOBAL catalog requires a service supporting write transaction cookies",
+            {"nodeId", nodeId});
+    }
 
     for (const auto& protoId : ev->Get()->Record.GetWorkers()) {
         const auto id = TWorkerId::Parse(protoId);
         // Storage rollback requires restarting destination processes.
-        if (!IsValidWorker(id)
+        if (incompatible || !IsValidWorker(id)
             || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets))
         {
             StopQueue.emplace(id, nodeId);
@@ -973,7 +985,9 @@ void TController::ProcessBootQueue(const TActorContext&) {
             continue;
         }
 
-        if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets) {
+        if ((replication->HasGlobalCatalog() && !Sessions[nodeId].SupportsTxIdCookie)
+            || (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets))
+        {
             ++iter;
             continue;
         }
@@ -1167,7 +1181,9 @@ void TController::Handle(TEvService::TEvGetTxId::TPtr& ev, const TActorContext& 
         return;
     }
 
-    if (ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
+    if (ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())
+        || (replication->HasGlobalCatalog() && !Sessions[nodeId].SupportsTxIdCookie))
+    {
         return;
     }
     const auto& config = replication->GetConfig().GetConsistencySettings();

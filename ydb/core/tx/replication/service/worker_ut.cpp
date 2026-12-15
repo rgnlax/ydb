@@ -1798,10 +1798,15 @@ class TServiceFixture {
 public:
     explicit TServiceFixture(bool txIdCookie = false) {
         Runtime.SetFastSimulatedTime(false);
+        Handshake(txIdCookie);
+    }
+
+    void Handshake(bool txIdCookie) {
         auto handshake = MakeHolder<TEvService::TEvHandshake>(42, 1);
         handshake->Record.SetSupportsTxIdCookie(txIdCookie);
         Runtime.Send(new IEventHandle(Service, Controller, handshake.Release()), 0, true);
-        UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvService::TEvStatus>(Controller, TDuration::Seconds(30)));
+        const auto status = Runtime.GrabEdgeEvent<TEvService::TEvStatus>(Controller, TDuration::Seconds(30));
+        UNIT_ASSERT(status && status->Get()->Record.GetSupportsTxIdCookie());
     }
 
     TActorId Add(ui64 id, bool events = false) {
@@ -2017,6 +2022,34 @@ Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
         fixture.AssignTxId(300, 200, stale);
         fixture.AssignTxId(400, 100, current);
         fixture.CheckTxIdResults({{next, 400}});
+    }
+
+    Y_UNIT_TEST(ReconnectBeforeLastWriterStopsReissuesPendingAssignments) {
+        TServiceFixture fixture(true);
+        fixture.Add(3, true);
+        const auto old = fixture.Add(1);
+        fixture.AssignTxId(200, 100);
+        fixture.CheckTxId(old, 150, 200, true, "cached before reconnect");
+        fixture.RequestTxId(old, 250);
+        const auto stale = fixture.CheckTxIdRequest(250);
+
+        // DeleteSession may drop the last table without a stop acknowledgement.
+        // On reconnect the controller can run the replacement before stopping the old writer.
+        fixture.Handshake(true);
+        const auto current = fixture.CheckTxIdRequest(250);
+        UNIT_ASSERT_UNEQUAL(stale, current);
+        const auto next = fixture.Add(2);
+        fixture.RequestTxId(next, 150);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.CheckTxIdRequest(150), current);
+
+        fixture.AssignTxId(300, 200, stale);
+        fixture.AssignTxId(310, 200, current);
+        fixture.CheckTxIdResults({{old, 310}});
+        fixture.Stop(1);
+        fixture.AssignTxId(200, 100, stale);
+        fixture.AssignTxId(210, 100, current);
+        fixture.CheckTxIdResults({{next, 210}});
+        fixture.CheckTxId(next, 150, 210, true, "only new assignments are cached after reconnect");
     }
 
     Y_UNIT_TEST(StopRemovesHeartbeatMembership) {

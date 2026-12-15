@@ -34,9 +34,7 @@ TRowVersion FindAlreadyCommittedVersion(
 }
 
 bool TController::DiscardOrphanedWrites(NIceDb::TNiceDb& db, const TReplication& replication) {
-    if (CommittingTxId || Replications.size() != 1 || !IsSchemaSync(replication.GetConfig())
-        || !replication.GetConfig().GetConsistencySettings().HasGlobal() || replication.HasTableTargets())
-    {
+    if (CommittingTxId || Replications.size() != 1 || !replication.HasGlobalCatalog() || replication.HasTableTargets()) {
         return false;
     }
 

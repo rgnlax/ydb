@@ -7235,7 +7235,8 @@ Y_UNIT_TEST_SUITE(DestinationCleanup) {
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
-    TReplicationTestInfo StartSchemaSyncReplication(TTestEnv& env, bool global = false, bool indexed = false) {
+    TReplicationTestInfo StartSchemaSyncReplication(TTestEnv& env, bool global = false, bool indexed = false,
+            bool compatible = true) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         auto& runtime = env.GetRuntime();
         runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(1);
@@ -7297,7 +7298,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
         info.Config.CopyFrom(replication.GetConfig());
         const auto handshake = runtime.GrabEdgeEvent<TEvService::TEvHandshake>(env.GetSender());
         info.Generation = handshake->Get()->Record.GetController().GetGeneration();
-        env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
+        if (compatible) {
+            AttachWorkers(env, info.ControllerId, {});
+        } else {
+            env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
+        }
         return info;
     }
 
@@ -7451,7 +7456,21 @@ Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
         }));
     }
 
-    Y_UNIT_TEST_TWIN(GlobalCatalogJoinsAfterCommit, Reboot) {
+    Y_UNIT_TEST(GlobalCatalogWaitsForCompatibleService) {
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(true);
+        flags.FeatureFlags.SetEnableSchemeObjectEvents(true);
+        TTestEnv env(flags, true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartSchemaSyncReplication(env, true, false, false);
+        UNIT_ASSERT(WaitFor([&] { return DescribeReplication(env, info)->Get()->Record.TargetsSize() == 1; }));
+        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(2)));
+        AttachWorkers(env, info.ControllerId, {});
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30)));
+    }
+
+    void CheckGlobalCatalogJoin(bool reboot, TReplication::EState desiredState) {
+        const bool done = desiredState == TReplication::EState::Done;
         NTestHelpers::TFeatureFlags flags;
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(true);
@@ -7477,6 +7496,9 @@ Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
             const auto& writes = ev->Get()->Record.GetTransaction().GetCommitWrites();
             UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), txId);
             UNIT_ASSERT_VALUES_EQUAL(writes.TablesSize(), tables);
+            if (tables == 1) {
+                UNIT_ASSERT_VALUES_EQUAL(writes.GetTables(0).GetTablePath(), "/Root/dst/t");
+            }
             return ev->Sender;
         };
         const auto confirm = [&](const TActorId& controller, ui64 txId) {
@@ -7512,19 +7534,59 @@ Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
         UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, info)->Get()->Record.TargetsSize(), 1);
         const auto second = assign(15000);
         SendHeartbeat(env, info.ControllerId, base, TRowVersion(20000, 0));
-        if (Reboot) {
+        std::optional<TWorkerId> peer;
+        if (desiredState == TReplication::EState::Paused) {
+            // Keep PAUSE deferred on an incomplete barrier while the controller restarts.
+            peer = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, base);
+            SendHeartbeat(env, info.ControllerId, *peer, TRowVersion(20000, 0));
+            env.SendAsync(info.ControllerId, MakeSchemaChangeReport(base, MakeSchemaChange(25000)));
+            RequestPause(env, info, 150);
+        }
+        if (done) {
+            const auto response = env.Send<TEvController::TEvAlterReplicationResult>(
+                info.ControllerId, MakeDoneRequest(info, 151));
+            UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(),
+                NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        }
+        if (reboot) {
             sawLateTable = false;
             holdWalk = true;
             RestartController(env, info.ControllerId);
-            AttachWorkers(env, info.ControllerId, {base});
+            if (peer) {
+                AttachWorkers(env, info.ControllerId, {base, *peer});
+            } else {
+                AttachWorkers(env, info.ControllerId, {base});
+            }
             controller = grab(first, 1);
-            runtime.WaitFor("catalog after reboot", [&] { return sawLateTable; }, TDuration::Seconds(60));
+            if (!done) {
+                runtime.WaitFor("catalog after reboot", [&] { return sawLateTable; }, TDuration::Seconds(60));
+            }
             UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, info)->Get()->Record.TargetsSize(), 1);
         }
 
-        // Even a ready second transaction must wait for the table discovered during the first.
         confirm(controller, first);
-        if (Reboot) {
+        if (done) {
+            // DONE retires source lookups, but both accepted assignments must
+            // finish against the old table before its worker is detached.
+            SendHeartbeat(env, info.ControllerId, base, TRowVersion(20000, 0));
+            const auto secondController = grab(second, 1);
+            UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)));
+            confirm(secondController, second);
+            const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT(stop);
+            UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), base);
+            SendWorkerStopped(env, info.ControllerId, base);
+            UNIT_ASSERT(WaitFor([&] {
+                const auto response = DescribeReplication(env, info);
+                return response->Get()->Record.GetState().HasDone()
+                    && !response->Get()->Record.GetTransactions().assigned_size();
+            }));
+            UNIT_ASSERT_VALUES_UNEQUAL(env.GetDescription("/Root/dst/late").GetSchemeStatus(), NKikimrScheme::StatusSuccess);
+            return;
+        }
+
+        // Even a ready second transaction must wait for the table discovered during the first.
+        if (reboot) {
             UNIT_ASSERT(WaitFor([&] {
                 return DescribeReplication(env, info)->Get()->Record.GetTransactions().assigned_size() == 1;
             }));
@@ -7537,12 +7599,29 @@ Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
         UNIT_ASSERT(lateRun);
         const auto late = TWorkerId::Parse(lateRun->Get()->Record.GetWorker());
         UNIT_ASSERT_UNEQUAL(late.TargetId(), base.TargetId());
-        AttachWorkers(env, info.ControllerId, {base, late});
+        if (peer) {
+            AttachWorkers(env, info.ControllerId, {base, *peer, late});
+            SendHeartbeat(env, info.ControllerId, *peer, TRowVersion(20000, 0));
+        } else {
+            AttachWorkers(env, info.ControllerId, {base, late});
+        }
         SendHeartbeat(env, info.ControllerId, late, TRowVersion(20000, 0));
         confirm(grab(second, 2), second);
         UNIT_ASSERT(WaitFor([&] {
             return DescribeReplication(env, info)->Get()->Record.GetTransactions().assigned_size() == 0;
         }));
+    }
+
+    Y_UNIT_TEST_TWIN(GlobalCatalogJoinsAfterCommit, Reboot) {
+        CheckGlobalCatalogJoin(Reboot, TReplication::EState::Ready);
+    }
+
+    Y_UNIT_TEST(GlobalCatalogDeferredPauseDoesNotBlockWriteAfterReboot) {
+        CheckGlobalCatalogJoin(true, TReplication::EState::Paused);
+    }
+
+    Y_UNIT_TEST_TWIN(GlobalCatalogDoneDrainsAcceptedWritesWithoutJoining, Reboot) {
+        CheckGlobalCatalogJoin(Reboot, TReplication::EState::Done);
     }
 
     Y_UNIT_TEST_TWIN(GlobalCatalogRetriesSamePathsDuringIndexDrop, Reboot) {

@@ -217,7 +217,7 @@ public:
             return true; // no quorum
         }
 
-        if (Self->CommittingTxId || replication->GetSchemaSync().PendingCommitWalk) {
+        if (Self->CommittingTxId || replication->WaitsForCatalogWalk()) {
             return true; // finish the current commit and apply the pending catalog walk first
         }
 
@@ -374,7 +374,7 @@ public:
 
         Self->AdvanceVerifyingSchemaBarriers(db);
 
-        if (replication->GetSchemaSync().PendingCommitWalk || !nextWriteTx || Self->WorkersByHeartbeat.empty()
+        if (replication->WaitsForCatalogWalk() || !nextWriteTx || Self->WorkersByHeartbeat.empty()
             || Self->CountHeartbeatParticipants() != Self->WorkersWithHeartbeat.size())
         {
             return true;
