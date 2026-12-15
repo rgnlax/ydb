@@ -32,7 +32,7 @@ ISubOperation::TPtr CreateBuildColumn(TOperationId opId, const TTxTransaction& t
             .IsTable()
             .NotUnderDeleting()
             .NotUnderOperation()
-            .NotAsyncReplicaTable()
+            .NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(tx), false)
             .IsCommonSensePath();
 
         if (!checks) {

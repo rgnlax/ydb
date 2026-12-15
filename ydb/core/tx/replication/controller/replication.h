@@ -171,6 +171,7 @@ public:
     bool HasGlobalCatalog() const;
     bool WaitsForCatalogWalk() const;
     TVector<TString> GetTargetTablePaths() const;
+    bool CanReplicateColumnConstraints() const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;
     void FinishTargetDiscovery();

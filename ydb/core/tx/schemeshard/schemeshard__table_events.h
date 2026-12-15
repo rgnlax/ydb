@@ -9,6 +9,16 @@ inline bool IsUserTablePath(const TPath& path) {
     return parent->IsDirectory() || parent->IsDomainRoot();
 }
 
+inline bool SupportsColumnConstraints(const TPathElement& stream) {
+    const auto& attrs = stream.AsyncReplication;
+    return attrs.IsMap() && attrs["supports_column_constraint_barriers"].GetBoolean();
+}
+
+NKikimrSchemeObjectEvents::TColumnConstraintsChanged ColumnConstraintsChange(
+    TOperationContext& context, const TPathId& tableId, bool finishingBuild);
+void PublishColumnConstraintsChange(TOperationContext& context, NIceDb::TNiceDb& db, const TPathId& tableId,
+    TStepId step, TTxId txId, bool finishingBuild);
+
 void PublishIndexCreated(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId);
 void PublishIndexDropped(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, TStepId step, TTxId txId);
 void PublishIndexRenamed(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& from, const TPath& to, TStepId step);

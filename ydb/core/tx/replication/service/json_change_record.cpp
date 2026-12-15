@@ -511,6 +511,13 @@ bool TChangeRecord::TryGetSchemaChange(NKikimrReplication::TSchemaChange& schema
 
     schema.Clear();
     schema.SetSourceSchemaVersion(table["schemaVersion"].GetUInteger());
+    if (table.Has("columnConstraintsChanged")) {
+        if (!table["columnConstraintsChanged"].IsBoolean() || !table["columnConstraintsChanged"].GetBoolean()) {
+            error = "invalid column constraints barrier";
+            return false;
+        }
+        schema.SetColumnConstraintsChanged(true);
+    }
     schema.MutableVersion()->SetStep(timestamp.GetArray()[0].GetUInteger());
     schema.MutableVersion()->SetTxId(timestamp.GetArray()[1].GetUInteger());
 

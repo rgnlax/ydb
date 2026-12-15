@@ -37,6 +37,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <tuple>
 
 namespace NKikimr::NReplication::NController {
 
@@ -3479,6 +3480,68 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ExpectUnlink();
     }
 
+    Y_UNIT_TEST(ColumnBarrierWaitsForConstraintsAndRejectsMismatchedEvents) {
+        auto schema = MakeSchemaChange();
+        schema.SetColumnConstraintsChanged(true);
+        const TPathId owner(1, 25);
+        auto settings = TSchemaChangeDstAlterSettings{
+            .RequireIndexEvent = true,
+            .ReplicationPathId = owner,
+        };
+        {
+            TSchemaAltererTestEnv env(schema, settings);
+            env.ReplyMatchingDescription(false, false, true, owner);
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT(result->Get()->IsSuccess());
+            UNIT_ASSERT(result->Get()->WaitingForIndexEvent);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstAlterTxId, 0);
+            env.ExpectUnlink();
+        }
+
+        auto event = std::make_shared<NKikimrSchemeObjectEvents::TEvent>();
+        settings.IndexEvent = event;
+        event->SetVersion(100);
+        auto& change = *event->MutableColumnConstraintsChanged();
+        change.SetBarrierTxId(9);
+        auto& column = *change.AddColumns();
+        column.SetName("extra");
+        column.SetType("Uint64");
+        auto& literal = *column.MutableDefaultFromLiteral();
+        literal.mutable_type()->set_type_id(Ydb::Type::UINT32);
+        literal.mutable_value()->set_uint32_value(7);
+        const auto expectError = [&](const TPathId& replicaOwner, const TString& reason) {
+            TSchemaAltererTestEnv env(schema, settings);
+            env.ReplyMatchingDescription(false, false, true, replicaOwner);
+            const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+            UNIT_ASSERT(!result->Get()->IsSuccess());
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, reason);
+            env.ExpectUnlink();
+        };
+        expectError(owner, "does not match the CDC barrier");
+        change.SetBarrierTxId(10);
+        expectError(TPathId(1, 26), "owner changed");
+        expectError(owner, "Invalid default literal");
+
+        literal.mutable_type()->set_type_id(Ydb::Type::UINT64);
+        literal.mutable_value()->set_uint64_value(7);
+        settings.TxId = 100;
+        TSchemaAltererTestEnv env(schema, settings);
+        env.ReplyMatchingDescription(false, false, true, owner);
+        const auto tx = env.GrabAlter();
+        UNIT_ASSERT(tx.GetInternal());
+        UNIT_ASSERT(TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId()) == owner);
+        UNIT_ASSERT_VALUES_EQUAL(tx.GetAlterTable().ColumnsSize(), 1);
+        const auto& added = tx.GetAlterTable().GetColumns(0);
+        UNIT_ASSERT_VALUES_EQUAL(added.GetName(), "extra");
+        UNIT_ASSERT_VALUES_EQUAL(added.GetDefaultFromLiteral().SerializeAsString(), literal.SerializeAsString());
+        env.CompleteAlter(100);
+        env.ReplyMatchingDescription(false, false, false, owner);
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+        UNIT_ASSERT(!result->Get()->IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "destination schema differs after the DDL");
+        env.ExpectUnlink();
+    }
+
     Y_UNIT_TEST(SchemaBarrierHoldsIndexUntilObjectEvent) {
         TSchemaAltererTestEnv env(MakeSyncIndexSchemaChange(), TSchemaChangeDstAlterSettings{
             .GlobalConsistency = true,
@@ -3492,23 +3555,156 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ExpectUnlink();
     }
 
-    Y_UNIT_TEST_TWIN(IndexBarrierFailsWhenEventsTargetStops, BarrierFirst) {
-        auto flags = MakeIndexReplicationFlags();
-        flags.FeatureFlags.SetEnableSchemeObjectEvents(true);
-        TTestEnv env(flags, true, ERuntimeMode::Simulated);
+    std::tuple<TReplicationTestInfo, TWorkerId, TWorkerId> StartReplicationWithEvents(TTestEnv& env, bool global = false) {
         auto& runtime = env.GetRuntime();
         UNIT_ASSERT_VALUES_EQUAL(env.RunCall([&] { return env.MkDir("/Root", ".metadata"); }), NMsgBusProxy::MSTATUS_OK);
         UNIT_ASSERT_VALUES_EQUAL(env.RunCall([&] {
             return env.CreateTopic("/Root/.metadata", *MakeTopicDescription(
                 TTestTopicDescription{.Name = "scheme_object_events"}));
         }), NMsgBusProxy::MSTATUS_OK);
-        const auto info = StartReplication(env);
+        const auto info = StartReplication(env, 1, "root@builtin", global);
         const auto first = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto second = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const bool eventsFirst = first->Get()->Record.GetCommand().HasSchemeObjectEventsWriter();
         const auto events = TWorkerId::Parse((eventsFirst ? first : second)->Get()->Record.GetWorker());
         const auto table = TWorkerId::Parse((eventsFirst ? second : first)->Get()->Record.GetWorker());
         AttachWorkers(env, info.ControllerId, {events, table});
+        return {info, events, table};
+    }
+
+    void SendColumnEvent(TTestEnv& env, ui64 controller, const TWorkerId& events, ui64 step, ui64 seqNo) {
+        const auto pathId = env.GetPathId("/Root/table1");
+        NKikimrSchemeObjectEvents::TEvent event;
+        event.SetVersion(step);
+        event.SetProducerId(pathId.OwnerId);
+        event.SetSeqNo(seqNo);
+        auto& path = *event.MutableEntity()->MutablePath();
+        path.SetPath("/Root/table1");
+        pathId.ToProto(path.MutablePathId());
+        auto& change = *event.MutableColumnConstraintsChanged();
+        change.SetBarrierTxId(10);
+        auto& column = *change.AddColumns();
+        column.SetName("value");
+        column.SetType("Utf8");
+        auto& literal = *column.MutableDefaultFromLiteral();
+        literal.mutable_type()->set_type_id(Ydb::Type::UTF8);
+        literal.mutable_value()->set_text_value("applied");
+        auto report = MakeHolder<TEvService::TEvSchemeObjectEventReport>();
+        events.Serialize(*report->Record.MutableWorker());
+        report->Record.SetOffset(seqNo);
+        report->Record.SetEvent(event.SerializeAsString());
+        env.SendAsync(controller, report.Release());
+    }
+
+    Y_UNIT_TEST_TWIN(CompletedBarrierCannotHideMissingColumnMarker, NewerBarrier) {
+        // given
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableSchemeObjectEvents(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+        TTestEnv env(flags, true, ERuntimeMode::Simulated);
+        const auto [info, events, table] = StartReplicationWithEvents(env);
+        constexpr ui64 step = 1ULL << 52;
+        const auto schema = MakeSchemaChange(step + NewerBarrier, 10);
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(table, schema));
+        WaitForAppliedSchemaBarrier(env, info.ControllerId, table);
+
+        // when
+        SendColumnEvent(env, info.ControllerId, events, step, 1);
+
+        // then
+        const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(stop);
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), events);
+        const auto report = DescribeReplication(env, info);
+        UNIT_ASSERT(AnyOf(report->Get()->Record.GetTargets(), [](const auto& target) {
+            return target.IssuesSize() && TStringBuf(target.GetIssues(0).message()).Contains("Missing matching column constraints marker");
+        }));
+    }
+
+    Y_UNIT_TEST(GlobalHeartbeatExposesMissingColumnBarrier) {
+        // given
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableSchemeObjectEvents(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+        TTestEnv env(flags, true, ERuntimeMode::Simulated);
+        const auto [info, events, table] = StartReplicationWithEvents(env, true);
+        constexpr ui64 step = 1ULL << 52;
+        SendHeartbeat(env, info.ControllerId, table, TRowVersion(step + 1, 0));
+        UNIT_ASSERT(WaitFor([&] { return ReadWorkerHeartbeatStep(env, info.ControllerId, table) == step + 1; }));
+
+        // when
+        SendColumnEvent(env, info.ControllerId, events, step, 1);
+
+        // then
+        const auto stop = env.GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(stop);
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), events);
+        const auto report = DescribeReplication(env, info);
+        UNIT_ASSERT(AnyOf(report->Get()->Record.GetTargets(), [](const auto& target) {
+            return target.IssuesSize() && TStringBuf(target.GetIssues(0).message()).Contains("without a CDC barrier");
+        }));
+    }
+
+    Y_UNIT_TEST(ColumnBarrierDeduplicatesAfterRecoveryWithoutReporter) {
+        // given
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableSchemeObjectEvents(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+        TTestEnv env(flags, true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto [info, events, table] = StartReplicationWithEvents(env);
+        constexpr ui64 step = 1ULL << 52;
+        auto schema = MakeSchemaChange(step, 10, 2, false);
+        schema.SetColumnConstraintsChanged(true);
+        bool waiting = false;
+        bool interrupted = false;
+        auto observer = runtime.AddObserver<TEvPrivate::TEvSchemaChangeDstAlterResult>(
+            [&](TEvPrivate::TEvSchemaChangeDstAlterResult::TPtr& ev) {
+                if (ev->Get()->WaitingForIndexEvent) {
+                    waiting = true;
+                } else if (ev->Get()->IsSuccess() && !interrupted) {
+                    interrupted = true;
+                    ev.Reset();
+                }
+            });
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(table, schema));
+        runtime.WaitFor("column barrier awaiting event", [&] { return waiting; }, TDuration::Seconds(30));
+        SendColumnEvent(env, info.ControllerId, events, step, 1);
+        runtime.WaitFor("column DDL before acknowledgement", [&] { return interrupted; }, TDuration::Seconds(30));
+
+        // when
+        RestartController(env, info.ControllerId);
+        WaitForAppliedSchemaBarrier(env, info.ControllerId, table);
+        AttachWorkers(env, info.ControllerId, {events, table});
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(table, schema));
+        const auto restored = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(restored);
+        UNIT_ASSERT_VALUES_EQUAL(restored->Get()->Record.GetSchema().GetVersion().GetStep(), step);
+        UNIT_ASSERT(!restored->Get()->Record.GetApplied());
+        CompleteSchemaChange(env, info.ControllerId, table, schema);
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(table, MakeSchemaChange(step + 1, 11, 3)));
+        const auto next = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(next);
+        UNIT_ASSERT_VALUES_EQUAL(next->Get()->Record.GetSchema().GetVersion().GetStep(), step + 1);
+        bool acknowledged = false;
+        auto ack = runtime.AddObserver<TEvService::TEvSchemeObjectEventResult>(
+            [&](TEvService::TEvSchemeObjectEventResult::TPtr& ev) { acknowledged |= ev->Get()->Record.GetOffset() == 1; });
+        SendColumnEvent(env, info.ControllerId, events, step, 1);
+
+        // then
+        runtime.WaitFor("replayed column event acknowledged", [&] { return acknowledged; }, TDuration::Seconds(30));
+        const auto dst = env.GetDescription("/Root/replica1");
+        UNIT_ASSERT(AnyOf(dst.GetPathDescription().GetTable().GetColumns(), [](const auto& column) {
+            return column.GetName() == "value" && column.GetDefaultFromLiteral().value().text_value() == "applied";
+        }));
+    }
+
+    Y_UNIT_TEST_TWIN(IndexBarrierFailsWhenEventsTargetStops, BarrierFirst) {
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableSchemeObjectEvents(true);
+        TTestEnv env(flags, true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto [info, events, table] = StartReplicationWithEvents(env);
 
         bool waiting = false;
         auto observer = runtime.AddObserver<TEvPrivate::TEvSchemaChangeDstAlterResult>(
@@ -7437,7 +7633,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
         UNIT_ASSERT(AnyOf(description->Get()->Record.GetTargets(), [&](const auto& target) {
             return target.GetId() == events.TargetId() && target.IssuesSize()
                 && target.GetIssues(0).severity() == static_cast<ui32>(NYdb::NIssue::ESeverity::Warning)
-                && TStringBuf(target.GetIssues(0).message()).Contains("Waiting for index CDC barrier");
+                && TStringBuf(target.GetIssues(0).message()).Contains("Waiting for table CDC barrier");
         }));
         UNIT_ASSERT_VALUES_EQUAL(acknowledged, 4);
         UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/dst/t").GetPathDescription().GetTable().TableIndexesSize(), 1);

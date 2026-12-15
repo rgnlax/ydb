@@ -527,6 +527,13 @@ protected:
         auto& tableChange = json["tableChanges"].AppendValue({});
         auto& table = tableChange["table"];
         table["schemaVersion"] = record.GetSchemaVersion();
+        if (record.GetBodySize()) {
+            NKikimrChangeExchange::TChangeRecord proto;
+            record.Serialize(proto);
+            if (proto.GetCdcSchemaChange().GetColumnConstraintsChanged()) {
+                table["columnConstraintsChanged"] = true;
+            }
+        }
 
         Y_ENSURE(record.GetSchema());
         auto schema = record.GetSchema();

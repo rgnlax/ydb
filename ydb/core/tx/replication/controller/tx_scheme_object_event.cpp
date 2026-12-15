@@ -15,10 +15,18 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
     std::optional<std::pair<ui64, ui64>> ResumeBarrier;
     std::optional<ui64> RefreshStream;
 
-    void MatchIndexBarrier(NIceDb::TNiceDb& db) {
-        const auto txId = Event.HasIndexCreated() ? Event.GetIndexCreated().GetBarrierTxId()
-            : Event.GetIndexDropped().GetBarrierTxId();
+    void MatchSchemaBarrier(NIceDb::TNiceDb& db) {
         if (Decision->Action != EAction::Apply) {
+            return;
+        }
+
+        const bool constraints = Event.HasColumnConstraintsChanged();
+        const auto txId = constraints ? Event.GetColumnConstraintsChanged().GetBarrierTxId()
+            : Event.HasIndexCreated() ? Event.GetIndexCreated().GetBarrierTxId()
+            : Event.GetIndexDropped().GetBarrierTxId();
+        if (constraints && !txId) {
+            Decision->Action = EAction::Fail;
+            Decision->Error = "Column constraints require a table CDC barrier";
             return;
         }
 
@@ -42,7 +50,7 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
                 if (!createdAt || !createdAt->Step || !createdAt->TxId) {
                     Decision->Action = EAction::Wait;
                     if (expected.Step && txId && table->GetStreamSchemaChanges().value()) {
-                        Decision->Error = TStringBuilder() << "Waiting for index CDC barrier or changefeed creation timestamp for "
+                        Decision->Error = TStringBuilder() << "Waiting for table CDC barrier or changefeed creation timestamp for "
                             << table->GetSrcPath();
                         if (createdAt) {
                             table->SetStreamMetadata(true, std::nullopt);
@@ -65,41 +73,70 @@ class TController::TTxSchemeObjectEventReport: public TTxBase {
             Decision->Action = EAction::Wait;
             if (!table->GetStreamSchemaChanges().value()) {
                 Decision->Action = EAction::Fail;
-                Decision->Error = "Index changes require schema records in the table changefeed";
+                Decision->Error = constraints ? "Column constraints require schema records in the table changefeed"
+                    : "Index changes require schema records in the table changefeed";
                 return;
             }
 
-            if (found == Self->SchemaBarriers.end()) {
+            if (found == Self->SchemaBarriers.end() || actual < expected) {
+                if (constraints) {
+                    for (const auto wid : table->GetWorkers()) {
+                        const auto* worker = Self->Workers.FindPtr(TWorkerId(key.first, key.second, wid));
+                        if (worker && worker->HasHeartbeat() && worker->GetHeartbeat() > expected) {
+                            Decision->Action = EAction::Fail;
+                            Decision->Error = "Table changefeed passed the column constraints event without a CDC barrier";
+                            break;
+                        }
+                    }
+                }
                 return;
             }
 
             auto& barrier = found->second;
-            if (actual > expected || (actual == expected && barrier.IsDestinationSchemaReady())) {
-                Decision->Action = EAction::Skip;
-            } else if (actual == expected) {
-                if (!barrier.Schema.HasIndexes() || barrier.Phase == ESchemaBarrierPhase::Error) {
-                    Decision->Action = EAction::Fail;
-                    Decision->Error = "Table CDC barrier cannot apply the index change";
-                    return;
-                }
-                if (barrier.IndexEvent && (barrier.IndexEvent->GetProducerId() != Event.GetProducerId()
-                    || barrier.IndexEvent->GetSeqNo() != Event.GetSeqNo()))
-                {
-                    Decision->Action = EAction::Fail;
-                    Decision->Error = "Conflicting index events for the same table CDC barrier";
-                    return;
-                }
-                if (!barrier.IndexEvent) {
-                    barrier.IndexEvent = std::make_shared<NKikimrSchemeObjectEvents::TEvent>(Event);
-                    db.Table<Schema::Targets>().Key(key.first, key.second).Update(
-                        NIceDb::TUpdate<Schema::Targets::IndexEvent>(Event.SerializeAsString()));
-                }
-                const auto& record = Ev->Get()->Record;
-                barrier.IndexReporter.emplace(TWorkerId::Parse(record.GetWorker()), record.GetOffset());
-                barrier.WaitingForIndexEvent = false;
-                ResumeBarrier = key;
+            if (constraints && (actual != expected || !barrier.Schema.GetColumnConstraintsChanged())) {
+                Decision->Action = EAction::Fail;
+                Decision->Error = "Missing matching column constraints marker in the table CDC barrier";
+                return;
             }
+            if (!constraints && (actual > expected || barrier.IsDestinationSchemaReady())) {
+                Decision->Action = EAction::Skip;
+                return;
+            }
+            if ((!constraints && (!barrier.Schema.HasIndexes() || barrier.Schema.GetColumnConstraintsChanged()))
+                || barrier.Phase == ESchemaBarrierPhase::Error
+                || (barrier.IsDestinationSchemaReady() && !barrier.IndexEvent))
+            {
+                Decision->Action = EAction::Fail;
+                Decision->Error = "Table CDC barrier cannot apply the schema event";
+                return;
+            }
+            if (barrier.IndexEvent && (barrier.IndexEvent->GetProducerId() != Event.GetProducerId()
+                || barrier.IndexEvent->GetSeqNo() != Event.GetSeqNo()
+                || barrier.IndexEvent->GetChangeCase() != Event.GetChangeCase()))
+            {
+                Decision->Action = EAction::Fail;
+                Decision->Error = "Conflicting schema events for the same table CDC barrier";
+                return;
+            }
+            if (barrier.IsDestinationSchemaReady()) {
+                Decision->Action = EAction::Skip;
+                return;
+            }
+            if (!barrier.IndexEvent) {
+                barrier.IndexEvent = std::make_shared<NKikimrSchemeObjectEvents::TEvent>(Event);
+                db.Table<Schema::Targets>().Key(key.first, key.second).Update(
+                    NIceDb::TUpdate<Schema::Targets::IndexEvent>(Event.SerializeAsString()));
+            }
+            const auto& record = Ev->Get()->Record;
+            barrier.IndexReporter.emplace(TWorkerId::Parse(record.GetWorker()), record.GetOffset());
+            barrier.WaitingForIndexEvent = false;
+            ResumeBarrier = key;
             return;
+        }
+
+        if (constraints) {
+            Decision->Action = EAction::Fail;
+            Decision->Error = "Column constraints require a matching table target";
         }
     }
 
@@ -131,9 +168,9 @@ public:
 
         if (Event.ParseFromString(record.GetEvent())) {
             Decision = Self->SchemeObjectEventDispatcher.Decide(*Replication, id.TargetId(), Event);
-            if (Event.HasIndexCreated() || Event.HasIndexDropped()) {
+            if (Event.HasIndexCreated() || Event.HasIndexDropped() || Event.HasColumnConstraintsChanged()) {
                 NIceDb::TNiceDb db(txc.DB);
-                MatchIndexBarrier(db);
+                MatchSchemaBarrier(db);
                 if (Decision->Action != EAction::Fail && (Decision->Error || target->GetIssue())) {
                     target->SetIssue(Decision->Error);
                 }

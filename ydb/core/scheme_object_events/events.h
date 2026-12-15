@@ -535,6 +535,15 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TGroupRenamed> {
 };
 
 template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TColumnConstraintsChanged> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Settings;
+    static NKikimrSchemeObjectEvents::TColumnConstraintsChanged& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableColumnConstraintsChanged();
+    }
+};
+
+template <>
 struct TEventTraits<NKikimrSchemeObjectEvents::TIndexCreated> {
     using TKey = TPathKey;
     static constexpr EVersionAxis Axis = EVersionAxis::Existence;

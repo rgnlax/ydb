@@ -1,16 +1,22 @@
 #include "cdc_schema_change.h"
 
+#include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/library/aclib/user_context.h>
 
 namespace NKikimr::NDataShard {
 
 void PersistCdcSchemaChange(TDataShard& dataShard, NTabletFlatExecutor::TTransactionContext& txc,
-    TOperation::TPtr op, const TPathId& tableId, const TUserTable& table)
+    TOperation::TPtr op, const TPathId& tableId, const TUserTable& table, bool columnConstraintsChanged)
 {
     if (table.GetSchemaChangesCdcStreams().empty()) {
         return;
     }
 
+    NKikimrChangeExchange::TSchemaChange change;
+    if (columnConstraintsChanged) {
+        change.SetColumnConstraintsChanged(true);
+    }
+    const auto body = change.SerializeAsString();
     NIceDb::TNiceDb db(txc.DB);
     for (const auto& streamPathId : table.GetSchemaChangesCdcStreams()) {
         auto recordPtr = TChangeRecordBuilder(TChangeRecord::EKind::CdcSchemaChange)
@@ -21,6 +27,7 @@ void PersistCdcSchemaChange(TDataShard& dataShard, NTabletFlatExecutor::TTransac
             .WithPathId(streamPathId)
             .WithTableId(tableId)
             .WithSchemaVersion(table.GetTableSchemaVersion())
+            .WithBody(body)
             .WithUserCtx(NACLib::TUserContextBuilder().WithUserSID(BUILTIN_ACL_CDC_WITHOUT_USER_SID).Build())
             .Build();
 

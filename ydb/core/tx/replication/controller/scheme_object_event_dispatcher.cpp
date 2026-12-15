@@ -926,6 +926,7 @@ TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObject
     const auto& path = event.GetEntity().GetPath();
     const bool metadata = event.HasGrantsAltered() || event.HasOwnerAltered() || event.HasUserAttributesAltered();
     const bool table = event.HasTableCreated() || event.HasTableDropped() || event.HasTableAltered()
+        || event.HasColumnConstraintsChanged()
         || event.HasStatisticsCreated() || event.HasStatisticsDropped() || event.HasChangefeedCreated()
         || event.HasChangefeedAltered() || event.HasChangefeedDropped()
         || (metadata && path.GetPathType() == NKikimrSchemeOp::EPathTypeTable);
@@ -1060,6 +1061,9 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         TReplication& replication, ui64 targetId, NKikimrSchemeObjectEvents::TEvent& event) const
 {
     const auto rid = replication.GetId();
+    if (event.HasColumnConstraintsChanged() && (!event.GetProducerId() || !event.GetSeqNo())) {
+        return {.Action = EAction::Fail, .Error = "Column constraints event requires a producer and sequence number"};
+    }
     const auto* last = LastSeqNo.FindPtr(std::make_tuple(rid, targetId, event.GetProducerId()));
     if (last && event.GetSeqNo() <= *last) {
         return {.Action = EAction::Acknowledge};
@@ -1070,7 +1074,7 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     }
 
     const auto* handler = FindSchemeObjectEventHandler(event.GetChangeCase());
-    if (!handler) {
+    if (!handler && !event.HasColumnConstraintsChanged()) {
         return {.Action = EAction::Fail, .Error = TStringBuilder()
             << "Unsupported scheme object event " << static_cast<ui32>(event.GetChangeCase())
             << " from producer " << event.GetProducerId() << " with seqNo " << event.GetSeqNo()
@@ -1086,6 +1090,34 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
     auto dstPath = MapToDst(replication, event);
     if (!dstPath) {
         return {.Action = EAction::Skip};
+    }
+
+    if (event.HasColumnConstraintsChanged()) {
+        auto& change = *event.MutableColumnConstraintsChanged();
+        if (!event.GetVersion() || !change.GetBarrierTxId() || !change.ColumnsSize()) {
+            return {.Action = EAction::Fail, .Error = "Column constraints require a table CDC barrier"};
+        }
+        const auto database = GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase());
+        for (auto& column : *change.MutableColumns()) {
+            if (!column.HasDefaultFromSequence()) {
+                continue;
+            }
+            const auto& sequence = column.GetDefaultFromSequence();
+            if (!sequence || HasInternalName(sequence)
+                || AnyOf(SplitPath(sequence), [](const auto& part) { return part == "." || part == ".."; }))
+            {
+                return {.Action = EAction::Fail, .Error = "Invalid column default sequence path"};
+            }
+            if (IsStartWithSlash(sequence)) {
+                const auto dst = MapByRoot(replication, database, CanonizePath(sequence));
+                if (!dst) {
+                    return {.Action = EAction::Fail, .Error = "Column default sequence is outside the replication mapping"};
+                }
+                column.SetDefaultFromSequence(*dst);
+            } else if (sequence.Contains('/')) {
+                return {.Action = EAction::Fail, .Error = "Expected a table-local sequence name"};
+            }
+        }
     }
 
     if ((event.GetColumnTableCreated().HasTtlSettings()
@@ -1215,7 +1247,7 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         }
     }
 
-    if (handler->RequiresDatabaseRoot()) {
+    if (handler && handler->RequiresDatabaseRoot()) {
         const auto srcDatabase = CanonizePath(GetEventsSourceDatabase(replication.GetConfig(), replication.GetDatabase()));
         if (CanonizePath(event.GetEntity().GetPath().GetPath()) != srcDatabase
             || CanonizePath(*dstPath) != CanonizePath(replication.GetDatabase()))
@@ -1334,7 +1366,11 @@ std::optional<TSchemeObjectEventDispatcher::TInFlight> TSchemeObjectEventDispatc
 void TSchemeObjectEventDispatcher::PersistApplied(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId,
         ui64 producerId, ui64 seqNo)
 {
-    LastSeqNo[std::make_tuple(replicationId, targetId, producerId)] = seqNo;
+    auto& previous = LastSeqNo[std::make_tuple(replicationId, targetId, producerId)];
+    if (seqNo <= previous) {
+        return;
+    }
+    previous = seqNo;
     db.Table<TProducersTable>().Key(replicationId, targetId, producerId).Update(
         NIceDb::TUpdate<TProducersTable::LastSeqNo>(seqNo));
 }

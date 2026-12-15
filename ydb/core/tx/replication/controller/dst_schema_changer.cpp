@@ -12,10 +12,13 @@
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/stream/output.h>
 
@@ -357,6 +360,129 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         return true;
     }
 
+    bool IsColumnBuild() const {
+        return IndexEvent && IndexEvent->GetColumnConstraintsChanged().GetBackfill();
+    }
+
+    bool IsConstraintValidation() const {
+        return IndexEvent && IndexEvent->GetColumnConstraintsChanged().GetValidateNotNull();
+    }
+
+    bool CheckColumnConstraints(const NKikimrSchemeOp::TTableDescription& current, const TString& path, TString& error) {
+        if (!IndexEvent) {
+            if (!RequireIndexEvent) {
+                error = "Column constraints require SchemeObjectEvents on the replica";
+                return false;
+            }
+            WaitingForIndexEvent = true;
+            return true;
+        }
+
+        const auto& change = IndexEvent->GetColumnConstraintsChanged();
+        const auto& config = current.GetReplicationConfig();
+        if (!change.ColumnsSize() || !change.GetBarrierTxId()
+            || IndexEvent->GetVersion() != DesiredSchema.GetVersion().GetStep()
+            || change.GetBarrierTxId() != DesiredSchema.GetVersion().GetTxId()
+            || (change.GetValidateNotNull() && change.GetBackfill()))
+        {
+            error = "Column constraints event does not match the CDC barrier";
+            return false;
+        }
+        if (!ReplicationPathId || !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) != ReplicationPathId
+            || config.GetMode() != NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY)
+        {
+            error = "Replica owner changed before the column operation";
+            return false;
+        }
+
+        AsyncTablePath.clear();
+        ReplicationPathId.ToProto(Alter.MutableExpectedReplicationOwnerPathId());
+        auto& table = *Alter.MutableAlterTable();
+        THashSet<TString> names;
+        for (const auto& column : change.GetColumns()) {
+            const auto matches = [&](const auto& item) { return item.GetName() == column.GetName(); };
+            const auto* desired = FindIfPtr(DesiredSchema.GetColumns(), matches);
+            const auto* actual = FindIfPtr(current.GetColumns(), matches);
+            const bool hasDefault = column.HasDefaultFromLiteral() || column.HasDefaultFromSequence() || column.GetDropDefault();
+            if (!desired || column.GetType() != desired->GetType() || !names.insert(column.GetName()).second
+                || (!column.HasNotNull() && !hasDefault)
+                || (IsColumnBuild() && !column.HasDefaultFromLiteral())
+                || (IsConstraintValidation() && (!actual || !column.GetNotNull() || hasDefault))
+                || (actual && column.GetNotNull() && !actual->GetNotNull() && !IsConstraintValidation())
+                || (!actual && column.GetNotNull() && !IsColumnBuild()))
+            {
+                error = TStringBuilder() << "Invalid constraint change for column " << column.GetName();
+                return false;
+            }
+
+            if (column.HasDefaultFromLiteral()) {
+                NScheme::TTypeInfo type;
+                TString typeMod;
+                Ydb::StatusIds::StatusCode status;
+                const auto& literal = column.GetDefaultFromLiteral();
+                if (!literal.has_value() || !ExtractColumnTypeInfo(type, typeMod, literal.type(), status, error)
+                    || NScheme::TypeName(type, typeMod) != column.GetType()
+                    || ((column.HasNotNull() ? column.GetNotNull() : actual && actual->GetNotNull())
+                        && literal.value().has_null_flag_value()))
+                {
+                    error = TStringBuilder() << "Invalid default literal for column " << column.GetName();
+                    return false;
+                }
+            }
+
+            const bool updateNotNull = column.HasNotNull() && (!actual || actual->GetNotNull() != column.GetNotNull());
+            const bool updateLiteral = column.HasDefaultFromLiteral() && (!actual || !actual->HasDefaultFromLiteral()
+                || actual->GetDefaultFromLiteral().SerializeAsString() != column.GetDefaultFromLiteral().SerializeAsString());
+            const bool updateSequence = column.HasDefaultFromSequence() && (!actual
+                || actual->GetDefaultFromSequence() != column.GetDefaultFromSequence());
+            const bool dropDefault = column.GetDropDefault() && actual
+                && (actual->HasDefaultFromLiteral() || actual->HasDefaultFromSequence());
+            if (!updateNotNull && !updateLiteral && !updateSequence && !dropDefault) {
+                if (actual && actual->GetIsBuildInProgress() && (AlterCompletionConfirmed || !TxId)) {
+                    error = "Unfinished column build on the replica";
+                    return false;
+                }
+                continue;
+            }
+            if (IsColumnBuild() && actual) {
+                error = TStringBuilder() << "Column already exists with different defaults: " << column.GetName();
+                return false;
+            }
+
+            auto* altered = FindIfPtr(*table.MutableColumns(), matches);
+            if (!altered) {
+                altered = table.AddColumns();
+                altered->SetName(column.GetName());
+            }
+            if (updateNotNull) {
+                altered->SetNotNull(column.GetNotNull());
+            }
+            if (updateLiteral) {
+                *altered->MutableDefaultFromLiteral() = column.GetDefaultFromLiteral();
+            } else if (updateSequence) {
+                altered->SetDefaultFromSequence(column.GetDefaultFromSequence());
+            } else if (dropDefault) {
+                altered->SetEmptyDefault(google::protobuf::NULL_VALUE);
+            }
+        }
+
+        if ((IsColumnBuild() || IsConstraintValidation()) && HasTableChanges()) {
+            if (table.DropColumnsSize() || table.GetPartitionConfig().ColumnFamiliesSize()
+                || table.ColumnsSize() != change.ColumnsSize()
+                || AnyOf(table.GetColumns(), [&](const auto& column) {
+                    return !names.contains(column.GetName()) || (IsColumnBuild() && !column.HasType())
+                        || (IsConstraintValidation() && column.HasFamilyName());
+                }))
+            {
+                error = "Cannot combine a column build or NOT NULL validation with unrelated schema changes";
+                return false;
+            }
+            AsyncTablePath = path;
+        }
+
+        return true;
+    }
+
     static TString IndexTypeName(NKikimrSchemeOp::EIndexType type) {
         if (type == NKikimrSchemeOp::EIndexTypeGlobal) {
             return "GlobalSync";
@@ -662,7 +788,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return Error(NKikimrScheme::StatusPreconditionFailed, error);
         }
 
-        if (DesiredSchema.HasIndexes() && !CheckAndBuildIndexes(table, record.GetPath(), error)) {
+        if (DesiredSchema.GetColumnConstraintsChanged()) {
+            if (!CheckColumnConstraints(table, record.GetPath(), error)) {
+                return Error(NKikimrScheme::StatusPreconditionFailed, error);
+            }
+        } else if (DesiredSchema.HasIndexes() && !CheckAndBuildIndexes(table, record.GetPath(), error)) {
             return Error(NKikimrScheme::StatusPreconditionFailed, error);
         }
 
@@ -681,8 +811,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         }
 
         if (!HasChanges()) {
-            if (IsAsyncBuild() && !AlterCompletionConfirmed && TxId) {
-                return PollAsyncIndex();
+            if ((IsAsyncBuild() || IsColumnBuild() || IsConstraintValidation()) && !AlterCompletionConfirmed && TxId) {
+                AsyncTablePath = record.GetPath();
+                return PollBuild();
             }
             // SchemeShard publishes the new description at planning time,
             // before all destination shards finish ProposedWaitParts. The
@@ -719,55 +850,98 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         ProposeAlter();
     }
 
-    void CreateAsyncIndex() {
-        const auto& definition = IndexEvent->GetIndexCreated().GetDefinition();
-        NKikimrIndexBuilder::TIndexBuildSettings settings;
-        settings.set_source_path(AsyncTablePath);
-        auto& index = *settings.mutable_index();
-        index.set_name(definition.GetName());
-        index.mutable_global_async_index();
-        index.mutable_index_columns()->Assign(definition.GetKeyColumnNames().begin(), definition.GetKeyColumnNames().end());
-        index.mutable_data_columns()->Assign(definition.GetDataColumnNames().begin(), definition.GetDataColumnNames().end());
-
-        auto request = MakeHolder<TEvIndexBuilder::TEvCreateRequest>(TxId, Database, std::move(settings));
+    template <class TRequest>
+    void SendBuildRequest(THolder<TRequest> request) {
         request->Record.SetInternal(true);
         ReplicationPathId.ToProto(request->Record.MutableExpectedReplicationOwnerPathId());
         DstPathId.ToProto(request->Record.MutableExpectedTablePathId());
         Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), SchemeShardId, true));
-        Become(&TThis::StateAsyncIndex);
+        Become(&TThis::StateBuild);
     }
 
-    void PollAsyncIndex() {
-        Send(PipeCache, new TEvPipeCache::TEvForward(
-            new TEvIndexBuilder::TEvGetRequest(Database, TxId), SchemeShardId, true));
-        Become(&TThis::StateAsyncIndex);
+    void StartBuild() {
+        if (IsConstraintValidation()) {
+            NKikimrSetColumnConstraint::TSetColumnConstraintSettings settings;
+            settings.SetTablePath(AsyncTablePath);
+            for (const auto& column : IndexEvent->GetColumnConstraintsChanged().GetColumns()) {
+                settings.AddNotNullColumns(column.GetName());
+            }
+            return SendBuildRequest(MakeHolder<TEvSetColumnConstraint::TEvCreateRequest>(TxId, Database, std::move(settings)));
+        }
+
+        NKikimrIndexBuilder::TIndexBuildSettings settings;
+        settings.set_source_path(AsyncTablePath);
+        if (IsColumnBuild()) {
+            auto& build = *settings.mutable_column_build_operation();
+            for (const auto& column : IndexEvent->GetColumnConstraintsChanged().GetColumns()) {
+                auto& item = *build.add_column();
+                item.SetColumnName(column.GetName());
+                item.SetNotNull(column.GetNotNull());
+                const auto* desired = FindIfPtr(DesiredSchema.GetColumns(), [&](const auto& c) {
+                    return c.GetName() == column.GetName();
+                });
+                if (desired && desired->HasFamily() && desired->GetFamily() != DefaultFamilyName) {
+                    item.SetFamily(desired->GetFamily());
+                }
+                *item.mutable_default_from_literal() = column.GetDefaultFromLiteral();
+            }
+        } else {
+            const auto& definition = IndexEvent->GetIndexCreated().GetDefinition();
+            auto& index = *settings.mutable_index();
+            index.set_name(definition.GetName());
+            index.mutable_global_async_index();
+            index.mutable_index_columns()->Assign(definition.GetKeyColumnNames().begin(), definition.GetKeyColumnNames().end());
+            index.mutable_data_columns()->Assign(definition.GetDataColumnNames().begin(), definition.GetDataColumnNames().end());
+        }
+        SendBuildRequest(MakeHolder<TEvIndexBuilder::TEvCreateRequest>(TxId, Database, std::move(settings)));
     }
 
-    STATEFN(StateAsyncIndex) {
+    void PollBuild() {
+        if (IsConstraintValidation()) {
+            Send(PipeCache, new TEvPipeCache::TEvForward(
+                new TEvSetColumnConstraint::TEvGetRequest(Database, TxId), SchemeShardId, true));
+        } else {
+            Send(PipeCache, new TEvPipeCache::TEvForward(
+                new TEvIndexBuilder::TEvGetRequest(Database, TxId), SchemeShardId, true));
+        }
+        Become(&TThis::StateBuild);
+    }
+
+    STATEFN(StateBuild) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvIndexBuilder::TEvCreateResponse, Handle);
             hFunc(TEvIndexBuilder::TEvGetResponse, Handle);
-            sFunc(TEvents::TEvWakeup, PollAsyncIndex);
+            hFunc(TEvSetColumnConstraint::TEvCreateResponse, Handle);
+            hFunc(TEvSetColumnConstraint::TEvGetResponse, Handle);
+            sFunc(TEvents::TEvWakeup, PollBuild);
         default:
             return StateBase(ev);
         }
     }
 
     void Handle(TEvIndexBuilder::TEvCreateResponse::TPtr& ev) {
-        const auto& record = ev->Get()->Record;
+        OnBuildCreated(ev->Get()->Record);
+    }
+
+    void Handle(TEvSetColumnConstraint::TEvCreateResponse::TPtr& ev) {
+        OnBuildCreated(ev->Get()->Record);
+    }
+
+    template <class TRecord>
+    void OnBuildCreated(const TRecord& record) {
         if (record.GetTxId() != TxId) {
             return;
         }
         switch (record.GetStatus()) {
         case Ydb::StatusIds::SUCCESS:
         case Ydb::StatusIds::ALREADY_EXISTS:
-            return PollAsyncIndex();
+            return PollBuild();
         case Ydb::StatusIds::OVERLOADED:
         case Ydb::StatusIds::UNAVAILABLE:
             return RetryAllocate();
         default: {
             TStringBuilder reason;
-            reason << "replica asynchronous index creation failed with " << Ydb::StatusIds::StatusCode_Name(record.GetStatus());
+            reason << "replica schema operation failed with " << Ydb::StatusIds::StatusCode_Name(record.GetStatus());
             if (record.IssuesSize()) {
                 reason << ": " << record.GetIssues(0).message();
             }
@@ -783,11 +957,21 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             return;
         }
         const auto& build = record.GetIndexBuild();
+        const auto& settings = build.GetSettings();
+        const bool sameOperation = IsColumnBuild()
+            ? settings.has_column_build_operation() && std::equal(
+                settings.column_build_operation().column().begin(), settings.column_build_operation().column().end(),
+                IndexEvent->GetColumnConstraintsChanged().GetColumns().begin(),
+                IndexEvent->GetColumnConstraintsChanged().GetColumns().end(), [](const auto& actual, const auto& expected) {
+                    return actual.GetColumnName() == expected.GetName()
+                        && actual.default_from_literal().SerializeAsString() == expected.GetDefaultFromLiteral().SerializeAsString();
+                })
+            : settings.index().has_global_async_index()
+                && settings.index().name() == IndexEvent->GetIndexCreated().GetDefinition().GetName();
         if (record.GetStatus() != Ydb::StatusIds::SUCCESS || build.GetId() != TxId
-            || !build.GetSettings().index().has_global_async_index()
-            || build.GetSettings().index().name() != IndexEvent->GetIndexCreated().GetDefinition().GetName())
+            || settings.source_path() != AsyncTablePath || !sameOperation)
         {
-            return Error(NKikimrScheme::StatusPreconditionFailed, "Lost replica asynchronous index build");
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Lost replica column or index build");
         }
         switch (build.GetState()) {
         case Ydb::Table::IndexBuildState::STATE_DONE:
@@ -799,13 +983,39 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
             return;
         default:
-            return Error(NKikimrScheme::StatusPreconditionFailed, "Replica asynchronous index build did not finish");
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Replica column or index build did not finish");
+        }
+    }
+
+    void Handle(TEvSetColumnConstraint::TEvGetResponse::TPtr& ev) {
+        const auto& record = ev->Get()->Record;
+        if (record.GetStatus() == Ydb::StatusIds::OVERLOADED || record.GetStatus() == Ydb::StatusIds::UNAVAILABLE) {
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            return;
+        }
+        const auto& operation = record.GetSetColumnConstraint();
+        if (record.GetStatus() != Ydb::StatusIds::SUCCESS || operation.GetId() != TxId
+            || operation.GetSettings().GetTablePath() != AsyncTablePath)
+        {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Lost replica NOT NULL validation");
+        }
+        switch (operation.GetState()) {
+        case Ydb::Table::SetNotNullState::STATE_DONE:
+            AlterCompletionConfirmed = true;
+            return DescribeDst();
+        case Ydb::Table::SetNotNullState::STATE_PREPARING:
+        case Ydb::Table::SetNotNullState::STATE_VALIDATING:
+        case Ydb::Table::SetNotNullState::STATE_APPLYING:
+            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            return;
+        default:
+            return Error(NKikimrScheme::StatusPreconditionFailed, "NOT NULL validation failed on the replica");
         }
     }
 
     void ProposeAlter() {
-        if (IsAsyncBuild()) {
-            return CreateAsyncIndex();
+        if (IsAsyncBuild() || IsColumnBuild() || IsConstraintValidation()) {
+            return StartBuild();
         }
         auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
         *ev->Record.AddTransaction() = Alter;
