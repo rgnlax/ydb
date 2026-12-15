@@ -26,6 +26,22 @@
 
 namespace NKikimr::NReplication::NController {
 
+void AppendIndexTargets(TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry>& targets, const TString& srcIndexPath,
+    const TString& dstIndexPath, NKikimrSchemeOp::EIndexType type, const TVector<TString>& columns)
+{
+    const bool srcIsImpl = type != NKikimrSchemeOp::EIndexTypeGlobal && type != NKikimrSchemeOp::EIndexTypeGlobalUnique;
+    for (const auto impl : NTableIndex::GetImplTables(type, columns)) {
+        const auto src = srcIsImpl ? CanonizePath(TStringBuilder() << srcIndexPath << '/' << impl) : srcIndexPath;
+        const auto dst = CanonizePath(TStringBuilder() << dstIndexPath << '/' << impl);
+        const auto& target = targets.emplace_back(TReplication::ETargetKind::IndexTable,
+            std::make_shared<TTargetIndexTable::TIndexTableConfig>(src, dst, srcIsImpl));
+        YDB_LOG_INFO("Add target",
+            {"srcPath", src},
+            {"dstPath", dst},
+            {"kind", target.Kind});
+    }
+}
+
 TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,
     const TString& dstPath, const NYdb::NTable::TTableDescription& desc)
 {
@@ -62,35 +78,7 @@ TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(con
                 indexColumns.emplace_back(column.data(), column.size());
             }
 
-            if (*indexType == NKikimrSchemeOp::EIndexTypeGlobal
-                || *indexType == NKikimrSchemeOp::EIndexTypeGlobalUnique)
-            {
-                // Secondary indexes use the legacy scheme: src is the index, dst is its impl table.
-                const auto& target = result.emplace_back(
-                    TReplication::ETargetKind::IndexTable,
-                    std::make_shared<TTargetIndexTable::TIndexTableConfig>(
-                        indexSrcPath,
-                        CanonizePath(TStringBuilder() << indexDstPath << '/' << NTableIndex::ImplTable),
-                        false));
-                YDB_LOG_INFO("Add target",
-                    {"srcPath", target.Config->GetSrcPath()},
-                    {"dstPath", target.Config->GetDstPath()},
-                    {"kind", target.Kind});
-                continue;
-            }
-
-            for (const auto implTable : NTableIndex::GetImplTables(*indexType, indexColumns)) {
-                const auto& target = result.emplace_back(
-                    TReplication::ETargetKind::IndexTable,
-                    std::make_shared<TTargetIndexTable::TIndexTableConfig>(
-                        CanonizePath(TStringBuilder() << indexSrcPath << '/' << implTable),
-                        CanonizePath(TStringBuilder() << indexDstPath << '/' << implTable),
-                        true));
-                YDB_LOG_INFO("Add target",
-                    {"srcPath", target.Config->GetSrcPath()},
-                    {"dstPath", target.Config->GetDstPath()},
-                    {"kind", target.Kind});
-            }
+            AppendIndexTargets(result, indexSrcPath, indexDstPath, *indexType, indexColumns);
         }
     }
 

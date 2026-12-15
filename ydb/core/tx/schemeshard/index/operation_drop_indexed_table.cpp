@@ -1,6 +1,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard__operation_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard__table_events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_element.h>
 
 #include <ydb/core/base/path.h>
@@ -89,7 +90,7 @@ public:
         Y_VERIFY_S(context.SS->PathsById.contains(txState->TargetPathId), "Unknown pathId: " << txState->TargetPathId);
         TPath path = TPath::Init(txState->TargetPathId, context.SS);
         Y_ABORT_UNLESS(path.IsResolved());
-
+        PublishIndexDropped(context, db, path, step, OperationId.GetTxId());
 
         NextState = TTxState::WaitShadowPathPublication;
         context.SS->ChangeTxState(db, OperationId, TTxState::WaitShadowPathPublication);

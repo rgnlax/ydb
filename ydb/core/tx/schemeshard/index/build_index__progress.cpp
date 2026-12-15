@@ -362,6 +362,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateIndexPropose(
         buildInfo.IndexPartitions = tableInfo->GetPartitionStore().size();
         modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateIndexBuild);
         buildInfo.SerializeToProto(ss, modifyScheme.MutableInitiateIndexBuild());
+        if (buildInfo.ReplicationOwner) {
+            buildInfo.ReplicationOwner.ToProto(modifyScheme.MutableExpectedReplicationOwnerPathId());
+        }
     } else if (buildInfo.IsBuildColumns()) {
         modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateColumnBuild);
         buildInfo.SerializeToProto(ss, modifyScheme.MutableInitiateColumnBuild());

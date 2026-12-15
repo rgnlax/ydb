@@ -88,6 +88,9 @@ private:
         THashSet<TWorkerId> CompletedWorkers;
         THashMap<TWorkerId, ui64> WorkerOffsets;
         ui64 DstAlterTxId = 0;
+        std::shared_ptr<const NKikimrSchemeObjectEvents::TEvent> IndexEvent;
+        std::optional<std::pair<TWorkerId, ui64>> IndexReporter;
+        bool WaitingForIndexEvent = false;
         TVector<ui64> WriteTxIdsBeforeSchemaChange;
 
         const TVector<ui64>& FreezeWriteTxIdsBeforeSchemaChange(const TAssignedTxIds& assignedTxIds);
