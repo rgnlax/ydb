@@ -2656,6 +2656,29 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "globally committed row");
     }
 
+    Y_UNIT_TEST(LegacyNestedJobsAreSkippedWithoutAnExplicitMapping) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        auto replication = MakeEvent(1, "/Root/src/job");
+        replication.MutableAsyncReplicationCreated()->SetDestination("copy");
+        auto transfer = MakeEvent(2, "/Root/src/transfer");
+        transfer.MutableTransferCreated()->SetDestination("table");
+
+        // when
+        env.WriteEvent(replication);
+        env.WriteEvent(transfer);
+        env.WriteEvent(replication);
+        env.WriteEvent(MakeGrantsAltered(3, "/Root/src", "marker@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "event after nested jobs");
+        UNIT_ASSERT(!env.Exists("/Root/dst/job"));
+        UNIT_ASSERT(!env.Exists("/Root/dst/copy"));
+        UNIT_ASSERT(!env.Exists("/Root/dst/transfer"));
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
     Y_UNIT_TEST(GrantsAlteredReplacesDestinationAcl) {
         // given
         TSchemeObjectEventsEnv env(MakeFeatureFlags(true));

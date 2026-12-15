@@ -78,6 +78,20 @@ message TReplicationDefaults {
     optional bool EnableExactGlobalSchemaVersions = 16 [default = false];
     optional uint32 MaxExactGlobalWriteVersions = 17 [default = 65536];
     optional bool EnableIndependentTopicMirrorsInGlobalCatalog = 18 [default = false];
+
+    message TNestedJobMapping {
+        enum EKind {
+            UNSPECIFIED = 0;
+            ASYNC_REPLICATION = 1;
+            TRANSFER = 2;
+        }
+        optional EKind Kind = 1;
+        optional string SourceEndpoint = 2;
+        optional string SourcePath = 3;
+        optional string DestinationPath = 4;
+    }
+
+    repeated TNestedJobMapping NestedJobMappings = 19;
 }
 
 message TStaticCredentials {
