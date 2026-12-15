@@ -1,5 +1,6 @@
 #include "schemeshard__scheme_object_events.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -261,6 +262,24 @@ NSchemeObjectEvents::TEventTopicIdentity TSchemeShard::GetSchemeObjectEventTopic
 
     const TString database = CanonizePath(RootPathElements);
     const TString pathString = path.PathString();
+    if (path.IsResolved() && (path->IsReplication() || path->IsTransfer())) {
+        using TMapping = NKikimrReplication::TReplicationDefaults::TNestedJobMapping;
+        const auto kind = path->IsTransfer() ? TMapping::TRANSFER : TMapping::ASYNC_REPLICATION;
+        bool selected = false;
+        for (const auto& mapping : AppData()->ReplicationConfig.GetNestedJobMappings()) {
+            if (mapping.GetDestinationPath() == pathString) {
+                return {};
+            }
+            if (mapping.GetKind() == kind && mapping.GetSourcePath() == pathString
+                && !mapping.GetSourceEndpoint().empty() && !mapping.GetDestinationPath().empty())
+            {
+                selected = true;
+            }
+        }
+        if (!selected) {
+            return {};
+        }
+    }
     if (IsInsideDirectory(pathString, TStringBuilder() << database << "/" << MetadataDirName)
         || IsInsideDirectory(pathString, TStringBuilder() << database << "/" << NSysView::SysPathName))
     {
