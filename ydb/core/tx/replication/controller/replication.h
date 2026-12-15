@@ -122,6 +122,7 @@ public:
         virtual void SetStreamState(EStreamState value) = 0;
         virtual bool IsExpectedStreamCreator(const TActorId& actorId) const = 0;
         virtual bool IsExpectedWorkerRegistar(const TActorId& actorId) const = 0;
+        virtual bool RequiresStreamConfirmation() const = 0;
         virtual bool CanStartWorkers() const = 0;
         virtual void ConfirmStreamRegistration(const TActorId& sender) = 0;
         virtual void RecheckStreamOnRestart(const TActorContext& ctx) = 0;
@@ -183,7 +184,7 @@ public:
     bool DrainsGlobalWrites() const;
     ui64 GetDoneDrainStep() const;
     void SetDoneDrainStep(ui64 step);
-    void ResolveIndexDrainSource(const TActorContext& ctx);
+    void ResolveGlobalDrainSource(const TActorContext& ctx);
     bool WaitsForCatalogWalk() const;
     TVector<TString> GetTargetTablePaths() const;
     bool CanReplicateColumnConstraints() const;

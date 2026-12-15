@@ -258,6 +258,7 @@ private:
     bool HasWorkerSession(const TWorkerId& id, ui32 nodeId) const;
     bool TracksSourceOffsets(const TWorkerId& id) const;
     void SetReplicationError(TReplication& replication, const TReplication::ITarget& target) const;
+    void FailStreamGeneration(NIceDb::TNiceDb& db, TReplication& replication, TReplication::ITarget& target, const TString& reason);
     void DeleteProcessedSourceOffsets(ui64 replicationId, ui64 targetId, NIceDb::TNiceDb&);
     void StopWorkersForMismatch(ui64 replicationId, const TActorContext& ctx);
     TWorkerInfo* GetOrCreateWorker(const TWorkerId& id);

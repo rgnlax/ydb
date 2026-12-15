@@ -363,6 +363,7 @@ struct TEvPrivate {
     struct TEvCompleteWorkerSet: public TEventLocal<TEvCompleteWorkerSet, EvCompleteWorkerSet> {
         ui64 ReplicationId;
         ui64 TargetId;
+        bool StreamMismatch = false;
 
         TEvCompleteWorkerSet(ui64 rid, ui64 tid);
         TString ToString() const override;
