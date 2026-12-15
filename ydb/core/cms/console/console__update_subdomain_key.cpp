@@ -36,7 +36,7 @@ public:
         }
 
         // We are probably already removing this tenant.
-        if (Tenant->IsRemoving()) {
+        if (Tenant->IsRemoving() || Tenant->Worker != Worker) {
             YDB_LOG_ERROR_CTX(ctx, "TTxUpdateSubDomainKey found tenant in wrong state",
                 {"tenantPath", Path},
                 {"state", Tenant->State});
@@ -45,8 +45,10 @@ public:
         }
 
         Self->DbUpdateTenantSubdomain(Tenant, SchemeShardId, PathId, txc, ctx);
-        if (Tenant->State == TTenant::CREATING_SUBDOMAIN)
-            Self->DbUpdateTenantState(Tenant, TTenant::CONFIGURING_SUBDOMAIN, txc, ctx);
+        if (Tenant->State == TTenant::CREATING_SUBDOMAIN) {
+            NextState = Tenant->ReplicationOwner ? TTenant::CREATING_POOLS : TTenant::CONFIGURING_SUBDOMAIN;
+            Self->DbUpdateTenantState(Tenant, NextState, txc, ctx);
+        }
 
         for (auto &pr : Tenant->StoragePools) {
             auto config = pr.second->Config;
@@ -86,7 +88,7 @@ public:
             }
 
             if (Tenant->State == TTenant::CREATING_SUBDOMAIN)
-                Self->ChangeTenantState(Tenant, TTenant::CONFIGURING_SUBDOMAIN, ctx);
+                Self->ChangeTenantState(Tenant, NextState, ctx);
 
             Self->ProcessTenantActions(Tenant, ctx);
         }
@@ -95,6 +97,7 @@ public:
     }
 
 private:
+    TTenant::EState NextState = TTenant::CONFIGURING_SUBDOMAIN;
     TTenant::TPtr Tenant;
     TString Path;
     ui64 SchemeShardId;

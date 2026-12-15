@@ -21,9 +21,23 @@ class TTenantsManager::TTxCreateTenant : public TTransactionBase<TTenantsManager
 public:
     TTxCreateTenant(TEvConsole::TEvCreateTenantRequest::TPtr ev, TTenantsManager *self)
         : TBase(self)
-        , Path(CanonizePath(ev->Get()->Record.GetRequest().path()))
-        , Request(std::move(ev))
+        , Sender(ev->Sender)
+        , Cookie(ev->Cookie)
+        , Request(std::move(ev->Get()->Record))
     {
+    }
+
+    TTxCreateTenant(TEvConsole::TEvReplicateDatabaseRequest::TPtr ev, TTenantsManager *self)
+        : TBase(self)
+        , Sender(ev->Sender)
+        , Cookie(ev->Cookie)
+        , Replicated(true)
+    {
+        auto& record = ev->Get()->Record;
+        Request.MutableRequest()->Swap(record.MutableCreate());
+        Request.SetUserToken(record.GetUserToken());
+        Request.SetReplicationOwner(record.GetReplicationOwner());
+        Request.SetExpectedSharedReplicationOwner(record.GetExpectedSharedReplicationOwner());
     }
 
     bool Error(Ydb::StatusIds::StatusCode code, const TString &error,
@@ -66,24 +80,52 @@ public:
         Ydb::StatusIds::StatusCode code;
         TString error;
 
-        auto &rec = Request->Get()->Record.GetRequest();
-        auto &token = Request->Get()->Record.GetUserToken();
-        auto &peer = Request->Get()->Record.GetPeerName();
+        auto &rec = Request.GetRequest();
+        auto &token = Request.GetUserToken();
+        auto &peer = Request.GetPeerName();
 
         YDB_LOG_DEBUG_CTX(ctx, "TTxCreateTenant",
-            {"ev", Request->Get()->Record.ShortDebugString()});
+            {"path", rec.path()});
 
         Response = new TEvConsole::TEvCreateTenantResponse;
 
         if (!Self->CheckAccess(token, code, error, ctx))
             return Error(code, error, ctx);
+        if (!Replicated && (Request.HasReplicationOwner() || Request.HasExpectedSharedReplicationOwner())) {
+            return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Use a database replication request", ctx);
+        }
 
         auto path = rec.path();
         if (!CheckDbPath(path, Self->Domain->Name, error))
             return Error(Ydb::StatusIds::BAD_REQUEST, error, ctx);
         path = CanonizePath(path);
 
+        const auto& replicationOwner = Request.GetReplicationOwner();
+        if (Replicated && rec.idempotency_key()) {
+            return Error(Ydb::StatusIds::BAD_REQUEST, "Database replication uses the owner generation for retries", ctx);
+        }
         if (auto tenant = Self->GetTenant(path)) {
+            if (replicationOwner) {
+                if (tenant->ReplicationOwner != replicationOwner || tenant->IsRemoving()) {
+                    return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Database is not owned by this replication generation", ctx);
+                }
+                const auto shared = Self->GetTenant(tenant->SharedDomainId);
+                if (rec.has_serverless_resources() != bool(tenant->SharedDomainId)
+                    || rec.has_shared_resources() != tenant->AreResourcesShared
+                    || (tenant->SharedDomainId && (!shared || !shared->ReplicationOwner
+                        || shared->ReplicationOwner != Request.GetExpectedSharedReplicationOwner()
+                        || shared->Path != CanonizePath(rec.serverless_resources().shared_database_path()))))
+                {
+                    return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Database resource generation changed", ctx);
+                }
+                if (tenant->IsRunning()) {
+                    if (!tenant->DomainId) {
+                        return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Missing database generation", ctx);
+                    }
+                    ReplayTenant = tenant;
+                }
+                return Pending(tenant);
+            }
             if (rec.idempotency_key() && tenant->CreateIdempotencyKey == rec.idempotency_key()) {
                 return Pending(tenant);
             } else if (tenant->IsRemoving()) {
@@ -126,7 +168,10 @@ public:
             attrNames.insert(key);
         }
 
-        Tenant = new TTenant(path, TTenant::CREATING_POOLS, token, peer);
+        // Claim the subdomain before touching any pool. Even the first allocation
+        // must carry the destination generation so retries can verify its scope.
+        Tenant = new TTenant(path, Replicated ? TTenant::CREATING_SUBDOMAIN : TTenant::CREATING_POOLS, token, peer);
+        Tenant->ReplicationOwner = replicationOwner;
 
         Tenant->IsExternalSubdomain = Self->FeatureFlags.GetEnableExternalSubdomains();
         Tenant->IsExternalHive = Self->FeatureFlags.GetEnableExternalHive();
@@ -138,6 +183,10 @@ public:
 
         if (rec.options().disable_external_subdomain()) {
             Tenant->IsExternalSubdomain = false;
+        }
+
+        if (Replicated && !rec.options().disable_external_subdomain() && !Tenant->IsExternalSubdomain) {
+            return Error(Ydb::StatusIds::PRECONDITION_FAILED, "External databases are disabled", ctx);
         }
 
         if (rec.options().plan_resolution()) {
@@ -251,6 +300,11 @@ public:
 
             if (const TString& sharedDbPath = rec.serverless_resources().shared_database_path()) {
                 if (auto tenant = Self->GetTenant(CanonizePath(sharedDbPath))) {
+                    if (Request.HasReplicationOwner()
+                        && (!tenant->ReplicationOwner || tenant->ReplicationOwner != Request.GetExpectedSharedReplicationOwner()))
+                    {
+                        return Error(Ydb::StatusIds::PRECONDITION_FAILED, "Shared database has a different replication owner or generation", ctx);
+                    }
                     if (!tenant->AreResourcesShared) {
                         return Error(Ydb::StatusIds::PRECONDITION_FAILED,
                             TStringBuilder() << "Database is not shared: " << sharedDbPath, ctx);
@@ -263,7 +317,6 @@ public:
 
                     Y_ABORT_UNLESS(tenant->DomainId);
                     Tenant->SharedDomainId = tenant->DomainId;
-                    tenant->HostedTenants.emplace(Tenant);
 
                     Tenant->IsExternalHive = false;
                     Tenant->IsGraphShardEnabled = false;
@@ -390,9 +443,22 @@ public:
 
         YDB_LOG_TRACE_CTX(ctx, "Send",
             {"ev", Response->ToString()});
-        ctx.Send(Request->Sender, Response.Release(), 0, Request->Cookie);
+        if (Replicated) {
+            auto result = MakeHolder<TEvConsole::TEvReplicateDatabaseResponse>();
+            result->Record.MutableResponse()->mutable_operation()->Swap(Response->Record.MutableResponse()->mutable_operation());
+            if (ReplayTenant) {
+                Self->VerifyReplicatedTenant(ReplayTenant, Sender, Cookie, std::move(result), ctx);
+            } else {
+                ctx.Send(Sender, result.Release(), 0, Cookie);
+            }
+        } else {
+            ctx.Send(Sender, Response.Release(), 0, Cookie);
+        }
 
         if (Tenant) {
+            if (Tenant->SharedDomainId) {
+                Self->GetTenant(Tenant->SharedDomainId)->HostedTenants.emplace(Tenant);
+            }
             Self->AddTenant(Tenant);
             Self->ProcessTenantActions(Tenant, ctx);
         }
@@ -401,13 +467,21 @@ public:
     }
 
 private:
-    TString Path;
-    TEvConsole::TEvCreateTenantRequest::TPtr Request;
+    const TActorId Sender;
+    const ui64 Cookie;
+    const bool Replicated = false;
+    NKikimrConsole::TCreateTenantRequest Request;
     TAutoPtr<TEvConsole::TEvCreateTenantResponse> Response;
     TTenant::TPtr Tenant;
+    TTenant::TPtr ReplayTenant;
 };
 
 ITransaction *TTenantsManager::CreateTxCreateTenant(TEvConsole::TEvCreateTenantRequest::TPtr &ev)
+{
+    return new TTxCreateTenant(ev, this);
+}
+
+ITransaction *TTenantsManager::CreateTxCreateTenant(TEvConsole::TEvReplicateDatabaseRequest::TPtr &ev)
 {
     return new TTxCreateTenant(ev, this);
 }
