@@ -34,6 +34,7 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/mon.h>
 
+#include <util/generic/algorithm.h>
 #include <util/system/fs.h>
 
 #include <unistd.h>
@@ -540,6 +541,10 @@ void TPartitionActor::AllocateDDiskBlockGroup(const NActors::TActorContext& ctx)
         query->SetTargetNumVChunks(vChunkPerDbgCount);
     }
 
+    EraseNodesIf(
+        BscRequestsInFlight,
+        [](const auto& pending)
+        { return pending.second == EBscRequest::InitialAllocation; });
     SendToBsc(
         ctx,
         EBscRequest::InitialAllocation,
