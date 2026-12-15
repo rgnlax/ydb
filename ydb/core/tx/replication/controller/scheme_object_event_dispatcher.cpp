@@ -1341,7 +1341,7 @@ TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObject
     const auto& path = event.GetEntity().GetPath();
     const bool metadata = IsPathMetadata(event);
     const bool table = event.HasTableCreated() || event.HasTableDropped() || event.HasTableAltered()
-        || event.HasColumnConstraintsChanged()
+        || event.HasColumnConstraintsChanged() || event.HasTableTruncated()
         || event.HasStatisticsCreated() || event.HasStatisticsDropped() || event.HasChangefeedCreated()
         || event.HasChangefeedAltered() || event.HasChangefeedDropped()
         || (metadata && path.GetPathType() == NKikimrSchemeOp::EPathTypeTable);

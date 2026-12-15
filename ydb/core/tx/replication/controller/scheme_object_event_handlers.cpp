@@ -995,6 +995,23 @@ public:
     }
 };
 
+class TTableTruncatedHandler: public ISchemeObjectEventHandler {
+public:
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const override
+    {
+        auto tx = MakeOperation(NKikimrSchemeOp::ESchemeOpTruncateTable, dstPath);
+        tx.SetInternal(true);
+        tx.MutableTruncateTable()->SetTableName(TString(ExtractBase(dstPath)));
+        auto& guard = *tx.AddApplyIf();
+        guard.SetPathOwnerId(dst.GetSelf().GetSchemeshardId());
+        guard.SetPathId(dst.GetSelf().GetPathId());
+        guard.SetCheckEntityVersion(true);
+        guard.SetPathVersion(dst.GetTable().GetTableSchemaVersion());
+        return tx;
+    }
+};
+
 class TTableDroppedHandler: public ISchemeObjectEventHandler {
 public:
     TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
@@ -1795,6 +1812,7 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TColumnTableDroppedHandler columnTableDropped;
     static const TTableCreatedHandler tableCreated;
     static const TTableAlteredHandler tableAltered;
+    static const TTableTruncatedHandler tableTruncated;
     static const TTableDroppedHandler tableDropped;
     static const TStatisticsCreatedHandler statisticsCreated;
     static const TStatisticsDroppedHandler statisticsDropped;
@@ -1951,6 +1969,8 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &tableCreated;
     case NKikimrSchemeObjectEvents::TEvent::kTableAltered:
         return &tableAltered;
+    case NKikimrSchemeObjectEvents::TEvent::kTableTruncated:
+        return &tableTruncated;
     case NKikimrSchemeObjectEvents::TEvent::kTableDropped:
         return &tableDropped;
     case NKikimrSchemeObjectEvents::TEvent::kStatisticsCreated:

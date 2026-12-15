@@ -1,3 +1,4 @@
+#include "cdc_schema_change.h"
 #include "datashard_impl.h"
 #include "datashard_pipeline.h"
 #include "execution_unit_ctors.h"
@@ -111,6 +112,8 @@ EExecutionStatus TTruncateUnit::Execute(
         DataShard.AddSchemaSnapshot(pathId, version, op->GetStep(), op->GetTxId(), txc, actorCtx);
     }
 
+    PersistCdcSchemaChange(DataShard, txc, op, pathId, *userTable, nullptr, {.Truncate = true});
+
     txc.DB.NoMoreReadsForTx();
     BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
     op->Result()->SetStepOrderId(op->GetStepOrder().ToPair());
@@ -122,9 +125,8 @@ EExecutionStatus TTruncateUnit::Execute(
     return EExecutionStatus::DelayCompleteNoMoreRestarts;
 }
 
-void TTruncateUnit::Complete(TOperation::TPtr,
-                                    const TActorContext &)
-{
+void TTruncateUnit::Complete(TOperation::TPtr op, const TActorContext&) {
+    DataShard.EnqueueChangeRecords(std::move(op->ChangeRecords()));
 }
 
 THolder<TExecutionUnit> CreateTruncateUnit(TDataShard &dataShard, TPipeline &pipeline) {

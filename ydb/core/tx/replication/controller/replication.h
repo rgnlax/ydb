@@ -174,6 +174,7 @@ public:
     bool CanReplicateColumnConstraints() const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;
+    bool IsDiscoveringTargets() const;
     void FinishTargetDiscovery();
 
     void Progress(const TActorContext& ctx);
