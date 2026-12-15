@@ -9,6 +9,11 @@ namespace NKikimr::NWorkloadManager {
 
 TString GetClassifierOutboxPath();
 TString GetClassifierOwnersPath();
+TString GetClassifierProgressPath();
+TString GetClassifierPoolDrainsPath();
+
+NActors::IActor* CreatePoolDrainBarrier(const TString& database, const TString& databaseId, const TString& poolId,
+    std::function<void(const TString&)> callback);
 
 NActors::IActor* CreateClassifierPublisher();
 

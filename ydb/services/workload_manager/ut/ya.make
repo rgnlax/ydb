@@ -53,12 +53,14 @@ PEERDIR(
     ydb/core/protos
     ydb/core/protos/schemeshard
     ydb/core/resource_pools
+    ydb/core/scheme_object_events
     ydb/core/scheme_object_events/protos
     ydb/core/statistics/ut_common
     ydb/core/testlib/basics
     ydb/core/tx/data_events
     ydb/core/tx/scheme_cache
     ydb/core/tx/tx_proxy
+    ydb/library/query_actor
     ydb/library/yql/providers/pq/common
     ydb/library/yql/providers/pq/proto
     ydb/public/api/grpc

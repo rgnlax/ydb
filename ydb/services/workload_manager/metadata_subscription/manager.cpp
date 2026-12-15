@@ -1,6 +1,6 @@
 #include "manager.h"
 
-#include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/kqp/gateway/actors/kqp_ic_gateway_actors.h>
@@ -13,6 +13,7 @@
 
 #include <ydb/services/metadata/service.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/fetcher.h>
+#include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/scheme_events.h>
 
 #include <util/generic/algorithm.h>
 #include <util/string/join.h>
@@ -136,7 +137,8 @@ TAsyncStatus CheckPoolNotReferencedByClassifiers(
     auto promise = NThreading::NewPromise<TClassifiersCheckResult>();
     context.GetActorSystem()->Register(new NKqp::TActorRequestHandler<TRequest, TResponse, TClassifiersCheckResult>(
         NMetadata::NProvider::MakeServiceId(nodeId), event.release(), promise,
-        [databaseId = context.GetDatabaseId(), poolId](NThreading::TPromise<TClassifiersCheckResult> promise, TResponse&& response) {
+        [databaseId = context.GetDatabaseId(), database = context.GetDatabase(), poolId](
+            NThreading::TPromise<TClassifiersCheckResult> promise, TResponse&& response) {
             TVector<TString> referencingClassifiers;
             const auto snapshot = response.GetValidatedSnapshotAs<TResourcePoolClassifierSnapshot>();
             const auto& configs = snapshot->GetResourcePoolClassifierConfigs();
@@ -155,6 +157,17 @@ TAsyncStatus CheckPoolNotReferencedByClassifiers(
                 result.AddIssue(NYql::TIssue(TStringBuilder()
                                              << "Cannot drop resource pool " << poolId
                                              << ", it is referenced by resource pool classifiers: " << JoinSeq(", ", referencingClassifiers)));
+            } else if (AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
+                TActivationContext::AsActorContext().Register(CreatePoolDrainBarrier(database, databaseId, poolId,
+                    [promise](const TString& error) mutable {
+                        TClassifiersCheckResult checked;
+                        if (error) {
+                            checked.SetStatus(NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED);
+                            checked.AddIssue(NYql::TIssue(error));
+                        }
+                        promise.SetValue(std::move(checked));
+                    }));
+                return;
             }
             promise.SetValue(std::move(result));
         }));

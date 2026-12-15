@@ -179,6 +179,7 @@ public:
 
     void Bootstrap() {
         Become(&TResourcePoolClassifierPreparationActor::StateFunc);
+        Replaying = !PatchedObjects.empty() && PatchedObjects.front().IsReplay();
         CheckEventsTopic();
         ValidateRanks();
         GetDatabaseInfo();
@@ -275,6 +276,11 @@ public:
             return;
         }
 
+        for (auto& object : PatchedObjects) {
+            if (object.GetClassifierSettings().ResourcePool == ev->Get()->PoolId) {
+                object.SetPoolPathId(ev->Get()->PathId);
+            }
+        }
         Y_ABORT_UNLESS(PendingPoolChecks > 0);
         if (--PendingPoolChecks == 0) {
             PoolsChecked = true;
@@ -289,9 +295,12 @@ public:
             return FailAndPassAway("Invalid scheme object events topic lookup result");
         }
         const auto& entry = result->ResultSet.front();
-        if (entry.Status == TNavigate::EStatus::Ok && entry.Kind == TNavigate::KindTopic && entry.DomainInfo) {
+        if (entry.Status == TNavigate::EStatus::Ok && entry.Kind == TNavigate::KindTopic
+            && entry.DomainInfo && entry.DomainInfo->DomainKey && entry.TableId.PathId)
+        {
             for (auto& object : PatchedObjects) {
                 object.SetEventDomain(entry.DomainInfo->DomainKey);
+                object.SetEventTopic(entry.TableId.PathId);
             }
         } else if (entry.Status != TNavigate::EStatus::PathErrorUnknown) {
             return FailAndPassAway("Cannot resolve the scheme object events topic");
@@ -312,7 +321,7 @@ public:
 
 private:
     void CheckEventsTopic() {
-        if (!AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
+        if (Replaying || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
             TopicChecked = true;
             return;
         }
@@ -401,7 +410,7 @@ private:
     }
 
     void ValidateExistence() {
-        if (Context.GetActivityType() != NMetadata::NModifications::IOperationsManager::EActivityType::Create &&
+        if (!Replaying && Context.GetActivityType() != NMetadata::NModifications::IOperationsManager::EActivityType::Create &&
             NMetadata::NProvider::TServiceOperator::IsEnabled()) {
             Send(NMetadata::NProvider::MakeServiceId(SelfId().NodeId()),
                 new NMetadata::NProvider::TEvAskSnapshot(std::make_shared<TResourcePoolClassifierSnapshotsFetcher>()));
@@ -460,6 +469,14 @@ private:
             return;
         }
 
+        if (Context.GetActivityType() != NMetadata::NModifications::IOperationsManager::EActivityType::Drop) {
+            for (const auto& object : PatchedObjects) {
+                const auto& pool = object.GetClassifierSettings().ResourcePool;
+                if (object.GetEventDomain() && pool && *pool != NResourcePool::DEFAULT_POOL_ID && !object.GetPoolPathId()) {
+                    return FailAndPassAway("Cannot identify the resource pool for classifier publication");
+                }
+            }
+        }
         Controller->OnPreparationFinished(std::move(PatchedObjects));
         PassAway();
     }
@@ -471,6 +488,7 @@ private:
     bool Serverless = false;
     bool FeatureFlagChecked = false;
     bool TopicChecked = false;
+    bool Replaying = false;
     bool RanksChecked = false;
     bool ExistenceChecked = false;
     bool PoolsChecked = false;

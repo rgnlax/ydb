@@ -518,6 +518,7 @@ public:
     NSchemeObjectEvents::TOutbox SchemeObjectEventsOutbox;
     TActorId SchemeObjectEventSender;
     THashSet<ui64> PendingCoordinationNodeCreates;
+    THashMap<ui64, TPathId> PendingResourcePoolCreates;
 
     TSet<TPathId> CleanDroppedPathsCandidates;
     TSet<TPathId> CleanDroppedSubDomainsCandidates;

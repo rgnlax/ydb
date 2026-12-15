@@ -510,6 +510,12 @@ message TResourcePoolClassifierDropped {
     optional string Name = 1;
 }
 
+message TClassifierPublication {
+    optional TEvent Event = 20;
+    optional NKikimrProto.TPathID Topic = 21;
+    optional NKikimrProto.TPathID Pool = 22;
+}
+
 message TApplyClassifier {
     optional NKikimrReplication.TWorkerIdentity Worker = 1;
     optional NKikimrReplication.TControllerIdentity Controller = 2;

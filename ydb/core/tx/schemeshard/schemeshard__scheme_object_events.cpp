@@ -96,6 +96,8 @@ void TSchemeShard::StartSchemeObjectEventSender(const TActorContext& ctx, TVecto
         Y_ABORT_UNLESS(event.ParseFromString(record.Body));
         if (event.HasCoordinationNodeCreated()) {
             PendingCoordinationNodeCreates.insert(record.SeqNo);
+        } else if (event.HasResourcePoolCreated()) {
+            PendingResourcePoolCreates.emplace(record.SeqNo, TPathId::FromProto(event.GetEntity().GetPath().GetPathId()));
         }
     }
     SchemeObjectEventSender = Register(NSchemeObjectEvents::CreateEventSender(SelfId(), TabletID(), topicPath, std::move(records)));
@@ -138,6 +140,7 @@ struct TSchemeShard::TTxRemoveDeliveredSchemeObjectEvents: public TTransactionBa
     void Complete(const TActorContext&) override {
         for (const auto seqNo : SeqNos) {
             Self->PendingCoordinationNodeCreates.erase(seqNo);
+            Self->PendingResourcePoolCreates.erase(seqNo);
         }
     }
 };
@@ -149,14 +152,23 @@ NTabletFlatExecutor::ITransaction* TSchemeShard::CreateTxRemoveDeliveredSchemeOb
 void TSchemeShard::Handle(NSchemeObjectEvents::TEvSchemeObjectEvents::TEvCheckNodePublished::TPtr& ev, const TActorContext& ctx) {
     const auto pathId = TPathId::FromProto(ev->Get()->Record);
     const auto path = PathsById.find(pathId);
-    if (path == PathsById.end() || !path->second->IsKesus() || !path->second->IsCreateFinished() || path->second->Dropped()) {
+    if (path == PathsById.end() || !path->second->IsCreateFinished() || path->second->Dropped()
+        || !SchemeObjectEventSender || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents())
+    {
         return;
     }
-    if (!SchemeObjectEventSender || !AppData()->FeatureFlags.GetEnableSchemeObjectEvents() || !KesusInfos.contains(pathId)) {
-        return;
-    }
-    const auto seqNo = KesusInfos.at(pathId)->CreationEventSeqNo;
-    if (!seqNo || PendingCoordinationNodeCreates.contains(seqNo)) {
+    if (path->second->IsResourcePool()) {
+        for (const auto& record : PendingResourcePoolCreates) {
+            if (record.second == pathId) {
+                return;
+            }
+        }
+    } else if (path->second->IsKesus() && KesusInfos.contains(pathId)) {
+        const auto seqNo = KesusInfos.at(pathId)->CreationEventSeqNo;
+        if (!seqNo || PendingCoordinationNodeCreates.contains(seqNo)) {
+            return;
+        }
+    } else {
         return;
     }
     auto response = MakeHolder<NSchemeObjectEvents::TEvSchemeObjectEvents::TEvNodePublished>();
