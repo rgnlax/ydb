@@ -222,7 +222,7 @@ class TReplication::TImpl: public TLagProvider {
             }
         }
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
-        if (auto& probe = SchemaSync.EventProbe) {
+        if (auto& probe = SchemaSync.EventProbe; probe && !(probe->Gone && probe->Kind == ETargetKind::Topic)) {
             probe->RoundId = SchemaRoundId + 1;
             request.Probe.emplace(probe->SrcPath, probe->Kind);
         }

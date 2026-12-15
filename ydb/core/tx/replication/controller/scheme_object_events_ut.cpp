@@ -58,6 +58,25 @@ NTestHelpers::TFeatureFlags MakeCatalogFlags() {
     return flags;
 }
 
+NTestHelpers::TFeatureFlags MakeTopicCatalogFlags(bool native) {
+    auto flags = MakeCatalogFlags();
+    flags.FeatureFlags.SetEnableTopicReplication(true);
+    flags.FeatureFlags.SetEnableTopicSchemaReplication(native);
+    flags.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
+    return flags;
+}
+
+NKikimrSchemeObjectEvents::TEvent MakeTopicAlter(ui64 seqNo, const NKikimrSchemeOp::TDirEntry& src, ui64 version) {
+    auto event = MakeEvent(seqNo, "/Root/src/topic");
+    auto& path = *event.MutableEntity()->MutablePath();
+    path.SetPathType(NKikimrSchemeOp::EPathTypePersQueueGroup);
+    path.SetCreateTxId(src.GetCreateTxId());
+    path.MutablePathId()->SetLocalId(src.GetPathId());
+    event.SetVersion(version);
+    event.MutableTopicAltered()->MutableSettings()->SetLifetimeSeconds(10800);
+    return event;
+}
+
 NKikimrSchemeObjectEvents::TEvent MakeGrantsAltered(ui64 seqNo, const TString& path, const TString& sid) {
     auto event = MakeEvent(seqNo, path);
     auto& change = *event.MutableGrantsAltered();
@@ -122,13 +141,18 @@ public:
             })), NMsgBusProxy::MSTATUS_OK);
 
         auto endpoint = Env.GetEndpoint();
+        const char* targets = "`/Root/src` AS `/Root/dst`";
         if (flags.FeatureFlags.GetEnableTopicReplication()) {
             endpoint = "[::1]" + endpoint.substr(endpoint.rfind(':'));
+            if (!flags.FeatureFlags.GetEnableAsyncReplicationSchemaSync()) {
+                ExecuteSchemeQuery("CREATE TOPIC `/Root/src/topic`;");
+                targets = "`/Root/src/topic` AS `/Root/dst/topic`, `/Root/src/table` AS `/Root/dst/table`";
+            }
         }
         ExecuteSchemeQuery(Sprintf(R"(
-            CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/src` AS `/Root/dst`
+            CREATE ASYNC REPLICATION `/Root/replication` FOR %s
             WITH (CONNECTION_STRING = "grpc://%s/?database=/Root", TOKEN = "root@builtin"%s);
-        )", endpoint.c_str(),
+        )", targets, endpoint.c_str(),
             globalConsistency ? R"(, CONSISTENCY_LEVEL = "GLOBAL", COMMIT_INTERVAL = Interval("PT1S"))" : ""));
     }
 
@@ -277,6 +301,30 @@ public:
 
     NKikimrPQ::TPQTabletConfig TopicConfig(const TString& path) {
         return Env.GetDescription(path).GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+    }
+
+    ui64 WaitForPendingTopicAlter(ui64 versionDelta, ui64 count = 1) {
+        WaitForCatalog();
+        ExecuteSchemeQuery("CREATE TOPIC `/Root/src/topic`;");
+        WaitUntil([&] {
+            return TopicConfig("/Root/dst/topic").HasReplicatedConfigVersion();
+        }, "initial native topic configuration");
+        WriteEvent(MakeGrantsAltered(1, "/Root/src", "ready@as"));
+        WaitUntil([&] { return HasAce("/Root/dst", "ready@as"); }, "events before topic alter");
+
+        const auto src = Env.GetDescription("/Root/src/topic").GetPathDescription();
+        const auto version = src.GetPersQueueGroup().GetAlterVersion() + versionDelta;
+        const auto before = DescribeReplication().GetSchemaSync().GetLastWalkTime().SerializeAsString();
+        for (ui64 seqNo = 2; seqNo < count + 2; ++seqNo) {
+            WriteEvent(MakeTopicAlter(seqNo, src.GetSelf(), version));
+        }
+        WriteEvent(MakeGrantsAltered(count + 2, "/Root/src", "marker@as"));
+        WaitUntil([&] {
+            UNIT_ASSERT(!HasAce("/Root/dst", "marker@as"));
+            return before != DescribeReplication().GetSchemaSync().GetLastWalkTime().SerializeAsString();
+        }, "catalog probe while waiting for the native topic version");
+        UNIT_ASSERT(TopicConfig("/Root/dst/topic").GetReplicatedConfigVersion() < version);
+        return version;
     }
 
     ui64 SolomonPartitionCount(const TString& path) {
@@ -496,13 +544,86 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(!env.HasAce("/Root/dst/table", "stale@as"));
     }
 
+    Y_UNIT_TEST(NativeTopicAlterWaitsForReplicatedConfigVersion) {
+        // given
+        TSchemeObjectEventsEnv env(MakeTopicCatalogFlags(true));
+        const auto version = env.WaitForPendingTopicAlter(1);
+        const auto consumer = env.TopicConfig("/Root/dst/topic").GetReplicationSourceConsumer();
+
+        // when
+        env.ExecuteSchemeQuery("ALTER TOPIC `/Root/src/topic` SET (retention_period = Interval('PT2H'));");
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "event after native alter");
+        const auto after = env.TopicConfig("/Root/dst/topic");
+        UNIT_ASSERT(after.GetReplicatedConfigVersion() >= version);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetPartitionConfig().GetLifetimeSeconds(), 7200);
+        UNIT_ASSERT_VALUES_EQUAL(after.GetReplicationSourceConsumer(), consumer);
+    }
+
+    Y_UNIT_TEST(NativeTopicAlterUnblocksWhenSourceDisappears) {
+        // given
+        TSchemeObjectEventsEnv env(MakeTopicCatalogFlags(true));
+        env.WaitForPendingTopicAlter(100);
+
+        // when
+        env.ExecuteSchemeQuery("DROP TOPIC `/Root/src/topic`;");
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "event after vanished topic");
+        UNIT_ASSERT(!env.Exists("/Root/dst/topic"));
+    }
+
+    Y_UNIT_TEST(NativeTopicAlterDoesNotWaitForOldVersionOnRecreatedMirror) {
+        // given
+        TSchemeObjectEventsEnv env(MakeTopicCatalogFlags(true));
+        const auto oldVersion = env.WaitForPendingTopicAlter(100, 6);
+        const auto oldPath = env.DescribeSelf("/Root/dst/topic").GetPathId();
+        const auto oldConsumer = env.TopicConfig("/Root/dst/topic").GetReplicationSourceConsumer();
+
+        // when
+        env.ExecuteSchemeQuery("DROP TOPIC `/Root/src/topic`;");
+        env.ExecuteSchemeQuery("CREATE TOPIC `/Root/src/topic`;");
+        env.RebootController();
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `after@as`;");
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst", "marker@as"); }, "old generation released");
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "after@as"); }, "events after topic replacement");
+        WaitUntil([&] {
+            return env.TopicConfig("/Root/dst/topic").HasReplicatedConfigVersion();
+        }, "new topic configuration");
+        const auto after = env.TopicConfig("/Root/dst/topic");
+        UNIT_ASSERT_VALUES_UNEQUAL(env.DescribeSelf("/Root/dst/topic").GetPathId(), oldPath);
+        UNIT_ASSERT_VALUES_UNEQUAL(after.GetReplicationSourceConsumer(), oldConsumer);
+        UNIT_ASSERT(after.GetReplicatedConfigVersion() < oldVersion);
+    }
+
+    Y_UNIT_TEST(StaticTopicMirrorConfirmsSourceReplacementBeforeSkippingOldAlter) {
+        // given
+        auto flags = MakeTopicCatalogFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaSync(false);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] {
+            return env.Exists("/Root/dst/table") && env.TopicConfig("/Root/dst/topic").HasReplicatedConfigVersion();
+        }, "static topic mirror");
+        const auto src = env.DescribeSelf("/Root/src/topic");
+        const auto version = env.TopicConfig("/Root/dst/topic").GetReplicatedConfigVersion() + 100;
+
+        // when
+        env.ExecuteSchemeQuery("DROP TOPIC `/Root/src/topic`;");
+        env.ExecuteSchemeQuery("CREATE TOPIC `/Root/src/topic`;");
+        env.WriteEvent(MakeTopicAlter(1, src, version));
+        env.WriteEvent(MakeGrantsAltered(2, "/Root/src/table", "marker@as"));
+
+        // then
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "marker@as"); }, "events after replaced static topic");
+        UNIT_ASSERT(env.TopicConfig("/Root/dst/topic").GetReplicatedConfigVersion() < version);
+    }
+
     Y_UNIT_TEST(TopicChangesKeepLocalMirrorWithoutNativeSchemaReplication) {
         // given
-        auto flags = MakeCatalogFlags();
-        flags.FeatureFlags.SetEnableTopicReplication(true);
-        flags.FeatureFlags.SetEnableTopicSchemaReplication(false);
-        flags.FeatureFlags.SetEnableTopicDiskSubDomainQuota(true);
-        TSchemeObjectEventsEnv env(flags);
+        TSchemeObjectEventsEnv env(MakeTopicCatalogFlags(false));
         env.WaitForCatalog();
         env.ExecuteSchemeQuery("CREATE TOPIC `/Root/src/topic`;");
         WaitUntil([&] {
