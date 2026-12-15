@@ -2469,6 +2469,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         auto& runtime = env.Runtime;
         ui32 replies = 0;
         ui32 starts = 0;
+        TInstant lastReply;
         runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev)
         {
             const auto type = ev->GetTypeRewrite();
@@ -2482,10 +2483,16 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
                     runtime->GetActor(ev->GetRecipientRewrite())))
             {
                 auto& record = ev->Get<TAllocationResult>()->Record;
+                UNIT_ASSERT(record.HasStatus());
                 UNIT_ASSERT_VALUES_EQUAL(NKikimrProto::OK, record.GetStatus());
                 UNIT_ASSERT_VALUES_EQUAL(
                     DefaultVolumeDirectBlockGroupCount,
                     record.ResponsesSize());
+                const auto now = runtime->GetClock();
+                if (lastReply) {
+                    UNIT_ASSERT(now - lastReply >= TDuration::Seconds(1));
+                }
+                lastReply = now;
                 auto* group =
                     record.MutableResponses(record.ResponsesSize() - 1);
                 switch (++replies) {
@@ -2501,19 +2508,31 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
                     case 4:
                         group->SetDirectBlockGroupId(0);
                         break;
+                    case 5:
+                        record.ClearStatus();
+                        break;
                 }
             }
             return true;
         };
 
         const auto config = CreateVolumeConfig(DefaultVolumeBlockCount);
-        for (ui32 attempt = 1; attempt <= 5; ++attempt) {
-            const auto response = SendUpdateVolumeConfig(env, config, attempt);
-            UNIT_ASSERT(response.GetStatus() == NKikimrBlockStore::OK);
-            env.Sim(TDuration::Seconds(10));
-            UNIT_ASSERT_VALUES_EQUAL(attempt, replies);
-            UNIT_ASSERT_VALUES_EQUAL(attempt == 5 ? 1u : 0u, starts);
-        }
+        const auto response = SendUpdateVolumeConfig(env, config, 1);
+        UNIT_ASSERT(response.GetStatus() == NKikimrBlockStore::OK);
+        const auto deadline = runtime->GetClock() + TDuration::Seconds(30);
+        runtime->Sim(
+            [&] { return replies < 3 && runtime->GetClock() < deadline; });
+        UNIT_ASSERT_VALUES_EQUAL(3u, replies);
+        UNIT_ASSERT_VALUES_EQUAL(0u, starts);
+
+        lastReply = TInstant::Zero();
+        RestartTabletNode(
+            env,
+            scopedService,
+            CreateNbsConfig(EWriteMode::DirectWrite));
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL(6u, replies);
+        UNIT_ASSERT_VALUES_EQUAL(1u, starts);
         runtime->FilterFunction = {};
 
         const auto edge = runtime->AllocateEdgeActor(
