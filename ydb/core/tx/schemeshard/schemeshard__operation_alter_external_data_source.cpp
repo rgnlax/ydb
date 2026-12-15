@@ -1,6 +1,7 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_common_external_data_source.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/tx/tiering/tier/object.h>
@@ -43,6 +44,14 @@ public:
         const TPathElement::TPtr pathPtr = context.SS->PathsById.at(pathId);
 
         NIceDb::TNiceDb db(context.GetDB());
+        const auto& source = *context.SS->ExternalDataSources.at(pathId);
+        if (source.SourceType == "ObjectStorage" && source.Auth.HasNone() && source.Installation.empty()
+            && source.Properties.GetProperties().empty() && source.Location.find_first_of("@?#") == TString::npos)
+        {
+            NKikimrSchemeObjectEvents::TExternalDataSourceAltered change;
+            change.SetLocation(source.Location);
+            PublishSchemeObjectEvent(context, db, path, source.AlterVersion, std::move(change));
+        }
 
         IncParentDirAlterVersionWithRepublish(OperationId, path, context);
 
