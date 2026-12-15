@@ -180,6 +180,8 @@ bool TPropose::HandleReply(TEvPrivate::TEvOperationPlan::TPtr& ev, TOperationCon
             auto& config = *change.MutableConfig();
             config.CopyFrom(volume->VolumeConfig);
             config.ClearVersion();
+            config.ClearStoragePoolName();
+            config.ClearChannelProfileId();
             if (poolKindChanged) {
                 config.SetPoolKindChangeAllowed(true);
             }

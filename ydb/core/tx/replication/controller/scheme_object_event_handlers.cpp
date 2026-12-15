@@ -328,6 +328,8 @@ public:
         volume.SetName(TString(ExtractBase(dstPath)));
         volume.MutableVolumeConfig()->CopyFrom(event.GetBlockStoreVolumeCreated().GetConfig());
         volume.MutableVolumeConfig()->ClearVersion();
+        volume.MutableVolumeConfig()->ClearStoragePoolName();
+        volume.MutableVolumeConfig()->ClearChannelProfileId();
         volume.MutableVolumeConfig()->DiscardUnknownFields();
         return tx;
     }
@@ -350,6 +352,8 @@ public:
         config.ClearBlockSize();
         config.ClearStripeSize();
         config.ClearTabletVersion();
+        config.ClearStoragePoolName();
+        config.ClearChannelProfileId();
         if (current.GetVolumeConfig().GetStorageMediaKind()) {
             config.ClearStorageMediaKind();
         }
@@ -505,13 +509,16 @@ public:
         : Type(type)
     {}
 
-    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent&,
+    TObjectOperation BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
         const TString& dstPath, const NKikimrSchemeOp::TPathDescription& dst) const override
     {
         auto tx = MakeOperation(Type, dstPath);
         tx.MutableDrop()->SetName(TString(ExtractBase(dstPath)));
         if (Type != NKikimrSchemeOp::ESchemeOpDropTestShardSet) {
             tx.MutableDrop()->SetId(dst.GetSelf().GetPathId());
+        }
+        if (Type == NKikimrSchemeOp::ESchemeOpDropBlockStoreVolume) {
+            tx.MutableDropBlockStoreVolume()->SetFillGeneration(event.GetBlockStoreVolumeDropped().GetFillGeneration());
         }
         return tx;
     }

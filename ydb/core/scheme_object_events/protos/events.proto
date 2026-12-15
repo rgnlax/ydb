@@ -417,6 +417,7 @@ message TBlockStoreVolumeCreated {
 }
 
 message TBlockStoreVolumeDropped {
+    optional uint64 FillGeneration = 1;
 }
 
 message TBlockStoreVolumeAltered {
@@ -442,6 +443,7 @@ message TFileStoreAltered {
 message TSolomonVolumeCreated {
     optional uint64 PartitionCount = 1;
     optional NKikimrSchemeOp.TKeyValueStorageConfig StorageConfig = 2;
+    optional bool UsesAdoptedPartitions = 3;
 }
 
 message TSolomonVolumeDropped {
@@ -476,6 +478,7 @@ message TTestShardSetCreated {
     optional uint32 Count = 1;
     optional NKikimrSchemeOp.TKeyValueStorageConfig StorageConfig = 2;
     optional NKikimrClient.TTestShardControlRequest.TCmdInitialize CmdInitialize = 3;
+    optional bool RequiresStorageServer = 4;
 }
 
 message TTestShardSetDropped {

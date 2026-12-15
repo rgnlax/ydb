@@ -4093,6 +4093,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
 
                         txState.ShardStatuses[shardIdx] = TTxState::TShardStatus(success, error, bytes, rows);
                     }
+                } else if (txState.TxType == TTxState::TxDropBlockStoreVolume || txState.TxType == TTxState::TxCreateSolomonVolume) {
+                    txState.PendingServiceChange = std::move(extraData);
                 } else if (txState.TxType == TTxState::TxDropReplication || txState.TxType == TTxState::TxDropReplicationCascade) {
                     if (!extraData.empty()) {
                         NKikimrSchemeOp::TDrop drop;

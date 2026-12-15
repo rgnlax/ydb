@@ -172,10 +172,12 @@ public:
         NKikimrSchemeObjectEvents::TTestShardSetCreated change;
         change.SetCount(shardSet->TestShards.size());
         *change.MutableStorageConfig() = MakeStorageConfigForEvent(*context.SS, *txState);
-        if (!shardSet->CmdInitialize.HasStorageServerHost() && !shardSet->CmdInitialize.HasStorageServerPort()) {
-            change.MutableCmdInitialize()->CopyFrom(shardSet->CmdInitialize);
-            change.MutableCmdInitialize()->DiscardUnknownFields();
-        }
+        auto& init = *change.MutableCmdInitialize();
+        init.CopyFrom(shardSet->CmdInitialize);
+        change.SetRequiresStorageServer(init.HasStorageServerHost() || init.HasStorageServerPort());
+        init.ClearStorageServerHost();
+        init.ClearStorageServerPort();
+        init.DiscardUnknownFields();
         PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step), std::move(change));
 
         IncParentDirAlterVersionWithRepublish(OperationId, TPath::Init(pathId, context.SS), context);

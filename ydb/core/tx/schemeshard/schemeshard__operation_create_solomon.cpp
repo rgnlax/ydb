@@ -165,8 +165,11 @@ public:
         context.SS->PersistCreateStep(db, pathId, step);
 
         NKikimrSchemeObjectEvents::TSolomonVolumeCreated change;
+        Y_ABORT_UNLESS(change.ParseFromString(txState->PendingServiceChange));
         change.SetPartitionCount(context.SS->SolomonVolumes.at(pathId)->Partitions.size());
-        *change.MutableStorageConfig() = MakeStorageConfigForEvent(*context.SS, *txState);
+        if (!change.GetUsesAdoptedPartitions()) {
+            *change.MutableStorageConfig() = MakeStorageConfigForEvent(*context.SS, *txState);
+        }
         PublishSchemeObjectEvent(context, db, TPath::Init(pathId, context.SS), ui64(step), std::move(change));
 
         IncParentDirAlterVersionWithRepublish(OperationId, TPath::Init(pathId, context.SS), context);
@@ -346,6 +349,9 @@ public:
 
 
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxCreateSolomonVolume, newSolomon->PathId);
+        NKikimrSchemeObjectEvents::TSolomonVolumeCreated change;
+        change.SetUsesAdoptedPartitions(adoptingTablets);
+        Y_ABORT_UNLESS(change.SerializeToString(&txState.PendingServiceChange));
 
         auto solomonVolume = CreateSolomon(solomonDescription, txState, context.SS);
         if (!solomonVolume.Get()) {

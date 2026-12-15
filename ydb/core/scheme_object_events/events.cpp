@@ -10,9 +10,9 @@ TString MakeEventsTopicPath(const TString& database) {
 
 bool IsPortableBlockStoreConfig(const NKikimrBlockStore::TVolumeConfig& config) {
     return !config.HasOpaque() && !config.HasEncryptionDesc() && !config.HasBaseDiskTabletId()
-        && !config.HasBaseDiskId() && !config.HasBaseDiskCheckpointId() && !config.HasStoragePoolName()
-        && !config.AgentIdsSize() && !config.HasPlacementGroupId() && !config.HasPlacementPartitionId()
-        && !config.HasPlacementPartitionIndex() && config.GetTabletVersion() <= 3;
+        && !config.HasBaseDiskId() && !config.HasBaseDiskCheckpointId() && config.GetStoragePoolName().empty()
+        && !config.GetChannelProfileId() && !config.AgentIdsSize() && !config.HasPlacementGroupId()
+        && !config.HasPlacementPartitionId() && !config.HasPlacementPartitionIndex() && config.GetTabletVersion() <= 3;
 }
 
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key) {

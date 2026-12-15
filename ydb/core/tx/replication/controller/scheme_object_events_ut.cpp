@@ -179,6 +179,16 @@ public:
         return result->Get()->Record;
     }
 
+    void WaitForEventsIssue(TStringBuf message) {
+        WaitUntil([&] {
+            const auto report = DescribeReplication();
+            return AnyOf(report.GetTargets(), [&](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                    && TStringBuf(target.GetIssues(0).message()).Contains(message);
+            });
+        }, message);
+    }
+
     bool Exists(const TString& path) {
         return Env.GetDescription(path).GetSchemeStatus() == NKikimrScheme::StatusSuccess;
     }
@@ -707,6 +717,8 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         config.SetBlockSize(4096);
         config.SetStripeSize(1);
         config.SetTabletVersion(3);
+        config.SetStoragePoolName("");
+        config.SetChannelProfileId(0);
         config.SetStorageMediaKind(1);
         config.AddPartitions()->SetBlockCount(65536);
         config.SetFolderId("moved");
@@ -724,6 +736,8 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(!update.HasBlockSize());
         UNIT_ASSERT(!update.HasStripeSize());
         UNIT_ASSERT(!update.HasTabletVersion());
+        UNIT_ASSERT(!update.HasStoragePoolName());
+        UNIT_ASSERT(!update.HasChannelProfileId());
         UNIT_ASSERT(!update.HasStorageMediaKind());
         UNIT_ASSERT_VALUES_EQUAL(update.GetPartitions(0).GetBlockCount(), 65536);
         UNIT_ASSERT_VALUES_EQUAL(update.GetFolderId(), "moved");
@@ -796,6 +810,73 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL(shardSet.GetCreateTestShardSet().GetCmdInitialize().GetMaxDataBytes(), 2048);
     }
 
+    Y_UNIT_TEST(BlockStoreDropPreservesFillGeneration) {
+        // given
+        NKikimrSchemeOp::TPathDescription dst;
+        dst.MutableSelf()->SetPathId(77);
+        auto event = MakeEvent(1, "/Root/src/disk");
+
+        for (ui64 generation : {0, 714}) {
+            // when
+            event.MutableBlockStoreVolumeDropped()->SetFillGeneration(generation);
+            const auto tx = BuildServiceOperation(event, dst);
+
+            // then
+            UNIT_ASSERT_VALUES_EQUAL(tx.GetDrop().GetId(), 77);
+            UNIT_ASSERT(tx.GetDropBlockStoreVolume().HasFillGeneration());
+            UNIT_ASSERT_VALUES_EQUAL(tx.GetDropBlockStoreVolume().GetFillGeneration(), generation);
+        }
+    }
+
+    Y_UNIT_TEST(MissingBlockStoreDropGenerationCannotBecomeUnconditional) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        auto event = MakeEvent(1, "/Root/src/disk");
+        event.MutableBlockStoreVolumeDropped();
+
+        // when
+        env.WriteEvent(event);
+
+        // then
+        env.WaitForEventsIssue("Missing BlockStore drop fill generation");
+    }
+
+    Y_UNIT_TEST(AdoptedSolomonPartitionsRequireLocalMapping) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        auto event = MakeEvent(1, "/Root/src/adopted");
+        auto& volume = *event.MutableSolomonVolumeCreated();
+        volume.SetPartitionCount(2);
+        volume.SetUsesAdoptedPartitions(true);
+
+        // when
+        env.WriteEvent(event);
+
+        // then
+        env.WaitForEventsIssue("Adopted Solomon partitions require a destination-local mapping");
+        UNIT_ASSERT(!env.Exists("/Root/dst/adopted"));
+    }
+
+    Y_UNIT_TEST(TestShardSetRequiresLocalStorageServer) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        auto event = MakeEvent(1, "/Root/src/shards");
+        auto& change = *event.MutableTestShardSetCreated();
+        change.SetCount(1);
+        change.SetRequiresStorageServer(true);
+        change.MutableCmdInitialize()->SetMaxDataBytes(1000);
+
+        // when
+        env.WriteEvent(event);
+
+        // then
+        env.WaitForEventsIssue("TestShardSet requires a destination-local storage server");
+        UNIT_ASSERT(!env.Exists("/Root/dst/shards"));
+    }
+
     Y_UNIT_TEST(SolomonVolumeSurvivesDuplicateAlterAndDropsByIdentity) {
         // given
         TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
@@ -805,6 +886,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         auto create = MakeEvent(1, path);
         auto& volume = *create.MutableSolomonVolumeCreated();
         volume.SetPartitionCount(1);
+        volume.SetUsesAdoptedPartitions(false);
         for (ui32 channel = 0; channel < 3; ++channel) {
             volume.MutableStorageConfig()->AddChannel()->SetPreferredPoolKind("test");
         }
@@ -842,13 +924,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.WriteEvent(drop);
 
         // then
-        WaitUntil([&] {
-            const auto report = env.DescribeReplication();
-            return AnyOf(report.GetTargets(), [](const auto& target) {
-                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
-                    && TStringBuf(target.GetIssues(0).message()).Contains("unowned destination path");
-            });
-        }, "stale Solomon drop rejected");
+        env.WaitForEventsIssue("unowned destination path");
         UNIT_ASSERT_VALUES_EQUAL(env.SolomonPartitionCount(dst), 1);
     }
 
@@ -864,13 +940,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.WriteEvent(event);
 
         // then
-        WaitUntil([&] {
-            const auto report = env.DescribeReplication();
-            return AnyOf(report.GetTargets(), [](const auto& target) {
-                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
-                    && TStringBuf(target.GetIssues(0).message()).Contains("requires a secure mount token");
-            });
-        }, "mount token transfer rejected");
+        env.WaitForEventsIssue("requires a secure mount token");
     }
 
     Y_UNIT_TEST(DirectoryOwnerAndAttributesFollowSource) {
