@@ -117,6 +117,7 @@ class TController::TTxInit: public TTxBase {
             state.LastRoundTime = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaSync::LastRoundTime>(0));
             state.LastWalkTime = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaSync::LastWalkTime>(0));
             state.InitialRoundDone = rowset.GetValueOrDefault<Schema::SchemaSync::InitialRoundDone>(false);
+            state.PendingCommitWalk = rowset.GetValueOrDefault<Schema::SchemaSync::PendingCommitWalk>(false);
             state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
             state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
 
@@ -316,6 +317,13 @@ class TController::TTxInit: public TTxBase {
                 rowset.GetValueOrDefault<Schema::TxIds::FromVersionTxId>(version.TxId)
             );
 
+            if (rowset.GetValueOrDefault<Schema::TxIds::CommitProposed>(false)) {
+                Y_ABORT_UNLESS(!Self->CommittingTxId);
+                Self->CommittingTxId = txId;
+                if (const auto data = rowset.GetValueOrDefault<Schema::TxIds::CommitProposal>(TString())) {
+                    Y_ABORT_UNLESS(Self->CatalogCommit.ParseFromString(data) && Self->CatalogCommit.GetWriteTxId() == txId);
+                }
+            }
             auto res = assignedTxIds.emplace(TWriteTxRange{.From = from, .To = version}, txId);
             Y_VERIFY_S(res.second, "Duplicate version: " << version);
 
@@ -559,7 +567,20 @@ public:
         YDB_LOG_DEBUG_CTX(ctx, "Execute");
 
         NIceDb::TNiceDb db(txc.DB);
-        return Load(db);
+        if (!Load(db)) {
+            return false;
+        }
+        if (const auto replication = Self->GetSingle()) {
+            if (Self->CommittingTxId && !Self->CatalogCommit.HasWriteTxId()) {
+                // Older rows recorded only the fact that a proposal was sent.
+                // Freeze the restored paths before the first retry.
+                const auto tx = Self->GlobalWriteTxs.FindWriteTx(Self->CommittingTxId);
+                Y_ABORT_UNLESS(tx);
+                Self->PrepareGlobalCommit(db, *replication, *tx);
+            }
+            Self->DiscardOrphanedWrites(db, *replication);
+        }
+        return true;
     }
 
     void Complete(const TActorContext& ctx) override {

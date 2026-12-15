@@ -206,6 +206,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
         }
     }
     replication.RemoveTarget(targetId);
+    DiscardOrphanedWrites(db, replication);
 
     if (parkedBaseId && !HasIndexTargets(replication, *replication.FindTarget(parkedBaseId))) {
         RemoveTarget(db, replication, parkedBaseId);

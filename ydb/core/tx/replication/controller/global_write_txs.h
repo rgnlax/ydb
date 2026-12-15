@@ -14,7 +14,8 @@
 
 namespace NKikimr::NReplication::NController {
 
-using TPendingWriteVersions = TMap<TRowVersion, THashSet<ui32>>;
+using TWriteTxRequester = std::pair<ui32, ui64>; // service node, request cookie
+using TPendingWriteVersions = TMap<TRowVersion, THashSet<TWriteTxRequester>>;
 using TIndexBuilds = TMap<std::pair<ui64, ui64>, NKikimrReplication::TIndexBuildState>;
 
 struct TGlobalWriteTxsConfig {
@@ -87,6 +88,7 @@ public:
     std::optional<TAssignedWriteTx> GetWriteTxToCommit() const;
     std::optional<TAssignedWriteTx> FindWriteTx(ui64 writeTxId) const;
     void ConfirmWriteTxCommit(ui64 writeTxId);
+    void DiscardAssignments();
 
     const TAssignedTxIds& GetAssignedTxIds() const;
     TGlobalWriteTxsDiff ExtractChanges();

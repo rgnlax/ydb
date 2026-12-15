@@ -33,7 +33,8 @@ bool QualifiesForSchemaSync(const NKikimrReplication::TReplicationConfig& config
     const auto bootstrap = config.GetBootstrap();
     return flags.GetEnableAsyncReplicationSchemaSync()
         && flags.GetEnableAsyncReplicationSchemaChanges()
-        && config.GetConsistencySettings().HasRow()
+        && (config.GetConsistencySettings().HasRow()
+            || (config.GetConsistencySettings().HasGlobal() && flags.GetEnableSchemeObjectEvents()))
         && config.GetInitialScan()
         && (bootstrap == TConfig::BOOTSTRAP_MODE_UNSPECIFIED || bootstrap == TConfig::BOOTSTRAP_MODE_SCAN)
         && !config.GetSrcConnectionParams().GetEndpoint().empty()
@@ -567,7 +568,7 @@ public:
         if (QualifiesForSchemaSync(desc.GetConfig())) {
             auto& schemaSync = *desc.MutableConfig()->MutableSchemaSync();
             schemaSync.SetEnabled(true);
-            if (AppData()->FeatureFlags.GetEnableTopicReplication()) {
+            if (desc.GetConfig().GetConsistencySettings().HasRow() && AppData()->FeatureFlags.GetEnableTopicReplication()) {
                 schemaSync.SetFollowTopics(true);
             } else {
                 schemaSync.ClearFollowTopics();

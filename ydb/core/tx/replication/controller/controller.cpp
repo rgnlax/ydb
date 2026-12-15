@@ -195,7 +195,12 @@ void TController::SwitchToWork(const TActorContext& ctx) {
 
     ProgressChecksumsAndAlters(ctx);
     RunTxIndexBuild(ctx);
-    if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
+    if (CommittingTxId && ReplicationsWithSourceOffsetMismatch.empty()) {
+        // The catalog must stay on the old set of tables until this proposal is acknowledged.
+        const auto tx = GlobalWriteTxs.FindWriteTx(CommittingTxId);
+        Y_ABORT_UNLESS(tx);
+        ctx.Send(MakeTxProxyID(), RetryGlobalCommit(tx->Version), 0, CommittingTxId);
+    } else if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
         RunTxHeartbeat(ctx);
     }
 }
@@ -212,6 +217,9 @@ void TController::Reset() {
     UpdateLagCounters();
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
+    CommittingTxId = 0;
+    CatalogCommit.Clear();
+    DeferredSchemaRound.Reset();
     Workers.clear();
     SplitMergeTransitions.Clear();
     LagExpiryQueue.Clear();
@@ -251,6 +259,11 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     const auto replication = Find(replicationId);
     if (!replication || replication->GetDesiredState() != TReplication::EState::Done) {
         return false;
+    }
+    if (replication->HasGlobalCatalog() && replication->GetState() == TReplication::EState::Ready
+        && (CommittingTxId || !GlobalWriteTxs.GetAssignedTxIds().empty() || !PendingTxId.empty()))
+    {
+        return true;
     }
     if (AnyOf(IndexBuilds, [replicationId](const auto& item) {
             return item.first.first == replicationId
@@ -485,6 +498,7 @@ void TController::CreateSession(ui32 nodeId, const TActorContext& ctx) {
     auto ev = MakeHolder<TEvService::TEvHandshake>(TabletID(), Executor()->Generation());
     ev->Record.SetSupportsIndexMetadata(true);
     ev->Record.SetSupportsSourceOffsets(true);
+    ev->Record.SetSupportsTxIdCookie(true);
     ui32 flags = 0;
     if (SelfId().NodeId() != nodeId) {
         flags = IEventHandle::FlagSubscribeOnSession;
@@ -548,11 +562,18 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
     auto& session = Sessions[nodeId];
     session.SetReady();
     session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
+    session.SupportsTxIdCookie = ev->Get()->Record.GetSupportsTxIdCookie();
+    const auto replication = GetSingle();
+    const bool incompatible = replication && replication->HasGlobalCatalog() && !session.SupportsTxIdCookie;
+    if (incompatible) {
+        YDB_LOG_WARN_CTX(ctx, "GLOBAL catalog requires a service supporting write transaction cookies",
+            {"nodeId", nodeId});
+    }
 
     for (const auto& protoId : ev->Get()->Record.GetWorkers()) {
         const auto id = TWorkerId::Parse(protoId);
         // Storage rollback requires restarting destination processes.
-        if (!IsValidWorker(id)
+        if (incompatible || !IsValidWorker(id)
             || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets))
         {
             StopQueue.emplace(id, nodeId);
@@ -964,7 +985,9 @@ void TController::ProcessBootQueue(const TActorContext&) {
             continue;
         }
 
-        if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets) {
+        if ((replication->HasGlobalCatalog() && !Sessions[nodeId].SupportsTxIdCookie)
+            || (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets))
+        {
             ++iter;
             continue;
         }
@@ -1158,7 +1181,9 @@ void TController::Handle(TEvService::TEvGetTxId::TPtr& ev, const TActorContext& 
         return;
     }
 
-    if (ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
+    if (ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())
+        || (replication->HasGlobalCatalog() && !Sessions[nodeId].SupportsTxIdCookie))
+    {
         return;
     }
     const auto& config = replication->GetConfig().GetConsistencySettings();
@@ -1186,7 +1211,7 @@ void TController::Handle(TEvService::TEvGetTxId::TPtr& ev, const TActorContext& 
     for (const auto& version : ev->Get()->Record.GetVersions()) {
         const ui64 intervalNo = version.GetStep() / intervalMs;
         const auto adjustedVersion = TRowVersion(intervalMs * (intervalNo + 1), 0);
-        PendingTxId[adjustedVersion].insert(nodeId);
+        PendingTxId[adjustedVersion].emplace(nodeId, ev->Cookie);
     }
 
     TabletCounters->Simple()[COUNTER_PENDING_VERSIONS] = PendingTxId.size();

@@ -167,6 +167,9 @@ public:
     const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const;
     void RemoveTarget(ui64 id);
     TVector<ITarget*> GetTargets() const;
+    bool HasTableTargets() const;
+    bool HasGlobalCatalog() const;
+    bool WaitsForCatalogWalk() const;
     TVector<TString> GetTargetTablePaths() const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;

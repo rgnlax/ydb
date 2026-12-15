@@ -956,6 +956,12 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
         return;
     }
 
+    // A DROP INDEX can retire its worker immediately, but the physical table
+    // must still exist if CommitWrites is retried against the captured paths.
+    if (CatalogCommit.HasWriteTxId() && it->second.Schema.HasIndexes() && !it->second.DstAlterTxId) {
+        return;
+    }
+
     if (it->second.Schema.HasChecksumCheckpoint()) {
         StartChecksumSnapshot(
             key, TRowVersion::FromProto(it->second.Schema.GetVersion()), replication->GetDatabase(), target->GetDstPath(), ctx);

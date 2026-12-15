@@ -206,6 +206,7 @@ TReplicationTestInfo StartReplication(
 
 void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers) {
     auto status = MakeHolder<TEvService::TEvStatus>();
+    status->Record.SetSupportsTxIdCookie(true);
     for (const auto& id : workers) {
         id.Serialize(*status->Record.AddWorkers());
     }

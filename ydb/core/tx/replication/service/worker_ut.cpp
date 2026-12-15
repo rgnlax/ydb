@@ -14,6 +14,7 @@
 #include <ydb/services/persqueue_v1/actors/events.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
@@ -1796,13 +1797,20 @@ class TServiceFixture {
     }
 
 public:
-    TServiceFixture() {
+    explicit TServiceFixture(bool txIdCookie = false) {
         Runtime.SetFastSimulatedTime(false);
-        Runtime.Send(new IEventHandle(Service, Controller, new TEvService::TEvHandshake(42, 1)), 0, true);
-        UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvService::TEvStatus>(Controller, TDuration::Seconds(30)));
+        Handshake(txIdCookie);
     }
 
-    TActorId Add(ui64 id) {
+    void Handshake(bool txIdCookie) {
+        auto handshake = MakeHolder<TEvService::TEvHandshake>(42, 1);
+        handshake->Record.SetSupportsTxIdCookie(txIdCookie);
+        Runtime.Send(new IEventHandle(Service, Controller, handshake.Release()), 0, true);
+        const auto status = Runtime.GrabEdgeEvent<TEvService::TEvStatus>(Controller, TDuration::Seconds(30));
+        UNIT_ASSERT(status && status->Get()->Record.GetSupportsTxIdCookie());
+    }
+
+    TActorId Add(ui64 id, bool events = false) {
         auto run = MakeHolder<TEvService::TEvRunWorker>();
         run->Record.MutableController()->SetTabletId(42);
         run->Record.MutableController()->SetGeneration(1);
@@ -1819,7 +1827,11 @@ public:
         reader->SetTopicPath("/Root/topic");
         reader->SetConsumerName("consumer");
         reader->SetTopicPartitionId(0);
-        TPathId(1, 1).ToProto(command->MutableLocalTableWriter()->MutablePathId());
+        if (events) {
+            command->MutableSchemeObjectEventsWriter();
+        } else {
+            TPathId(1, 1).ToProto(command->MutableLocalTableWriter()->MutablePathId());
+        }
         Runtime.Send(new IEventHandle(Service, Controller, run.Release()), 0, true);
         RequireStatus(id, NKikimrReplication::TEvWorkerStatus::STATUS_RUNNING);
         Runtime.WaitFor("worker child handshakes", [&] { return Handshakes.size() == 2; }, TDuration::Seconds(30));
@@ -1870,7 +1882,7 @@ public:
         UNIT_ASSERT_C(reports.empty(), "Repeated or older heartbeat must not be forwarded");
     }
 
-    void AssignTxId(ui64 step, std::optional<ui64> beginStep = std::nullopt) {
+    void AssignTxId(ui64 step, std::optional<ui64> beginStep = std::nullopt, ui64 cookie = 0) {
         auto result = MakeHolder<TEvService::TEvTxIdResult>(42, 1);
         auto* assignment = result->Record.AddVersionTxIds();
         TRowVersion(step, 0).ToProto(assignment->MutableVersion());
@@ -1878,7 +1890,7 @@ public:
             TRowVersion(*beginStep, 0).ToProto(assignment->MutableBegin());
         }
         assignment->SetTxId(step + 1000);
-        Runtime.Send(new IEventHandle(Service, Controller, result.Release()), 0, true);
+        Runtime.Send(new IEventHandle(Service, Controller, result.Release(), 0, cookie), 0, true);
     }
 
     void RequestTxId(const TActorId& actor, ui64 step) {
@@ -1924,7 +1936,7 @@ public:
         TxIdResults.clear();
     }
 
-    void CheckTxIdRequest(ui64 step) {
+    ui64 CheckTxIdRequest(ui64 step) {
         Runtime.WaitFor("tx-id response or controller request", [&] {
             return !TxIdRequests.empty() || !TxIdResults.empty();
         }, TDuration::Seconds(30));
@@ -1933,7 +1945,9 @@ public:
         const auto& record = TxIdRequests.front()->Get()->Record;
         UNIT_ASSERT_VALUES_EQUAL(record.VersionsSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(TRowVersion::FromProto(record.GetVersions(0)), TRowVersion(step, 0));
+        const auto cookie = TxIdRequests.front()->Cookie;
         TxIdRequests.clear();
+        return cookie;
     }
 };
 
@@ -1987,6 +2001,58 @@ void CheckRecreatedWorker(bool gone) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(ReplicationServiceSession) {
+    Y_UNIT_TEST_TWIN(LastWriterRejectsStaleWriteTxIds, Gone) {
+        TServiceFixture fixture(true);
+        fixture.Add(3, true); // the catalog worker keeps the session alive
+        const auto old = fixture.Add(1);
+        fixture.AssignTxId(200, 100);
+        fixture.CheckTxId(old, 150, 200, true, "cached before removal");
+        fixture.RequestTxId(old, 250);
+        const auto stale = fixture.CheckTxIdRequest(250);
+        fixture.Stop(1, Gone);
+
+        fixture.AssignTxId(300, 200, stale);
+        const auto next = fixture.Add(2);
+        fixture.RequestTxId(next, 150);
+        const auto current = fixture.CheckTxIdRequest(150);
+        UNIT_ASSERT_UNEQUAL(stale, current);
+        fixture.RequestTxId(next, 250);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.CheckTxIdRequest(250), current);
+
+        // A second old reply arrives after the new worker asks about the same interval.
+        fixture.AssignTxId(300, 200, stale);
+        fixture.AssignTxId(400, 100, current);
+        fixture.CheckTxIdResults({{next, 400}});
+    }
+
+    Y_UNIT_TEST(ReconnectBeforeLastWriterStopsReissuesPendingAssignments) {
+        TServiceFixture fixture(true);
+        fixture.Add(3, true);
+        const auto old = fixture.Add(1);
+        fixture.AssignTxId(200, 100);
+        fixture.CheckTxId(old, 150, 200, true, "cached before reconnect");
+        fixture.RequestTxId(old, 250);
+        const auto stale = fixture.CheckTxIdRequest(250);
+
+        // DeleteSession may drop the last table without a stop acknowledgement.
+        // On reconnect the controller can run the replacement before stopping the old writer.
+        fixture.Handshake(true);
+        const auto current = fixture.CheckTxIdRequest(250);
+        UNIT_ASSERT_UNEQUAL(stale, current);
+        const auto next = fixture.Add(2);
+        fixture.RequestTxId(next, 150);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.CheckTxIdRequest(150), current);
+
+        fixture.AssignTxId(300, 200, stale);
+        fixture.AssignTxId(310, 200, current);
+        fixture.CheckTxIdResults({{old, 310}});
+        fixture.Stop(1);
+        fixture.AssignTxId(200, 100, stale);
+        fixture.AssignTxId(210, 100, current);
+        fixture.CheckTxIdResults({{next, 210}});
+        fixture.CheckTxId(next, 150, 210, true, "only new assignments are cached after reconnect");
+    }
+
     Y_UNIT_TEST(StopRemovesHeartbeatMembership) {
         CheckStoppedWorker(false);
     }

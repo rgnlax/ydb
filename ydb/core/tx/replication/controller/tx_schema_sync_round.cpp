@@ -16,6 +16,7 @@ class TController::TTxSchemaSyncRoundResult: public TTxBase {
     TInstant Now;
     bool WalkAgain = false;
     bool FellBack = false;
+    bool ResumeCommits = false;
 
 public:
     explicit TTxSchemaSyncRoundResult(TController* self, TEvPrivate::TEvSchemaRoundResult::TPtr& ev)
@@ -47,6 +48,18 @@ public:
             return true;
         }
 
+        // A successful walk can add or remove a table and its index targets. Keep the
+        // poller outstanding until CommitWrites (including retries) finishes with the old set.
+        NIceDb::TNiceDb db(txc.DB);
+        auto& state = Replication->GetSchemaSync();
+        if (result.Success && result.Walked && Self->CommittingTxId) {
+            state.PendingCommitWalk = true;
+            db.Table<Schema::SchemaSync>().Key(rid).Update<Schema::SchemaSync::PendingCommitWalk>(true);
+            Self->DeferredSchemaRound = std::move(Ev);
+            Replication.Reset();
+            return true;
+        }
+
         const auto now = ctx.Now();
         Now = now;
         Replication->FinishSchemaRound(now, result.Success);
@@ -56,9 +69,6 @@ public:
         {
             return true;
         }
-
-        NIceDb::TNiceDb db(txc.DB);
-        auto& state = Replication->GetSchemaSync();
 
         if (!result.Success) {
             YDB_LOG_ERROR_CTX(ctx, "Schema sync round failed", {"rid", rid}, {"error", result.Error});
@@ -82,6 +92,9 @@ public:
             Replication->SetVersionCoversScope(result.VersionCoversScope);
             ApplyRound(db, result, state, ctx);
             state.NotReplicated = result.NotReplicated;
+            // Keep the fence even across another restart between the commit ACK
+            // and the replacement walk. Only a successful walk can release it.
+            ResumeCommits = std::exchange(state.PendingCommitWalk, false);
         }
 
         state.RoundIssue.clear();
@@ -108,6 +121,9 @@ public:
             }
             Replication->Progress(ctx);
             Self->MaybeResumeDeferredAlter(Replication->GetId(), ctx);
+            if (ResumeCommits) {
+                Self->RunTxHeartbeat(ctx);
+            }
         }
     }
 

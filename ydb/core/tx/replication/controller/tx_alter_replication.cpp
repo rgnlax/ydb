@@ -86,6 +86,7 @@ class TController::TTxAlterReplication: public TTxBase {
     TVector<std::pair<ui64, ui64>> AlterersToStop;
     THashSet<TWorkerId> BarrierWorkersToRestart;
     bool RetriedRemovals = false;
+    bool ResumeGlobalWrites = false;
 
     static bool ShouldCancelBarrier(const TSchemaBarrier& barrier, bool targetUnavailable) {
         return barrier.Phase == ESchemaBarrierPhase::Error
@@ -349,6 +350,7 @@ public:
         }
 
         if (alter && desiredState == TReplication::EState::Done) {
+            ResumeGlobalWrites = Replication->HasGlobalCatalog() && Replication->GetSchemaSync().PendingCommitWalk;
             for (const auto& [key, build] : Self->IndexBuilds) {
                 if (key.first != Replication->GetId() || build.GetPhase() != NKikimrReplication::TIndexBuildState::CANCELLING) {
                     continue;
@@ -477,6 +479,9 @@ public:
 
         if (ChecksumsAborted) {
             Self->RunTxChecksum(ctx);
+        }
+        if (ResumeGlobalWrites) {
+            Self->RunTxHeartbeat(ctx);
         }
         Self->RunTxIndexBuild(ctx);
 
