@@ -171,7 +171,8 @@ private:
     }
 
     bool ProcessPreparedObjects(TTableRecords&& records) const override {
-        const auto stages = Stamp.MakeStages(RestoreObjectIds, Context.GetActivityType() == TActivity::Drop);
+        auto stages = Stamp.MakeStages(RestoreObjectIds, Context.GetActivityType() == TActivity::Drop);
+        stages.insert(stages.begin(), Preconditions.begin(), Preconditions.end());
         const auto& token = Context.GetExternalData().GetUserToken();
         switch (Context.GetActivityType()) {
         case TActivity::Create:
