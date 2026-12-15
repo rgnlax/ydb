@@ -5,6 +5,7 @@
 #include "scheme_object_event_handlers.h"
 #include "target_scheme_object_events.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -180,6 +181,12 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void Propose(const NKikimrSchemeOp::TPathDescription& dst, bool exists) {
+        const auto dstType = dst.GetSelf().GetPathType();
+        if (exists && (dstType == NKikimrSchemeOp::EPathTypeReplication || dstType == NKikimrSchemeOp::EPathTypeTransfer)
+            && (Event.HasOwnerAltered() || Event.HasGrantsAltered() || Event.HasUserAttributesAltered()))
+        {
+            return Reply(NKikimrScheme::StatusSuccess);
+        }
         auto operation = Handler.BuildOperation(Event, DstPath, dst);
         if (!std::holds_alternative<NKikimrSchemeOp::TModifyScheme>(operation)) {
             return ApplyResource(dst, operation);
@@ -615,6 +622,22 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
         && event.GetChangefeedCreated().GetPartitioningMode() != NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
     {
         return {.Action = EAction::Fail, .Error = "Unsupported partitioning of a user changefeed"};
+    }
+
+    const bool transfer = event.HasTransferCreated() || event.HasTransferAltered() || event.HasTransferDropped();
+    if (transfer || event.HasAsyncReplicationCreated() || event.HasAsyncReplicationAltered() || event.HasAsyncReplicationDropped()) {
+        using TMapping = NKikimrReplication::TReplicationDefaults::TNestedJobMapping;
+        const auto kind = transfer ? TMapping::TRANSFER : TMapping::ASYNC_REPLICATION;
+        const auto& source = replication.GetConfig().GetSrcConnectionParams();
+        const auto& mappings = AppData()->ReplicationConfig.GetNestedJobMappings();
+        if (!AnyOf(mappings, [&](const auto& mapping) {
+            return mapping.GetKind() == kind && !source.GetEndpoint().empty()
+                && mapping.GetSourceEndpoint() == source.GetEndpoint()
+                && mapping.GetSourcePath() == event.GetEntity().GetPath().GetPath()
+                && mapping.GetDestinationPath() == *dstPath && mapping.GetSourcePath() != *dstPath;
+        })) {
+            return {.Action = EAction::Skip};
+        }
     }
 
     if (event.HasTransferAltered() || event.HasTransferDropped()
