@@ -533,6 +533,9 @@ protected:
             if (proto.GetCdcSchemaChange().GetColumnConstraintsChanged()) {
                 table["columnConstraintsChanged"] = true;
             }
+            for (const auto id : proto.GetCdcSchemaChange().GetChangefeedIds()) {
+                table["changefeedIds"].AppendValue(id);
+            }
         }
 
         Y_ENSURE(record.GetSchema());

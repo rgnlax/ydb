@@ -440,6 +440,10 @@ public:
         }
     }
 
+    void InvalidateWriteTxIds() {
+        TxIds.clear();
+    }
+
     void Handle(IActorOps* ops, TEvService::TEvGetTxId::TPtr& ev) {
         const auto id = GetWorkerId(ev->Sender);
         if (IndexBuildWorkers.contains(id)) {
@@ -1135,6 +1139,9 @@ class TReplicationService: public TActorBootstrapped<TReplicationService> {
         if (session != Sessions.end() && session->second.GetGeneration() == controller.GetGeneration()) {
             const auto id = TWorkerId::Parse(record.GetWorker());
             if (session->second.HasWorker(id)) {
+                if (record.GetSchema().ChangefeedIdsSize()) {
+                    session->second.InvalidateWriteTxIds();
+                }
                 Send(session->second.GetWorkerActorId(id), ev->ReleaseBase().Release(), ev->Flags, ev->Cookie);
             }
         }

@@ -128,7 +128,8 @@ void WaitUntil(TPredicate&& predicate, TStringBuf description) {
 
 class TSchemeObjectEventsEnv {
 public:
-    explicit TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency = false)
+    explicit TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency = false,
+            bool bootstrapFeed = false)
         : Env(flags)
         , TableClient(Env.GetDriver())
         , TopicClient(Env.GetDriver())
@@ -152,6 +153,12 @@ public:
                 },
                 .ReplicationConfig = Nothing(),
             })), NMsgBusProxy::MSTATUS_OK);
+
+        if (bootstrapFeed) {
+            ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` ADD CHANGEFEED feed WITH (MODE='KEYS_ONLY', FORMAT='JSON');");
+            ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` DROP CHANGEFEED feed;");
+            ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` ADD CHANGEFEED feed WITH (MODE='UPDATES', FORMAT='JSON');");
+        }
 
         auto endpoint = Env.GetEndpoint();
         const char* targets = "`/Root/src` AS `/Root/dst`";
@@ -183,6 +190,14 @@ public:
 
     auto& GetRuntime() {
         return Env.GetRuntime();
+    }
+
+    void ExpectReplicaRejection(const TString& query) {
+        auto session = TableClient.CreateSession().ExtractValueSync();
+        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+        const auto result = session.GetSession().ExecuteSchemeQuery(query).ExtractValueSync();
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "async replica table");
     }
 
     NYdb::NTable::TDataQueryResult ExecuteDataQuery(const TString& query) {
@@ -301,6 +316,53 @@ public:
         const auto result = Env.GetDescription(path);
         return result.GetSchemeStatus() == NKikimrScheme::StatusSuccess
             && result.GetPathDescription().GetCdcStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateReady;
+    }
+
+    bool FeedDisabled(const TString& path) {
+        const auto result = Env.GetDescription(path);
+        return result.GetSchemeStatus() == NKikimrScheme::StatusSuccess
+            && result.GetPathDescription().GetCdcStreamDescription().GetState() == NKikimrSchemeOp::ECdcStreamStateDisabled;
+    }
+
+    void DisableFeed(const TString& parent, ui64 txId, bool wrongOwner = false) {
+        using namespace NSchemeShard;
+        const auto id = Env.GetSchemeshardId(parent);
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, id);
+        auto& tx = *request->Record.AddTransaction();
+        tx.SetWorkingDir(parent);
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterCdcStream);
+        tx.MutableAlterCdcStream()->SetTableName("table");
+        tx.MutableAlterCdcStream()->SetStreamName("feed");
+        tx.MutableAlterCdcStream()->MutableDisable();
+        if (wrongOwner) {
+            tx.SetInternal(true);
+            Env.GetPathId("/Root/src/table").ToProto(tx.MutableExpectedReplicationOwnerPathId());
+        }
+        auto result = Env.Send<TEvSchemeShard::TEvModifySchemeTransactionResult>(id, std::move(request));
+        const auto& record = result->Get()->Record;
+        if (parent == "/Root/dst") {
+            UNIT_ASSERT_UNEQUAL(record.GetStatus(), NKikimrScheme::StatusAccepted);
+            UNIT_ASSERT_STRING_CONTAINS(record.GetReason(), "async replica table");
+            return;
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), NKikimrScheme::StatusAccepted, record.GetReason());
+        Env.Send<TEvSchemeShard::TEvNotifyTxCompletionResult>(id, new TEvSchemeShard::TEvNotifyTxCompletion(txId));
+    }
+
+    std::optional<ui64> FeedOffset(const TString& path) {
+        const auto result = TopicClient.DescribeTopic(path, NYdb::NTopic::TDescribeTopicSettings().IncludeStats(true))
+            .ExtractValueSync();
+        if (!result.IsSuccess()) {
+            return std::nullopt;
+        }
+        ui64 offset = 0;
+        for (const auto& partition : result.GetTopicDescription().GetPartitions()) {
+            if (!partition.GetPartitionStats()) {
+                return std::nullopt;
+            }
+            offset += partition.GetPartitionStats()->GetEndOffset();
+        }
+        return offset;
     }
 
     void WaitForCatalog() {
@@ -517,6 +579,77 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT_VALUES_EQUAL_C(report.TargetsSize(), 3, report.ShortDebugString());
         UNIT_ASSERT(report.GetState().HasStandBy());
         UNIT_ASSERT(report.GetConsistencySettings().HasGlobal());
+    }
+
+    Y_UNIT_TEST_TWIN(ChangefeedCreatedAndReplacedBeforeReplication, Global) {
+        // given
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        TSchemeObjectEventsEnv env(flags, Global, true);
+        const TString path = "/Root/dst/table/feed";
+
+        // when
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `bootstrapped@as`;");
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "bootstrapped@as"); }, "event after historical feeds");
+        UNIT_ASSERT(env.FeedReady(path));
+        const auto replica = env.DescribeReplicaTable();
+        UNIT_ASSERT_VALUES_EQUAL(replica.CdcStreamsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(replica.GetCdcStreams(0).GetMode(), NKikimrSchemeOp::ECdcStreamModeUpdate);
+        env.RebootController();
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, 'new'u);");
+
+        // then
+        WaitUntil([&] { return env.FeedOffset(path) == 1u; }, "writes after historical feed");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` DROP CHANGEFEED feed;");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `removed@as`;");
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "removed@as"); }, "event after live drop");
+        UNIT_ASSERT(!env.Exists(path));
+    }
+
+    Y_UNIT_TEST_TWIN(GlobalChangefeedOrdersWritesAndRejectsDirectChanges, InitialScan) {
+        // given
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        flags.FeatureFlags.SetEnableChangefeedInitialScan(true);
+        flags.FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
+        TSchemeObjectEventsEnv env(flags, true);
+        WaitUntil([&] {
+            return env.Exists("/Root/dst/table") && env.FindEventsConsumer().has_value();
+        }, "global table and scheme events");
+        env.ExpectReplicaRejection("ALTER TABLE `/Root/dst/table` ADD CHANGEFEED direct WITH (MODE='KEYS_ONLY', FORMAT='JSON');");
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (10u);");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "committed initial data");
+
+        // when
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (11u);");
+        env.ExecuteSchemeQuery(Sprintf("ALTER TABLE `/Root/src/table` ADD CHANGEFEED feed "
+            "WITH (MODE='KEYS_ONLY', FORMAT='JSON', INITIAL_SCAN=%s);", InitialScan ? "TRUE" : "FALSE"));
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (20u);");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `created@as`;");
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "created@as"); }, "event after feed creation");
+        const TString path = "/Root/dst/table/feed";
+        UNIT_ASSERT(env.FeedReady(path));
+        const ui64 expected = InitialScan ? 3 : 1;
+        WaitUntil([&] { return env.FeedOffset(path) == expected; }, "committed changefeed records");
+        env.RebootController();
+        env.DisableFeed("/Root/dst", 210101);
+        env.DisableFeed("/Root/dst", 210102, true);
+        UNIT_ASSERT(env.FeedReady(path));
+        env.DisableFeed("/Root/src", 210103);
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (30u);");
+
+        // then
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 4u; }, "write after disable");
+        UNIT_ASSERT(env.FeedDisabled(path));
+        UNIT_ASSERT(env.FeedOffset(path) == expected);
+        env.ExpectReplicaRejection("ALTER TABLE `/Root/dst/table` DROP CHANGEFEED feed;");
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` DROP CHANGEFEED feed;");
+        env.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/src/table` TO `dropped@as`;");
+        WaitUntil([&] { return env.HasAce("/Root/dst/table", "dropped@as"); }, "event after feed removal");
+        UNIT_ASSERT(!env.Exists(path));
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
     }
 
     Y_UNIT_TEST(InitialChangefeedScanOnOwnedTable) {

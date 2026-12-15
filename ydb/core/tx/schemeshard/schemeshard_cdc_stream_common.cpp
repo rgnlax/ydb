@@ -2,6 +2,7 @@
 
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
+#include <ydb/core/scheme_object_events/protos/events.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_part.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 
@@ -20,6 +21,51 @@ void SetReplicationOwner(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& owne
     if (owner && owner.OwnerId && owner.LocalPathId) {
         owner.ToProto(tx.MutableExpectedReplicationOwnerPathId());
         tx.SetInternal(true);
+    }
+}
+
+static TVector<TPathId> ReplicationStreams(const TPathId& table, TOperationContext& context) {
+    TVector<TPathId> result;
+    for (const auto& [_, id] : context.SS->PathsById.at(table)->GetChildren()) {
+        const auto& child = context.SS->PathsById.at(id);
+        if (child->IsCdcStream() && !child->Dropped() && !child->PlannedToDrop() && child->AsyncReplication.IsDefined()) {
+            result.push_back(id);
+        }
+    }
+    return result;
+}
+
+void FillChangefeedSubscribers(const TPathId& table, TOperationContext& context,
+        NKikimrSchemeObjectEvents::TChangefeedSubscribers& subscribers)
+{
+    for (const auto& id : ReplicationStreams(table, context)) {
+        subscribers.AddStreamNames(context.SS->PathsById.at(id)->Name);
+    }
+}
+
+void FillChangefeedBarrier(const TPathId& table, TOperationContext& context, TConstArrayRef<TPathId> changed,
+        NKikimrTxDataShard::TChangefeedBarrier& barrier)
+{
+    const auto path = TPath::Init(table, context.SS);
+    if (!context.SS->AreSchemeObjectEventsEnabledFor(path)) {
+        return;
+    }
+    for (const auto& id : changed) {
+        const auto& stream = context.SS->CdcStreams.at(id);
+        const auto& settings = stream->AlterData ? *stream->AlterData : *stream;
+        if (!context.SS->PathsById.at(id)->AsyncReplication.IsDefined()
+            && settings.Mode != NKikimrSchemeOp::ECdcStreamModeRestoreIncrBackup)
+        {
+            barrier.AddChangefeedIds(id.LocalPathId);
+        }
+    }
+    if (!barrier.ChangefeedIdsSize()) {
+        return;
+    }
+    for (const auto& id : ReplicationStreams(table, context)) {
+        if (context.SS->CdcStreams.at(id)->SchemaChanges) {
+            barrier.AddStreamIds(id.LocalPathId);
+        }
     }
 }
 
@@ -201,7 +247,7 @@ void CheckSrcDirOnPropose(
 
     if (checks) {
         if (!internal || owner || !path.IsImportingReplica()) {
-            checks.NotAsyncReplicaTableUnlessOwnedBy(owner);
+            checks.NotAsyncReplicaTableUnlessOwnedBy(owner, false);
         }
 
         if (!path.IsInsideTableIndexPath(false)) {

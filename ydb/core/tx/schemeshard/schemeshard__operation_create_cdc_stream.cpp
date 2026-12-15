@@ -98,6 +98,8 @@ public:
         {
             NKikimrSchemeObjectEvents::TChangefeedCreated change;
             change.SetName(path->Name);
+            change.SetBarrierTxId(ui64(OperationId.GetTxId()));
+            NCdcStreamAtTable::FillChangefeedSubscribers(path->ParentPathId, context, *change.MutableSubscribers());
             change.SetInitialScan(settings.State == NKikimrSchemeOp::ECdcStreamStateScan);
             change.SetMode(settings.Mode);
             change.SetFormat(settings.Format);
@@ -180,7 +182,7 @@ public:
                 .NotUnderDeleting();
 
             if (checks && (!Transaction.GetInternal() || Transaction.HasExpectedReplicationOwnerPathId() || !tablePath.IsImportingReplica())) {
-                checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction));
+                checks.NotAsyncReplicaTableUnlessOwnedBy(NCdcStreamAtTable::GetReplicationOwner(Transaction), false);
             }
 
             if (checks && !tablePath.IsInsideTableIndexPath()) {
@@ -457,6 +459,11 @@ protected:
     void FillNotice(const TPathId& pathId, NKikimrTxDataShard::TFlatSchemeTransaction& tx, TOperationContext& context) const override {
         auto& notice = *tx.MutableCreateCdcStreamNotice();
         NCdcStreamAtTable::FillNotice(pathId, context, notice);
+        const auto& stream = notice.GetStreamDescription();
+        if (stream.GetState() == NKikimrSchemeOp::ECdcStreamStateReady || stream.GetState() == NKikimrSchemeOp::ECdcStreamStateScan) {
+            NCdcStreamAtTable::FillChangefeedBarrier(pathId, context, {TPathId::FromProto(stream.GetPathId())},
+                *notice.MutableChangefeedBarrier());
+        }
 
         // Override table schema version with coordinated version from AlterData
         Y_ABORT_UNLESS(context.SS->Tables.contains(pathId));
@@ -1005,7 +1012,7 @@ ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, co
         .NotUnderOperation();
 
     if (checks && (!internal || owner || !tablePath.IsImportingReplica())) {
-        checks.NotAsyncReplicaTableUnlessOwnedBy(owner);
+        checks.NotAsyncReplicaTableUnlessOwnedBy(owner, false);
     }
 
     if (checks) {

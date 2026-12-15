@@ -623,11 +623,17 @@ message TDropIndexNotice {
     optional NKikimrProto.TPathID IndexPathId = 3;
 }
 
+message TChangefeedBarrier {
+    repeated uint64 StreamIds = 1;
+    repeated uint64 ChangefeedIds = 2;
+}
+
 message TCreateCdcStreamNotice {
     optional NKikimrProto.TPathID PathId = 1;
     optional uint64 TableSchemaVersion = 2;
     optional NKikimrSchemeOp.TCdcStreamDescription StreamDescription = 3;
     optional string SnapshotName = 4;
+    optional TChangefeedBarrier ChangefeedBarrier = 5;
 }
 
 message TSnapshot {
@@ -640,6 +646,7 @@ message TAlterCdcStreamNotice {
     optional uint64 TableSchemaVersion = 2;
     optional NKikimrSchemeOp.TCdcStreamDescription StreamDescription = 3;
     optional TSnapshot DropSnapshot = 4;
+    optional TChangefeedBarrier ChangefeedBarrier = 5;
 }
 
 message TDropCdcStreamNotice {
@@ -647,6 +654,7 @@ message TDropCdcStreamNotice {
     optional uint64 TableSchemaVersion = 2;
     repeated NKikimrProto.TPathID StreamPathId = 3;
     optional TSnapshot DropSnapshot = 4;
+    optional TChangefeedBarrier ChangefeedBarrier = 5;
 }
 
 message TRotateCdcStreamNotice {

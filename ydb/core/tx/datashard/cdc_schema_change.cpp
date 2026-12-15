@@ -3,10 +3,13 @@
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/library/aclib/user_context.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NDataShard {
 
 void PersistCdcSchemaChange(TDataShard& dataShard, NTabletFlatExecutor::TTransactionContext& txc,
-    TOperation::TPtr op, const TPathId& tableId, const TUserTable& table, bool columnConstraintsChanged)
+    TOperation::TPtr op, const TPathId& tableId, const TUserTable& table,
+    const NKikimrTxDataShard::TChangefeedBarrier* barrier, bool columnConstraintsChanged)
 {
     if (table.GetSchemaChangesCdcStreams().empty()) {
         return;
@@ -16,9 +19,20 @@ void PersistCdcSchemaChange(TDataShard& dataShard, NTabletFlatExecutor::TTransac
     if (columnConstraintsChanged) {
         change.SetColumnConstraintsChanged(true);
     }
+    if (barrier) {
+        if (!barrier->StreamIdsSize() || !barrier->ChangefeedIdsSize()) {
+            return;
+        }
+        change.MutableChangefeedIds()->CopyFrom(barrier->GetChangefeedIds());
+        Sort(*change.MutableChangefeedIds());
+    }
     const auto body = change.SerializeAsString();
+
     NIceDb::TNiceDb db(txc.DB);
     for (const auto& streamPathId : table.GetSchemaChangesCdcStreams()) {
+        if (barrier && !IsIn(barrier->GetStreamIds(), streamPathId.LocalPathId)) {
+            continue;
+        }
         auto recordPtr = TChangeRecordBuilder(TChangeRecord::EKind::CdcSchemaChange)
             .WithOrder(dataShard.AllocateChangeRecordOrder(db))
             .WithGroup(0)

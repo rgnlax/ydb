@@ -779,6 +779,30 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         }
     }
 
+    Y_UNIT_TEST(ChangefeedBarrierRequiresOrderedSourcePathIds) {
+        // given
+        const auto parse = [](TStringBuf ids, NKikimrReplication::TSchemaChange& schema) {
+            TStringBuilder body;
+            body << R"json({"ts":[10,20],"tableChanges":[{"table":{"schemaVersion":2,
+                "columns":{"key":{"type":"Uint64"}},"primaryKeyColumnNames":["key"],"changefeedIds":)json"
+                << ids << "}}]}";
+            TString error;
+            return TChangeRecordBuilder().WithBody(body).Build()->TryGetSchemaChange(schema, error);
+        };
+        NKikimrReplication::TSchemaChange schema;
+
+        // when
+        UNIT_ASSERT(parse("[41,42]", schema));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(schema.ChangefeedIdsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetChangefeedIds(0), 41);
+        UNIT_ASSERT_VALUES_EQUAL(schema.GetChangefeedIds(1), 42);
+        for (const auto* ids : {"[]", "false", "[0]", "[42,41]", "[42,42]", "[null]"}) {
+            UNIT_ASSERT_C(!parse(ids, schema), ids);
+        }
+    }
+
     Y_UNIT_TEST(ChecksumFailureStatuses) {
         for (const auto status : {
             Ydb::StatusIds::ABORTED,

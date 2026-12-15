@@ -38,6 +38,7 @@ message TDataChange {
 
 message TSchemaChange {
     optional bool ColumnConstraintsChanged = 1;
+    repeated uint64 ChangefeedIds = 10;
 }
 
 message TCdcHeartbeat {
