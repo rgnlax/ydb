@@ -738,7 +738,7 @@ TDecision RouteCatalogEvent(TReplication& replication, const NKikimrSchemeObject
 
 } // anonymous namespace
 
-bool TSchemeObjectEventDispatcher::Load(NIceDb::TNiceDb& db) {
+bool TSchemeObjectEventDispatcher::Load(NIceDb::TNiceDb& db, const THashMap<ui64, TReplication::TPtr>& replications) {
     auto rowset = db.Table<TProducersTable>().Select();
     if (!rowset.IsReady()) {
         return false;
@@ -763,6 +763,20 @@ bool TSchemeObjectEventDispatcher::Load(NIceDb::TNiceDb& db) {
         const auto key = std::make_tuple(paths.GetValue<TPathsTable::ReplicationId>(), paths.GetValue<TPathsTable::TargetId>(),
             paths.GetValue<TPathsTable::ProducerId>(), paths.GetValue<TPathsTable::SrcPathId>());
         CreatedPaths[key] = paths.GetValue<TPathsTable::DstPathId>();
+        if (paths.HaveValue<TPathsTable::ColumnCreateTxId>()) {
+            const auto& [rid, tid, producer, srcId] = key;
+            const auto* replication = replications.FindPtr(rid);
+            auto* target = replication ? dynamic_cast<TTargetSchemeObjectEvents*>((*replication)->FindTarget(tid)) : nullptr;
+            if (target) {
+                target->SetColumnReplica({
+                    .Source = TPathId(producer, srcId),
+                    .CreateTxId = paths.GetValue<TPathsTable::ColumnCreateTxId>(),
+                    .SrcPath = paths.GetValue<TPathsTable::ColumnSrcPath>(),
+                    .DstPath = paths.GetValue<TPathsTable::ColumnDstPath>(),
+                    .DstPathId = paths.GetValue<TPathsTable::DstPathId>(),
+                }, paths.GetValueOrDefault<TPathsTable::ColumnSessionId>());
+            }
+        }
         if (!paths.Next()) {
             return false;
         }
@@ -900,13 +914,25 @@ TSchemeObjectEventDispatcher::TDecision TSchemeObjectEventDispatcher::Decide(
 void TSchemeObjectEventDispatcher::Begin(const TWorkerId& worker, ui64 offset,
         const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath)
 {
+    const auto& path = event.GetEntity().GetPath();
+    std::optional<TColumnReplica> table;
+    if (event.HasColumnTableCreated() || event.HasColumnTableDropped()) {
+        table = TColumnReplica{
+            .Source = TPathId::FromProto(path.GetPathId()),
+            .CreateTxId = path.GetCreateTxId(),
+            .SrcPath = path.GetPath(),
+            .DstPath = dstPath,
+        };
+    }
     InFlight.emplace(std::make_pair(worker.ReplicationId(), worker.TargetId()), TInFlight{
         .Worker = worker,
         .Offset = offset,
         .ProducerId = event.GetProducerId(),
         .SeqNo = event.GetSeqNo(),
-        .SrcPathId = ResourceId(event) ? ResourceId(event) : event.GetEntity().GetPath().GetPathId().GetLocalId(),
+        .SrcPathId = ResourceId(event) ? ResourceId(event) : path.GetPathId().GetLocalId(),
         .DstPath = dstPath,
+        .ColumnTable = std::move(table),
+        .AlteredColumnTable = event.HasColumnTableAltered() ? TPathId::FromProto(path.GetPathId()) : TPathId(),
     });
 }
 

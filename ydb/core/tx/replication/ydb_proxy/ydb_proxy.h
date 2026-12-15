@@ -21,6 +21,8 @@ namespace NKikimr::NReplication {
 #pragma push_macro("RemoveDirectory")
 #undef RemoveDirectory
 
+TString MakeColumnSnapshotQuery(const TString& path);
+
 struct TEvYdbProxy {
     #define EV_REQUEST_RESPONSE(name) \
         Ev##name##Request, \
@@ -45,6 +47,7 @@ struct TEvYdbProxy {
         EV_REQUEST_RESPONSE(CopyTables),
         EV_REQUEST_RESPONSE(RenameTables),
         EV_REQUEST_RESPONSE(DescribeTable),
+        EV_REQUEST_RESPONSE(ReadColumnSnapshot),
 
         EvTopic = EvBegin + 2 * 100,
         EV_REQUEST_RESPONSE(CreateTopic),
@@ -308,6 +311,14 @@ struct TEvYdbProxy {
     DEFINE_GENERIC_REQUEST_RESPONSE(CopyTables, NYdb::TStatus, TVector<NYdb::NTable::TCopyItem>, NYdb::NTable::TCopyTablesSettings);
     DEFINE_GENERIC_REQUEST_RESPONSE(RenameTables, NYdb::TStatus, TVector<NYdb::NTable::TRenameItem>, NYdb::NTable::TRenameTablesSettings);
     DEFINE_GENERIC_REQUEST_RESPONSE(DescribeTable, NYdb::NTable::TDescribeTableResult, TString, NYdb::NTable::TDescribeTableSettings);
+
+    struct TColumnSnapshot {
+        NYdb::EStatus Status;
+        std::optional<NYdb::TResultSet> Rows;
+        std::optional<NYdb::NTable::TScanQueryPartIterator> Stream;
+    };
+
+    DEFINE_GENERIC_REQUEST_RESPONSE(ReadColumnSnapshot, TColumnSnapshot, TString, std::optional<NYdb::NTable::TScanQueryPartIterator>);
     // Topic
     DEFINE_GENERIC_REQUEST_RESPONSE(CreateTopic, NYdb::TStatus, TString, NYdb::NTopic::TCreateTopicSettings);
     DEFINE_GENERIC_REQUEST_RESPONSE(AlterTopic, NYdb::TStatus, TString, NYdb::NTopic::TAlterTopicSettings);

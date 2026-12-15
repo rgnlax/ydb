@@ -2,7 +2,10 @@
 
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/base/tablet.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/scheme_object_events/protos/events.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/replication/service/service.h>
@@ -10,7 +13,9 @@
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/core/tx/replication/ut_helpers/test_topic.h>
 #include <ydb/core/tx/replication/ut_helpers/write_topic.h>
+#include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/result/result.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -19,6 +24,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 #include <util/string/printf.h>
 
 #include <optional>
@@ -83,20 +89,26 @@ void WaitUntil(TPredicate&& predicate, TStringBuf description) {
 
 class TSchemeObjectEventsEnv {
 public:
-    explicit TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency = false)
-        : Env(flags)
+    explicit TSchemeObjectEventsEnv(const NTestHelpers::TFeatureFlags& flags, bool globalConsistency = false,
+            NTestHelpers::ERuntimeMode mode = NTestHelpers::ERuntimeMode::RealThreads)
+        : Env(flags, true, mode)
         , TableClient(Env.GetDriver())
         , TopicClient(Env.GetDriver())
     {
         auto& runtime = Env.GetRuntime();
+        if (!runtime.IsRealThreads()) {
+            runtime.SetFastSimulatedTime(false);
+        }
         runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3600);
         const auto service = runtime.Register(CreateReplicationService());
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
 
-        Env.MkDir("/Root", ".metadata");
-        UNIT_ASSERT_VALUES_EQUAL(Env.CreateTopic("/Root/.metadata", *NTestHelpers::MakeTopicDescription(
-            NTestHelpers::TTestTopicDescription{.Name = "scheme_object_events"})), NMsgBusProxy::MSTATUS_OK);
-        Env.MkDir("/Root", "src");
+        Env.RunCall([&] {
+            Env.MkDir("/Root", ".metadata");
+            UNIT_ASSERT_VALUES_EQUAL(Env.CreateTopic("/Root/.metadata", *NTestHelpers::MakeTopicDescription(
+                NTestHelpers::TTestTopicDescription{.Name = "scheme_object_events"})), NMsgBusProxy::MSTATUS_OK);
+            Env.MkDir("/Root", "src");
+        });
         UNIT_ASSERT_VALUES_EQUAL(Env.CreateTable("/Root/src", *NTestHelpers::MakeTableDescription(
             NTestHelpers::TTestTableDescription{
                 .Name = "table",
@@ -120,27 +132,31 @@ public:
     }
 
     void ExecuteSchemeQuery(const TString& query) {
-        auto session = TableClient.CreateSession().ExtractValueSync();
-        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
-        const auto result = session.GetSession().ExecuteSchemeQuery(query).ExtractValueSync();
+        const auto result = Env.RunCall([&] {
+            auto session = TableClient.CreateSession().ExtractValueSync();
+            UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+            return session.GetSession().ExecuteSchemeQuery(query).ExtractValueSync();
+        });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
+    NYdb::NTable::TDataQueryResult TryExecuteDataQuery(const TString& query) {
+        return Env.RunCall([&] {
+            auto session = TableClient.CreateSession().ExtractValueSync();
+            UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+            return session.GetSession().ExecuteDataQuery(query,
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        });
+    }
+
     NYdb::NTable::TDataQueryResult ExecuteDataQuery(const TString& query) {
-        auto session = TableClient.CreateSession().ExtractValueSync();
-        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
-        auto result = session.GetSession().ExecuteDataQuery(query,
-            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        auto result = TryExecuteDataQuery(query);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         return result;
     }
 
     std::optional<ui64> CountRows(const TString& table) {
-        auto session = TableClient.CreateSession().ExtractValueSync();
-        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
-        const auto result = session.GetSession().ExecuteDataQuery(
-            Sprintf("SELECT COUNT(*) AS cnt FROM `%s`;", table.c_str()),
-            NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        const auto result = TryExecuteDataQuery(Sprintf("SELECT COUNT(*) AS cnt FROM `%s`;", table.c_str()));
         if (!result.IsSuccess()) {
             return std::nullopt;
         }
@@ -150,7 +166,7 @@ public:
     }
 
     std::optional<NYdb::NTopic::TConsumer> FindEventsConsumer() {
-        const auto result = TopicClient.DescribeTopic(EventsTopicPath).ExtractValueSync();
+        const auto result = Env.RunCall([&] { return TopicClient.DescribeTopic(EventsTopicPath).ExtractValueSync(); });
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         const auto& consumers = result.GetTopicDescription().GetConsumers();
         if (consumers.empty()) {
@@ -193,6 +209,64 @@ public:
         NYdb::NScheme::TSchemeClient client(Env.GetDriver());
         const auto result = client.RemoveDirectory("/Root/src/dir").ExtractValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+    }
+
+    Ydb::StatusIds::StatusCode WriteWithExpectedTable(const TString& query, const NKikimrSchemeOp::TDirEntry& expected,
+            ui64 version = 0)
+    {
+        auto& runtime = Env.GetRuntime();
+        auto event = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto& request = *event->Record.MutableRequest();
+        request.SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+        request.SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
+        request.SetDatabase("/Root");
+        request.SetQuery(query);
+        request.MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
+        request.MutableTxControl()->set_commit_tx(true);
+        request.MutableExpectedTable()->MutableTableId()->SetOwnerId(expected.GetSchemeshardId());
+        request.MutableExpectedTable()->MutableTableId()->SetTableId(expected.GetPathId());
+        request.MutableExpectedTable()->SetSchemaVersion(version);
+        const auto edge = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(edge.NodeId()), edge, event.Release()));
+        return runtime.GrabEdgeEvent<NKqp::TEvKqp::TEvQueryResponse>(edge)->Get()->Record.GetYdbStatus();
+    }
+
+    bool EventsHealthy() {
+        const auto report = DescribeReplication();
+        return report.GetState().HasStandBy() && AnyOf(report.GetTargets(), [](const auto& target) {
+            return target.GetSrcPath() == EventsTopicPath && !target.IssuesSize();
+        });
+    }
+
+    auto& GetRuntime() {
+        return Env.GetRuntime();
+    }
+
+    TString CreateReadingsTable() {
+        WaitUntil([&] { return Exists("/Root/dst/table") && FindEventsConsumer().has_value(); }, "events consumer");
+        ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/src/readings` (id Uint64 NOT NULL, PRIMARY KEY(id))
+            WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )");
+        ExecuteDataQuery("UPSERT INTO `/Root/src/readings` (id) VALUES (10ul);");
+        const TString dst = "/Root/dst/readings";
+        WaitUntil([&] { return CountRows(dst) == 1; }, "first complete column snapshot");
+        return dst;
+    }
+
+    auto TruncateColumnSnapshots(bool& truncatedSnapshot) {
+        UNIT_ASSERT(!GetRuntime().IsRealThreads());
+        return Env.GetRuntime().AddObserver<TEvYdbProxy::TEvReadColumnSnapshotResponse>(
+            [&](TEvYdbProxy::TEvReadColumnSnapshotResponse::TPtr& ev) {
+                auto& rows = ev->Get()->Result.Rows;
+                if (rows) {
+                    truncatedSnapshot = true;
+                    auto truncated = NYdb::TProtoAccessor::GetProto(*rows);
+                    truncated.clear_rows();
+                    truncated.set_truncated(true);
+                    rows.emplace(std::move(truncated));
+                }
+            });
     }
 
     void RebootController() {
@@ -624,6 +698,269 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
     }
 
+    Y_UNIT_TEST(GlobalColumnTableReportsDataLimitationWhileApplyingDdl) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), true);
+        WaitUntil([&] { return env.FindEventsConsumer().has_value(); }, "events consumer");
+
+        // when
+        env.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/src/metrics` (id Uint64 NOT NULL, PRIMARY KEY(id))
+            WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )");
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/metrics` (id) VALUES (10ul);");
+
+        // then
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return AnyOf(report.GetTargets(), [](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                    && TStringBuf(target.GetIssues(0).message()).Contains("unavailable in GLOBAL mode");
+            });
+        }, "GLOBAL limitation reported");
+        const TString dst = "/Root/dst/metrics";
+        WaitUntil([&] { return env.CountRows(dst) == 0; }, "GLOBAL creates only the column schema");
+        env.ExecuteSchemeQuery("DROP TABLE `/Root/src/metrics`;");
+        WaitUntil([&] { return !env.Exists(dst) && env.EventsHealthy(); }, "column table drop in GLOBAL");
+    }
+
+    Y_UNIT_TEST(ColumnSnapshotFollowsRowsAndDeletesAfterReboot) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        env.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/src/metrics` (
+                id Uint64 NOT NULL, bucket Uint32 NOT NULL, payload Utf8, PRIMARY KEY(id, bucket)
+            ) WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )");
+        env.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/src/metrics` (id, bucket, payload)
+            VALUES (1ul, 1u, "old"u), (1ul, 2u, "remove"u);
+        )");
+        const TString dst = "/Root/dst/metrics";
+        WaitUntil([&] { return env.CountRows(dst) == 2; }, "first complete column snapshot");
+
+        // when
+        env.RebootController();
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/metrics` ADD COLUMN marker Uint64;");
+        env.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/src/metrics` (id, bucket, payload, marker)
+            VALUES (1ul, 1u, "new"u, 42ul), (2ul, 1u, NULL, 77ul);
+        )");
+        env.ExecuteDataQuery("DELETE FROM `/Root/src/metrics` WHERE bucket = 2u;");
+
+        // then
+        WaitUntil([&] { return env.DescribeColumnTable(dst).GetSchema().ColumnsSize() == 4; }, "altered column schema");
+        WaitUntil([&] {
+            auto result = env.ExecuteDataQuery("SELECT id, bucket, payload, marker FROM `/Root/dst/metrics` ORDER BY id, bucket;");
+            NYdb::TResultSetParser rows(result.GetResultSet(0));
+            return rows.TryNextRow() && rows.ColumnParser("id").GetUint64() == 1
+                && rows.ColumnParser("bucket").GetUint32() == 1 && rows.ColumnParser("payload").GetOptionalUtf8() == "new"
+                && rows.ColumnParser("marker").GetOptionalUint64() == 42
+                && rows.TryNextRow() && rows.ColumnParser("id").GetUint64() == 2 && rows.ColumnParser("bucket").GetUint32() == 1
+                && !rows.ColumnParser("payload").GetOptionalUtf8() && rows.ColumnParser("marker").GetOptionalUint64() == 77
+                && !rows.TryNextRow();
+        }, "changed and deleted rows after restart");
+        env.ExecuteDataQuery("DELETE FROM `/Root/src/metrics` WHERE id > 0ul;");
+        WaitUntil([&] { return env.CountRows(dst) == 0; }, "empty snapshot deletes previously copied rows");
+        WaitUntil([&] { return env.EventsHealthy(); }, "column snapshot caught up");
+        env.ExecuteSchemeQuery("DROP TABLE `/Root/src/metrics`;");
+        WaitUntil([&] { return !env.Exists(dst); }, "drop cancels the column worker");
+        UNIT_ASSERT(env.DescribeReplication().GetState().HasStandBy());
+    }
+
+    Y_UNIT_TEST(ColumnSnapshotReadsMultipleWindows) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        env.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/src/bulk` (id Uint64 NOT NULL, payload String NOT NULL, PRIMARY KEY(id))
+            WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);
+        )");
+        const TString payload(600, 'x');
+
+        // when
+        env.ExecuteDataQuery(Sprintf(R"(
+            REPLACE INTO `/Root/src/bulk`
+            SELECT id, "%s" AS payload FROM AS_TABLE(ListMap(ListFromRange(0ul, 17000ul), ($k) -> (AsStruct($k AS id))));
+        )", payload.c_str()));
+
+        // then
+        const TString dst = "/Root/dst/bulk";
+        WaitUntil([&] { return env.CountRows(dst) == 17000; }, "more than 10000 rows and 8 MiB");
+        const auto result = env.ExecuteDataQuery("SELECT payload FROM `/Root/dst/bulk` WHERE id = 16999ul;");
+        NYdb::TResultSetParser rows(result.GetResultSet(0));
+        UNIT_ASSERT(rows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser("payload").GetString(), payload);
+        env.ExecuteDataQuery("DELETE FROM `/Root/src/bulk` WHERE id >= 10ul;");
+        WaitUntil([&] { return env.CountRows(dst) == 10; }, "delete across multiple key ranges");
+        WaitUntil([&] { return env.EventsHealthy(); }, "bulk snapshot completed");
+    }
+
+    Y_UNIT_TEST_TWIN(ColumnSnapshotCannotDeleteAfterDone, Reboot) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto dst = env.CreateReadingsTable();
+
+        TBlockEvents<NKqp::TEvKqp::TEvQueryRequest> writes(runtime, [](const auto& ev) {
+            const auto& request = ev->Get()->Record.GetRequest();
+            return request.HasExpectedTable() && request.GetType() == NKikimrKqp::QUERY_TYPE_SQL_DML
+                && TStringBuf(request.GetQuery()).Contains("DELETE FROM");
+        });
+        env.ExecuteDataQuery("DELETE FROM `/Root/src/readings` WHERE id = 10ul;");
+        runtime.WaitFor("column snapshot delete", [&] { return !writes.empty(); }, TDuration::Seconds(60));
+        const auto sessionId = writes.front()->Get()->GetSessionId();
+        UNIT_ASSERT(sessionId);
+        TBlockEvents<NKqp::TEvKqp::TEvCloseSessionRequest> closes(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetRequest().GetSessionId() == sessionId;
+        });
+        THashSet<TActorId> closers;
+        auto observer = runtime.AddObserver<NKqp::TEvKqp::TEvPingSessionRequest>(
+            [&](NKqp::TEvKqp::TEvPingSessionRequest::TPtr& ev) {
+                if (ev->Get()->Record.GetRequest().GetSessionId() == sessionId) {
+                    closers.insert(ev->Sender);
+                }
+            });
+
+        // when
+        env.ExecuteSchemeQuery(R"(
+            ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');
+        )");
+        runtime.WaitFor("column session drain", [&] { return !closers.empty() && !closes.empty(); }, TDuration::Seconds(30));
+        UNIT_ASSERT(!env.DescribeReplication().GetState().HasDone());
+        if (Reboot) {
+            env.RebootController();
+            runtime.WaitFor("restored column session drain", [&] { return closers.size() > 1; }, TDuration::Seconds(30));
+            UNIT_ASSERT(!env.DescribeReplication().GetState().HasDone());
+        }
+        closes.Stop().Unblock();
+        WaitUntil([&] { return env.DescribeReplication().GetState().HasDone(); }, "replication done");
+
+        // then
+        UNIT_ASSERT(env.CountRows(dst) == 1);
+        env.ExecuteDataQuery("UPSERT INTO `/Root/dst/readings` (id) VALUES (10ul), (20ul);");
+        writes.Stop();
+        const auto edge = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(edge.NodeId()), edge, writes.front()->Release().Release()));
+        const auto result = runtime.GrabEdgeEvent<NKqp::TEvKqp::TEvQueryResponse>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetYdbStatus(), Ydb::StatusIds::BAD_SESSION);
+        UNIT_ASSERT(env.CountRows(dst) == 2);
+    }
+
+    Y_UNIT_TEST(ColumnSnapshotChecksFeatureFlagOnRecovery) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, NTestHelpers::ERuntimeMode::Simulated);
+        auto& flags = env.GetRuntime().GetAppData().FeatureFlags;
+        const auto dst = env.CreateReadingsTable();
+
+        // when
+        flags.SetEnableSchemeObjectEvents(false);
+        env.RebootController();
+        env.ExecuteDataQuery("DELETE FROM `/Root/src/readings` WHERE id = 10ul;");
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            return AnyOf(report.GetTargets(), [](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                    && TStringBuf(target.GetIssues(0).message()).Contains("disabled by EnableSchemeObjectEvents");
+            });
+        }, "column snapshots disabled");
+
+        // then
+        env.GetRuntime().SimulateSleep(TDuration::Seconds(3));
+        UNIT_ASSERT(env.CountRows(dst) == 1);
+        flags.SetEnableSchemeObjectEvents(true);
+        env.RebootController();
+        WaitUntil([&] { return env.CountRows(dst) == 0 && env.EventsHealthy(); }, "column snapshots resumed");
+    }
+
+    Y_UNIT_TEST(TruncatedColumnSnapshotCannotDeleteRows) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, NTestHelpers::ERuntimeMode::Simulated);
+        const auto dst = env.CreateReadingsTable();
+
+        // when
+        {
+            bool truncated = false;
+            auto observer = env.TruncateColumnSnapshots(truncated);
+            env.ExecuteDataQuery("DELETE FROM `/Root/src/readings` WHERE id = 10ul;");
+            WaitUntil([&] {
+                const auto report = env.DescribeReplication();
+                return AnyOf(report.GetTargets(), [](const auto& target) {
+                    return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                        && TStringBuf(target.GetIssues(0).message()).Contains("snapshot is truncated");
+                });
+            }, "truncated snapshot rejected");
+            UNIT_ASSERT(truncated);
+            UNIT_ASSERT(env.CountRows(dst) == 1);
+            env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/readings` ADD COLUMN note Uint64;");
+            WaitUntil([&] { return env.DescribeColumnTable(dst).GetSchema().ColumnsSize() == 2; }, "DDL despite data issue");
+            UNIT_ASSERT(env.CountRows(dst) == 1);
+        }
+
+        // then
+        WaitUntil([&] { return env.CountRows(dst) == 0 && env.EventsHealthy(); }, "recovered snapshot and cleared issue");
+    }
+
+    Y_UNIT_TEST(ColumnSnapshotSurvivesSourceRecreation) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true), false, NTestHelpers::ERuntimeMode::Simulated);
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        const TString create = "CREATE TABLE `/Root/src/reused` (id Uint64 NOT NULL, PRIMARY KEY(id)) "
+            "WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);";
+        const TString dst = "/Root/dst/reused";
+        env.ExecuteSchemeQuery(create);
+        env.ExecuteDataQuery("UPSERT INTO `/Root/src/reused` (id) VALUES (10ul);");
+        WaitUntil([&] { return env.CountRows(dst) == 1; }, "first generation");
+        const auto oldId = env.DescribeSelf(dst).GetPathId();
+
+        // when
+        {
+            bool truncated = false;
+            auto observer = env.TruncateColumnSnapshots(truncated);
+            WaitUntil([&] { return !env.EventsHealthy() && truncated; }, "old worker has a recoverable data error");
+            env.ExecuteSchemeQuery("DROP TABLE `/Root/src/reused`;");
+            env.ExecuteSchemeQuery(create);
+            env.ExecuteDataQuery("UPSERT INTO `/Root/src/reused` (id) VALUES (20ul), (21ul);");
+            WaitUntil([&] { return env.Exists(dst) && env.DescribeSelf(dst).GetPathId() != oldId; }, "new destination generation");
+        }
+
+        // then
+        WaitUntil([&] { return env.CountRows(dst) == 2 && env.EventsHealthy(); }, "new worker has copied the new generation");
+        auto result = env.ExecuteDataQuery("SELECT id FROM `/Root/dst/reused` ORDER BY id;");
+        NYdb::TResultSetParser rows(result.GetResultSet(0));
+        UNIT_ASSERT(rows.TryNextRow() && rows.ColumnParser("id").GetUint64() == 20);
+        UNIT_ASSERT(rows.TryNextRow() && rows.ColumnParser("id").GetUint64() == 21);
+        UNIT_ASSERT(!rows.TryNextRow());
+    }
+
+    Y_UNIT_TEST(CheckedWriteCannotReachAnotherGeneration) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        const TString sql = "CREATE TABLE `/Root/dst/local` (id Uint64 NOT NULL, PRIMARY KEY(id)) "
+            "WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);";
+        const TString dml = "REPLACE INTO `/Root/dst/local` (id) VALUES (10ul);";
+        env.ExecuteSchemeQuery(sql);
+        const auto original = env.DescribeSelf("/Root/dst/local");
+        const ui64 version = env.DescribeColumnTable("/Root/dst/local").GetSchema().GetVersion();
+        UNIT_ASSERT(version);
+        UNIT_ASSERT_VALUES_EQUAL(env.WriteWithExpectedTable(dml, original, version), Ydb::StatusIds::SUCCESS);
+        env.ExecuteSchemeQuery("ALTER TABLE `/Root/dst/local` ADD COLUMN extra Uint64;");
+        UNIT_ASSERT_VALUES_EQUAL(env.WriteWithExpectedTable(dml, original, version), Ydb::StatusIds::PRECONDITION_FAILED);
+
+        // when
+        env.ExecuteSchemeQuery("DROP TABLE `/Root/dst/local`;");
+        env.ExecuteSchemeQuery(sql);
+        const auto replacement = env.DescribeSelf("/Root/dst/local");
+
+        // then
+        UNIT_ASSERT_UNEQUAL(original.GetPathId(), replacement.GetPathId());
+        UNIT_ASSERT_VALUES_EQUAL(env.WriteWithExpectedTable(dml, original), Ydb::StatusIds::PRECONDITION_FAILED);
+        UNIT_ASSERT(env.CountRows("/Root/dst/local") == 0);
+        UNIT_ASSERT_VALUES_EQUAL(env.WriteWithExpectedTable(dml, replacement), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(env.CountRows("/Root/dst/local") == 1);
+    }
     Y_UNIT_TEST(StandaloneColumnTableRejectsLocalReplacement) {
         // given
         TSchemeObjectEventsEnv env(MakeFeatureFlags(true));

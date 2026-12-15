@@ -2,6 +2,7 @@
 #include "logging.h"
 #include "private_events.h"
 #include "target_base.h"
+#include "target_scheme_object_events.h"
 
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 
@@ -402,6 +403,14 @@ public:
                 auto& issue = *item.AddIssues();
                 issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
                 issue.set_message(target->GetIssue());
+            }
+
+            if (const auto* events = dynamic_cast<const TTargetSchemeObjectEvents*>(target)) {
+                for (const auto& text : events->GetColumnIssues()) {
+                    auto& issue = *item.AddIssues();
+                    issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
+                    issue.set_message(text);
+                }
             }
 
             const auto* stats = PrivEv ? PrivEv->Get()->Result.FindPtr(tid) : nullptr;

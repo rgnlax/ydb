@@ -1,5 +1,6 @@
 #pragma once
 
+#include "column_snapshot.h"
 #include "replication.h"
 
 #include <ydb/core/scheme_object_events/protos/events.pb.h>
@@ -49,9 +50,11 @@ public:
         ui64 SrcPathId = 0;
         TString DstPath;
         TActorId Applier;
+        std::optional<TColumnReplica> ColumnTable;
+        TPathId AlteredColumnTable;
     };
 
-    bool Load(NIceDb::TNiceDb& db);
+    bool Load(NIceDb::TNiceDb& db, const THashMap<ui64, TReplication::TPtr>& replications);
     void Clear();
     void Shutdown(const TActorContext& ctx);
 

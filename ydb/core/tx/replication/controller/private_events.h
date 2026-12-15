@@ -54,6 +54,8 @@ struct TEvPrivate {
         EvSchemaRoundResult,
         EvRunSchemaSyncRound,
         EvSchemeObjectEventApplied,
+        EvColumnSession,
+        EvColumnSessionSaved,
 
         EvEnd,
     };
@@ -258,6 +260,26 @@ struct TEvPrivate {
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
         TString ToString() const override;
     };
+
+    struct TEvColumnSession: public TEventLocal<TEvColumnSession, EvColumnSession> {
+        enum class EAction { Attach, Restart, Closed };
+
+        const EAction Action;
+        const ui64 ReplicationId;
+        const ui64 TargetId;
+        const TPathId Source;
+        const TString SessionId;
+
+        TEvColumnSession(EAction action, ui64 rid, ui64 tid, const TPathId& source, const TString& sessionId)
+            : Action(action)
+            , ReplicationId(rid)
+            , TargetId(tid)
+            , Source(source)
+            , SessionId(sessionId)
+        {}
+    };
+
+    struct TEvColumnSessionSaved: public TEventLocal<TEvColumnSessionSaved, EvColumnSessionSaved> {};
 
     struct TEvSchemeObjectEventApplied: public TGenericSchemeResult<TEvSchemeObjectEventApplied, EvSchemeObjectEventApplied> {
         std::optional<ui64> ChangedPathId;

@@ -1,5 +1,6 @@
 #include "controller_impl.h"
 #include "scheme_object_event_handlers.h"
+#include "target_scheme_object_events.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -145,6 +146,14 @@ public:
             if (const auto& changed = Ev->Get()->ChangedPathId) {
                 Self->SchemeObjectEventDispatcher.SavePath(db, InFlight->Worker, InFlight->ProducerId,
                     InFlight->SrcPathId, *changed);
+                if (auto& table = InFlight->ColumnTable; table && *changed) {
+                    table->DstPathId = *changed;
+                    using TPaths = Schema::SchemeObjectEventPaths;
+                    db.Table<TPaths>().Key(rid, tid, InFlight->ProducerId, InFlight->SrcPathId).Update(
+                        NIceDb::TUpdate<TPaths::ColumnCreateTxId>(table->CreateTxId),
+                        NIceDb::TUpdate<TPaths::ColumnSrcPath>(table->SrcPath),
+                        NIceDb::TUpdate<TPaths::ColumnDstPath>(table->DstPath));
+                }
             }
             Self->SchemeObjectEventDispatcher.PersistApplied(db, rid, tid, InFlight->ProducerId, InFlight->SeqNo);
             return true;
@@ -165,6 +174,16 @@ public:
         }
 
         if (Ev->Get()->IsSuccess()) {
+            if (InFlight->AlteredColumnTable || (InFlight->ColumnTable && Ev->Get()->ChangedPathId)) {
+                if (auto* events = dynamic_cast<TTargetSchemeObjectEvents*>(Replication->FindTarget(Ev->Get()->TargetId))) {
+                    if (InFlight->AlteredColumnTable) {
+                        events->InvalidateColumnReplica(InFlight->AlteredColumnTable);
+                    } else {
+                        events->SetColumnReplica(std::move(*InFlight->ColumnTable));
+                    }
+                    events->Progress(ctx);
+                }
+            }
             return Self->SendSchemeObjectEventResult(InFlight->Worker, InFlight->Offset, ctx);
         }
 
@@ -174,6 +193,64 @@ public:
     }
 
 }; // TTxSchemeObjectEventApplied
+
+class TController::TTxColumnSession: public TTxBase {
+    using ESessionAction = TEvPrivate::TEvColumnSession::EAction;
+
+    TEvPrivate::TEvColumnSession::TPtr Ev;
+    TReplication::TPtr Replication;
+    bool Accepted = false;
+
+public:
+    TTxColumnSession(TController* self, TEvPrivate::TEvColumnSession::TPtr& ev)
+        : TTxBase("TxColumnSession", self)
+        , Ev(ev)
+    {}
+
+    TTxType GetTxType() const override {
+        return TXTYPE_SCHEME_OBJECT_EVENT_APPLIED;
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        const auto& update = *Ev->Get();
+        Replication = Self->Find(update.ReplicationId);
+        auto* target = Replication ? dynamic_cast<TTargetSchemeObjectEvents*>(Replication->FindTarget(update.TargetId)) : nullptr;
+        if (!target) {
+            return true;
+        }
+
+        using TPaths = Schema::SchemeObjectEventPaths;
+        NIceDb::TNiceDb db(txc.DB);
+        auto key = db.Table<TPaths>().Key(update.ReplicationId, update.TargetId, update.Source.OwnerId, update.Source.LocalPathId);
+        auto path = key.Select<TPaths::ColumnCreateTxId>();
+        if (!path.IsReady()) {
+            return false;
+        }
+        if (path.EndOfSet() || !path.HaveValue<TPaths::ColumnCreateTxId>()) {
+            return true;
+        }
+        Accepted = target->UpdateColumnSession(update, Ev->Sender);
+        if (Accepted && update.Action != ESessionAction::Restart) {
+            key.Update<TPaths::ColumnSessionId>(update.Action == ESessionAction::Attach ? update.SessionId : TString());
+        }
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        if (!Accepted) {
+            return;
+        }
+        if (Ev->Get()->Action == ESessionAction::Attach) {
+            ctx.Send(Ev->Sender, new TEvPrivate::TEvColumnSessionSaved(), 0, Ev->Cookie);
+        } else if (auto* target = Replication->FindTarget(Ev->Get()->TargetId)) {
+            target->Progress(ctx);
+        }
+    }
+};
+
+void TController::Handle(TEvPrivate::TEvColumnSession::TPtr& ev, const TActorContext& ctx) {
+    Execute(new TTxColumnSession(this, ev), ctx);
+}
 
 void TController::Handle(TEvService::TEvSchemeObjectEventReport::TPtr& ev, const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "Handle",
