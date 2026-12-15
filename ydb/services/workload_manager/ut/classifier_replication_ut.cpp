@@ -1,3 +1,5 @@
+#include <ydb/core/grpc_services/local_rpc/local_rpc.h>
+#include <ydb/core/kqp/common/events/events.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme_object_events/sender.h>
@@ -5,6 +7,7 @@
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/query_actor/query_actor.h>
+#include <ydb/public/api/grpc/ydb_scripting_v1.grpc.pb.h>
 #include <ydb/services/workload_manager/metadata_subscription/manager.h>
 #include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/scheme_events.h>
 #include <ydb/services/workload_manager/ut/common/workload_service_ut_common.h>
@@ -415,6 +418,97 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifierReplication) {
         released.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
         setup->ExecuteSchemeQuery(create);
         UNIT_ASSERT_VALUES_EQUAL(Replay(*setup, incoming), "");
+    }
+
+    Y_UNIT_TEST(LatePoolDrainResultIsReleasedAfterTimeoutEvenIfFirstDeleteFails) {
+        TPortManager ports;
+        Tests::TServerSettings settings(ports.GetPort());
+        settings.SetDomainName("Root").SetUseRealThreads(false).SetEnableMetadataProvider(true);
+        settings.FeatureFlags.SetEnableResourcePools(true);
+        settings.FeatureFlags.SetEnableSchemeObjectEvents(true);
+        *settings.AppConfig->MutableFeatureFlags() = settings.FeatureFlags;
+        Tests::TServer::TPtr server = new Tests::TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        NKqp::InitRoot(server, runtime.AllocateEdgeActor());
+        auto ddl = [&](const TString& sql) {
+            using TScript = NGRpcService::TGrpcRequestOperationCall<Ydb::Scripting::ExecuteYqlRequest, Ydb::Scripting::ExecuteYqlResponse>;
+            Ydb::Scripting::ExecuteYqlRequest request;
+            request.set_script(sql);
+            const auto response = runtime.WaitFuture(
+                NRpcService::DoLocalRpc<TScript>(std::move(request), "/Root", Nothing(), runtime.GetActorSystem(0)), FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.operation().DebugString());
+        };
+        ddl("CREATE RESOURCE POOL reporting WITH (CONCURRENT_QUERY_LIMIT = 5);");
+        ddl(R"(CREATE RESOURCE POOL CLASSIFIER seed WITH (RESOURCE_POOL = "default", RANK = 99);)");
+
+        TVector<TPoolDrainResult> results;
+        const auto barrier = runtime.Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", 42,
+            [&](TPoolDrainResult result) { results.push_back(std::move(result)); }));
+        runtime.EnableScheduleForActor(barrier);
+        IEventHandle::TPtr delayed;
+        auto holdResult = runtime.AddObserver([&](auto& ev) {
+            if (ev->Recipient == barrier && ev->GetTypeRewrite() >= EventSpaceBegin(TEvents::ES_PRIVATE)
+                && ev->GetTypeRewrite() < EventSpaceEnd(TEvents::ES_PRIVATE))
+            {
+                delayed = std::move(ev);
+            }
+        });
+        runtime.WaitFor("committed pool drop token", [&] { return bool(delayed); }, FUTURE_WAIT_TIMEOUT);
+        holdResult.Remove();
+        runtime.WaitFor("pool drop timeout", [&] { return !results.empty(); }, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT_STRING_CONTAINS(results.front().Error, "Timed out");
+
+        ui64 expectedToken = 42;
+        bool failedFirstDelete = false;
+        TActorId deleteRequester;
+        bool deleted = false;
+        auto failDelete = runtime.AddObserver<NKqp::TEvKqp::TEvQueryRequest>([&](auto& ev) {
+            const auto& query = ev->Get()->GetQuery();
+            if (!query.Contains("DELETE FROM") || !query.Contains("resource_pool_classifiers_pool_drops")) {
+                return;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->GetYdbParameters().at("$token").value().uint64_value(), expectedToken);
+            if (!failedFirstDelete) {
+                failedFirstDelete = true;
+                auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
+                response->Record.SetYdbStatus(Ydb::StatusIds::ABORTED);
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                ev.Reset();
+            } else if (!deleteRequester) {
+                deleteRequester = ev->Sender;
+            }
+        });
+        auto observeDelete = runtime.AddObserver<NKqp::TEvKqp::TEvQueryResponse>([&](auto& ev) {
+            if (deleteRequester && ev->Recipient == deleteRequester && ev->Get()->Record.GetYdbStatus() == Ydb::StatusIds::SUCCESS) {
+                deleted = true;
+            }
+        });
+        runtime.Send(delayed.Release(), 0, true);
+        runtime.WaitFor("retried pool drop token cleanup", [&] { return deleted; }, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(failedFirstDelete);
+
+        expectedToken = 43;
+        failedFirstDelete = false;
+        deleteRequester = {};
+        deleted = false;
+        auto acquired = NThreading::NewPromise<TPoolDrainResult>();
+        const auto retryBarrier = runtime.Register(CreatePoolDrainBarrier("/Root", "/Root", "reporting", expectedToken,
+            [acquired](TPoolDrainResult result) { acquired.SetValue(std::move(result)); }));
+        runtime.EnableScheduleForActor(retryBarrier);
+        const auto ready = runtime.WaitFuture(acquired.GetFuture(), FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT_VALUES_EQUAL(ready.Error, "");
+        UNIT_ASSERT(ready.PathId);
+        ui32 callbacks = 0;
+        const auto release = runtime.Register(CreateReleasePoolDrop("/Root", "reporting", expectedToken, [&] {
+            UNIT_ASSERT(deleted);
+            ++callbacks;
+        }));
+        runtime.EnableScheduleForActor(release);
+        runtime.WaitFor("confirmed drop cleanup", [&] { return callbacks != 0; }, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(failedFirstDelete);
+        ddl(R"(CREATE RESOURCE POOL CLASSIFIER reports WITH (RESOURCE_POOL = "reporting", RANK = 90);)");
+        UNIT_ASSERT_VALUES_EQUAL(callbacks, 1);
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
     }
 
     Y_UNIT_TEST(DelayedDropDoesNotDeleteRecreatedPool) {

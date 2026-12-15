@@ -407,6 +407,7 @@ private:
 
 struct TEvPoolDrainResult: TEventLocal<TEvPoolDrainResult, EventSpaceBegin(TEvents::ES_PRIVATE) + 1> {
     bool Pending = false;
+    bool Attempted = false;
     ui64 Prefix = 0;
     TString Error;
 };
@@ -493,6 +494,7 @@ private:
             Result->Error = TStringBuilder() << "Cannot verify classifier publication before dropping pool " << PoolId
                 << ": " << issues.ToOneLineString();
         }
+        Result->Attempted = Acquiring;
         Send(Owner, Result.Release());
     }
 
@@ -564,10 +566,20 @@ private:
     }
 
     void Check() {
-        Register(new TPoolDrainQuery(Database, DatabaseId, PoolId, Token, Domain, PoolPath, Prefix));
+        ActiveQuery = Register(new TPoolDrainQuery(Database, DatabaseId, PoolId, Token, Domain, PoolPath, Prefix));
     }
 
     void Handle(TEvPoolDrainResult::TPtr& ev) {
+        if (ev->Sender != ActiveQuery) {
+            return;
+        }
+        ActiveQuery = {};
+        if (ev->Get()->Attempted && (TimedOut || ev->Get()->Error)) {
+            Register(CreateReleasePoolDrop(DatabaseId, PoolId, Token, [] {}));
+        }
+        if (TimedOut) {
+            return PassAway();
+        }
         if (ev->Get()->Pending && !ev->Get()->Error) {
             Prefix = ev->Get()->Prefix;
             Schedule(TDuration::MilliSeconds(250), new TEvents::TEvWakeup());
@@ -581,8 +593,11 @@ private:
         if (!ev->Get()->Tag) {
             return Check();
         }
+        TimedOut = true;
         Callback({.Error = TStringBuilder() << "Timed out waiting for classifier publication before dropping pool " << PoolId});
-        PassAway();
+        if (!ActiveQuery) {
+            PassAway();
+        }
     }
 
     const TString Database;
@@ -593,16 +608,25 @@ private:
     TPathId Domain;
     TPathId PoolPath;
     ui64 Prefix = Max<ui64>();
+    TActorId ActiveQuery;
+    bool TimedOut = false;
 };
 
-class TReleasePoolDrop: public TQueryBase {
+struct TEvPoolDropReleased: TEventLocal<TEvPoolDropReleased, EventSpaceBegin(TEvents::ES_PRIVATE) + 2> {
+    explicit TEvPoolDropReleased(bool success)
+        : Success(success)
+    {}
+
+    const bool Success;
+};
+
+class TReleasePoolDropQuery: public TQueryBase {
 public:
-    TReleasePoolDrop(const TString& databaseId, const TString& poolId, ui64 token, std::function<void()> callback)
+    TReleasePoolDropQuery(const TString& databaseId, const TString& poolId, ui64 token)
         : TQueryBase(NKikimrServices::METADATA_PROVIDER, {}, {}, true)
         , DatabaseId(databaseId)
         , PoolId(poolId)
         , Token(token)
-        , Callback(std::move(callback))
     {}
 
 private:
@@ -627,13 +651,53 @@ private:
             YDB_LOG_ERROR_COMP(NKikimrServices::METADATA_PROVIDER, "Failed to release resource pool drop lease",
                 {"database", DatabaseId}, {"pool", PoolId}, {"issues", issues.ToOneLineString()});
         }
+        Send(Owner, new TEvPoolDropReleased(status == Ydb::StatusIds::SUCCESS));
+    }
+
+    const TString DatabaseId;
+    const TString PoolId;
+    const ui64 Token;
+};
+
+class TReleasePoolDrop: public TActorBootstrapped<TReleasePoolDrop> {
+public:
+    TReleasePoolDrop(const TString& databaseId, const TString& poolId, ui64 token, std::function<void()> callback)
+        : DatabaseId(databaseId)
+        , PoolId(poolId)
+        , Token(token)
+        , Callback(std::move(callback))
+    {}
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+        Release();
+    }
+
+private:
+    STRICT_STFUNC(StateWork,
+        hFunc(TEvPoolDropReleased, Handle);
+        sFunc(TEvents::TEvWakeup, Release);
+    )
+
+    void Release() {
+        Register(new TReleasePoolDropQuery(DatabaseId, PoolId, Token));
+    }
+
+    void Handle(TEvPoolDropReleased::TPtr& ev) {
+        if (!ev->Get()->Success) {
+            Schedule(RetryDelay, new TEvents::TEvWakeup());
+            RetryDelay = Min(RetryDelay * 2, TDuration::Seconds(5));
+            return;
+        }
         Callback();
+        PassAway();
     }
 
     const TString DatabaseId;
     const TString PoolId;
     const ui64 Token;
     const std::function<void()> Callback;
+    TDuration RetryDelay = TDuration::MilliSeconds(100);
 };
 
 class TClassifierPublisher: public TActorBootstrapped<TClassifierPublisher> {
