@@ -15,6 +15,7 @@
 #include <ydb/library/actors/interconnect/interconnect.h>
 #include <ydb/services/workload_manager/actors/actors.h>
 #include <ydb/services/workload_manager/common/helpers.h>
+#include <ydb/services/workload_manager/metadata_subscription/resource_pool_classifier/scheme_events.h>
 #include <ydb/services/workload_manager/tables/table_queries.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_WORKLOAD_SERVICE
@@ -82,6 +83,9 @@ public:
     }
 
     void HandlePoison() {
+        if (ClassifierPublisher) {
+            Send(ClassifierPublisher, new TEvents::TEvPoison());
+        }
         YDB_LOG_WARN("[WorkloadService] Got poison, stop workload service",
             {"logPrefix", LogPrefix()});
 
@@ -631,6 +635,9 @@ private:
             return;
         }
         ServiceInitialized = true;
+        if (AppData()->FeatureFlags.GetEnableSchemeObjectEvents()) {
+            ClassifierPublisher = Register(CreateClassifierPublisher());
+        }
 
         YDB_LOG_INFO("[WorkloadService] Started workload service initialization",
             {"logPrefix", LogPrefix()});
@@ -816,6 +823,7 @@ private:
 
 private:
     TCounters Counters;
+    TActorId ClassifierPublisher;
 
     bool EnabledResourcePools = false;
     bool EnabledResourcePoolsOnServerless = false;

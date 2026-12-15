@@ -15,6 +15,7 @@ SRCS(
     bulk_upsert_rpc_ut.cpp
     bulk_upsert_serverless_ut.cpp
     bulk_upsert_ut.cpp
+    classifier_replication_ut.cpp
     classifier_representation_ut.cpp
     gateway_ut.cpp
     has_app_name_ut.cpp
@@ -52,6 +53,7 @@ PEERDIR(
     ydb/core/protos
     ydb/core/protos/schemeshard
     ydb/core/resource_pools
+    ydb/core/scheme_object_events/protos
     ydb/core/statistics/ut_common
     ydb/core/testlib/basics
     ydb/core/tx/data_events
