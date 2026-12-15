@@ -164,8 +164,10 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         }
         OperationShard = MakeConsoleID();
         DatabaseOperationId.clear();
+        // Keep the same timer sequence as the preceding SchemeShard operation.
+        // Its delayed wakeup must not time out the Console request.
         Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), OperationShard, true));
-        Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup(++DatabaseRequest));
+        Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup(++ReplyTimer));
         Become(&TThis::StateDatabase);
     }
 
@@ -180,7 +182,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     }
 
     void PollDatabaseOperation(TEvents::TEvWakeup::TPtr& ev) {
-        if (ev->Get()->Tag != DatabaseRequest) {
+        if (ev->Get()->Tag != ReplyTimer) {
             return;
         }
         if (DatabaseOperationId.empty()) {
@@ -190,7 +192,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         request->Record.SetUserToken(DatabaseUserToken);
         request->Record.MutableRequest()->set_id(DatabaseOperationId);
         Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), OperationShard, true));
-        Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup(++DatabaseRequest));
+        Schedule(TDuration::Seconds(30), new TEvents::TEvWakeup(++ReplyTimer));
     }
 
     void Handle(TEvConsole::TEvReplicateDatabaseResponse::TPtr& ev) {
@@ -208,7 +210,7 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
     void FinishDatabaseOperation(const Ydb::Operations::Operation& operation) {
         if (!operation.ready() && !operation.id().empty()) {
             DatabaseOperationId = operation.id();
-            Schedule(RetryInterval, new TEvents::TEvWakeup(++DatabaseRequest));
+            Schedule(RetryInterval, new TEvents::TEvWakeup(++ReplyTimer));
             return;
         }
         if (operation.status() == Ydb::StatusIds::SUCCESS) {
@@ -1234,7 +1236,6 @@ private:
     TPathId DestinationDatabaseId;
     THolder<TEvSchemeShard::TEvModifySchemeTransaction> PendingDatabaseChange;
     TString DatabaseUserToken;
-    ui64 DatabaseRequest = 0;
     TString DatabaseOperationId;
     bool CreatingPath = false;
     bool Accepted = false;

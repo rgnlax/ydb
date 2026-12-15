@@ -1740,47 +1740,61 @@ void TSchemeShard::PersistDatabaseOwnerState(NIceDb::TNiceDb& db, const TPathId&
         NIceDb::TUpdate<Schema::SubDomains::DatabaseOwnerState>(state.SerializeAsString()));
 }
 
-bool TSchemeShard::CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TModifyScheme& scheme, const TPath& path) const {
+static constexpr char DatabaseOwnerMismatch[] = "Database replication owner or generation changed";
+
+std::pair<NKikimrScheme::EStatus, TString> TSchemeShard::CheckDatabaseReplicationOwner(
+        const NKikimrSchemeOp::TModifyScheme& scheme, const TPath& path) const
+{
     const auto* guard = NSchemeObjectEvents::GetDatabaseReplicationGuard(scheme);
     if (!guard) {
-        return true;
+        return {NKikimrScheme::StatusSuccess, {}};
     }
     if (path.IsResolved() && path.Base()->IsRoot()
         && (!guard->HasDestinationId() || scheme.GetOperationType() != NKikimrSchemeOp::ESchemeOpModifyACL))
     {
-        return false;
+        return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
     }
     return CheckDatabaseReplicationOwner(*guard, path);
 }
 
-bool TSchemeShard::CheckDatabaseReplicationOwner(const NKikimrSchemeOp::TReplicateDatabase& guard, const TPath& path) const {
+std::pair<NKikimrScheme::EStatus, TString> TSchemeShard::CheckDatabaseReplicationOwner(
+        const NKikimrSchemeOp::TReplicateDatabase& guard, const TPath& path) const
+{
     if (!path.IsResolved() || path.IsDeleted() || !path.Base()->IsDomainRoot() || (path.Base()->IsRoot() && IsDomainSchemeShard)
         || !SubDomains.contains(path.Base()->PathId))
     {
-        return false;
+        return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
     }
 
     const auto destinationId = GetDomainKey(path.Base()->PathId);
     if (guard.HasDestinationId() && TPathId::FromProto(guard.GetDestinationId()) != destinationId) {
-        return false;
+        return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
     }
     const auto& domain = *SubDomains.at(path.Base()->PathId);
-    if (domain.DatabaseOwnerState.GetRevoked() || domain.DatabaseOwnerState.GetPendingTxId()
-        || (path.Base()->IsRoot() && PendingDatabaseOwnerTxId))
-    {
-        return false;
+    if (domain.DatabaseOwnerState.GetRevoked()) {
+        return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
+    }
+    // A transfer can start after a successful Describe. Until it commits
+    // or rolls back both Describe and Propose must tell the caller to retry.
+    if (domain.DatabaseOwnerState.GetPendingTxId() || (path.Base()->IsRoot() && PendingDatabaseOwnerTxId)) {
+        return {NKikimrScheme::StatusMultipleModifications, "Database ownership transfer is pending"};
     }
     if (domain.DatabaseReplicationOwner) {
-        return domain.DatabaseReplicationOwner == guard.GetReplicationOwner()
-            && domain.ConfirmedDatabaseOwner && domain.ConfirmedDatabaseOwner == path.Base()->Owner;
+        if (domain.DatabaseReplicationOwner != guard.GetReplicationOwner() || !domain.ConfirmedDatabaseOwner
+            || domain.ConfirmedDatabaseOwner != path.Base()->Owner)
+        {
+            return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
+        }
+    } else {
+        const auto* mapping = NSchemeObjectEvents::FindExistingDatabaseMapping(AppData()->ReplicationConfig,
+            guard, path.PathString(), destinationId);
+        if (guard.GetReplicationOwner() || !mapping || path.Base()->Owner != (domain.ConfirmedDatabaseOwner
+            ? domain.ConfirmedDatabaseOwner : mapping->GetDestinationOwner()))
+        {
+            return {NKikimrScheme::StatusPreconditionFailed, DatabaseOwnerMismatch};
+        }
     }
-    if (guard.GetReplicationOwner()) {
-        return false;
-    }
-    const auto* mapping = NSchemeObjectEvents::FindExistingDatabaseMapping(AppData()->ReplicationConfig,
-        guard, path.PathString(), destinationId);
-    return mapping && path.Base()->Owner == (domain.ConfirmedDatabaseOwner
-        ? domain.ConfirmedDatabaseOwner : mapping->GetDestinationOwner());
+    return {NKikimrScheme::StatusSuccess, {}};
 }
 
 bool TSchemeShard::CheckApplyIf(const NKikimrSchemeOp::TModifyScheme& scheme, TString& errStr, std::optional<TPathElement::EPathType> pathType) {
