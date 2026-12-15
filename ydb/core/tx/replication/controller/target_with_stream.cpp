@@ -32,7 +32,7 @@ class TWorkerRegistar: public TActorBootstrapped<TWorkerRegistar> {
         YDB_LOG_WARN("Source changefeed absent or replaced, rechecking table generation",
             {"streamPath", SrcStreamPath},
             {"expected", StreamCreatedAt});
-        Send(Parent, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId, true));
+        Send(Parent, new TEvPrivate::TEvRunSchemaSyncRound(ReplicationId, true, TargetId));
         Retry();
     }
 

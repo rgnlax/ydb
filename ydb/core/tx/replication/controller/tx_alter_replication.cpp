@@ -341,6 +341,7 @@ public:
 
         if (alter && (desiredState == TReplication::EState::Paused || desiredState == TReplication::EState::Done)) {
             ChecksumsAborted = Self->AbortChecksums(*Replication, db, ctx.Now());
+            Self->CancelCollectingTruncates(db, *Replication);
         }
         if (!alter && RetryPausedBootstrap(*Replication, db, ctx)) {
             issue.clear();

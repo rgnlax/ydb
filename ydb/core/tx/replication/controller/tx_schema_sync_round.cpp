@@ -213,8 +213,8 @@ private:
         }
     }
 
-    // Never Block: that would remove the target and drop the destination topic.
-    void FailTopicTarget(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
+    // Blocking a join removes its target. An established replica must keep its data.
+    void FailCatalogTarget(NIceDb::TNiceDb& db, TSchemaObject& object, const TString& reason, const TActorContext& ctx) {
         auto* target = Replication->FindTarget(object.TargetId);
         if (!target || target->GetDstState() == TReplication::EDstState::Error
             || target->GetDstState() == TReplication::EDstState::Removing)
@@ -223,7 +223,7 @@ private:
         }
         const auto rid = Replication->GetId();
         target->SetDstState(TReplication::EDstState::Error);
-        target->SetIssue(TStringBuilder() << "Source topic cannot be followed: " << reason);
+        target->SetIssue(TStringBuilder() << "Source " << ObjectNoun(object) << " cannot be followed: " << reason);
         Self->SetReplicationError(*Replication, *target);
         object.Issue = target->GetIssue();
         PersistSchemaObject(db, rid, object);
@@ -233,8 +233,28 @@ private:
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
-        YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed", {"rid", rid}, {"tid", target->GetId()},
+        YDB_LOG_ERROR_CTX(ctx, "Source object cannot be followed", {"rid", rid}, {"tid", target->GetId()},
             {"srcPath", object.SrcPath}, {"reason", reason});
+    }
+
+    void ConfirmStreamCheck(NIceDb::TNiceDb& db, TSchemaObject& object, ui64 roundId, const TActorContext& ctx) {
+        auto& check = object.StreamCheck;
+        if (!check || check->RoundId != roundId) {
+            return;
+        }
+        const auto* target = Replication->FindTarget(object.TargetId);
+        if (!target || !target->IsExpectedWorkerRegistar(check->Registrar) || target->CanStartWorkers()) {
+            check.reset();
+            return;
+        }
+
+        using EPhase = TSchemaObject::TStreamCheck::EPhase;
+        if (check->Phase == EPhase::SecondMismatch) {
+            check.reset();
+            FailCatalogTarget(db, object, "Replication changefeed missing or replaced on the same table generation", ctx);
+        } else {
+            check->Phase = EPhase::TableConfirmed;
+        }
     }
 
     // The stored count is the one acted on: a restart re-runs the alter, which only adds up to it.
@@ -337,6 +357,9 @@ private:
             const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
             if (seen && seen->Identity == object.SrcIdentity) {
                 FailHeldTargets(db, object, result.RoundId, ctx);
+                if (seen->Kind == TReplication::ETargetKind::Table && seen->Finished && !seen->Targets.empty()) {
+                    ConfirmStreamCheck(db, object, result.RoundId, ctx);
+                }
                 matched.insert(object.SrcPath);
                 if (object.MissingCount) {
                     object.MissingCount = 0;
@@ -345,7 +368,7 @@ private:
                 if (!object.TargetId) {
                     retry.push_back(id);
                 } else if (seen->Issue) {
-                    FailTopicTarget(db, object, seen->Issue, ctx);
+                    FailCatalogTarget(db, object, seen->Issue, ctx);
                 } else {
                     FollowPartitions(db, object, *seen, ctx);
                 }

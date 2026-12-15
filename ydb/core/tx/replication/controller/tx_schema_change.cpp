@@ -140,6 +140,12 @@ bool IsGlobalConsistency(const TReplication& replication) {
         == NKikimrReplication::TConsistencySettings::kGlobal;
 }
 
+bool StopsRowCatalog(const TReplication& replication) {
+    return IsSchemaSync(replication.GetConfig()) && replication.GetConfig().GetConsistencySettings().HasRow()
+        && (replication.GetDesiredState() == TReplication::EState::Paused
+            || replication.GetDesiredState() == TReplication::EState::Done);
+}
+
 enum class ESchemaChangeRelation {
     Same,
     Older,
@@ -903,6 +909,14 @@ public:
             HandleChecksumCheckpointReport(id, key, record, db, ctx);
             return true;
         }
+        if (schema.HasTruncatedTableId() && StopsRowCatalog(*replication)) {
+            // A report already in flight must not recreate the cancelled barrier.
+            // Later phases still need their outstanding worker acknowledgements.
+            const auto* barrier = Self->SchemaBarriers.FindPtr(key);
+            if (!barrier || !IsSameSchemaChange(schema, barrier->Schema)) {
+                return true;
+            }
+        }
         if (auto* barrier = FindOrCreateBarrier(id, schema, key, db, ctx)) {
             if ((barrier->IsWaitingForChangefeed() || (replication->HasExactSchemaVersions() && barrier->NeedsMissingObjectEvent()))
                 && AnyOf(replication->GetTargets(), [](const auto* target) {
@@ -1163,6 +1177,27 @@ void TController::RunTxSchemaChangeDstAlterTxId(TEvPrivate::TEvSchemaChangeDstAl
     Execute(new TTxSchemaChangeDstAlterTxId(this, ev), ctx);
 }
 
+void TController::CancelCollectingTruncates(NIceDb::TNiceDb& db, const TReplication& replication) {
+    if (!StopsRowCatalog(replication)) {
+        return;
+    }
+
+    // MOVE can retire the missing partition before PAUSE or forced DONE stops
+    // catalog walks. Collecting has neither issued a destination transaction nor
+    // acknowledged either input. STANDBY will read the same markers again.
+    TVector<ui64> targets;
+    for (const auto& [key, barrier] : SchemaBarriers) {
+        if (key.first == replication.GetId() && barrier.Phase == ESchemaBarrierPhase::Collecting
+            && barrier.Schema.HasTruncatedTableId() && !barrier.DstAlterTxId)
+        {
+            targets.push_back(key.second);
+        }
+    }
+    for (const auto tid : targets) {
+        EraseSchemaBarrier(db, {replication.GetId(), tid});
+    }
+}
+
 void TController::EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, ui64>& key) {
     const auto it = SchemaBarriers.find(key);
     if (it == SchemaBarriers.end()) {
@@ -1176,6 +1211,7 @@ void TController::EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, 
     db.Table<Schema::Targets>().Key(key.first, key.second).Update(
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
+        NIceDb::TUpdate<Schema::Targets::ObjectEvent>(TString()),
         NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
         NIceDb::TUpdate<Schema::Targets::IndexDropTxId>(0),
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));

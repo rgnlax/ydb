@@ -42,6 +42,16 @@ public:
         if (!Self->IsValidWorker(Id)) {
             return true;
         }
+        if (record.HasCommand()) {
+            // Split/merge children have no command and are started by the controller.
+            const auto replication = Self->Find(Id.ReplicationId());
+            const auto* target = replication->FindTarget(Id.TargetId());
+            if (target->GetKind() == TReplication::ETargetKind::Table && IsSchemaSync(replication->GetConfig())
+                && !target->IsExpectedWorkerRegistar(Event->Sender))
+            {
+                return true;
+            }
+        }
 
         // A zero heartbeat means "registered but has not reported a heartbeat" and
         // is intentionally ignored by the heartbeat quorum on recovery.
@@ -212,7 +222,10 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         const auto key = std::make_pair(Event->Get()->ReplicationId, Event->Get()->TargetId);
         const auto replication = Self->Find(key.first);
-        if (!replication || !replication->FindTarget(key.second)) {
+        const auto* target = replication ? replication->FindTarget(key.second) : nullptr;
+        if (!target || (target->GetKind() == TReplication::ETargetKind::Table && IsSchemaSync(replication->GetConfig())
+            && !target->IsExpectedWorkerRegistar(Event->Sender)))
+        {
             // A late registrar completion must not recreate a removed target.
             return true;
         }

@@ -385,7 +385,26 @@ void TController::Handle(TEvPrivate::TEvSchemaRoundResult::TPtr& ev, const TActo
 void TController::Handle(TEvPrivate::TEvRunSchemaSyncRound::TPtr& ev, const TActorContext& ctx) {
     if (auto replication = Find(ev->Get()->ReplicationId)) {
         if (ev->Get()->Request) {
-            replication->OnHeldRecheck();
+            if (const auto tid = ev->Get()->StreamTargetId) {
+                const auto* target = replication->FindTarget(tid);
+                auto* object = replication->GetSchemaSync().FindByTargetId(tid);
+                if (!target || !target->IsExpectedWorkerRegistar(ev->Sender) || target->CanStartWorkers()
+                    || !object || object->State != ESchemaObjectState::Active)
+                {
+                    return;
+                }
+                auto& check = object->StreamCheck;
+                using TCheck = TSchemaObject::TStreamCheck;
+                if (!check || check->Registrar != ev->Sender) {
+                    check = TCheck{.Registrar = ev->Sender};
+                } else if (check->Phase == TCheck::EPhase::TableConfirmed) {
+                    // The next walk must start after the second failed Describe.
+                    check->Phase = TCheck::EPhase::SecondMismatch;
+                    check->RoundId = 0;
+                }
+            } else {
+                replication->OnHeldRecheck();
+            }
             replication->RequestSchemaRound();
         } else {
             replication->OnSchemaRoundTimer();
@@ -652,7 +671,13 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
 
         session.AttachWorker(id);
         worker->AttachSession(nodeId);
-        ReplaySchemaChangeRecovery(nodeId, id);
+        if (!Find(id.ReplicationId())->FindTarget(id.TargetId())->CanStartWorkers()) {
+            // Keep the session until STOPPED so a new reader cannot race the
+            // old one. A reconnect alone does not confirm the source feed.
+            StopWorker(nodeId, id);
+        } else {
+            ReplaySchemaChangeRecovery(nodeId, id);
+        }
     }
 
     ScheduleProcessQueues();
@@ -690,7 +715,9 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
             UpdateStats(id, record.GetStats());
         } else if (record.GetReason() == NKikimrReplication::TEvWorkerStatus::REASON_ACK) {
             UpdateStats(id, record.GetStatus());
-            ReplaySchemaChangeRecovery(nodeId, id);
+            if (!StoppingWorkers.contains(id)) {
+                ReplaySchemaChangeRecovery(nodeId, id);
+            }
         }
         break;
     case NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED:

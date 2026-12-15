@@ -75,6 +75,7 @@ public:
 
     EStreamState GetStreamState() const override;
     void SetStreamState(EStreamState value) override;
+    bool IsExpectedWorkerRegistar(const TActorId& actorId) const override;
     bool CanStartWorkers() const override;
     void ConfirmStreamRegistration(const TActorId& sender) override;
     void RecheckStreamOnRestart(const TActorContext& ctx) override;

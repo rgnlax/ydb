@@ -586,8 +586,11 @@ public:
                 Self->PrepareGlobalCommit(db, *replication, *tx);
             }
             Self->DiscardOrphanedWrites(db, *replication);
-            if (replication->DrainsGlobalWrites() && Self->DeferredAlters.contains(replication->GetId())) {
-                Self->FreezeDoneDrainStep(db, *replication);
+            if (Self->DeferredAlters.contains(replication->GetId())) {
+                Self->CancelCollectingTruncates(db, *replication);
+                if (replication->DrainsGlobalWrites()) {
+                    Self->FreezeDoneDrainStep(db, *replication);
+                }
             }
         }
         return true;

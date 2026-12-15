@@ -181,6 +181,10 @@ void TTargetBase::SetStreamState(EStreamState value) {
     StreamState = value;
 }
 
+bool TTargetBase::IsExpectedWorkerRegistar(const TActorId& actorId) const {
+    return actorId && WorkerRegistar == actorId;
+}
+
 bool TTargetBase::CanStartWorkers() const {
     // A persisted worker set describes barrier membership. Only a live registrar
     // can confirm the source changefeed at a path that may have been reused.
@@ -189,7 +193,7 @@ bool TTargetBase::CanStartWorkers() const {
 }
 
 void TTargetBase::ConfirmStreamRegistration(const TActorId& sender) {
-    if (WorkerRegistar == sender) {
+    if (IsExpectedWorkerRegistar(sender)) {
         ConfirmedRegistar = sender;
     }
 }

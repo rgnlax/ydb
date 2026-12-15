@@ -629,6 +629,17 @@ public:
         ))", tid));
     }
 
+    std::pair<ui32, bool> ReadTableBarrier(ui64 tid) {
+        const auto controller = Env.GetDescription("/Root/replication")
+            .GetPathDescription().GetReplicationDescription().GetControllerId();
+        const auto result = NTestHelpers::ReadControllerQuery(Env.GetRuntime(), controller, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '1)) '('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'Barrier (SelectRow 'Targets key '('ObjectEvent 'SchemaBarrierPhase)))))
+        ))", tid));
+        const auto& row = result.GetValue().GetStruct(0).GetOptional().GetOptional();
+        return {row.GetStruct(1).GetOptional().GetUint32(), !row.GetStruct(0).GetOptional().GetBytes().empty()};
+    }
+
     Ydb::StatusIds::StatusCode WriteWithExpectedTable(const TString& query, const NKikimrSchemeOp::TDirEntry& expected,
             ui64 version = 0)
     {
@@ -1637,7 +1648,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(env.FeedReady("/Root/src/table/" + original.GetSrcStreamName()));
     }
 
-    Y_UNIT_TEST(RecheckChangefeedGenerationBeforeStartingWorkers) {
+    Y_UNIT_TEST_TWIN(RecheckChangefeedGenerationBeforeStartingWorkers, PermanentMismatch) {
         TSchemeObjectEventsEnv env(MakeCatalogFlags());
         env.WaitForCatalog();
         const auto target = env.WaitForTableTarget("/Root/src/table");
@@ -1652,7 +1663,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         // Simulate the old feed name resolving to a replacement before the first
         // catalog walk has reported the MOVE. No partition may be registered.
         auto replaced = std::make_shared<std::atomic<bool>>(false);
-        auto checked = std::make_shared<std::atomic<bool>>(false);
+        auto checks = std::make_shared<std::atomic<ui32>>(0);
         auto started = std::make_shared<std::atomic<bool>>(false);
         {
             auto observer = env.GetRuntime().AddObserver([=, tid = target.GetId()](IEventHandle::TPtr& ev) {
@@ -1672,15 +1683,25 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
                     }
                 } else if (ev->GetTypeRewrite() == TEvPrivate::EvRunSchemaSyncRound && ev->HasEvent()) {
                     const auto* round = dynamic_cast<TEvPrivate::TEvRunSchemaSyncRound*>(ev->GetBase());
-                    if (round && round->Request && replaced->load()) {
-                        *checked = true;
+                    if (round && round->Request && round->StreamTargetId == tid && replaced->load()) {
+                        ++*checks;
                     }
                 }
             });
             env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
-            WaitUntil([&] { return checked->load() || started->load(); }, "registration checks feed generation");
-            UNIT_ASSERT(checked->load());
+            WaitUntil([&] { return checks->load() || started->load(); }, "registration checks feed generation");
+            UNIT_ASSERT(checks->load());
             UNIT_ASSERT(!started->load());
+            if (PermanentMismatch) {
+                WaitUntil([&] { return env.DescribeReplication().GetState().HasError(); }, "confirmed feed replacement");
+                UNIT_ASSERT(checks->load() >= 2);
+                UNIT_ASSERT(!started->load());
+                UNIT_ASSERT_STRING_CONTAINS(env.DescribeReplication().ShortDebugString(), "changefeed missing or replaced");
+                env.RebootController();
+                UNIT_ASSERT(env.DescribeReplication().GetState().HasError());
+                UNIT_ASSERT(env.CountRows("/Root/dst/table") == 1u);
+                return;
+            }
         }
         env.ExecuteDataQuery("UPSERT INTO `/Root/src/table` (key) VALUES (10u);");
         WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "worker retry on the original feed");
@@ -1955,6 +1976,78 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         NYdb::TResultSetParser rows(result.GetResultSet(0));
         UNIT_ASSERT(rows.TryNextRow() && rows.ColumnParser("key").GetOptionalUint32() == 3 && !rows.TryNextRow());
         UNIT_ASSERT(env.EventsHealthy());
+    }
+
+    void StopCollectingTruncate(bool move, bool done) {
+        TSchemeObjectEventsEnv env(MakeCatalogFlags(), false, {.SourcePartitions = 2});
+        env.WaitForCatalog();
+        const auto initial = env.WaitForTableTarget("/Root/src/table");
+        env.CreateSourceDir();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (1u, "old"u), (3000000000u, "old"u);)");
+        WaitUntil([&] {
+            return env.Exists("/Root/dst/dir") && env.CountRows("/Root/dst/table") == 2;
+        }, "both original partitions");
+        {
+            // Hold one partition and prevent a walk from retiring the table before the ALTER.
+            auto observer = env.GetRuntime().AddObserver([](IEventHandle::TPtr& ev) {
+                if (ev->GetTypeRewrite() == TEvService::TEvSchemaChangeReport::EventType) {
+                    const auto& report = ev->Get<TEvService::TEvSchemaChangeReport>()->Record;
+                    if (report.GetSchema().HasTruncatedTableId() && TWorkerId::Parse(report.GetWorker()).WorkerId() == 0) {
+                        ev.Reset();
+                    }
+                } else if (ev->GetTypeRewrite() == TEvPrivate::EvSchemaRoundResult && ev->HasEvent()
+                    && dynamic_cast<TEvPrivate::TEvSchemaRoundResult*>(ev->GetBase()))
+                {
+                    ev.Reset();
+                }
+            });
+            env.ExecuteSchemeQuery("TRUNCATE TABLE `/Root/src/table`;");
+            WaitUntil([&] {
+                return env.ReadTableBarrier(initial.GetId()) == std::make_pair(1u, true);
+            }, "partially collected truncate with persisted scheme event");
+            env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (3u, "after"u);)");
+            if (move) {
+                env.ExecuteSchemeQuery("ALTER TABLE `/Root/src/table` RENAME TO `/Root/src/dir/moved`;");
+            }
+            env.ExecuteSchemeQuery(done
+                ? "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');"
+                : "ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'PAUSED');");
+            WaitUntil([&] {
+                const auto state = env.DescribeReplication().GetState();
+                return done ? state.HasDone() : state.HasPaused();
+            }, "stop while the source marker is unavailable");
+            UNIT_ASSERT(env.ReadTableBarrier(initial.GetId()) == std::make_pair(0u, false));
+            UNIT_ASSERT(env.CountRows("/Root/dst/table") == 2);
+        }
+
+        env.RebootController();
+        if (done) {
+            UNIT_ASSERT(env.DescribeReplication().GetState().HasDone());
+            env.ExecuteDataQuery("UPSERT INTO `/Root/dst/table` (key) VALUES (8u);");
+            UNIT_ASSERT(env.CountRows("/Root/dst/table") == 3);
+            return;
+        }
+
+        env.ExecuteSchemeQuery("ALTER ASYNC REPLICATION `/Root/replication` SET (STATE = 'STANDBY');");
+        const TString dst = move ? "/Root/dst/dir/moved" : "/Root/dst/table";
+        WaitUntil([&] {
+            return env.CountRows(dst) == 1 && (!move || !env.Exists("/Root/dst/table"));
+        }, "snapshot or resumed truncate after PAUSE");
+        const auto result = env.ExecuteDataQuery(Sprintf("SELECT key FROM `%s`;", dst.c_str()));
+        NYdb::TResultSetParser rows(result.GetResultSet(0));
+        UNIT_ASSERT(rows.TryNextRow() && rows.ColumnParser("key").GetOptionalUint32() == 3 && !rows.TryNextRow());
+        if (!move) {
+            UNIT_ASSERT_VALUES_EQUAL(initial.GetId(), env.WaitForTableTarget("/Root/src/table").GetId());
+            UNIT_ASSERT(env.DescribeReplicaTable().GetReplicationConfig().GetLastTruncateTxId());
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(StopCollectingTruncateAfterMove, Done) {
+        StopCollectingTruncate(true, Done);
+    }
+
+    Y_UNIT_TEST(ReplayCollectingTruncateAfterPause) {
+        StopCollectingTruncate(false, false);
     }
 
     Y_UNIT_TEST(StaleTruncateCannotEraseAnotherGeneration) {

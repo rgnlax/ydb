@@ -211,9 +211,10 @@ TString TEvPrivate::TEvResumeDeferredAlter::ToString() const {
     << " }";
 }
 
-TEvPrivate::TEvRunSchemaSyncRound::TEvRunSchemaSyncRound(ui64 rid, bool request)
+TEvPrivate::TEvRunSchemaSyncRound::TEvRunSchemaSyncRound(ui64 rid, bool request, ui64 streamTargetId)
     : ReplicationId(rid)
     , Request(request)
+    , StreamTargetId(streamTargetId)
 {
 }
 
