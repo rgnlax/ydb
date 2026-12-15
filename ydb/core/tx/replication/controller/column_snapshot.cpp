@@ -12,6 +12,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
 
@@ -196,6 +197,11 @@ THolder<NKqp::TEvKqp::TEvQueryRequest> MakeQuery(const TString& database, const 
     return ev;
 }
 
+TString QueryError(const NKikimrKqp::TEvQueryResponse& record) {
+    return TStringBuilder() << Ydb::StatusIds::StatusCode_Name(record.GetYdbStatus())
+        << " " << NYql::IssuesFromMessageAsString(record.GetResponse().GetQueryIssues());
+}
+
 struct TEvScanResult: public TEventLocal<TEvScanResult, EventSpaceBegin(TKikimrEvents::ES_PRIVATE)> {
     THolder<TColumnWindow> Window;
     TString Error;
@@ -281,7 +287,7 @@ private:
     void Handle(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev) {
         const auto& record = ev->Get()->Record;
         if (record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
-            return Finish(TStringBuilder() << "read failed with status " << Ydb::StatusIds::StatusCode_Name(record.GetYdbStatus()));
+            return Finish(TStringBuilder() << "read failed with status " << QueryError(record));
         }
         const auto& response = record.GetResponse();
         if (response.YdbResultsSize() > 1 || (response.YdbResultsSize() && !Window->Consume(response.GetYdbResults(0), Source))) {
@@ -377,6 +383,7 @@ class TColumnSnapshotWorker: public TActorBootstrapped<TColumnSnapshotWorker> {
         ReadDestination,
         CreateSession,
         SaveSession,
+        AttachSession,
         ConfirmSource,
         ConfirmDestination,
         Write,
@@ -466,7 +473,7 @@ private:
         if (Phase == EPhase::SaveSession) {
             return SaveSession();
         }
-        if (Phase == EPhase::Write) {
+        if (Phase == EPhase::AttachSession || Phase == EPhase::Write) {
             return Restart();
         }
         Retry("Timed out waiting for a complete snapshot");
@@ -610,8 +617,34 @@ private:
     }
 
     void Handle(TEvPrivate::TEvColumnSessionSaved::TPtr& ev) {
-        if (Phase == EPhase::SaveSession && ev->Sender == Controller && ev->Cookie == Cookie) {
-            DescribeSource(EPhase::ConfirmSource);
+        if (Phase != EPhase::SaveSession || ev->Sender != Controller || ev->Cookie != Cookie) {
+            return;
+        }
+        // Generic queries require an attached session. Persist its id before taking over its lifetime.
+        Advance(EPhase::AttachSession);
+        auto attach = MakeHolder<NKqp::TEvKqp::TEvPingSessionRequest>();
+        auto& request = *attach->Record.MutableRequest();
+        request.SetSessionId(SessionId);
+        ActorIdToProto(SelfId(), request.MutableExtSessionCtrlActorId());
+        Send(NKqp::MakeKqpProxyID(SelfId().NodeId()), attach.Release(), 0, Cookie);
+    }
+
+    void Handle(NKqp::TEvKqp::TEvPingSessionResponse::TPtr& ev) {
+        if (Phase != EPhase::AttachSession || ev->Cookie != Cookie) {
+            return;
+        }
+        const auto& record = ev->Get()->Record;
+        if (record.GetStatus() != Ydb::StatusIds::SUCCESS
+            || record.GetResponse().GetSessionStatus() != Ydb::Table::KeepAliveResult::SESSION_STATUS_READY)
+        {
+            return Restart();
+        }
+        DescribeSource(EPhase::ConfirmSource);
+    }
+
+    void Handle(NKqp::TEvKqp::TEvCloseSessionResponse::TPtr& ev) {
+        if (SessionId && ev->Get()->Record.GetResponse().GetSessionId() == SessionId) {
+            Restart();
         }
     }
 
@@ -633,7 +666,9 @@ private:
         {
             return NextRound(TDuration::Seconds(2));
         }
-        auto ev = MakeQuery(Owner->GetDatabase(), Table.DstPath, Destination, DestinationSchema, NKikimrKqp::QUERY_TYPE_SQL_DML);
+        auto ev = MakeQuery(Owner->GetDatabase(), Table.DstPath, Destination, DestinationSchema,
+            NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
+        ActorIdToProto(SelfId(), ev->Record.MutableRequestActorId());
         auto& request = *ev->Record.MutableRequest();
         request.SetSessionId(SessionId);
         request.SetKeepSession(true);
@@ -672,7 +707,7 @@ private:
             return Restart();
         }
         if (record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
-            return Retry(TStringBuilder() << "KQP write failed with status " << Ydb::StatusIds::StatusCode_Name(record.GetYdbStatus()));
+            return Retry(TStringBuilder() << "KQP write failed with status " << QueryError(record));
         }
         Succeeded();
     }
@@ -683,6 +718,8 @@ private:
             hFunc(TEvScanResult, Handle);
             hFunc(NKqp::TEvKqp::TEvCreateSessionResponse, Handle);
             hFunc(TEvPrivate::TEvColumnSessionSaved, Handle);
+            hFunc(NKqp::TEvKqp::TEvPingSessionResponse, Handle);
+            hFunc(NKqp::TEvKqp::TEvCloseSessionResponse, Handle);
             hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, Handle);
             hFunc(TEvPipeCache::TEvDeliveryProblem, Handle);
             hFunc(NKqp::TEvKqp::TEvAbortExecution, Handle);
