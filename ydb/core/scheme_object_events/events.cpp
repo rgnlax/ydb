@@ -1,6 +1,12 @@
 #include "events.h"
 
+#include <util/string/builder.h>
+
 namespace NKikimr::NSchemeObjectEvents {
+
+TString MakeEventsTopicPath(const TString& database) {
+    return TStringBuilder() << database << "/.metadata/scheme_object_events";
+}
 
 void FillEntity(NKikimrSchemeObjectEvents::TEntity& entity, const TPathKey& key) {
     auto& path = *entity.MutablePath();
@@ -20,6 +26,18 @@ std::optional<EVersionAxis> GetVersionAxis(const NKikimrSchemeObjectEvents::TEve
         return TEventTraits<NKikimrSchemeObjectEvents::TDirectoryCreated>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::kDirectoryDropped:
         return TEventTraits<NKikimrSchemeObjectEvents::TDirectoryDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kUserCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TUserCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kUserAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TUserAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kUserDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TUserDropped>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kGroupCreated:
+        return TEventTraits<NKikimrSchemeObjectEvents::TGroupCreated>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kGroupAltered:
+        return TEventTraits<NKikimrSchemeObjectEvents::TGroupAltered>::Axis;
+    case NKikimrSchemeObjectEvents::TEvent::kGroupDropped:
+        return TEventTraits<NKikimrSchemeObjectEvents::TGroupDropped>::Axis;
     case NKikimrSchemeObjectEvents::TEvent::CHANGE_NOT_SET:
         return std::nullopt;
     }

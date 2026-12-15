@@ -371,6 +371,7 @@ GENERATE_ENUM_SERIALIZATION(operation_queue_timer.h)
 GENERATE_ENUM_SERIALIZATION_WITH_HEADER(schemeshard__monitoring.h)  # for ESweepAlert
 
 PEERDIR(
+    contrib/libs/openssl
     contrib/libs/protobuf
     contrib/libs/zstd
     library/cpp/deprecated/enum_codegen
@@ -379,6 +380,7 @@ PEERDIR(
     library/cpp/json
     library/cpp/protobuf/json
     library/cpp/regex/pcre
+    library/cpp/string_utils/base64
     ydb/core/actorlib_impl
     ydb/core/audit
     ydb/core/base

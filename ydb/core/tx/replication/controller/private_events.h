@@ -64,6 +64,7 @@ struct TEvPrivate {
         struct TAddEntry {
             TReplication::ETargetKind Kind;
             TReplication::ITarget::IConfig::TPtr Config;
+            TString DiscoveryIssue;
 
             explicit TAddEntry(TReplication::ETargetKind kind, const TReplication::ITarget::IConfig::TPtr& config);
         };

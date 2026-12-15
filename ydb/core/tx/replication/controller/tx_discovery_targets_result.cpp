@@ -60,6 +60,9 @@ public:
         if (Ev->Get()->IsSuccess()) {
             for (const auto& target : Ev->Get()->ToAdd) {
                 const auto tid = Self->PersistNewTarget(db, *Replication, target);
+                if (target.Kind == TReplication::ETargetKind::SchemeObjectEvents && target.DiscoveryIssue) {
+                    Self->FailSchemeObjectEventsTarget(db, rid, *Replication->FindTarget(tid), target.DiscoveryIssue);
+                }
                 YDB_LOG_NOTICE_CTX(ctx, "Add target",
                     {"rid", rid},
                     {"tid", tid},

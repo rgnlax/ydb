@@ -9,11 +9,14 @@
 
 namespace NKikimr::NSchemeObjectEvents {
 
+TString MakeEventsTopicPath(const TString& database);
+
 enum class EVersionAxis: ui8 {
     Acl,
     Owner,
     UserAttributes,
     Existence,
+    Security,
 };
 
 struct TPathKey {
@@ -66,6 +69,60 @@ struct TEventTraits<NKikimrSchemeObjectEvents::TDirectoryDropped> {
     static constexpr EVersionAxis Axis = EVersionAxis::Existence;
     static NKikimrSchemeObjectEvents::TDirectoryDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
         return *event.MutableDirectoryDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TUserCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Security;
+    static NKikimrSchemeObjectEvents::TUserCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableUserCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TUserAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Security;
+    static NKikimrSchemeObjectEvents::TUserAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableUserAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TUserDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Security;
+    static NKikimrSchemeObjectEvents::TUserDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableUserDropped();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TGroupCreated> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Security;
+    static NKikimrSchemeObjectEvents::TGroupCreated& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableGroupCreated();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TGroupAltered> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Security;
+    static NKikimrSchemeObjectEvents::TGroupAltered& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableGroupAltered();
+    }
+};
+
+template <>
+struct TEventTraits<NKikimrSchemeObjectEvents::TGroupDropped> {
+    using TKey = TPathKey;
+    static constexpr EVersionAxis Axis = EVersionAxis::Security;
+    static NKikimrSchemeObjectEvents::TGroupDropped& MutableChange(NKikimrSchemeObjectEvents::TEvent& event) {
+        return *event.MutableGroupDropped();
     }
 };
 

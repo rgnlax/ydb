@@ -1,5 +1,6 @@
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard__scheme_object_events.h"
 #include "schemeshard_audit_log.h"
 #include "schemeshard_impl.h"
 
@@ -9,12 +10,87 @@
 
 #include <ydb/library/security/util.h>
 
+#include <library/cpp/string_utils/base64/base64.h>
+#include <openssl/rand.h>
+
+#include <array>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
 namespace {
 
 using namespace NKikimr;
 using namespace NSchemeShard;
+
+void PublishLoginChange(TOperationContext& context, NIceDb::TNiceDb& db, const TPath& path, ui64 version,
+        const NKikimrSchemeOp::TAlterLogin& login)
+{
+    if (!context.SS->AreSchemeObjectEventsEnabledFor(path)) {
+        return;
+    }
+    switch (login.GetAlterCase()) {
+        case NKikimrSchemeOp::TAlterLogin::kCreateUser: {
+            const auto& operation = login.GetCreateUser();
+            NKikimrSchemeObjectEvents::TUserCreated change;
+            change.SetUser(operation.GetUser());
+            change.SetCanLogin(operation.GetCanLogin());
+            PublishSchemeObjectEvent(context, db, path, version, std::move(change));
+            return;
+        }
+        case NKikimrSchemeOp::TAlterLogin::kModifyUser: {
+            const auto& operation = login.GetModifyUser();
+            if (!operation.HasCanLogin()) {
+                return;
+            }
+            NKikimrSchemeObjectEvents::TUserAltered change;
+            change.SetUser(operation.GetUser());
+            change.SetCanLogin(operation.GetCanLogin());
+            PublishSchemeObjectEvent(context, db, path, version, std::move(change));
+            return;
+        }
+        case NKikimrSchemeOp::TAlterLogin::kRemoveUser: {
+            const auto& operation = login.GetRemoveUser();
+            NKikimrSchemeObjectEvents::TUserDropped change;
+            change.SetUser(operation.GetUser());
+            PublishSchemeObjectEvent(context, db, path, version, std::move(change));
+            return;
+        }
+        case NKikimrSchemeOp::TAlterLogin::kCreateGroup: {
+            const auto& operation = login.GetCreateGroup();
+            NKikimrSchemeObjectEvents::TGroupCreated change;
+            change.SetGroup(operation.GetGroup());
+            PublishSchemeObjectEvent(context, db, path, version, std::move(change));
+            return;
+        }
+        case NKikimrSchemeOp::TAlterLogin::kAddGroupMembership: {
+            const auto& operation = login.GetAddGroupMembership();
+            NKikimrSchemeObjectEvents::TGroupAltered change;
+            change.SetGroup(operation.GetGroup());
+            change.SetMember(operation.GetMember());
+            change.SetAdd(true);
+            PublishSchemeObjectEvent(context, db, path, version, std::move(change));
+            return;
+        }
+        case NKikimrSchemeOp::TAlterLogin::kRemoveGroupMembership: {
+            const auto& operation = login.GetRemoveGroupMembership();
+            NKikimrSchemeObjectEvents::TGroupAltered change;
+            change.SetGroup(operation.GetGroup());
+            change.SetMember(operation.GetMember());
+            change.SetAdd(false);
+            PublishSchemeObjectEvent(context, db, path, version, std::move(change));
+            return;
+        }
+        case NKikimrSchemeOp::TAlterLogin::kRemoveGroup: {
+            const auto& operation = login.GetRemoveGroup();
+            NKikimrSchemeObjectEvents::TGroupDropped change;
+            change.SetGroup(operation.GetGroup());
+            PublishSchemeObjectEvent(context, db, path, version, std::move(change));
+            return;
+        }
+        default:
+            return;
+    }
+}
 
 class TAlterLogin: public TSubOperationBase {
     virtual const char* Name() const override final { return "TAlterLogin"; }
@@ -48,6 +124,14 @@ public:
                     request.User = createUser.GetUser();
                     request.HashedPassword = createUser.GetHashedPassword();
                     request.CanLogin = createUser.GetCanLogin();
+                    if (Transaction.GetInternal() && !createUser.HasHashedPassword() && !createUser.HasPassword()) {
+                        std::array<unsigned char, 32> bytes;
+                        if (RAND_bytes(bytes.data(), bytes.size()) != 1) {
+                            result->SetStatus(NKikimrScheme::StatusNotAvailable, "Cannot initialize local credentials");
+                            break;
+                        }
+                        request.Password = Base64Encode(TStringBuf(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+                    }
 
                     auto response = context.SS->LoginProvider.CreateUser(request);
 
@@ -226,6 +310,8 @@ public:
             domainPtr->UpdateSecurityState(context.SS->LoginProvider.GetSecurityState());
             domainPtr->IncSecurityStateVersion();
             context.SS->PersistSubDomainSecurityStateVersion(db, subDomainPathId, *domainPtr);
+            PublishLoginChange(context, db, TPath::Init(subDomainPathId, context.SS),
+                domainPtr->GetSecurityStateVersion(), Transaction.GetAlterLogin());
             context.OnComplete.PublishToSchemeBoard(OperationId, subDomainPathId);
         }
 
