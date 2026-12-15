@@ -573,6 +573,9 @@ void TController::DeleteSession(ui32 nodeId, const TActorContext& ctx) {
         if (RemoveQueue.contains(id)) {
             RemoveWorker(id, ctx);
         } else {
+            if (IsValidWorker(id)) {
+                Find(id.ReplicationId())->FindTarget(id.TargetId())->RecheckStreamOnRestart(ctx);
+            }
             BootQueue.insert(id);
         }
     }
@@ -704,6 +707,7 @@ void TController::Handle(TEvService::TEvWorkerStatus::TPtr& ev, const TActorCont
                         worker->second.ClearSession();
                     }
                     if (IsValidWorker(id) && !worker->second.HasSession()) {
+                        Find(id.ReplicationId())->FindTarget(id.TargetId())->RecheckStreamOnRestart(ctx);
                         BootQueue.insert(id);
                     }
                 }
@@ -1012,9 +1016,9 @@ void TController::ProcessBootQueue(const TActorContext&) {
         const auto* base = replication->FindBaseTableTarget(*target);
         const bool awaitingBaseStream = base && base->GetStreamState() == TReplication::EStreamState::Creating;
         const bool awaitingBaseCapabilities = base && !base->GetStreamSchemaChanges().has_value();
-        if (awaitingBaseStream || awaitingBaseCapabilities) {
-            // Wait for the persisted base-stream capability before starting
-            // an index reader, which may encounter a concurrent source DROP.
+        if (!target->CanStartWorkers() || awaitingBaseStream || awaitingBaseCapabilities) {
+            // A recovered worker can enter this queue before its source was
+            // checked. Index readers also need the base stream's capabilities.
             ++iter;
             continue;
         }

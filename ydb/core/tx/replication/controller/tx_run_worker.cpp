@@ -228,8 +228,13 @@ public:
         if (Accepted) {
             Self->CompleteWorkerSets.insert({Event->Get()->ReplicationId, Event->Get()->TargetId});
             const auto replication = Self->Find(Event->Get()->ReplicationId);
-            if (replication && replication->HasExactSchemaVersions()) {
-                Self->RunTxHeartbeat(ctx);
+            if (replication) {
+                if (auto* target = replication->FindTarget(Event->Get()->TargetId)) {
+                    target->ConfirmStreamRegistration(Event->Sender);
+                }
+                if (replication->HasExactSchemaVersions()) {
+                    Self->RunTxHeartbeat(ctx);
+                }
             }
         }
     }

@@ -181,6 +181,30 @@ void TTargetBase::SetStreamState(EStreamState value) {
     StreamState = value;
 }
 
+bool TTargetBase::CanStartWorkers() const {
+    // A persisted worker set describes barrier membership. Only a live registrar
+    // can confirm the source changefeed at a path that may have been reused.
+    return Kind != ETargetKind::Table || !IsSchemaSync(Replication->GetConfig())
+        || (WorkerRegistar && WorkerRegistar == ConfirmedRegistar);
+}
+
+void TTargetBase::ConfirmStreamRegistration(const TActorId& sender) {
+    if (WorkerRegistar == sender) {
+        ConfirmedRegistar = sender;
+    }
+}
+
+void TTargetBase::RecheckStreamOnRestart(const TActorContext& ctx) {
+    if (Kind == ETargetKind::Table && IsSchemaSync(Replication->GetConfig())
+        && WorkerRegistar && WorkerRegistar == ConfirmedRegistar)
+    {
+        Reset(WorkerRegistar);
+        if (Replication->GetYdbProxy()) {
+            Progress(ctx);
+        }
+    }
+}
+
 std::optional<bool> TTargetBase::GetStreamSchemaChanges() const {
     return StreamSchemaChanges;
 }

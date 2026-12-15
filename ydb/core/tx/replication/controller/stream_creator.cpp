@@ -12,6 +12,7 @@
 #include <ydb/core/util/proto_duration.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/json_writer.h>
@@ -42,6 +43,7 @@ struct TStreamCreationSettings {
     bool SupportsTruncate;
     bool SupportsPrimaryKeyExtension;
     TString TableMoveRoot;
+    TString CatalogTableIdentity;
 };
 
 class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
@@ -361,12 +363,20 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
                 StreamCreatedAt = TRowVersion(entry.CreatedAt.PlanStep, entry.CreatedAt.TxId);
             }
         }
+        if (CatalogTableIdentity && !StreamCreatedAt.TxId) {
+            if (!result.IsSuccess() && IsRetryableError(result)) {
+                return Retry();
+            }
+            NYdb::NIssue::TIssues issues;
+            issues.AddIssue("Source changefeed generation could not be verified");
+            return Finish(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
+        }
         DescribeStreamTable();
     }
 
     void Reply(NYdb::TStatus&& status) {
         if (status.IsSuccess() && Kind == TReplication::ETargetKind::Table) {
-            if (SupportsPrimaryKeyExtension) {
+            if (SupportsPrimaryKeyExtension || CatalogTableIdentity) {
                 return DescribeStreamIdentity();
             }
             return DescribeStreamTable();
@@ -411,6 +421,22 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         for (const auto& stream : result.GetTableDescription().GetChangefeedDescriptions()) {
             if (stream.GetName() == Changefeed.GetName()) {
+                if (CatalogTableIdentity) {
+                    // A legacy controller may have lost the feed timestamp. Do not
+                    // learn a replacement's identity from the path alone on restart.
+                    const auto created = NYdb::TProtoAccessor::GetProto(result.GetTableDescription()).self().created_at().tx_id();
+                    const auto& attributes = stream.GetAttributes();
+                    const auto marker = attributes.find("__async_replication");
+                    NJson::TJsonValue attrs;
+                    if ((created && ToString(created) != CatalogTableIdentity)
+                        || marker == attributes.end() || !NJson::ReadJsonFastTree(marker->second, &attrs) || !attrs.IsMap()
+                        || attrs["id"].GetString() != ToString(ReplicationId) || attrs["path"].GetString() != DstPath)
+                    {
+                        NYdb::NIssue::TIssues issues;
+                        issues.AddIssue("Source table or replication changefeed was replaced");
+                        return Finish(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
+                    }
+                }
                 if (ExactSchemaVersions) {
                     const auto& attributes = stream.GetAttributes();
                     const auto marker = attributes.find("__async_replication");
@@ -501,6 +527,8 @@ public:
         , TargetId(tid)
         , Kind(config->GetKind())
         , SrcPath(config->GetSrcPath())
+        , DstPath(config->GetDstPath())
+        , CatalogTableIdentity(settings.CatalogTableIdentity)
         , SrcStreamPath(streamPath)
         , SrcConsumerName(consumerName)
         , Changefeed(MakeChangefeed(streamName, settings, NJson::TJsonMap{
@@ -556,6 +584,8 @@ private:
     const ui64 TargetId;
     const TReplication::ETargetKind Kind;
     const TString SrcPath;
+    const TString DstPath;
+    const TString CatalogTableIdentity;
     const TString SrcStreamPath;
     const TString SrcConsumerName;
     const NYdb::NTable::TChangefeedDescription Changefeed;
@@ -614,6 +644,8 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
                 && item->GetDstState() != TReplication::EDstState::Error;
         });
 
+    const auto* object = IsSchemaSync(config) && target->GetKind() == TReplication::ETargetKind::Table
+        ? replication->GetSchemaSync().FindByTargetId(targetId) : nullptr;
     return new TStreamCreator(ctx.SelfID, replication->GetYdbProxy(),
         replication->GetId(), target->GetId(),
         target->GetConfig(), target->GetStreamName(), target->GetStreamPath(), target->GetStreamConsumerName(),
@@ -635,6 +667,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
             .SupportsTruncate = ownedRowTable,
             .SupportsPrimaryKeyExtension = ownedRowTable,
             .TableMoveRoot = std::move(tableMoveRoot),
+            .CatalogTableIdentity = object ? object->SrcIdentity : TString(),
         });
 }
 
@@ -665,6 +698,7 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
             .SupportsTruncate = supportsTruncate,
             .SupportsPrimaryKeyExtension = false,
             .TableMoveRoot = tableMoveRoot,
+            .CatalogTableIdentity = {},
         });
 }
 

@@ -121,6 +121,9 @@ public:
         virtual EStreamState GetStreamState() const = 0;
         virtual void SetStreamState(EStreamState value) = 0;
         virtual bool IsExpectedStreamCreator(const TActorId& actorId) const = 0;
+        virtual bool CanStartWorkers() const = 0;
+        virtual void ConfirmStreamRegistration(const TActorId& sender) = 0;
+        virtual void RecheckStreamOnRestart(const TActorContext& ctx) = 0;
 
         virtual std::optional<bool> GetStreamSchemaChanges() const = 0;
         virtual std::optional<TRowVersion> GetStreamCreatedAt() const = 0;
