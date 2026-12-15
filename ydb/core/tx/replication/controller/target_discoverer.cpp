@@ -497,6 +497,9 @@ public:
         , Backoff(5)
     {
         if (Config.HasSpecific()) {
+            if (EventsTopicPath && IsSchemaSync(Config)) {
+                return;
+            }
             for (const auto& target : Config.GetSpecific().GetTargets()) {
                 Paths.emplace_back(target.GetSrcPath(), target.GetDstPath());
             }

@@ -223,6 +223,10 @@ private:
             tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterCdcStream);
             tx.SetWorkingDir(path.Parent().Parent().PathString()); // stream -> table -> working dir
             tx.SetFailOnExist(false);
+            if (table->ReplicationConfig().HasOwnerPathId()) {
+                tx.SetInternal(true);
+                tx.MutableExpectedReplicationOwnerPathId()->CopyFrom(table->ReplicationConfig().GetOwnerPathId());
+            }
 
             auto& op = *tx.MutableAlterCdcStream();
             op.SetTableName(path.Parent().LeafName());

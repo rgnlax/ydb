@@ -23,6 +23,13 @@ public:
         Skip,
         Apply,
         Fail,
+        RefreshCatalog,
+    };
+
+    struct TCatalogGuard {
+        TPathId PathId;
+        TString MirrorConsumer;
+        bool ColumnsFollowStream = false;
     };
 
     struct TDecision {
@@ -30,6 +37,8 @@ public:
         TString DstPath;
         const ISchemeObjectEventHandler* Handler = nullptr;
         TString Error;
+        std::optional<TCatalogGuard> Catalog;
+        std::optional<ui64> ChangedPathId;
     };
 
     struct TInFlight {
@@ -46,14 +55,14 @@ public:
     void Clear();
     void Shutdown(const TActorContext& ctx);
 
-    TDecision Decide(const TReplication& replication, ui64 targetId, const NKikimrSchemeObjectEvents::TEvent& event) const;
+    TDecision Decide(TReplication& replication, ui64 targetId, const NKikimrSchemeObjectEvents::TEvent& event) const;
     void Begin(const TWorkerId& worker, ui64 offset, const NKikimrSchemeObjectEvents::TEvent& event, const TString& dstPath);
     void Start(const TReplication& replication, ui64 targetId, NKikimrSchemeObjectEvents::TEvent event,
-        const ISchemeObjectEventHandler& handler, const TActorContext& ctx);
+        const TDecision& decision, const TActorContext& ctx);
     std::optional<TInFlight> Finish(ui64 replicationId, ui64 targetId, const TActorId& applier);
 
     void PersistApplied(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId, ui64 producerId, ui64 seqNo);
-    void SavePath(NIceDb::TNiceDb& db, const TInFlight& request, ui64 dstPathId);
+    void SavePath(NIceDb::TNiceDb& db, const TWorkerId& worker, ui64 producerId, ui64 srcPathId, ui64 dstPathId);
     void Cancel(ui64 replicationId, ui64 targetId);
     void RemoveTarget(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId);
 

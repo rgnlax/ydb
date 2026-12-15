@@ -26,6 +26,9 @@ class TCreateCdcStreamNotice;
 
 namespace NKikimr::NSchemeShard::NCdcStreamAtTable {
 
+TPathId GetReplicationOwner(const NKikimrSchemeOp::TModifyScheme& tx);
+void SetReplicationOwner(NKikimrSchemeOp::TModifyScheme& tx, const TPathId& owner);
+
 void FillNotice(const TPathId& pathId, TOperationContext& context, NKikimrTxDataShard::TCreateCdcStreamNotice& notice);
 
 bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type);
@@ -47,6 +50,7 @@ void CheckSrcDirOnPropose(
     const TPath::TChecker& checks,
     const TPath& path,
     TTxId op = InvalidTxId,
-    bool internal = false);
+    bool internal = false,
+    TPathId owner = {});
 
 } // namespace NKikimr::NSchemeShard::NCdcStreamAtTable

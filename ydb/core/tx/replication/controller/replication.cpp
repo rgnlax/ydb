@@ -222,6 +222,10 @@ class TReplication::TImpl: public TLagProvider {
             }
         }
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
+        if (auto& probe = SchemaSync.EventProbe) {
+            probe->RoundId = SchemaRoundId + 1;
+            request.Probe.emplace(probe->SrcPath, probe->Kind);
+        }
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
@@ -380,7 +384,15 @@ public:
         case EState::Ready:
         case EState::Paused:
             if (IsSchemaSync(Config)) {
-                // The catalog is the only source of targets: the discoverer never runs.
+                if (SchemaSync.InitialRoundDone && !TargetDiscoveryComplete && !TargetDiscoverer) {
+                    if (!MakeEventsTargetSrcPath(Config, Database) || AnyOf(Targets, [](const auto& item) {
+                        return item.second->GetKind() == ETargetKind::SchemeObjectEvents;
+                    })) {
+                        TargetDiscoveryComplete = true;
+                    } else {
+                        DiscoverTargets(ctx);
+                    }
+                }
                 ProgressSchemaSync(ctx);
                 return ProgressTargets(ctx);
             }
@@ -648,7 +660,7 @@ bool TReplication::IsExpectedTargetDiscoverer(const TActorId& actorId) const {
         return false;
     }
 
-    return Impl->Targets.empty() && Impl->DesiredState != EState::Done;
+    return Impl->DesiredState != EState::Done && (Impl->Targets.empty() || IsSchemaSync(Impl->Config));
 }
 
 void TReplication::FinishTargetDiscovery() {
