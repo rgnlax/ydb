@@ -7392,6 +7392,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
 
         // then
         runtime.WaitFor("index applied at matching barrier", [&] { return acknowledged == 2; }, TDuration::Seconds(60));
+        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        CompleteSchemaChange(env, info.ControllerId, table, schema);
         const auto dst = env.GetDescription("/Root/dst/t").GetPathDescription().GetTable();
         UNIT_ASSERT_VALUES_EQUAL(dst.TableIndexesSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(dst.GetTableIndexes(0).GetName(), "by_value");
@@ -7404,18 +7406,40 @@ Y_UNIT_TEST_SUITE(SchemaSyncDeferredAlter) {
         event.SetSeqNo(3);
         report(4);
         runtime.WaitFor("applied barrier acknowledged", [&] { return acknowledged == 4; }, TDuration::Seconds(30));
+
+        // when
+        auto dropSchema = MakeSchemaChange(schema.GetVersion().GetStep(), schema.GetVersion().GetTxId() + 1, 3, false);
+        dropSchema.MutableIndexes();
         event.SetSeqNo(4);
-        created.SetBarrierTxId(schema.GetVersion().GetTxId() + 1);
+        auto& dropped = *event.MutableIndexDropped();
+        dropped.SetName("by_value");
+        dropped.SetType(NKikimrSchemeOp::EIndexTypeGlobalAsync);
+        dropped.SetBarrierTxId(dropSchema.GetVersion().GetTxId());
+        metadataDelivered = false;
         report(5);
-        const auto stopped = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
-        UNIT_ASSERT(stopped && TWorkerId::Parse(stopped->Get()->Record.GetWorker()) == events);
+        runtime.WaitFor("retry stream description before CDC arrives", [&] { return metadataDelivered; });
         const auto description = DescribeReplication(env, info);
         UNIT_ASSERT(description->Get()->Record.GetState().HasStandBy());
         UNIT_ASSERT(AnyOf(description->Get()->Record.GetTargets(), [&](const auto& target) {
             return target.GetId() == events.TargetId() && target.IssuesSize()
-                && TStringBuf(target.GetIssues(0).message()).Contains("Missing source changefeed creation timestamp");
+                && target.GetIssues(0).severity() == static_cast<ui32>(NYdb::NIssue::ESeverity::Warning)
+                && TStringBuf(target.GetIssues(0).message()).Contains("Waiting for index CDC barrier");
         }));
         UNIT_ASSERT_VALUES_EQUAL(acknowledged, 4);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/dst/t").GetPathDescription().GetTable().TableIndexesSize(), 1);
+
+        waitingForIndex = false;
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(table, dropSchema));
+        runtime.WaitFor("delayed DROP barrier", [&] { return waitingForIndex; }, TDuration::Seconds(30));
+        report(5);
+
+        // then
+        runtime.WaitFor("DROP applied after retry", [&] { return acknowledged == 5; }, TDuration::Seconds(60));
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/dst/t").GetPathDescription().GetTable().TableIndexesSize(), 0);
+        const auto recovered = DescribeReplication(env, info);
+        UNIT_ASSERT(AnyOf(recovered->Get()->Record.GetTargets(), [&](const auto& target) {
+            return target.GetId() == events.TargetId() && !target.IssuesSize();
+        }));
     }
 
     // A config-only connection change while a state alter is deferred must not stall rounds.

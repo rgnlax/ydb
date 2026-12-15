@@ -400,7 +400,9 @@ public:
             }
             if (target->GetIssue()) {
                 auto& issue = *item.AddIssues();
-                issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Error));
+                const bool waiting = target->GetKind() == TReplication::ETargetKind::SchemeObjectEvents
+                    && target->GetDstState() == TReplication::EDstState::Ready;
+                issue.set_severity(static_cast<uint32_t>(waiting ? NYdb::NIssue::ESeverity::Warning : NYdb::NIssue::ESeverity::Error));
                 issue.set_message(target->GetIssue());
             }
 
