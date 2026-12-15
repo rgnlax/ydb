@@ -200,6 +200,41 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
     }
 
+    Y_UNIT_TEST(DirectPartitionUsesLocalDDiskPoolOnly) {
+        // given
+        NKikimrBlockStore::TVolumeConfig config;
+        config.SetTabletVersion(3);
+        config.SetDiskId("volume");
+        config.SetStoragePoolName("source-ddisk-pool");
+        config.SetBlockSize(4096);
+        config.AddPartitions()->SetBlockCount(32768);
+        config.SetVersion(7);
+        config.AddExplicitChannelProfiles()->SetPoolKind("ssd");
+
+        // when
+        const auto portable = MakePortableBlockStoreConfig(config);
+
+        // then
+        UNIT_ASSERT(!IsPortableBlockStoreConfig(config));
+        UNIT_ASSERT(portable && IsPortableBlockStoreConfig(*portable));
+        UNIT_ASSERT(!portable->HasStoragePoolName());
+        UNIT_ASSERT(!portable->HasVersion());
+        UNIT_ASSERT_VALUES_EQUAL(portable->GetExplicitChannelProfiles(0).GetPoolKind(), "ssd");
+        UNIT_ASSERT_VALUES_EQUAL(portable->GetDiskId(), "volume");
+        UNIT_ASSERT_VALUES_EQUAL(config.GetStoragePoolName(), "source-ddisk-pool");
+        config.SetTabletVersion(2);
+        UNIT_ASSERT(!MakePortableBlockStoreConfig(config));
+        config.SetTabletVersion(3);
+        config.MutablePartitions(0)->SetType(NKikimrBlockStore::NonReplicated);
+        UNIT_ASSERT(!MakePortableBlockStoreConfig(config));
+        config.MutablePartitions(0)->SetType(NKikimrBlockStore::Default);
+        config.AddAgentIds("source-agent");
+        UNIT_ASSERT(!MakePortableBlockStoreConfig(config));
+        config.ClearAgentIds();
+        config.MutableEncryptionDesc()->MutableEncryptedDataKey();
+        UNIT_ASSERT(!MakePortableBlockStoreConfig(config));
+    }
+
     Y_UNIT_TEST(BlockStoreAssignmentCarriesNoMountToken) {
         NKikimrSchemeObjectEvents::TBlockStoreVolumeAssigned change;
         change.SetAssigned(true);

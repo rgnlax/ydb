@@ -3262,6 +3262,7 @@ struct TBlockStoreVolumeInfo : public TSimpleRefCount<TBlockStoreVolumeInfo> {
     TTabletId VolumeTabletId = InvalidTabletId;
     TShardIdx VolumeShardIdx = InvalidShardIdx;
     TString MountToken;
+    TString ReplicaDiskId;
     TTabletCache TabletCache;
     ui32 ExplicitChannelProfileCount = 0;
 

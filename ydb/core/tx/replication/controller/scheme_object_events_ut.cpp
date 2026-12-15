@@ -3281,11 +3281,14 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         dst.MutableSelf()->SetPathId(77);
         dst.MutableBlockStoreVolumeDescription()->SetAlterVersion(4);
         dst.MutableBlockStoreVolumeDescription()->MutableVolumeConfig()->SetStorageMediaKind(1);
+        dst.MutableBlockStoreVolumeDescription()->MutableVolumeConfig()->SetTabletVersion(3);
+        dst.MutableBlockStoreVolumeDescription()->MutableVolumeConfig()->SetDiskId("replica-disk");
         auto event = MakeEvent(1, "/Root/src/disk");
         auto& config = *event.MutableBlockStoreVolumeAltered()->MutableConfig();
         config.SetBlockSize(4096);
         config.SetStripeSize(1);
         config.SetTabletVersion(3);
+        config.SetDiskId("source-disk");
         config.SetStoragePoolName("");
         config.SetChannelProfileId(0);
         config.SetStorageMediaKind(1);
@@ -3305,6 +3308,7 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         UNIT_ASSERT(!update.HasBlockSize());
         UNIT_ASSERT(!update.HasStripeSize());
         UNIT_ASSERT(!update.HasTabletVersion());
+        UNIT_ASSERT(!update.HasDiskId());
         UNIT_ASSERT(!update.HasStoragePoolName());
         UNIT_ASSERT(!update.HasChannelProfileId());
         UNIT_ASSERT(!update.HasStorageMediaKind());
@@ -3650,6 +3654,25 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         // then
         env.WaitForEventsIssue("unowned destination path");
         UNIT_ASSERT_VALUES_EQUAL(env.SolomonPartitionCount(dst), 1);
+    }
+
+    Y_UNIT_TEST(DirectBlockStoreRejectsUnnormalizedSourcePool) {
+        // given
+        TSchemeObjectEventsEnv env(MakeFeatureFlags(true));
+        WaitUntil([&] { return env.Exists("/Root/dst/table"); }, "destination table");
+        auto event = MakeEvent(1, "/Root/src/disk");
+        auto& config = *event.MutableBlockStoreVolumeCreated()->MutableConfig();
+        config.SetTabletVersion(3);
+        config.SetStoragePoolName("source-ddisk-pool");
+        config.SetBlockSize(4096);
+        config.AddPartitions()->SetBlockCount(32768);
+
+        // when
+        env.WriteEvent(event);
+
+        // then
+        env.WaitForEventsIssue("Unsupported BlockStore volume configuration");
+        UNIT_ASSERT(!env.Exists("/Root/dst/disk"));
     }
 
     Y_UNIT_TEST(BlockStoreAssignmentCannotSilentlyClearTheMountToken) {

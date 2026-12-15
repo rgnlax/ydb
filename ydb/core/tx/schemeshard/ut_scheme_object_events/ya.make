@@ -20,6 +20,19 @@ PEERDIR(
     yql/essentials/public/issue
 )
 
+DEFAULT(YDB_EMBEDDED_NBS_ENABLED yes)
+
+IF (OS_LINUX AND YDB_EMBEDDED_NBS_ENABLED)
+    CFLAGS(
+        -DYDB_EMBEDDED_NBS_ENABLED
+    )
+    PEERDIR(
+        ydb/core/nbs/cloud/blockstore/libs/service
+        ydb/core/nbs/cloud/blockstore/libs/storage/api
+        ydb/core/nbs/cloud/storage/core/libs/common
+    )
+ENDIF()
+
 YQL_LAST_ABI_VERSION()
 
 SRCS(

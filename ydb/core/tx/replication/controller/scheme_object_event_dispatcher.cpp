@@ -934,10 +934,10 @@ class TSchemeObjectEventApplier: public TActorBootstrapped<TSchemeObjectEventApp
         if (Event.HasBlockStoreVolumeAssigned()) {
             const auto& volume = dst.GetBlockStoreVolumeDescription();
             const auto version = Event.GetBlockStoreVolumeAssigned().GetTokenVersion();
-            if (volume.GetTokenVersion() == version && volume.GetMountToken().empty()) {
-                return Reply(NKikimrScheme::StatusSuccess);
+            if (!volume.HasTokenVersion() || !volume.GetMountToken().empty()) {
+                return Fail(NKikimrScheme::StatusPreconditionFailed, "Cannot change a local BlockStore assignment through replication");
             }
-            if (volume.GetTokenVersion() + 1 != version) {
+            if (volume.GetTokenVersion() != version && volume.GetTokenVersion() != version - 1) {
                 return Fail(NKikimrScheme::StatusPreconditionFailed, "BlockStore mount token version mismatch");
             }
         }

@@ -733,6 +733,7 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
         TMemoryChanges memChanges;
         TStorageChanges dbChanges;
         TProposeContext context{Self, txc, ctx, OnComplete, memChanges, dbChanges, std::move(userToken)};
+        context.IsSchemeObjectEvent = record.HasSchemeObjectEvent();
         context.PeerName = PeerName;
         if (DatabaseOwnerStatus) {
             if (*DatabaseOwnerStatus != NKikimrScheme::StatusSuccess || Self->IsReadOnlyMode) {
