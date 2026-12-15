@@ -1256,14 +1256,13 @@ public:
         }
 
         auto replication = Self->Find(key.first);
-        if (replication && IsSchemaSync(replication->GetConfig())) {
+        if (replication && IsSchemaSync(replication->GetConfig())
+            && it->second.Schema.HasIndexes() && !it->second.Schema.GetColumnConstraintsChanged())
+        {
             auto* base = replication->FindTarget(key.second);
             auto* object = base && base->GetKind() == TReplication::ETargetKind::Table
                 ? Self->FindSchemaObject(*replication, *base) : nullptr;
-            // without index metadata the alterer did not look at indexes
-            if (object && SetNotReplicatedIndexes(*object, it->second.Schema.HasIndexes()
-                    ? std::make_optional(Event->Get()->NotReplicatedIndexes) : std::nullopt))
-            {
+            if (object && SetNotReplicatedIndexes(*object, Event->Get()->NotReplicatedIndexes)) {
                 PersistSchemaObject(db, key.first, *object);
             }
         }
@@ -1314,11 +1313,21 @@ public:
         }
 
         auto& barrier = it->second;
-        if (barrier.IndexEvent && barrier.IndexReporter) {
+        if (barrier.IndexEvent) {
             IndexReporter = std::exchange(barrier.IndexReporter, std::nullopt);
-            const auto& worker = IndexReporter->first;
-            Self->SchemeObjectEventDispatcher.PersistApplied(db, worker.ReplicationId(), worker.TargetId(),
-                barrier.IndexEvent->GetProducerId(), barrier.IndexEvent->GetSeqNo());
+            ui64 targetId = IndexReporter ? IndexReporter->first.TargetId() : 0;
+            if (!targetId && replication) {
+                for (const auto* target : replication->GetTargets()) {
+                    if (target->GetKind() == TReplication::ETargetKind::SchemeObjectEvents) {
+                        targetId = target->GetId();
+                        break;
+                    }
+                }
+            }
+            if (targetId) {
+                Self->SchemeObjectEventDispatcher.PersistApplied(db, key.first, targetId,
+                    barrier.IndexEvent->GetProducerId(), barrier.IndexEvent->GetSeqNo());
+            }
         }
         const bool awaitPostSchemaHeartbeats = replication && IsGlobalConsistency(*replication);
         Release.Prepare(key, it->second, awaitPostSchemaHeartbeats ? ESchemaBarrierPhase::Verifying : ESchemaBarrierPhase::Applied, db);

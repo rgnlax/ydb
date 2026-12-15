@@ -170,10 +170,14 @@ public:
             globalConsistency ? R"(, CONSISTENCY_LEVEL = "GLOBAL", COMMIT_INTERVAL = Interval("PT1S"))" : ""));
     }
 
-    void ExecuteSchemeQuery(const TString& query) {
+    NYdb::TStatus RunSchemeQuery(const TString& query) {
         auto session = TableClient.CreateSession().ExtractValueSync();
         UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
-        const auto result = session.GetSession().ExecuteSchemeQuery(query).ExtractValueSync();
+        return session.GetSession().ExecuteSchemeQuery(query).ExtractValueSync();
+    }
+
+    void ExecuteSchemeQuery(const TString& query) {
+        const auto result = RunSchemeQuery(query);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
     }
 
@@ -235,6 +239,38 @@ public:
 
     NKikimrSchemeOp::TTableDescription DescribeReplicaTable() {
         return Env.GetDescription("/Root/dst/table").GetPathDescription().GetTable();
+    }
+
+    void CreateSourceSequence() {
+        namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
+        const ui64 schemeShard = Env.GetSchemeshardId("/Root/src");
+        constexpr ui64 txId = 987654321;
+        auto create = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
+        auto& tx = *create->Record.AddTransaction();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateSequence);
+        tx.SetWorkingDir("/Root/src");
+        auto& sequence = *tx.MutableSequence();
+        sequence.SetName("seq");
+        sequence.SetDataType("Int64");
+        sequence.SetStartValue(100);
+        const auto result = Env.Send<TEvSchemeShard::TEvModifySchemeTransactionResult>(schemeShard, std::move(create));
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted,
+            result->Get()->Record.ShortDebugString());
+        Env.Send<TEvSchemeShard::TEvNotifyTxCompletionResult>(schemeShard, new TEvSchemeShard::TEvNotifyTxCompletion(txId));
+    }
+
+    void AddSequenceColumn(const TString& sequence) {
+        using TAlterTableRpc = NGRpcService::TGrpcRequestOperationCall<Ydb::Table::AlterTableRequest,
+            Ydb::Table::AlterTableResponse>;
+        Ydb::Table::AlterTableRequest request;
+        request.set_path("/Root/src/table");
+        auto& column = *request.add_add_columns();
+        column.set_name("counter");
+        column.mutable_type()->mutable_optional_type()->mutable_item()->set_type_id(Ydb::Type::INT64);
+        column.mutable_from_sequence()->set_name(sequence);
+        const auto result = NRpcService::DoLocalRpc<TAlterTableRpc>(
+            std::move(request), "/Root", {}, Env.GetRuntime().GetActorSystem(0)).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(result.operation().status(), Ydb::StatusIds::SUCCESS, result.operation().ShortDebugString());
     }
 
     bool HasIndex(const TString& name, NKikimrSchemeOp::EIndexType type) {
@@ -791,6 +827,111 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
             before.GetPartitionConfig().GetMirrorFrom().GetConsumer());
     }
 
+    Y_UNIT_TEST_TWIN(ColumnConstraintsRequireOwnershipAndProtocolSupport, Ownership) {
+        // given
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(Ownership);
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(!Ownership);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer().has_value(); }, "replica and consumer");
+
+        // when
+        const auto result = env.RunSchemeQuery(R"(ALTER TABLE `/Root/src/table` ALTER COLUMN value SET DEFAULT "later"u;)");
+
+        // then
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Cannot alter column defaults or NOT NULL");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "writes after rejected default");
+        UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplicaTable().GetReplicationConfig().HasOwnerPathId(), Ownership);
+    }
+
+    Y_UNIT_TEST_TWIN(DefaultAndNotNullWithExistingRows, Global) {
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(Global);
+        TSchemeObjectEventsEnv env(flags, Global);
+        if (Global) {
+            WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer().has_value(); }, "replica and consumer");
+        } else {
+            env.WaitForCatalog();
+        }
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "original row");
+
+        const auto hasColumn = [&](const TString& name, bool notNull, bool hasDefault) {
+            const auto table = env.DescribeReplicaTable();
+            return AnyOf(table.GetColumns(), [&](const auto& column) {
+                return column.GetName() == name && !column.GetIsBuildInProgress() && !column.GetSetNotNullInProgress()
+                    && column.GetNotNull() == notNull && column.HasDefaultFromLiteral() == hasDefault;
+            });
+        };
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ADD COLUMN amount Uint64 DEFAULT 7ul;)");
+        WaitUntil([&] { return hasColumn("amount", false, true); }, "nullable default");
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ADD COLUMN total Uint64 NOT NULL DEFAULT 9ul;)");
+        WaitUntil([&] { return hasColumn("total", true, true); }, "non-null default");
+        auto first = env.ExecuteDataQuery(R"(SELECT key FROM `/Root/dst/table` WHERE amount = 7ul AND total = 9ul;)");
+        UNIT_ASSERT_VALUES_EQUAL(first.GetResultSet(0).RowsCount(), 1);
+
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ALTER COLUMN amount SET NOT NULL;)");
+        WaitUntil([&] { return hasColumn("amount", true, true); }, "validated NOT NULL");
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ALTER COLUMN amount SET DEFAULT 12ul;)");
+        env.ExecuteDataQuery(R"(INSERT INTO `/Root/src/table` (key, value) VALUES (11u, "after"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "row with the new default");
+        const auto described = env.DescribeReplicaTable();
+        const auto* amount = FindIfPtr(described.GetColumns(), [](const auto& column) { return column.GetName() == "amount"; });
+        UNIT_ASSERT(amount && amount->HasDefaultFromLiteral());
+        UNIT_ASSERT_VALUES_EQUAL(amount->GetDefaultFromLiteral().value().uint64_value(), 12);
+        env.RebootController();
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ALTER COLUMN amount DROP NOT NULL;)");
+        WaitUntil([&] { return hasColumn("amount", false, true); }, "DROP NOT NULL");
+        env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` ALTER COLUMN amount DROP DEFAULT;)");
+        WaitUntil([&] { return hasColumn("amount", false, false); }, "DROP DEFAULT");
+        env.ExecuteDataQuery(R"(INSERT INTO `/Root/src/table` (key, value) VALUES (12u, "null"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 3u; }, "row without default");
+
+        const auto rows = env.ExecuteDataQuery(R"(
+            SELECT key FROM `/Root/dst/table` WHERE total = 9ul AND
+                ((key = 10u AND amount = 7ul) OR (key = 11u AND amount = 12ul) OR (key = 12u AND amount IS NULL));
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetResultSet(0).RowsCount(), 3);
+
+        const auto invalid = env.RunSchemeQuery(R"(ALTER TABLE `/Root/src/table` ALTER COLUMN amount SET NOT NULL;)");
+        UNIT_ASSERT(!invalid.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "contain NULL values");
+        const auto local = env.RunSchemeQuery(R"(ALTER TABLE `/Root/dst/table` ALTER COLUMN amount SET DEFAULT 5ul;)");
+        UNIT_ASSERT(!local.IsSuccess());
+        env.ExecuteDataQuery(R"(INSERT INTO `/Root/src/table` (key, value) VALUES (13u, "still nullable"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 4u; }, "writes after rejected changes");
+        UNIT_ASSERT(hasColumn("amount", false, false));
+    }
+
+    Y_UNIT_TEST_TWIN(AddedColumnUsesMappedSequence, RelativePaths) {
+        auto flags = MakeCatalogFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationColumnConstraints(true);
+        flags.FeatureFlags.SetEnableRelativePaths(RelativePaths);
+        TSchemeObjectEventsEnv env(flags);
+        env.WaitForCatalog();
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, "old"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "original row");
+        env.CreateSourceSequence();
+        WaitUntil([&] { return env.Exists("/Root/dst/seq"); }, "mapped sequence");
+        env.AddSequenceColumn(RelativePaths ? "src/seq" : "seq");
+        WaitUntil([&] {
+            const auto table = env.DescribeReplicaTable();
+            return AnyOf(table.GetColumns(), [](const auto& column) {
+                return column.GetName() == "counter" && column.GetDefaultFromSequence() == "/Root/dst/seq";
+            });
+        }, "mapped sequence default");
+        env.ExecuteDataQuery(R"(INSERT INTO `/Root/src/table` (key, value) VALUES (11u, "next"u);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 2u; }, "sequence row");
+        const auto rows = env.ExecuteDataQuery(R"(
+            SELECT key FROM `/Root/dst/table` WHERE (key = 10u AND counter IS NULL) OR (key = 11u AND counter = 100);
+        )");
+        UNIT_ASSERT_VALUES_EQUAL(rows.GetResultSet(0).RowsCount(), 2);
+    }
+
     Y_UNIT_TEST(LocalBloomSurvivesColumnBarrier) {
         auto flags = MakeFeatureFlags(true);
         flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
@@ -839,6 +980,37 @@ Y_UNIT_TEST_SUITE(SchemeObjectEvents) {
         env.ExecuteSchemeQuery(R"(ALTER TABLE `/Root/src/table` DROP INDEX by_alias;)");
         WaitUntil([&] { return !env.DescribeReplicaTable().TableIndexesSize(); }, "async index drop");
         UNIT_ASSERT_VALUES_EQUAL(env.DescribeReplication().TargetsSize(), 2);
+    }
+
+    Y_UNIT_TEST_TWIN(InvalidColumnConstraintEventFailsOnlyEventsTarget, MissingTable) {
+        auto flags = MakeFeatureFlags(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        TSchemeObjectEventsEnv env(flags);
+        WaitUntil([&] { return env.Exists("/Root/dst/table") && env.FindEventsConsumer().has_value(); }, "replica and consumer");
+
+        auto event = MakeEvent(1, MissingTable ? "/Root/src/missing" : "/Root/src/table");
+        event.SetVersion(1);
+        auto& changed = *event.MutableColumnConstraintsChanged();
+        if (MissingTable) {
+            changed.SetBarrierTxId(1);
+        }
+        auto& column = *changed.AddColumns();
+        column.SetName("value");
+        column.SetType("Utf8");
+        column.SetNotNull(true);
+        env.WriteEvent(event);
+
+        const TStringBuf expected = MissingTable ? "matching table target" : "table CDC barrier";
+        WaitUntil([&] {
+            const auto report = env.DescribeReplication();
+            UNIT_ASSERT(report.GetState().HasStandBy());
+            return AnyOf(report.GetTargets(), [&](const auto& target) {
+                return target.GetSrcPath() == EventsTopicPath && target.IssuesSize()
+                    && TStringBuf(target.GetIssues(0).message()).Contains(expected);
+            });
+        }, "column constraint event rejected");
+        env.ExecuteDataQuery(R"(UPSERT INTO `/Root/src/table` (key, value) VALUES (10u, NULL);)");
+        WaitUntil([&] { return env.CountRows("/Root/dst/table") == 1u; }, "nullable row after rejected event");
     }
 
     Y_UNIT_TEST(IndexEventBeforeTableStreamDoesNotBlockLaterGrantAfterReboot) {
