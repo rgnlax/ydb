@@ -133,6 +133,9 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
         if (Ev->Get()->IsSuccess()) {
+            if (const auto& changed = Ev->Get()->ChangedPathId) {
+                Self->SchemeObjectEventDispatcher.SavePath(db, *InFlight, *changed);
+            }
             Self->SchemeObjectEventDispatcher.PersistApplied(db, rid, tid, InFlight->ProducerId, InFlight->SeqNo);
             return true;
         }

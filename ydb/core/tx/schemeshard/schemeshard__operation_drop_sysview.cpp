@@ -55,7 +55,7 @@ public:
         if (context.SS->AreSchemeObjectEventsEnabledFor(database)) {
             NKikimrSchemeObjectEvents::TSysViewDropped change;
             change.SetName(TPath::Init(pathId, context.SS).LeafName());
-            PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change));
+            PublishSchemeObjectEvent(context, db, database, ui64(step), std::move(change), pathId);
         }
         auto domainInfo = context.SS->ResolveDomainInfo(pathId);
         domainInfo->DecPathsInside(context.SS, 1, EPathCategory::System);

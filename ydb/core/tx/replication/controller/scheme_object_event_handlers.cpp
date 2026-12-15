@@ -637,6 +637,11 @@ public:
         for (const auto& name : change.GetDropped()) {
             table.AddDropColumns()->SetName(name);
         }
+        for (const auto& [name, family] : change.GetChangedFamilies()) {
+            auto& moved = *table.AddColumns();
+            moved.SetName(name);
+            moved.SetFamily(family);
+        }
         ApplyTableSettings(table, change.GetSettings());
         return tx;
     }
@@ -910,6 +915,21 @@ public:
     }
 };
 
+class TGroupRenamedHandler: public TDatabaseEventHandler {
+public:
+    NKikimrSchemeOp::TModifyScheme BuildOperation(const NKikimrSchemeObjectEvents::TEvent& event,
+        const TString& dstPath, const NKikimrSchemeOp::TPathDescription&) const override
+    {
+        NKikimrSchemeOp::TModifyScheme tx;
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterLogin);
+        tx.SetWorkingDir(dstPath);
+        auto& rename = *tx.MutableAlterLogin()->MutableRenameGroup();
+        rename.SetGroup(event.GetGroupRenamed().GetGroup());
+        rename.SetNewName(event.GetGroupRenamed().GetNewName());
+        return tx;
+    }
+};
+
 } // anonymous namespace
 
 const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjectEvents::TEvent::ChangeCase change) {
@@ -971,6 +991,8 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
     static const TStreamingQueryCreatedHandler streamingQueryCreated;
     static const TStreamingQueryAlteredHandler streamingQueryAltered;
     static const TStreamingQueryDroppedHandler streamingQueryDropped;
+
+    static const TGroupRenamedHandler groupRenamed;
 
     switch (change) {
     case NKikimrSchemeObjectEvents::TEvent::kGrantsAltered:
@@ -1071,6 +1093,8 @@ const ISchemeObjectEventHandler* FindSchemeObjectEventHandler(NKikimrSchemeObjec
         return &streamingQueryAltered;
     case NKikimrSchemeObjectEvents::TEvent::kStreamingQueryDropped:
         return &streamingQueryDropped;
+    case NKikimrSchemeObjectEvents::TEvent::kGroupRenamed:
+        return &groupRenamed;
     default:
         return nullptr;
     }

@@ -37,6 +37,7 @@ public:
         ui64 Offset = 0;
         ui64 ProducerId = 0;
         ui64 SeqNo = 0;
+        ui64 SrcPathId = 0;
         TString DstPath;
         TActorId Applier;
     };
@@ -52,11 +53,13 @@ public:
     std::optional<TInFlight> Finish(ui64 replicationId, ui64 targetId, const TActorId& applier);
 
     void PersistApplied(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId, ui64 producerId, ui64 seqNo);
+    void SavePath(NIceDb::TNiceDb& db, const TInFlight& request, ui64 dstPathId);
     void Cancel(ui64 replicationId, ui64 targetId);
     void RemoveTarget(NIceDb::TNiceDb& db, ui64 replicationId, ui64 targetId);
 
 private:
     TMap<std::tuple<ui64, ui64, ui64>, ui64> LastSeqNo;
+    TMap<std::tuple<ui64, ui64, ui64, ui64>, ui64> CreatedPaths;
     TMap<std::pair<ui64, ui64>, TInFlight> InFlight;
 
 }; // TSchemeObjectEventDispatcher

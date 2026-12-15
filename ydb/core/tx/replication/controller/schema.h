@@ -271,6 +271,17 @@ struct TControllerSchema: NIceDb::Schema {
         using TColumns = TableColumns<ReplicationId, TargetId, ProducerId, LastSeqNo>;
     };
 
+    struct SchemeObjectEventPaths: Table<16> {
+        struct ReplicationId: Column<1, NScheme::NTypeIds::Uint64> {};
+        struct TargetId: Column<2, NScheme::NTypeIds::Uint64> {};
+        struct ProducerId: Column<3, NScheme::NTypeIds::Uint64> {};
+        struct SrcPathId: Column<4, NScheme::NTypeIds::Uint64> {};
+        struct DstPathId: Column<5, NScheme::NTypeIds::Uint64> {};
+
+        using TKey = TableKey<ReplicationId, TargetId, ProducerId, SrcPathId>;
+        using TColumns = TableColumns<ReplicationId, TargetId, ProducerId, SrcPathId, DstPathId>;
+    };
+
     using TTables = SchemaTables<
         SysParams,
         Replications,
@@ -285,7 +296,8 @@ struct TControllerSchema: NIceDb::Schema {
         SchemaObjects,
         SchemaSync,
         ChecksumResults,
-        SchemeObjectEventProducers
+        SchemeObjectEventProducers,
+        SchemeObjectEventPaths
     >;
 
 }; // TControllerSchema

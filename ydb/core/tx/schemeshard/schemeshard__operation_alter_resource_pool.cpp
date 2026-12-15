@@ -40,7 +40,7 @@ public:
             const auto& pool = *context.SS->ResourcePools.at(pathId);
             change.SetName(path.LeafName());
             *change.MutableProperties() = pool.Properties.GetProperties();
-            PublishSchemeObjectEvent(context, db, database, pool.AlterVersion, std::move(change));
+            PublishSchemeObjectEvent(context, db, database, pool.AlterVersion, std::move(change), pathId);
         }
 
         IncParentDirAlterVersionWithRepublish(OperationId, path, context);
