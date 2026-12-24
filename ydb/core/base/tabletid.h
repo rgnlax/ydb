@@ -87,6 +87,10 @@ namespace NKikimr {
         return MakeTabletID(false, 0x2004);
     }
 
+    inline ui64 MakeDdlGatewayID() {
+        return MakeTabletID(false, 0x2005);
+    }
+
     // TODO: think about encoding scheme for sibling group hive
 
     inline TActorId MakeStateStorageProxyID() {
