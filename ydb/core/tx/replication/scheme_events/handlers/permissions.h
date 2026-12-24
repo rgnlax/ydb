@@ -4,6 +4,8 @@
 
 namespace NKikimr::NReplication::NSchemeEvents {
 
+void AddPermissionsOfCreatedObjects(const NKikimrScheme::TTxEvent& txEvent, THandledTxEvent& handled);
+
 THandleResult HandleModifyPermissions(const NKikimrScheme::TTxEvent& txEvent);
 
 }

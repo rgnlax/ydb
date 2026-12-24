@@ -4,7 +4,11 @@
 #include <ydb/core/tx/replication/scheme_events/tx_event_objects.h>
 #include <ydb/library/aclib/protos/acl/acl.pb.h>
 
+#include <util/generic/hash.h>
 #include <util/string/builder.h>
+
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/message.h>
 
 #include <optional>
 
@@ -16,6 +20,7 @@ using NKikimrReplicationSchemeEvents::EEntityType;
 using NKikimrReplicationSchemeEvents::EEventType;
 using NKikimrReplicationSchemeEvents::TEvent;
 using NKikimrReplicationSchemeEvents::TGrantsChanges;
+using NKikimrReplicationSchemeEvents::TPermissions;
 using NKikimrScheme::TTxEvent;
 using NKikimrScheme::TTxEventObject;
 
@@ -25,10 +30,6 @@ std::optional<EEntityType> FindEntityType(NKikimrSchemeOp::EPathType pathType) {
             return NKikimrReplicationSchemeEvents::ENTITY_TYPE_DIRECTORY;
         case NKikimrSchemeOp::EPathTypeTable:
             return NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE;
-        case NKikimrSchemeOp::EPathTypeTableIndex:
-            return NKikimrReplicationSchemeEvents::ENTITY_TYPE_INDEX;
-        case NKikimrSchemeOp::EPathTypeCdcStream:
-            return NKikimrReplicationSchemeEvents::ENTITY_TYPE_CHANGEFEED;
         case NKikimrSchemeOp::EPathTypePersQueueGroup:
             return NKikimrReplicationSchemeEvents::ENTITY_TYPE_TOPIC;
         case NKikimrSchemeOp::EPathTypeKesus:
@@ -56,31 +57,31 @@ std::optional<EEntityType> FindEntityType(NKikimrSchemeOp::EPathType pathType) {
     }
 }
 
-bool IsDatabase(const TTxEvent& txEvent, const TTxEventObject& object) {
-    return object.GetPath() == txEvent.GetDatabase().GetPath();
+TString MakeUnreadableGrantsReason(const TTxEventObject& object) {
+    return TStringBuilder() << "grants of " << object.GetPath() << " are not recorded or not readable";
 }
 
-std::optional<TGrantsChanges> ParseGrants(const TTxEvent& txEvent, const TTxEventObject& object) {
+TPermissions* FindPermissions(TEvent& event) {
+    const auto* payloadField = event.GetDescriptor()->FindFieldByNumber(event.GetEventType());
+    const auto* permissionsField = payloadField
+        ? payloadField->message_type()->FindFieldByName("Permissions")
+        : nullptr;
+    if (!permissionsField) {
+        return nullptr;
+    }
+    auto* payload = event.GetReflection()->MutableMessage(&event, payloadField);
+    return static_cast<TPermissions*>(payload->GetReflection()->MutableMessage(payload, permissionsField));
+}
+
+std::optional<TGrantsChanges> ParseGrants(const TString& diff, const TTxEventObject& object) {
     TGrantsChanges changes;
-    const auto& diff = txEvent.GetModifyScheme().GetModifyACL().GetDiffACL();
+    if (!object.HasACL() || !changes.MutableAcl()->ParseFromString(object.GetACL())) {
+        return std::nullopt;
+    }
     if (!diff.empty() && !changes.MutableDiff()->ParseFromString(diff)) {
         return std::nullopt;
     }
-    if (!changes.MutableAcl()->ParseFromString(object.GetACL())) {
-        return std::nullopt;
-    }
     return changes;
-}
-
-TError MakeInvalidPermissionsError(const TTxEvent& txEvent, const TTxEventObject& object) {
-    return {
-        Ydb::StatusIds::INTERNAL_ERROR,
-        TStringBuilder() << "Tx event " << txEvent.GetSeqNo() << " has invalid permissions of " << object.GetPath(),
-    };
-}
-
-TEvent MakeObjectEvent(const TTxEventObject& object, EEntityType entityType, EEventType eventType) {
-    return MakeEvent(object, eventType, entityType);
 }
 
 TEvent MakeDatabaseEvent(const TTxEvent& txEvent, EEventType eventType) {
@@ -92,16 +93,35 @@ TEvent MakeDatabaseEvent(const TTxEvent& txEvent, EEventType eventType) {
 
 }
 
+void AddPermissionsOfCreatedObjects(const TTxEvent& txEvent, THandledTxEvent& handled) {
+    THashMap<TString, const TTxEventObject*> objectById;
+    for (const auto& object : txEvent.GetObjects()) {
+        if (object.HasOwner()) {
+            objectById.emplace(MakeEntityId(object.GetPathId()), &object);
+        }
+    }
+
+    for (auto& event : handled.Events) {
+        const auto* object = objectById.FindPtr(event.GetEntity().GetId());
+        auto* permissions = object ? FindPermissions(event) : nullptr;
+        if (!permissions) {
+            continue;
+        }
+        permissions->SetOwner((*object)->GetOwner());
+        if (!permissions->MutableAcl()->ParseFromString((*object)->GetACL())) {
+            permissions->ClearAcl();
+            handled.NotSupportedChanges.push_back(MakeUnreadableGrantsReason(**object));
+        }
+    }
+}
+
 THandleResult HandleModifyPermissions(const TTxEvent& txEvent) {
     if (txEvent.ObjectsSize() == 0) {
         return MakeNoObjectError(txEvent, "object with changed permissions");
     }
-    const auto& object = txEvent.GetObjects(0);
-    if (object.GetIsServiceStream()) {
-        return THandledTxEvent{};
-    }
 
-    const bool isDatabase = IsDatabase(txEvent, object);
+    const auto& object = txEvent.GetObjects(0);
+    const bool isDatabase = object.GetPath() == txEvent.GetDatabase().GetPath();
     const auto entityType = FindEntityType(object.GetPathType());
     if (!isDatabase && !entityType) {
         return THandledTxEvent{.NotSupportedChanges = {
@@ -111,30 +131,25 @@ THandleResult HandleModifyPermissions(const TTxEvent& txEvent) {
 
     THandledTxEvent handled;
     const auto& request = txEvent.GetModifyScheme().GetModifyACL();
-    const bool areGrantsChanged = txEvent.GetIsResync() || !request.GetDiffACL().empty();
-    if (areGrantsChanged && !object.HasACL()) {
-        handled.NotSupportedChanges.push_back("the full list of grants is not recorded");
-    } else if (areGrantsChanged) {
-        auto changes = ParseGrants(txEvent, object);
-        if (!changes) {
-            return MakeInvalidPermissionsError(txEvent, object);
+    if (txEvent.GetIsResync() || !request.GetDiffACL().empty()) {
+        if (auto changes = ParseGrants(request.GetDiffACL(), object)) {
+            auto& event = handled.Events.emplace_back(isDatabase
+                ? MakeDatabaseEvent(txEvent, NKikimrReplicationSchemeEvents::DATABASE_GRANTS_ALTERED)
+                : MakeEvent(object, NKikimrReplicationSchemeEvents::GRANTS_ALTERED, *entityType));
+            auto& altered = isDatabase ? *event.MutableDatabaseGrantsAltered() : *event.MutableGrantsAltered();
+            altered.SetName(GetObjectName(object));
+            *altered.MutableChanges() = std::move(*changes);
+        } else {
+            handled.NotSupportedChanges.push_back(MakeUnreadableGrantsReason(object));
         }
-        auto& event = handled.Events.emplace_back(isDatabase
-            ? MakeDatabaseEvent(txEvent, NKikimrReplicationSchemeEvents::DATABASE_GRANTS_ALTERED)
-            : MakeObjectEvent(object, *entityType, NKikimrReplicationSchemeEvents::GRANTS_ALTERED));
-        auto& altered = isDatabase ? *event.MutableDatabaseGrantsAltered() : *event.MutableGrantsAltered();
-        altered.SetName(GetObjectName(object));
-        *altered.MutableChanges() = std::move(*changes);
     }
-
-    const auto& owner = txEvent.GetIsResync() ? object.GetOwner() : request.GetNewOwner();
-    if (!owner.empty()) {
+    if (txEvent.GetIsResync() || !request.GetNewOwner().empty()) {
         auto& event = handled.Events.emplace_back(isDatabase
             ? MakeDatabaseEvent(txEvent, NKikimrReplicationSchemeEvents::DATABASE_OWNER_ALTERED)
-            : MakeObjectEvent(object, *entityType, NKikimrReplicationSchemeEvents::OWNER_ALTERED));
+            : MakeEvent(object, NKikimrReplicationSchemeEvents::OWNER_ALTERED, *entityType));
         auto& altered = isDatabase ? *event.MutableDatabaseOwnerAltered() : *event.MutableOwnerAltered();
         altered.SetName(GetObjectName(object));
-        altered.MutableChanges()->SetOwner(owner);
+        altered.MutableChanges()->SetOwner(object.HasOwner() ? object.GetOwner() : request.GetNewOwner());
     }
     return handled;
 }

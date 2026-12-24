@@ -3,8 +3,8 @@
 #include "tx_event_objects.h"
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/directory.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/permissions.h>
 
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
@@ -50,11 +50,6 @@ bool IsHandled(const TOperationRule& rule, const THandledTxEvent& handled) {
         || !handled.NotSupportedChanges.empty();
 }
 
-bool HasGrantsOfCreatedObject(const NKikimrScheme::TTxEvent& txEvent) {
-    return txEvent.GetOperationType() != static_cast<ui32>(NKikimrSchemeOp::ESchemeOpModifyACL)
-        && !txEvent.GetModifyScheme().GetModifyACL().GetDiffACL().empty();
-}
-
 THandleResult ApplyRule(const TOperationRule& rule, const NKikimrScheme::TTxEvent& txEvent) {
     return rule.Rule == EOperationRule::Publish
         ? rule.Handler(txEvent)
@@ -77,9 +72,7 @@ THandleResult HandleTxEvent(const NKikimrScheme::TTxEvent& txEvent) {
         for (auto& event : MakeCreatedDirectories(txEvent)) {
             handled->Events.push_back(std::move(event));
         }
-        if (!handled->Events.empty() && HasGrantsOfCreatedObject(txEvent)) {
-            handled->NotSupportedChanges.push_back("grants given at creation are not published yet");
-        }
+        AddPermissionsOfCreatedObjects(txEvent, *handled);
     }
     return result;
 }

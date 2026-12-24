@@ -100,7 +100,10 @@ TEvent MakeGroupDropped(const TTxEvent& txEvent, const TString& group) {
     return event;
 }
 
-bool IsPasswordCleared(const TTxEvent& txEvent) {
+bool HasPassword(const TTxEvent& txEvent) {
+    if (txEvent.GetIsResync()) {
+        return txEvent.GetModifyScheme().GetAlterLogin().HasCreateUser();
+    }
     return AnyOf(txEvent.GetClearedFields(), [](const TString& field) {
         return field.StartsWith("AlterLogin.") && field.EndsWith("Password");
     });
@@ -110,7 +113,7 @@ bool IsPasswordCleared(const TTxEvent& txEvent) {
 
 THandleResult HandleAlterLogin(const TTxEvent& txEvent) {
     THandledTxEvent handled;
-    if (IsPasswordCleared(txEvent)) {
+    if (HasPassword(txEvent)) {
         handled.NotSupportedChanges.push_back("a password is never published");
     }
 
