@@ -724,6 +724,7 @@ Y_UNIT_TEST_SUITE(TClusterInfoTest) {
                 TTabletTypes::BackupController,
                 TTabletTypes::DbsController,
                 TTabletTypes::WasmCompileController,
+                TTabletTypes::DdlGateway,
             })
         {
             TClusterInfoPtr cluster(new TClusterInfo);
@@ -744,10 +745,10 @@ Y_UNIT_TEST_SUITE(TClusterInfoTest) {
                 // New tablet types are introduced by renaming one of these
                 // reserved values, which must force this classification test
                 // to be updated.
-                TTabletTypes::Reserved48,
                 TTabletTypes::Reserved49,
                 TTabletTypes::Reserved50,
                 TTabletTypes::Reserved51,
+                TTabletTypes::Reserved52,
             })
         {
             TClusterInfoPtr cluster(new TClusterInfo);

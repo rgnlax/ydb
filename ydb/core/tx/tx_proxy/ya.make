@@ -53,6 +53,7 @@ PEERDIR(
     ydb/core/tx/columnshard/flow_control_manager
     ydb/core/tx/data_events
     ydb/core/tx/datashard
+    ydb/core/tx/ddl_gateway/public
     ydb/core/tx/scheme_cache
     ydb/core/tx/schemeshard
     ydb/core/tx/tx_allocator

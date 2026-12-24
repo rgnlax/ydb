@@ -28,6 +28,7 @@ RECURSE(
     conveyor_composite
     coordinator
     datashard
+    ddl_gateway
     general_cache
     limiter
     locks

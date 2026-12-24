@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/session_actor/kqp_worker_common.h>
 #include <ydb/core/protos/auth.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/ddl_gateway/public/client.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/schemeshard_forced_compaction.h>
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
@@ -1142,7 +1143,7 @@ public:
                 if (UserToken) {
                     req->Record.SetUserSID(UserToken->GetUserSID());
                 }
-                ForwardToSchemeShard(std::move(req));
+                SendDdlToSchemeShard(std::move(req));
                 break;
             }
             case NKqpProto::TKqpSchemeOperation::kCompactTable: {
@@ -1160,7 +1161,7 @@ public:
                 if (UserToken) {
                     req->Record.SetUserSID(UserToken->GetUserSID());
                 }
-                ForwardToSchemeShard(std::move(req));
+                SendDdlToSchemeShard(std::move(req));
                 break;
             }
             default:
@@ -1174,6 +1175,7 @@ public:
         if (SchemePipeActorId_) {
             NTabletPipe::CloseClient(this->SelfId(), SchemePipeActorId_);
         }
+        NTabletPipe::CloseAndForgetClient(this->SelfId(), DdlGatewayClient);
 
         IActor::PassAway();
     }
@@ -1399,6 +1401,18 @@ public:
     }
 
     template<typename TEv>
+    void SendDdlToSchemeShard(std::unique_ptr<TEv>&& ev) {
+        if (!NDdlGateway::IsDdlGatewayEnabled()) {
+            return ForwardToSchemeShard(std::move(ev));
+        }
+
+        DdlGatewayClient = RegisterWithSameMailbox(NDdlGateway::CreateDdlGatewayClient(
+            SelfId(),
+            NDdlGateway::ESchemeShardConnection::Pipe,
+            MakeHolder<NDdlGateway::TEvDdlGateway::TEvForwardDdl>(SchemeShardTabletId, std::move(ev->Record))));
+    }
+
+    template<typename TEv>
     void ForwardToSchemeShard(std::unique_ptr<TEv>&& ev) {
         if (!SchemePipeActorId_) {
             Y_ABORT_UNLESS(SchemeShardTabletId);
@@ -1568,6 +1582,7 @@ private:
     TString TempDirName;
     ui64 TxId = 0;
     TActorId SchemePipeActorId_;
+    TActorId DdlGatewayClient;
     ui64 SchemeShardTabletId = 0;
     TIntrusivePtr<TUserRequestContext> RequestContext;
     const TMaybe<TString> RequestType;
