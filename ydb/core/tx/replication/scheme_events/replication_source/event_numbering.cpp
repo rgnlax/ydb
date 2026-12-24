@@ -45,15 +45,20 @@ ui64 MakeEventSeqNo(
     return (txEventSeqNo * MaxObjects + objectIndex) * MaxEventTypes + static_cast<ui64>(eventType);
 }
 
-TNumberEventsResult NumberEvents(const TTxEvent& txEvent, TVector<TEvent> events) {
+TNumberEventsResult NumberEvents(
+    const TTxEvent& txEvent,
+    TVector<TEvent> events,
+    ui64 firstObjectIndex)
+{
     const auto objectIndexes = IndexObjects(txEvent);
     TVector<TNumberedEvent> numbered;
     for (auto& event : events) {
         const auto* objectIndex = objectIndexes.FindPtr(event.GetEntity().GetId());
-        if (!objectIndex || *objectIndex >= MaxObjects) {
+        if (!objectIndex || firstObjectIndex + *objectIndex >= MaxObjects) {
             return MakeNumberingError(txEvent, event, "has no object for");
         }
-        const ui64 seqNo = MakeEventSeqNo(txEvent.GetSeqNo(), *objectIndex, event.GetEventType());
+        const ui64 seqNo = MakeEventSeqNo(
+            txEvent.GetSeqNo(), firstObjectIndex + *objectIndex, event.GetEventType());
         numbered.push_back({seqNo, std::move(event)});
     }
 

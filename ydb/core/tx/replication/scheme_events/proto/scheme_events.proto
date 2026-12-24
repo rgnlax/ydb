@@ -97,6 +97,23 @@ enum EEventType {
     PRIMARY_KEY_EXTENDED = 230;
     TABLE_TRUNCATED = 237;
     TABLE_MOVED = 238;
+    RESYNC_STARTED = 240;
+    RESYNC_FINISHED = 241;
+    DIRECTORY_UPSERTED = 303;
+    VIEW_UPSERTED = 311;
+    SEQUENCE_UPSERTED = 313;
+    COORDINATION_NODE_UPSERTED = 316;
+    RESOURCE_POOL_UPSERTED = 319;
+    EXTERNAL_DATA_SOURCE_UPSERTED = 326;
+    EXTERNAL_TABLE_UPSERTED = 329;
+    TABLE_UPSERTED = 332;
+    CHANGEFEED_UPSERTED = 337;
+    TOPIC_UPSERTED = 340;
+    SECRET_UPSERTED = 343;
+    STREAMING_QUERY_UPSERTED = 346;
+    TRANSFER_UPSERTED = 352;
+    ASYNC_REPLICATION_UPSERTED = 355;
+    INDEX_UPSERTED = 361;
 }
 
 message TEvent {
@@ -155,6 +172,23 @@ message TEvent {
         TPrimaryKeyExtended PrimaryKeyExtended = 230;
         TTableTruncated TableTruncated = 237;
         TTableMoved TableMoved = 238;
+        TResyncStarted ResyncStarted = 240;
+        TResyncFinished ResyncFinished = 241;
+        TDirectoryCreated DirectoryUpserted = 303;
+        TViewCreated ViewUpserted = 311;
+        TSequenceCreated SequenceUpserted = 313;
+        TCoordinationNodeCreated CoordinationNodeUpserted = 316;
+        TResourcePoolCreated ResourcePoolUpserted = 319;
+        TExternalDataSourceCreated ExternalDataSourceUpserted = 326;
+        TExternalTableCreated ExternalTableUpserted = 329;
+        TTableCreated TableUpserted = 332;
+        TChangefeedCreated ChangefeedUpserted = 337;
+        TTopicCreated TopicUpserted = 340;
+        TSecretCreated SecretUpserted = 343;
+        TStreamingQueryCreated StreamingQueryUpserted = 346;
+        TTransferCreated TransferUpserted = 352;
+        TAsyncReplicationCreated AsyncReplicationUpserted = 355;
+        TIndexCreated IndexUpserted = 361;
     }
 }
 
@@ -583,4 +617,14 @@ message TIndexAltered {
     optional TEntityRef Table = 10;
     optional NKikimrSchemeOp.EIndexType IndexType = 2;
     optional TIndexChanges Changes = 3;
+}
+
+message TResyncStarted {
+    optional uint64 ResyncId = 1;
+}
+
+message TResyncFinished {
+    optional uint64 ResyncId = 1;
+    optional uint64 UpsertedCount = 2;
+    repeated TEntityRef Vanished = 3;
 }

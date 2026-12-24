@@ -116,6 +116,10 @@ namespace TEvSchemeShard {
 
         EvReadTxEvents,
         EvTxEventsBatch,
+        EvStartTxEventResync,
+        EvTxEventResyncStarted,
+        EvReadResyncTxEvents,
+        EvResyncTxEventsBatch,
 
         EvEnd
     };
@@ -139,6 +143,18 @@ namespace TEvSchemeShard {
 
     struct TEvTxEventsBatch : public TEventPB<TEvTxEventsBatch,
         NKikimrScheme::TEvTxEventsBatch, EvTxEventsBatch> {};
+
+    struct TEvStartTxEventResync : public TEventPB<TEvStartTxEventResync,
+        NKikimrScheme::TEvStartTxEventResync, EvStartTxEventResync> {};
+
+    struct TEvTxEventResyncStarted : public TEventPB<TEvTxEventResyncStarted,
+        NKikimrScheme::TEvTxEventResyncStarted, EvTxEventResyncStarted> {};
+
+    struct TEvReadResyncTxEvents : public TEventPB<TEvReadResyncTxEvents,
+        NKikimrScheme::TEvReadResyncTxEvents, EvReadResyncTxEvents> {};
+
+    struct TEvResyncTxEventsBatch : public TEventPB<TEvResyncTxEventsBatch,
+        NKikimrScheme::TEvResyncTxEventsBatch, EvResyncTxEventsBatch> {};
 
     struct TEvProcessingResponse: public TEventPB<TEvProcessingResponse,
         NKikimrScheme::TEvProcessingResponse, EvProcessingResponse> {

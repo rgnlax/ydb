@@ -166,6 +166,40 @@ Y_UNIT_TEST_SUITE(TTxEventLogTest) {
         UNIT_ASSERT(!log.TakeChanges().Header.has_value());
     }
 
+    Y_UNIT_TEST(ShouldKeepEventsRegisteredAfterResyncIsStarted) {
+        // given
+        TTxEventLogSettings settings;
+        settings.MaxEntries = 1;
+        TTxEventLog log;
+        UNIT_ASSERT(log.RegisterTxEvent(MakeSampleTxEvent(101), settings).has_value());
+        UNIT_ASSERT(!log.RegisterTxEvent(MakeSampleTxEvent(102), settings).has_value());
+
+        // when
+        const ui64 resyncSeqNo = log.StartResync();
+        const auto next = log.RegisterTxEvent(MakeSampleTxEvent(103), settings);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(resyncSeqNo, 2u);
+        UNIT_ASSERT(!log.IsOverflowed());
+        UNIT_ASSERT(log.IsResyncRequired());
+        UNIT_ASSERT(next.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(next->GetSeqNo(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(log.GetStartSeqNo(), 3u);
+    }
+
+    Y_UNIT_TEST(ShouldMoveStartWhenOperationIsSkippedDuringResync) {
+        // given
+        TTxEventLog log;
+        const ui64 resyncSeqNo = log.StartResync();
+
+        // when
+        const bool skipped = log.SkipTxEvent();
+
+        // then
+        UNIT_ASSERT(skipped);
+        UNIT_ASSERT_GT(log.GetStartSeqNo(), resyncSeqNo + 1);
+    }
+
     Y_UNIT_TEST(ShouldReturnChangesOnceWhenTheyAreTaken) {
         // given
         TTxEventLogSettings settings;

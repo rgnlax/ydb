@@ -23,6 +23,32 @@ NKikimrScheme::TEvTxEventsBatch MakeBatch(const TVector<NKikimrScheme::TTxEvent>
     return batch;
 }
 
+NKikimrScheme::TEvTxEventResyncStarted MakeResyncStarted(ui64 resyncSeqNo) {
+    NKikimrScheme::TEvTxEventResyncStarted started;
+    started.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
+    started.SetResyncSeqNo(resyncSeqNo);
+    *started.MutableDatabase() = MakeTxEvent(0, NKikimrSchemeOp::ESchemeOpMkDir).GetDatabase();
+    return started;
+}
+
+NKikimrScheme::TEvResyncTxEventsBatch MakeResyncBatch(const TVector<NKikimrScheme::TTxEvent>& items, ui64 nextIndex) {
+    NKikimrScheme::TEvResyncTxEventsBatch batch;
+    batch.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
+    batch.SetNextIndex(nextIndex);
+    for (const auto& item : items) {
+        *batch.AddItems() = item;
+    }
+    return batch;
+}
+
+NKikimrScheme::TTxEventPath MakeVanished(ui64 localPathId, const TString& path) {
+    NKikimrScheme::TTxEventPath vanished;
+    vanished.MutablePathId()->SetOwnerId(SchemeShardId);
+    vanished.MutablePathId()->SetLocalId(localPathId);
+    vanished.SetPath(path);
+    return vanished;
+}
+
 NKikimrScheme::TEvTxEventsBatch MakeResyncRequired() {
     NKikimrScheme::TEvTxEventsBatch batch;
     batch.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
@@ -60,6 +86,12 @@ public:
 
     auto& GetSettings() {
         return Runtime.GetAppData().Icb->ReplicationControls.SchemeEvents;
+    }
+
+    void PushSuccessfulWrites(size_t count) {
+        for (size_t index = 0; index < count; ++index) {
+            TopicWriter->Results.Push(TOk{});
+        }
     }
 
     void WaitForReads(size_t count) {
@@ -232,20 +264,68 @@ Y_UNIT_TEST_SUITE_F(TReplicationSourceTest, TReplicationSourceFixture) {
         UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[1], 7u);
     }
 
-    Y_UNIT_TEST(ShouldNotConfirmAnythingWhenResyncIsRequired) {
+    Y_UNIT_TEST(ShouldPublishAllObjectsBetweenMarkersWhenResyncIsRequired) {
+        // given
+        SchemeShard->Batches.Push(MakeResyncRequired());
+        SchemeShard->StartedResyncs.Push(MakeResyncStarted(9));
+        auto first = MakeResyncBatch({MakeCreateIndexedTableTxEvent(0)}, 1);
+        *first.AddVanished() = MakeVanished(90, "/Root/vanished");
+        SchemeShard->ResyncBatches.Push(first);
+        auto last = MakeResyncBatch({MakeCreatePoolTxEvent(0)}, 2);
+        last.SetFinished(true);
+        SchemeShard->ResyncBatches.Push(last);
+        PushSuccessfulWrites(5);
+
+        // when
+        StartReplicationSource();
+        WaitForReads(2);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(TopicWriter->Writes.size(), 5u);
+        UNIT_ASSERT_VALUES_EQUAL(TopicWriter->Writes[0].Event.GetResyncStarted().GetResyncId(), 9u);
+        UNIT_ASSERT(TopicWriter->Writes[1].Event.HasTableUpserted());
+        UNIT_ASSERT(TopicWriter->Writes[2].Event.HasIndexUpserted());
+        UNIT_ASSERT(TopicWriter->Writes[3].Event.HasResourcePoolUpserted());
+        const auto& finished = TopicWriter->Writes[4].Event.GetResyncFinished();
+        UNIT_ASSERT_VALUES_EQUAL(finished.GetResyncId(), 9u);
+        UNIT_ASSERT_VALUES_EQUAL(finished.GetUpsertedCount(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(finished.VanishedSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(finished.GetVanished(0).GetId(), "41:90");
+        for (size_t index = 1; index < TopicWriter->Writes.size(); ++index) {
+            UNIT_ASSERT_LT(TopicWriter->Writes[index - 1].SeqNo, TopicWriter->Writes[index].SeqNo);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ResyncReads[1].second, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[1], 9u);
+        UNIT_ASSERT(!SchemeShard->ResyncCompletedFlags[0]);
+        UNIT_ASSERT(SchemeShard->ResyncCompletedFlags[1]);
+    }
+
+    Y_UNIT_TEST(ShouldStartNewResyncWithGreaterSeqNosWhenPreviousOneIsLost) {
         // given
         SchemeShard->Batches.Push(MakeResyncRequired());
         SchemeShard->Batches.Push(MakeResyncRequired());
+        SchemeShard->StartedResyncs.Push(MakeResyncStarted(9));
+        SchemeShard->StartedResyncs.Push(MakeResyncStarted(10));
+        NKikimrScheme::TEvResyncTxEventsBatch lost;
+        lost.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+        SchemeShard->ResyncBatches.Push(lost);
+        auto last = MakeResyncBatch({MakeCreatePoolTxEvent(0)}, 1);
+        last.SetFinished(true);
+        SchemeShard->ResyncBatches.Push(last);
+        PushSuccessfulWrites(4);
 
         // when
         StartReplicationSource();
         WaitForReads(3);
 
         // then
-        UNIT_ASSERT(TopicWriter->Writes.empty());
-        for (const ui64 confirmedSeqNo : SchemeShard->ConfirmedSeqNos) {
-            UNIT_ASSERT_VALUES_EQUAL(confirmedSeqNo, 0u);
-        }
+        UNIT_ASSERT_VALUES_EQUAL(TopicWriter->Writes.size(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(TopicWriter->Writes[0].Event.GetResyncStarted().GetResyncId(), 9u);
+        UNIT_ASSERT_VALUES_EQUAL(TopicWriter->Writes[1].Event.GetResyncStarted().GetResyncId(), 10u);
+        UNIT_ASSERT_LT(TopicWriter->Writes[0].SeqNo, TopicWriter->Writes[1].SeqNo);
+        UNIT_ASSERT(TopicWriter->Writes[3].Event.HasResyncFinished());
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[1], 0u);
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[2], 10u);
     }
 
     Y_UNIT_TEST(ShouldNotReadWhenDisabled) {
