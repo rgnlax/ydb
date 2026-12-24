@@ -9,11 +9,13 @@ IF (SANITIZER_TYPE)
 ENDIF()
 
 PEERDIR(
+    library/cpp/testing/hook
     library/cpp/testing/unittest
     ydb/core/testlib/pg
     ydb/core/tx/replication/controller
     ydb/core/tx/replication/ut_helpers
     ydb/core/tx/schemeshard/ut_helpers
+    ydb/library/aws_init
     ydb/public/sdk/cpp/src/client/import
     ydb/public/sdk/cpp/src/client/query
     ydb/public/sdk/cpp/src/client/scheme

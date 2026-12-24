@@ -5,11 +5,13 @@
 #include <ydb/core/tx/replication/controller/dst_remover.h>
 #include <ydb/core/tx/replication/controller/private_events.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/library/aws_init/aws.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/import/import.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
+#include <library/cpp/testing/hook/hook.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/vector.h>
@@ -17,6 +19,14 @@
 namespace NKikimr::NDdlGateway {
 
 namespace {
+
+Y_TEST_HOOK_BEFORE_RUN(InitAwsAPI) {
+    NKikimr::InitAwsAPI();
+}
+
+Y_TEST_HOOK_AFTER_RUN(ShutdownAwsAPI) {
+    NKikimr::ShutdownAwsAPI();
+}
 
 constexpr ui64 UnknownSchemeShardId = 72057594046679999ull;
 
