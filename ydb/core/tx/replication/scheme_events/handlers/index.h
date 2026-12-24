@@ -10,6 +10,11 @@ NKikimrReplicationSchemeEvents::TEvent MakeIndexCreated(
     const NKikimrScheme::TTxEventObject& table,
     const NKikimrSchemeOp::TIndexDescription& index);
 
+NKikimrReplicationSchemeEvents::TEvent MakeIndexDropped(
+    const NKikimrScheme::TTxEvent& txEvent,
+    const NKikimrScheme::TTxEventObject& index);
+
+THandleResult HandleAlterIndexTable(const NKikimrScheme::TTxEvent& txEvent);
 THandleResult HandleApplyIndexBuild(const NKikimrScheme::TTxEvent& txEvent);
 THandleResult HandleMoveIndex(const NKikimrScheme::TTxEvent& txEvent);
 THandleResult HandleDropIndex(const NKikimrScheme::TTxEvent& txEvent);

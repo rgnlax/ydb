@@ -1,3 +1,4 @@
+#include "column_constraints.h"
 #include "index.h"
 
 #include <ydb/core/base/table_index.h>
@@ -87,18 +88,6 @@ NKikimrReplicationSchemeEvents::TIndexDefinition MakeIndexDefinition(const NKiki
     return definition;
 }
 
-TEvent MakeIndexDropped(const TTxEvent& txEvent, const TTxEventObject& index) {
-    auto event = MakeEvent(
-        index, NKikimrReplicationSchemeEvents::INDEX_DROPPED, NKikimrReplicationSchemeEvents::ENTITY_TYPE_INDEX);
-    auto& dropped = *event.MutableIndexDropped();
-    dropped.SetName(GetObjectName(index));
-    *dropped.MutableTable() = MakeTableRefOf(txEvent, index);
-    if (index.HasIndexType()) {
-        dropped.SetIndexType(index.GetIndexType());
-    }
-    return event;
-}
-
 TEvent MakeIndexRenamed(const TTxEvent& txEvent, const TTxEventObject& index) {
     auto event = MakeEvent(
         index, NKikimrReplicationSchemeEvents::INDEX_RENAMED, NKikimrReplicationSchemeEvents::ENTITY_TYPE_INDEX);
@@ -129,12 +118,18 @@ THandleResult MakeDescribedIndexCreated(const TTxEvent& txEvent, const TTxEventO
     return THandledTxEvent{.Events = {MakeIndexCreated(txEvent, table, *index)}};
 }
 
-const TTxEventObject* FindMainTable(const TTxEvent& txEvent) {
-    return FindIfPtr(txEvent.GetObjects(), [&](const auto& object) {
-        return IsMainTable(txEvent, object);
-    });
 }
 
+TEvent MakeIndexDropped(const TTxEvent& txEvent, const TTxEventObject& index) {
+    auto event = MakeEvent(
+        index, NKikimrReplicationSchemeEvents::INDEX_DROPPED, NKikimrReplicationSchemeEvents::ENTITY_TYPE_INDEX);
+    auto& dropped = *event.MutableIndexDropped();
+    dropped.SetName(GetObjectName(index));
+    *dropped.MutableTable() = MakeTableRefOf(txEvent, index);
+    if (index.HasIndexType()) {
+        dropped.SetIndexType(index.GetIndexType());
+    }
+    return event;
 }
 
 TEvent MakeIndexCreated(
@@ -158,8 +153,7 @@ TEvent MakeIndexCreated(
 THandleResult HandleApplyIndexBuild(const TTxEvent& txEvent) {
     const TString& indexName = txEvent.GetModifyScheme().GetApplyIndexBuild().GetIndexName();
     if (indexName.empty()) {
-        return THandledTxEvent{.NotSupportedChanges = {
-            "column_constraints_changed is not published yet for a new column with a default"}};
+        return HandleApplyColumnBuild(txEvent);
     }
     const auto* table = FindMainTable(txEvent);
     if (IsServiceIndex(indexName) || !table) {
@@ -194,6 +188,40 @@ THandleResult HandleMoveIndex(const TTxEvent& txEvent) {
     }
     handled.Events.push_back(std::move(std::get<THandledTxEvent>(created).Events[0]));
     return handled;
+}
+
+THandleResult HandleAlterIndexTable(const TTxEvent& txEvent) {
+    const auto* index = FindObject(txEvent, NKikimrSchemeOp::EPathTypeTableIndex);
+    if (!index) {
+        return THandledTxEvent{.NotSupportedChanges = {"the altered object is neither a row table nor an index"}};
+    }
+
+    NKikimrReplicationSchemeEvents::TIndexChanges changes;
+    const auto& config = txEvent.GetModifyScheme().GetAlterTable().GetPartitionConfig();
+    if (config.HasPartitioningPolicy()) {
+        *changes.MutablePartitioningPolicy() = config.GetPartitioningPolicy();
+    }
+    *changes.MutableFollowerGroups() = config.GetFollowerGroups();
+    if (config.HasFollowerCount()) {
+        changes.SetFollowerCount(config.GetFollowerCount());
+    }
+    if (config.HasCrossDataCenterFollowerCount()) {
+        changes.SetCrossDataCenterFollowerCount(config.GetCrossDataCenterFollowerCount());
+    }
+    if (changes.ByteSizeLong() == 0) {
+        return THandledTxEvent{.NotSupportedChanges = {"index_altered does not carry this setting yet"}};
+    }
+
+    auto event = MakeEvent(
+        *index, NKikimrReplicationSchemeEvents::INDEX_ALTERED, NKikimrReplicationSchemeEvents::ENTITY_TYPE_INDEX);
+    auto& altered = *event.MutableIndexAltered();
+    altered.SetName(GetObjectName(*index));
+    *altered.MutableTable() = MakeTableRefOf(txEvent, *index);
+    if (index->HasIndexType()) {
+        altered.SetIndexType(index->GetIndexType());
+    }
+    altered.MutableChanges()->Swap(&changes);
+    return THandledTxEvent{.Events = {std::move(event)}};
 }
 
 THandleResult HandleDropIndex(const TTxEvent& txEvent) {
