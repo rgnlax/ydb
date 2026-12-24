@@ -12,8 +12,9 @@ SRCS(
     dispatcher_ut.cpp
     event_numbering_ut.cpp
     metadata_ut.cpp
-    table_objects_ut.cpp
     replication_source_ut.cpp
+    table_changes_ut.cpp
+    table_objects_ut.cpp
 )
 
 YQL_LAST_ABI_VERSION()
