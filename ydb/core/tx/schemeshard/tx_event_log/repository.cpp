@@ -31,13 +31,14 @@ TLoadEventLogResult TTxEventLogRepository::LoadEventLogHeader(NIceDb::TNiceDb& d
 TReadEventBatchResult TTxEventLogRepository::ReadEventBatch(
     NIceDb::TNiceDb& db,
     ui64 fromSeqNo,
-    ui64 maxBatchSize) const
+    ui64 maxBatchSize,
+    ui64 maxBatchBytes) const
 {
     const ui64 effectiveFrom = std::max<ui64>(1, fromSeqNo);
     const ui64 itemLimit = std::max<ui64>(1, maxBatchSize);
 
     auto range = db.Table<Schema::TxEventLog>().GreaterOrEqual(effectiveFrom);
-    if (!range.Precharge(itemLimit)) {
+    if (!range.Precharge(itemLimit, maxBatchBytes)) {
         return {false, {}};
     }
 
@@ -47,10 +48,16 @@ TReadEventBatchResult TTxEventLogRepository::ReadEventBatch(
     }
 
     TVector<NKikimrScheme::TTxEvent> events;
+    ui64 batchBytes = 0;
     while (!rowset.EndOfSet() && events.size() < itemLimit) {
         const ui64 seqNo = rowset.GetValue<Schema::TxEventLog::SeqNo>();
+        const TString record = rowset.GetValue<Schema::TxEventLog::Record>();
+        batchBytes += record.size();
+        if (!events.empty() && batchBytes > maxBatchBytes) {
+            break;
+        }
         NKikimrScheme::TTxEvent event;
-        Y_ENSURE(event.ParseFromString(rowset.GetValue<Schema::TxEventLog::Record>()));
+        Y_ENSURE(event.ParseFromString(record));
         event.SetSeqNo(seqNo);
         events.push_back(std::move(event));
 

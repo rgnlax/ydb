@@ -4,6 +4,8 @@
 #include "schemeshard__pipe_messages.h"
 #include "schemeshard_tx_infly.h"
 
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
+
 #include <optional>
 #include <util/generic/set.h>
 
@@ -15,6 +17,8 @@ struct TOperation: TSimpleRefCount<TOperation> {
     const TTxId TxId;
     ui32 PreparedParts = 0;
     TVector<ISubOperation::TPtr> Parts;
+    TVector<ui32> RequestIndexByPart;
+    TVector<NKikimrScheme::TTxEventRequest> TxEventRequests;
 
     THashSet<TActorId> Subscribers;
     THashSet<TTxId> DependentOperations;

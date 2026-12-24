@@ -4215,6 +4215,10 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
+        if (!Self->TxEventLogService->LoadRequests(db)) {
+            return false;
+        }
+
         // Read olap stores
         {
             auto rowset = db.Table<Schema::OlapStores>().Select();
