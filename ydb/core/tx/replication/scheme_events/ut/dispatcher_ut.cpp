@@ -134,6 +134,35 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         UNIT_ASSERT(handled.NotSupportedChanges.empty());
     }
 
+    Y_UNIT_TEST(ShouldPublishNeitherReplicaNorItsDirectories) {
+        // given
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateTable);
+        AddObject(txEvent, 41, "/Root/dir", NKikimrSchemeOp::EPathTypeDir, NSchemeShard::TxMkDir);
+        AddObject(txEvent, 42, "/Root/dir/replica", NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxCreateTable)
+            .SetIsServiceTable(true);
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+    }
+
+    Y_UNIT_TEST(ShouldPublishNothingWhenServiceTableOfDatabaseIsCreated) {
+        // given
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateTable);
+        AddObject(txEvent, 41, "/Root/.metadata", NKikimrSchemeOp::EPathTypeDir, NSchemeShard::TxMkDir);
+        AddObject(
+            txEvent, 42, "/Root/.metadata/statistics", NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxCreateTable);
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
+    }
+
     Y_UNIT_TEST(ShouldPublishTableWhenUserTableIsCopied) {
         // given
         auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables);
@@ -235,9 +264,11 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         UNIT_ASSERT(handled.NotSupportedChanges.empty());
     }
 
-    Y_UNIT_TEST(ShouldReportNotSupportedWhenColumnBuildIsApplied) {
+    Y_UNIT_TEST(ShouldReportNotSupportedWhenAppliedBuildDoesNotNameColumn) {
         // given
-        const auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
+        DescribeIndexedTable(AddObject(
+            txEvent, 42, TablePath, NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxFinalizeBuildIndex));
 
         // when
         const auto handled = HandleSuccessfully(txEvent);

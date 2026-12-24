@@ -4,6 +4,8 @@
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/tx/replication/scheme_events/tx_event_objects.h>
 
+#include <util/generic/is_in.h>
+
 namespace NKikimr::NReplication::NSchemeEvents {
 
 namespace {
@@ -22,7 +24,14 @@ bool HasFixedPartitionCount(const NKikimrPQ::TPQTabletConfig& config) {
 }
 
 bool IsReplicaTopic(const TTxEventObject& topic) {
-    return topic.GetDescription().GetPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
+    const auto& config = topic.GetDescription().GetPersQueueGroup().GetPQTabletConfig();
+    return config.GetPartitionConfig().HasMirrorFrom() || !config.GetReplicationSourceConsumer().empty();
+}
+
+bool IsTopicOfSchemeEvents(const TTxEvent& txEvent, const TTxEventObject& topic) {
+    TStringBuf path = topic.GetPath();
+    return path.SkipPrefix(txEvent.GetDatabase().GetPath())
+        && IsIn({"/scheme_events_outbox", "/scheme_events_gateway"}, path);
 }
 
 void SetConfig(TTopicSettings& settings, const NKikimrPQ::TPQTabletConfig& config) {
@@ -115,6 +124,9 @@ THandleResult HandleTopic(const TTxEvent& txEvent) {
     const auto* topic = FindObject(txEvent, NKikimrSchemeOp::EPathTypePersQueueGroup);
     if (!topic) {
         return MakeNoObjectError(txEvent, "topic");
+    }
+    if (IsTopicOfSchemeEvents(txEvent, *topic)) {
+        return THandledTxEvent{};
     }
     if (HasTxType(*topic, NSchemeShard::TxDropPQGroup)) {
         auto event = MakeTopicEvent(*topic, NKikimrReplicationSchemeEvents::TOPIC_DROPPED);

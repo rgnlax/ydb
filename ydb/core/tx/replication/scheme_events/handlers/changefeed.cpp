@@ -14,10 +14,21 @@ using NKikimrReplicationSchemeEvents::TEvent;
 using NKikimrScheme::TTxEvent;
 using NKikimrScheme::TTxEventObject;
 
+const char* const NotPublishedForIndexes = "events of changefeeds are not published yet for index tables";
 const char* const NotCarriedSettings = "changefeed_created does not carry compression and topic settings yet";
 
 TEvent MakeChangefeedEvent(const TTxEventObject& object, NKikimrReplicationSchemeEvents::EEventType type) {
     return MakeEvent(object, type, NKikimrReplicationSchemeEvents::ENTITY_TYPE_CHANGEFEED);
+}
+
+bool IsServiceChangefeed(const TTxEvent& txEvent, const TTxEventObject& stream) {
+    const auto* table = FindParent(txEvent, stream);
+    return stream.GetIsServiceStream() || (table && table->GetIsServiceTable());
+}
+
+bool IsOnIndexTable(const TTxEvent& txEvent, const TTxEventObject& stream) {
+    const auto* table = FindParent(txEvent, stream);
+    return table && table->GetParentPathType() == NKikimrSchemeOp::EPathTypeTableIndex;
 }
 
 const NKikimrSchemeOp::TCdcStreamDescription* FindDescription(const TTxEventObject& table, const TString& streamName) {
@@ -48,15 +59,15 @@ THandleResult HandleCreateChangefeed(const TTxEvent& txEvent) {
     if (!stream) {
         return MakeNoObjectError(txEvent, "changefeed");
     }
-    if (stream->GetIsServiceStream()) {
+    if (IsServiceChangefeed(txEvent, *stream)) {
         return THandledTxEvent{};
+    }
+    if (IsOnIndexTable(txEvent, *stream)) {
+        return THandledTxEvent{.NotSupportedChanges = {NotPublishedForIndexes}};
     }
     const auto* table = FindParent(txEvent, *stream);
     if (!table) {
         return MakeNoObjectError(txEvent, "table of a changefeed");
-    }
-    if (table->GetParentPathType() == NKikimrSchemeOp::EPathTypeTableIndex) {
-        return THandledTxEvent{.NotSupportedChanges = {"changefeed_created is not published yet for index tables"}};
     }
     const auto* description = FindDescription(*table, GetObjectName(*stream));
     if (!description) {
@@ -76,8 +87,11 @@ THandleResult HandleAlterChangefeed(const TTxEvent& txEvent) {
     if (!stream) {
         return MakeNoObjectError(txEvent, "changefeed");
     }
-    if (stream->GetIsServiceStream() || !txEvent.GetModifyScheme().GetAlterCdcStream().HasDisable()) {
+    if (IsServiceChangefeed(txEvent, *stream) || !txEvent.GetModifyScheme().GetAlterCdcStream().HasDisable()) {
         return THandledTxEvent{};
+    }
+    if (IsOnIndexTable(txEvent, *stream)) {
+        return THandledTxEvent{.NotSupportedChanges = {NotPublishedForIndexes}};
     }
 
     auto event = MakeChangefeedEvent(*stream, NKikimrReplicationSchemeEvents::CHANGEFEED_ALTERED);
@@ -91,7 +105,11 @@ THandleResult HandleAlterChangefeed(const TTxEvent& txEvent) {
 THandleResult HandleDropChangefeed(const TTxEvent& txEvent) {
     THandledTxEvent handled;
     for (const auto& object : txEvent.GetObjects()) {
-        if (object.GetPathType() != NKikimrSchemeOp::EPathTypeCdcStream || object.GetIsServiceStream()) {
+        if (object.GetPathType() != NKikimrSchemeOp::EPathTypeCdcStream || IsServiceChangefeed(txEvent, object)) {
+            continue;
+        }
+        if (IsOnIndexTable(txEvent, object)) {
+            handled.NotSupportedChanges.push_back(NotPublishedForIndexes);
             continue;
         }
         auto& event = handled.Events.emplace_back(

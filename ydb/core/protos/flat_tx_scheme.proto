@@ -493,6 +493,7 @@ message TTxEventObject {
     optional bool IsServiceTable = 10;
     optional bool IsServiceStream = 11;
     optional NKikimrSchemeOp.EIndexType IndexType = 12;
+    optional bool IsServiceObject = 13;
 }
 
 message TTxEvent {

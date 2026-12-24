@@ -28,20 +28,25 @@ bool IsPartOfTable(const NKikimrScheme::TTxEventObject& object) {
         || object.GetParentPathType() == NKikimrSchemeOp::EPathTypeTableIndex;
 }
 
-bool HasOnlyServiceTables(const NKikimrScheme::TTxEvent& txEvent) {
-    const auto& objects = txEvent.GetObjects();
-    return AnyOf(objects, [](const auto& object) { return object.GetIsServiceTable(); })
-        && AllOf(objects, [](const auto& object) { return object.GetIsServiceTable() || IsPartOfTable(object); });
+bool IsServiceObject(const NKikimrScheme::TTxEvent& txEvent, const NKikimrScheme::TTxEventObject& object) {
+    return object.GetIsServiceTable()
+        || object.GetIsServiceObject()
+        || (object.GetPathType() != NKikimrSchemeOp::EPathTypeResourcePool && IsServicePath(txEvent, object.GetPath()));
 }
 
-bool HasOnlyTemporaryObjects(const NKikimrScheme::TTxEvent& txEvent) {
-    return txEvent.ObjectsSize() > 0 && AllOf(txEvent.GetObjects(), [&](const auto& object) {
-        return IsTemporaryPath(txEvent, object.GetPath());
+bool HasOnlyServiceObjects(const NKikimrScheme::TTxEvent& txEvent) {
+    const auto isService = [&](const auto& object) {
+        return IsServiceObject(txEvent, object);
+    };
+    return AnyOf(txEvent.GetObjects(), isService) && AllOf(txEvent.GetObjects(), [&](const auto& object) {
+        return isService(object) || IsPartOfTable(object);
     });
 }
 
-bool HasNothingToPublish(const NKikimrScheme::TTxEvent& txEvent) {
-    return txEvent.GetAborted() || HasOnlyServiceTables(txEvent) || HasOnlyTemporaryObjects(txEvent);
+bool IsHandled(const TOperationRule& rule, const THandledTxEvent& handled) {
+    return rule.Handler == &HandleOnlyDirectories
+        || !handled.Events.empty()
+        || !handled.NotSupportedChanges.empty();
 }
 
 THandleResult ApplyRule(const TOperationRule& rule, const NKikimrScheme::TTxEvent& txEvent) {
@@ -57,12 +62,12 @@ THandleResult HandleTxEvent(const NKikimrScheme::TTxEvent& txEvent) {
     if (!rule) {
         return MakeUnknownOperationError(txEvent);
     }
-    if (rule->Rule == EOperationRule::Skip || HasNothingToPublish(txEvent)) {
+    if (rule->Rule == EOperationRule::Skip || txEvent.GetAborted() || HasOnlyServiceObjects(txEvent)) {
         return THandledTxEvent{};
     }
 
     auto result = ApplyRule(*rule, txEvent);
-    if (auto* handled = std::get_if<THandledTxEvent>(&result)) {
+    if (auto* handled = std::get_if<THandledTxEvent>(&result); handled && IsHandled(*rule, *handled)) {
         for (auto& event : MakeCreatedDirectories(txEvent)) {
             handled->Events.push_back(std::move(event));
         }
