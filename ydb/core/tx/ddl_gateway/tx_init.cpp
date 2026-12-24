@@ -38,8 +38,8 @@ public:
         }
         InterruptedIntents = std::move(intents.TxIdToIntent);
         Self->TxEventLog = std::move(header.Log);
-        if (Self->JournalDatabase) {
-            Self->TxEventLog.StartGeneration(Self->Executor()->Generation());
+        if (!Self->JournalDatabase) {
+            Self->TxEventLog.SkipTxEvent();
             Self->TxEventLogRepository.SaveLogChanges(db, Self->TxEventLog);
         }
         return true;
@@ -58,7 +58,9 @@ void TDdlGateway::TTxInitSchema::Complete(const TActorContext& ctx) {
 }
 
 void TDdlGateway::OnActivateExecutor(const TActorContext& ctx) {
-    JournalDatabase = AppData(ctx)->DdlGatewayConfig.GetJournalDatabase();
+    if (AppData(ctx)->FeatureFlags.GetEnableDdlGateway()) {
+        JournalDatabase = AppData(ctx)->DdlGatewayConfig.GetJournalDatabase();
+    }
     Execute(new TTxInitSchema(this), ctx);
 }
 

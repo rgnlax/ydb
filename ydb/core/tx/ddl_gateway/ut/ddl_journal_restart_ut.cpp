@@ -20,7 +20,10 @@ public:
         : Env(Runtime, TTestEnvOptions().EnableDdlGateway(true))
         , Owner(Runtime.AllocateEdgeActor())
     {
-        Runtime.GetAppData().DdlGatewayConfig.SetJournalDatabase("/MyRoot");
+    }
+
+    void SetJournalDatabase(const TString& database) {
+        Runtime.GetAppData().DdlGatewayConfig.SetJournalDatabase(database);
         RebootGateway();
     }
 
@@ -28,18 +31,18 @@ public:
         RebootTablet(Runtime, MakeDdlGatewayID(), Runtime.AllocateEdgeActor());
     }
 
-    void SendMkDir(ui64 txId, const TString& name) {
+    void SendMkDir(ui64 txId, const TString& name, const TString& workingDir = "/MyRoot", ui64 schemeShardId = TTestTxConfig::SchemeShard) {
         NKikimrScheme::TEvModifySchemeTransaction ddl;
         ddl.SetTxId(txId);
-        ddl.SetTabletId(TTestTxConfig::SchemeShard);
+        ddl.SetTabletId(schemeShardId);
         auto& modifyScheme = *ddl.AddTransaction();
-        modifyScheme.SetWorkingDir("/MyRoot");
+        modifyScheme.SetWorkingDir(workingDir);
         modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpMkDir);
         modifyScheme.MutableMkDir()->SetName(name);
         Runtime.Register(CreateDdlGatewayClient(
             Owner,
             ESchemeShardConnection::Pipe,
-            MakeHolder<TEvDdlGateway::TEvForwardDdl>(TTestTxConfig::SchemeShard, std::move(ddl))));
+            MakeHolder<TEvDdlGateway::TEvForwardDdl>(schemeShardId, std::move(ddl))));
     }
 
     NKikimrScheme::TEvTxEventsBatch ReadTxEvents(ui64 fromSeqNo) {
@@ -59,6 +62,7 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
     Y_UNIT_TEST(ShouldRecordDdlOnceWhenGatewayRestartsBeforeOutcomeIsSaved) {
         // given
         TDdlJournalStand stand;
+        stand.SetJournalDatabase("/MyRoot");
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> results(stand.Runtime);
         stand.SendMkDir(1000, "applied");
         stand.Runtime.WaitFor("a result of SchemeShard", [&] { return !results.empty(); });
@@ -78,6 +82,7 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
     Y_UNIT_TEST(ShouldNotRecordDdlWhenGatewayRestartsBeforeSendingIt) {
         // given
         TDdlJournalStand stand;
+        stand.SetJournalDatabase("/MyRoot");
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> requests(stand.Runtime);
         stand.SendMkDir(1000, "lost");
         stand.Runtime.WaitFor("a request to SchemeShard", [&] { return !requests.empty(); });
@@ -97,6 +102,7 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
     Y_UNIT_TEST(ShouldNotRecordDdlWhenSchemeShardRejectsIt) {
         // given
         TDdlJournalStand stand;
+        stand.SetJournalDatabase("/MyRoot");
         stand.SendMkDir(1000, "existing");
         stand.ReadTxEvents(1);
 
@@ -108,6 +114,39 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         const auto batch = stand.ReadTxEvents(2);
         UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1002u);
+    }
+
+    Y_UNIT_TEST(ShouldRecordDdlOfDatabaseWithItsOwnSchemeShard) {
+        // given
+        TDdlJournalStand stand;
+        TestCreateExtSubDomain(stand.Runtime, 100, "/MyRoot", R"(Name: "USER_0")");
+        stand.Env.TestWaitNotification(stand.Runtime, 100);
+        TestAlterExtSubDomain(stand.Runtime, 101, "/MyRoot", R"(
+            Name: "USER_0"
+            ExternalSchemeShard: true
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+            StoragePools {
+                Name: "pool-1"
+                Kind: "pool-kind-1"
+            }
+        )");
+        stand.Env.TestWaitNotification(stand.Runtime, 101);
+        ui64 schemeShardId = 0;
+        TestDescribeResult(DescribePath(stand.Runtime, "/MyRoot/USER_0"), {NLs::ExtractTenantSchemeshard(&schemeShardId)});
+        stand.SetJournalDatabase("/MyRoot/USER_0");
+
+        // when
+        stand.SendMkDir(1000, "root_directory");
+        stand.SendMkDir(1001, "directory", "/MyRoot/USER_0", schemeShardId);
+
+        // then
+        const auto batch = stand.ReadTxEvents(1);
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetDatabase().GetPath(), "/MyRoot/USER_0");
     }
 }
 

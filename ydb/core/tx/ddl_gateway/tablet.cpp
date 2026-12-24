@@ -34,9 +34,14 @@ bool IsRunningDatabase(const TNavigate::TEntry& entry) {
     if (entry.Status != TNavigate::EStatus::Ok || !entry.DomainInfo) {
         return false;
     }
-    const bool isRoot = entry.TableId.PathId == entry.DomainInfo->DomainKey;
-    const bool hasOwnTablets = entry.Kind != TNavigate::KindExtSubdomain || entry.DomainInfo->Params.HasSchemeShard();
-    return isRoot && hasOwnTablets;
+    switch (entry.Kind) {
+        case TNavigate::KindExtSubdomain:
+            return entry.DomainInfo->Params.HasSchemeShard();
+        case TNavigate::KindSubdomain:
+            return true;
+        default:
+            return entry.Path.size() == 1;
+    }
 }
 
 }

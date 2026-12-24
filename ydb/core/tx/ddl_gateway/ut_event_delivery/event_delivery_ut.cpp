@@ -44,12 +44,12 @@ public:
         auto& appData = runtime.GetAppData();
         appData.DdlGatewayConfig.SetJournalDatabase(Database);
         appData.SchemeEventsSenderFactory = NReplication::NSchemeEvents::CreateSchemeEventsSender;
+        appData.FeatureFlags.SetEnableDdlGateway(true);
         CreateTestBootstrapper(
             runtime,
             CreateTestTabletInfo(MakeDdlGatewayID(), TTabletTypes::DdlGateway),
             &CreateDdlGateway);
         GetGatewayGeneration();
-        appData.FeatureFlags.SetEnableDdlGateway(true);
     }
 
     ~TEventDeliveryStand() {
