@@ -40,7 +40,7 @@ TListedObject MakeListedObject(const TString& parentPath, const NKikimrSchemeOp:
     listed.Object.SetPath(parentPath + "/" + child.GetName());
     listed.Object.SetPathType(child.GetPathType());
     TPathId(child.GetSchemeshardId(), child.GetPathId()).ToProto(listed.Object.MutablePathId());
-    listed.ParentLocalPathId = child.GetParentPathId();
+    listed.CreateTxId = child.GetCreateTxId();
     return listed;
 }
 

@@ -9,9 +9,12 @@
 #include <ydb/core/tx/ddl_gateway/public/client.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/api/protos/ydb_import.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <library/cpp/testing/unittest/tests_data.h>
 
 #include <util/generic/set.h>
 #include <util/string/builder.h>
@@ -94,12 +97,13 @@ public:
             MakeHolder<TEvDdlGateway::TEvForwardDdl>(schemeShardId, std::move(ddl))));
     }
 
-    void SendImport(ui64 txId) {
+    void SendImport(ui64 txId, ui16 s3Port) {
+        Runtime.SetFastSimulatedTime(false);
         NKikimrImport::TEvCreateImportRequest ddl;
         ddl.SetTxId(txId);
         ddl.SetDatabaseName("/MyRoot");
         auto& settings = *ddl.MutableRequest()->MutableImportFromS3Settings();
-        settings.set_endpoint("localhost:1");
+        settings.set_endpoint(TStringBuilder() << "localhost:" << s3Port);
         settings.set_scheme(Ydb::Import::ImportFromS3Settings::HTTP);
         settings.set_bucket("bucket");
         auto& item = *settings.add_items();
@@ -590,6 +594,10 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
 
     Y_UNIT_TEST_TWIN(ShouldRequireResyncWhenImportIsFinished, GatewayIsRestarted) {
         // given
+        TPortManager portManager;
+        const ui16 s3Port = portManager.GetPort();
+        NWrappers::NTestHelpers::TS3Mock emptyS3({}, NWrappers::NTestHelpers::TS3Mock::TSettings(s3Port));
+        UNIT_ASSERT(emptyS3.Start());
         TDdlJournalStand stand;
         stand.SetJournalDatabases({"/MyRoot"});
         stand.SendMkDir(1000, "first");
@@ -598,7 +606,7 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> completions(stand.Runtime, [](const auto& ev) {
             return ev->Get()->Record.GetTxId() == 1001;
         });
-        stand.SendImport(1001);
+        stand.SendImport(1001, s3Port);
         stand.Runtime.WaitFor("the end of the import", [&] { return !completions.empty(); });
 
         // when

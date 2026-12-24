@@ -103,7 +103,7 @@ void TDdlGateway::Handle(TEvDdlJournal::TEvResyncListed::TPtr& ev) {
     }
 
     resync.List = std::make_shared<const TResyncList>(
-        MakeResyncList(journal.Database.GetPath(), ev->Get()->Objects, resync.OverlappingDdls));
+        MakeResyncList(ev->Get()->Objects, resync.OverlappingDdls));
     resync.OverlappingDdls.clear();
     const auto request = std::exchange(resync.Request, {});
 

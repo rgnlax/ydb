@@ -13,46 +13,54 @@ namespace NKikimr::NDdlGateway {
 
 namespace {
 
-constexpr ui64 RootLocalPathId = 1;
+constexpr ui64 EarlierTxId = 500;
+constexpr ui64 FirstTxId = 560;
+constexpr ui64 SecondTxId = 561;
 
 TListedObject MakeObject(
     ui64 localPathId,
     const TString& path,
-    NKikimrSchemeOp::EPathType pathType = NKikimrSchemeOp::EPathTypeTable,
-    ui64 parentLocalPathId = RootLocalPathId)
+    ui64 createTxId = EarlierTxId,
+    NKikimrSchemeOp::EPathType pathType = NKikimrSchemeOp::EPathTypeTable)
 {
     TListedObject listed;
     listed.Object.MutablePathId()->SetOwnerId(41);
     listed.Object.MutablePathId()->SetLocalId(localPathId);
     listed.Object.SetPath(path);
     listed.Object.SetPathType(pathType);
-    listed.ParentLocalPathId = parentLocalPathId;
+    listed.CreateTxId = createTxId;
     return listed;
 }
 
-TListedObject MakeDirectory(ui64 localPathId, const TString& path) {
-    return MakeObject(localPathId, path, NKikimrSchemeOp::EPathTypeDir);
+TListedObject MakeDirectory(ui64 localPathId, const TString& path, ui64 createTxId = EarlierTxId) {
+    return MakeObject(localPathId, path, createTxId, NKikimrSchemeOp::EPathTypeDir);
 }
 
-TListedObject MakeNestedTable(ui64 localPathId, const TString& path, ui64 parentLocalPathId) {
-    return MakeObject(localPathId, path, NKikimrSchemeOp::EPathTypeTable, parentLocalPathId);
+void AddChange(
+    NKikimrDdlGateway::TDdlIntent& intent,
+    ui64 txId,
+    NKikimrSchemeOp::EOperationType operationType,
+    const TVector<std::optional<TListedObject>>& objectsBefore)
+{
+    auto& change = *intent.AddChanges();
+    change.MutableTxEvent()->SetTxId(txId);
+    change.MutableTxEvent()->MutableModifyScheme()->SetOperationType(operationType);
+    for (const auto& before : objectsBefore) {
+        auto& target = *change.AddTargets();
+        if (before) {
+            *target.MutableObjectBefore() = before->Object;
+            target.SetCreateTxIdBefore(before->CreateTxId);
+        }
+    }
 }
 
 NKikimrDdlGateway::TDdlIntent MakeDdl(
+    ui64 txId,
     NKikimrSchemeOp::EOperationType operationType,
-    const TVector<std::pair<TString, std::optional<TListedObject>>>& pathToObjectBefore)
+    const TVector<std::optional<TListedObject>>& objectsBefore)
 {
     NKikimrDdlGateway::TDdlIntent intent;
-    auto& change = *intent.AddChanges();
-    change.MutableTxEvent()->MutableModifyScheme()->SetOperationType(operationType);
-    for (const auto& [path, before] : pathToObjectBefore) {
-        auto& target = *change.AddTargets();
-        target.SetPath(path);
-        if (before) {
-            *target.MutableObjectBefore() = before->Object;
-            target.SetParentLocalPathIdBefore(before->ParentLocalPathId);
-        }
-    }
+    AddChange(intent, txId, operationType, objectsBefore);
     return intent;
 }
 
@@ -70,13 +78,13 @@ Y_UNIT_TEST_SUITE(TResyncListTest) {
     Y_UNIT_TEST(ShouldPutParentFirstAndDependentObjectLast) {
         // given
         const TVector<TListedObject> listed = {
-            MakeObject(5, "/Root/a_view", NKikimrSchemeOp::EPathTypeView),
-            MakeNestedTable(4, "/Root/shop/orders", 3),
+            MakeObject(5, "/Root/a_view", EarlierTxId, NKikimrSchemeOp::EPathTypeView),
+            MakeObject(4, "/Root/shop/orders"),
             MakeDirectory(3, "/Root/shop"),
         };
 
         // when
-        const auto list = MakeResyncList("/Root", listed, {});
+        const auto list = MakeResyncList(listed, {});
 
         // then
         const TVector<TString> expected = {"/Root/shop:3", "/Root/shop/orders:4", "/Root/a_view:5"};
@@ -85,16 +93,15 @@ Y_UNIT_TEST_SUITE(TResyncListTest) {
 
     Y_UNIT_TEST(ShouldReturnOldTableWhenItIsRenamedTwiceDuringListing) {
         // given
-        const auto orders = MakeObject(42, "/Root/orders");
-        const auto archive = MakeObject(60, "/Root/archive");
-        const TVector<TListedObject> listed = {MakeObject(70, "/Root/old_archive")};
+        const TVector<TListedObject> listed = {MakeObject(70, "/Root/old_archive", SecondTxId)};
         const TVector<NKikimrDdlGateway::TDdlIntent> ddls = {
-            MakeDdl(NKikimrSchemeOp::ESchemeOpMoveTable, {{"/Root/orders", orders}, {"/Root/archive", std::nullopt}}),
-            MakeDdl(NKikimrSchemeOp::ESchemeOpMoveTable, {{"/Root/archive", archive}, {"/Root/old_archive", std::nullopt}}),
+            MakeDdl(FirstTxId, NKikimrSchemeOp::ESchemeOpMoveTable, {MakeObject(42, "/Root/orders"), std::nullopt}),
+            MakeDdl(SecondTxId, NKikimrSchemeOp::ESchemeOpMoveTable, {
+                MakeObject(60, "/Root/archive", FirstTxId), std::nullopt}),
         };
 
         // when
-        const auto list = MakeResyncList("/Root", listed, ddls);
+        const auto list = MakeResyncList(listed, ddls);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(GetPaths(list), TVector<TString>{"/Root/orders:42"});
@@ -102,15 +109,17 @@ Y_UNIT_TEST_SUITE(TResyncListTest) {
 
     Y_UNIT_TEST(ShouldReturnOnlyOldTableWhenNewOneTakesItsNameAfterRename) {
         // given
-        const auto orders = MakeObject(42, "/Root/orders");
-        const TVector<TListedObject> listed = {MakeObject(9, "/Root/orders"), MakeObject(60, "/Root/old_orders")};
+        const TVector<TListedObject> listed = {
+            MakeObject(9, "/Root/orders", SecondTxId),
+            MakeObject(60, "/Root/old_orders", FirstTxId),
+        };
         const TVector<NKikimrDdlGateway::TDdlIntent> ddls = {
-            MakeDdl(NKikimrSchemeOp::ESchemeOpMoveTable, {{"/Root/orders", orders}, {"/Root/old_orders", std::nullopt}}),
-            MakeDdl(NKikimrSchemeOp::ESchemeOpCreateTable, {{"/Root/orders", std::nullopt}}),
+            MakeDdl(FirstTxId, NKikimrSchemeOp::ESchemeOpMoveTable, {MakeObject(42, "/Root/orders"), std::nullopt}),
+            MakeDdl(SecondTxId, NKikimrSchemeOp::ESchemeOpCreateTable, {std::nullopt}),
         };
 
         // when
-        const auto list = MakeResyncList("/Root", listed, ddls);
+        const auto list = MakeResyncList(listed, ddls);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(GetPaths(list), TVector<TString>{"/Root/orders:42"});
@@ -119,78 +128,87 @@ Y_UNIT_TEST_SUITE(TResyncListTest) {
     Y_UNIT_TEST(ShouldReturnBothTablesWhenRenameReplacesDestination) {
         // given
         const auto orders = MakeObject(42, "/Root/orders");
-        const auto draft = MakeObject(50, "/Root/draft");
-        const TVector<TListedObject> listed = {MakeObject(60, "/Root/orders")};
-        auto ddl = MakeDdl(NKikimrSchemeOp::ESchemeOpDropTable, {{"/Root/orders", orders}});
-        *ddl.AddChanges() = MakeDdl(
-            NKikimrSchemeOp::ESchemeOpMoveTable, {{"/Root/draft", draft}, {"/Root/orders", orders}}).GetChanges(0);
+        const TVector<TListedObject> listed = {MakeObject(60, "/Root/orders", FirstTxId)};
+        auto ddl = MakeDdl(FirstTxId, NKikimrSchemeOp::ESchemeOpDropTable, {orders});
+        AddChange(ddl, FirstTxId, NKikimrSchemeOp::ESchemeOpMoveTable, {MakeObject(50, "/Root/draft"), orders});
 
         // when
-        const auto list = MakeResyncList("/Root", listed, {ddl});
+        const auto list = MakeResyncList(listed, {ddl});
 
         // then
         const TVector<TString> expected = {"/Root/draft:50", "/Root/orders:42"};
         UNIT_ASSERT_VALUES_EQUAL(GetPaths(list), expected);
     }
 
-    Y_UNIT_TEST(ShouldReturnTableOfDroppedDirectoryWhenItsRenameIsSavedLater) {
+    Y_UNIT_TEST(ShouldReturnRenamedTableWhenDropOfItsDirectoryIsAlreadyRecorded) {
         // given
-        const auto shop = MakeDirectory(3, "/Root/shop");
-        const auto orders = MakeNestedTable(4, "/Root/shop/orders", 3);
-        const TVector<TListedObject> listed = {MakeObject(60, "/Root/archive")};
-        const TVector<NKikimrDdlGateway::TDdlIntent> ddls = {
-            MakeDdl(NKikimrSchemeOp::ESchemeOpRmDir, {{"/Root/shop", shop}}),
-            MakeDdl(NKikimrSchemeOp::ESchemeOpMoveTable, {{"/Root/shop/orders", orders}, {"/Root/archive", std::nullopt}}),
-        };
+        const TVector<TListedObject> listed = {MakeObject(60, "/Root/archive", FirstTxId)};
+        const auto ddl = MakeDdl(FirstTxId, NKikimrSchemeOp::ESchemeOpMoveTable, {
+            MakeObject(42, "/Root/shop/orders"), std::nullopt});
 
         // when
-        const auto list = MakeResyncList("/Root", listed, ddls);
+        const auto list = MakeResyncList(listed, {ddl});
 
         // then
-        const TVector<TString> expected = {"/Root/shop:3", "/Root/shop/orders:4"};
+        UNIT_ASSERT_VALUES_EQUAL(GetPaths(list), TVector<TString>{"/Root/shop/orders:42"});
+    }
+
+    Y_UNIT_TEST(ShouldReturnTableOfRecreatedDirectoryWhenItsCreationIsAlreadyRecorded) {
+        // given
+        const TVector<TListedObject> listed = {
+            MakeDirectory(8, "/Root/shop"),
+            MakeObject(12, "/Root/shop/new"),
+        };
+        const auto ddl = MakeDdl(FirstTxId, NKikimrSchemeOp::ESchemeOpRmDir, {MakeDirectory(3, "/Root/shop")});
+
+        // when
+        const auto list = MakeResyncList(listed, {ddl});
+
+        // then
+        const TVector<TString> expected = {"/Root/shop:3", "/Root/shop:8", "/Root/shop/new:12"};
         UNIT_ASSERT_VALUES_EQUAL(GetPaths(list), expected);
     }
 
-    Y_UNIT_TEST(ShouldSkipTableOfRecreatedDirectory) {
+    Y_UNIT_TEST(ShouldSkipDirectoryAndTableWhenTheyAreCreatedDuringListing) {
         // given
         const TVector<TListedObject> listed = {
-            MakeDirectory(9, "/Root/shop"),
-            MakeNestedTable(10, "/Root/shop/orders", 9),
+            MakeDirectory(9, "/Root/shop", SecondTxId),
+            MakeObject(10, "/Root/shop/orders", SecondTxId),
         };
-        const auto ddl = MakeDdl(NKikimrSchemeOp::ESchemeOpRmDir, {{"/Root/shop", MakeDirectory(3, "/Root/shop")}});
+        const TVector<NKikimrDdlGateway::TDdlIntent> ddls = {
+            MakeDdl(FirstTxId, NKikimrSchemeOp::ESchemeOpRmDir, {MakeDirectory(3, "/Root/shop")}),
+            MakeDdl(SecondTxId, NKikimrSchemeOp::ESchemeOpCreateTable, {std::nullopt}),
+        };
 
         // when
-        const auto list = MakeResyncList("/Root", listed, {ddl});
+        const auto list = MakeResyncList(listed, ddls);
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(GetPaths(list), TVector<TString>{"/Root/shop:3"});
     }
 
-    Y_UNIT_TEST(ShouldKeepTableWhenDropOfItsDirectoryIsRejected) {
+    Y_UNIT_TEST(ShouldKeepObjectOnceWhenItsDropIsRejected) {
         // given
         const auto shop = MakeDirectory(3, "/Root/shop");
-        const TVector<TListedObject> listed = {shop, MakeNestedTable(4, "/Root/shop/orders", 3)};
-        const auto ddl = MakeDdl(NKikimrSchemeOp::ESchemeOpRmDir, {{"/Root/shop", shop}});
+        const TVector<TListedObject> listed = {shop, MakeObject(4, "/Root/shop/orders")};
+        const auto ddl = MakeDdl(FirstTxId, NKikimrSchemeOp::ESchemeOpRmDir, {shop});
 
         // when
-        const auto list = MakeResyncList("/Root", listed, {ddl});
+        const auto list = MakeResyncList(listed, {ddl});
 
         // then
         const TVector<TString> expected = {"/Root/shop:3", "/Root/shop/orders:4"};
         UNIT_ASSERT_VALUES_EQUAL(GetPaths(list), expected);
     }
 
-    Y_UNIT_TEST(ShouldKeepListWhenDdlsDoNotMoveOrDropObjects) {
+    Y_UNIT_TEST(ShouldNotReturnOldTableWhenDdlDoesNotRemoveIt) {
         // given
-        const auto orders = MakeObject(42, "/Root/orders");
         const TVector<TListedObject> listed = {MakeObject(9, "/Root/orders")};
-        const TVector<NKikimrDdlGateway::TDdlIntent> ddls = {
-            MakeDdl(NKikimrSchemeOp::ESchemeOpApplyIndexBuild, {{"/Root/orders", orders}}),
-            MakeDdl(NKikimrSchemeOp::ESchemeOpModifyACL, {{"/Root", MakeDirectory(RootLocalPathId, "/Root")}}),
-        };
+        const auto ddl = MakeDdl(
+            FirstTxId, NKikimrSchemeOp::ESchemeOpApplyIndexBuild, {MakeObject(42, "/Root/orders")});
 
         // when
-        const auto list = MakeResyncList("/Root", listed, ddls);
+        const auto list = MakeResyncList(listed, {ddl});
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(GetPaths(list), TVector<TString>{"/Root/orders:9"});
@@ -199,14 +217,26 @@ Y_UNIT_TEST_SUITE(TResyncListTest) {
     Y_UNIT_TEST(ShouldNotListSequenceOfTableWhenItIsDropped) {
         // given
         const TVector<TListedObject> listed = {MakeObject(42, "/Root/orders")};
-        const auto sequence = MakeObject(43, "/Root/orders/ids", NKikimrSchemeOp::EPathTypeSequence, 42);
-        const auto ddl = MakeDdl(NKikimrSchemeOp::ESchemeOpDropSequence, {{"/Root/orders/ids", sequence}});
+        const auto ddl = MakeDdl(FirstTxId, NKikimrSchemeOp::ESchemeOpDropSequence, {
+            MakeObject(43, "/Root/orders/ids", EarlierTxId, NKikimrSchemeOp::EPathTypeSequence)});
 
         // when
-        const auto list = MakeResyncList("/Root", listed, {ddl});
+        const auto list = MakeResyncList(listed, {ddl});
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(GetPaths(list), TVector<TString>{"/Root/orders:42"});
+    }
+
+    Y_UNIT_TEST(ShouldNotListObjectOfAnotherDatabaseWhenItIsDropped) {
+        // given
+        auto ddl = MakeDdl(FirstTxId, NKikimrSchemeOp::ESchemeOpDropTable, {MakeObject(42, "/Root/legacy/orders")});
+        ddl.MutableChanges(0)->MutableTargets(0)->MutableDatabaseBefore()->SetPath("/Root/legacy");
+
+        // when
+        const auto list = MakeResyncList({}, {ddl});
+
+        // then
+        UNIT_ASSERT(list.empty());
     }
 }
 

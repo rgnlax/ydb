@@ -14,7 +14,6 @@ struct TDdlObject {
     TVector<NKikimrScheme::TTxEventObject> Children;
     NKikimrSchemeOp::TPathDescription Description;
     TPathId DatabasePathId;
-    ui64 ParentLocalPathId = 0;
     ui64 CreateTxId = 0;
     ui64 CreateStep = 0;
 };

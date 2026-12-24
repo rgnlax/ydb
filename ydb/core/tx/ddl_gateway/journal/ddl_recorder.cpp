@@ -196,7 +196,7 @@ private:
                         co_return false;
                     }
                     *target.MutableObjectBefore() = std::move((*object)->Object);
-                    target.SetParentLocalPathIdBefore((*object)->ParentLocalPathId);
+                    target.SetCreateTxIdBefore((*object)->CreateTxId);
                     for (auto& child : (*object)->Children) {
                         *target.AddChildrenBefore() = std::move(child);
                     }
