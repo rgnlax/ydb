@@ -1,4 +1,5 @@
 #include "event_builder.h"
+#include "object_description.h"
 #include "sensitive_fields.h"
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
@@ -72,16 +73,7 @@ std::optional<NKikimrSchemeOp::TPathDescription> DescribeObject(
     TSchemeShard& schemeShard,
     const TActorContext& ctx)
 {
-    NKikimrSchemeOp::TDescribePath params;
-    params.SetSchemeshardId(pathId.OwnerId);
-    params.SetPathId(pathId.LocalPathId);
-    params.SetReturnPartitioningInfo(false);
-    auto& options = *params.MutableOptions();
-    options.SetReturnPartitioningInfo(false);
-    options.SetReturnChildren(false);
-    options.SetShowPrivateTable(true);
-
-    auto result = TPathDescriber(&schemeShard, std::move(params)).Describe(ctx);
+    auto result = TPathDescriber(&schemeShard, MakeTxEventDescribeRequest(pathId)).Describe(ctx);
     auto& record = *result->MutableRecord();
     if (record.GetStatus() != NKikimrScheme::StatusSuccess) {
         return std::nullopt;
@@ -89,17 +81,6 @@ std::optional<NKikimrSchemeOp::TPathDescription> DescribeObject(
 
     NKikimrSchemeOp::TPathDescription description;
     description.Swap(record.MutablePathDescription());
-    description.ClearSelf();
-    description.ClearChildren();
-    description.ClearTablePartitions();
-    description.ClearTablePartitionStats();
-    description.ClearTablePartitionMetrics();
-    description.ClearTableStats();
-    description.ClearTabletMetrics();
-    description.ClearBackupProgress();
-    description.ClearLastBackupResult();
-    description.ClearDomainDescription();
-    description.ClearAbandonedTenantsSchemeShards();
     return description;
 }
 
@@ -125,7 +106,7 @@ void AddDescriptions(NKikimrScheme::TTxEvent& event, TSchemeShard& schemeShard, 
         if (!description) {
             continue;
         }
-        for (const auto& field : ClearTxEventSecrets(*description)) {
+        for (const auto& field : ClearTxEventDescription(*description)) {
             event.AddClearedFields(field);
         }
         object.MutableDescription()->Swap(&*description);

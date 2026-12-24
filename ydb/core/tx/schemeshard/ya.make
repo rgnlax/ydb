@@ -362,6 +362,8 @@ SRCS(
     tx_event_log/event_builder.h
     tx_event_log/model.cpp
     tx_event_log/model.h
+    tx_event_log/object_description.cpp
+    tx_event_log/object_description.h
     tx_event_log/repository.cpp
     tx_event_log/repository.h
     tx_event_log/request_repository.cpp
