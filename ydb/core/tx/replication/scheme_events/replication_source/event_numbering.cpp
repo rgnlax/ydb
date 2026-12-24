@@ -45,6 +45,10 @@ ui64 MakeEventSeqNo(
     return (txEventSeqNo * NSchemeShard::MaxObjectsPerSeqNo + objectIndex) * MaxEventTypes + static_cast<ui64>(eventType);
 }
 
+ui64 GetTxEventSeqNo(ui64 eventSeqNo) {
+    return eventSeqNo / MaxEventTypes / NSchemeShard::MaxObjectsPerSeqNo;
+}
+
 TNumberEventsResult NumberEvents(
     const TTxEvent& txEvent,
     TVector<TEvent> events,
