@@ -17,6 +17,7 @@
 #include <ydb/core/tx/mediator/mediator.h>
 #include <ydb/core/tx/tx_allocator/txallocator.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/ddl_gateway/tablet.h>
 #include <ydb/core/tx/replication/controller/controller.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/sequenceshard/sequenceshard.h>
@@ -713,6 +714,9 @@ TIntrusivePtr<TTabletSetupInfo> MakeTabletSetupInfo(
         break;
     case TTabletTypes::BackupController:
         createFunc = &NBackup::CreateBackupController;
+        break;
+    case TTabletTypes::DdlGateway:
+        createFunc = &NDdlGateway::CreateDdlGateway;
         break;
     case TTabletTypes::Dummy:
         createFunc = &CreateSimpleTablet;

@@ -10,6 +10,7 @@
 #include <ydb/core/backup/common/feature_flags.h>
 #include <ydb/core/backup/regexp/regexp.h>
 #include <ydb/core/base/auth.h>
+#include <ydb/core/tx/ddl_gateway/public/client.h>
 #include <ydb/core/tx/schemeshard/schemeshard_import.h>
 
 #include <ydb/library/actors/core/hfunc.h>
@@ -124,6 +125,19 @@ class TImportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         }
 
         return ev.Release();
+    }
+
+    void SendRequest(ui64 schemeShardId) override {
+        if (!NDdlGateway::IsDdlGatewayEnabled()) {
+            return TRpcOperationRequestActor<TDerived, TEvRequest, true>::SendRequest(schemeShardId);
+        }
+
+        const THolder<TEvImport::TEvCreateImportRequest> request(
+            static_cast<TEvImport::TEvCreateImportRequest*>(MakeRequest()));
+        this->PipeClient = this->RegisterWithSameMailbox(NDdlGateway::CreateDdlGatewayClient(
+            this->SelfId(),
+            NDdlGateway::ESchemeShardConnection::Pipe,
+            MakeHolder<NDdlGateway::TEvDdlGateway::TEvForwardDdl>(schemeShardId, std::move(request->Record))));
     }
 
     void Handle(TEvImport::TEvCreateImportResponse::TPtr& ev) {

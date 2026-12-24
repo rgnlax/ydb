@@ -59,6 +59,7 @@ class TabletTypes(enum.Enum):
     TENANT_SLOT_BROKER = _tablet_type(27, 0x2002, is_unique=True, service_name='TENANT_SLOT_BROKER')
     CONSOLE = _tablet_type(28, 0x2003, is_unique=True, service_name='CONSOLE')
     DBS_CONTROLLER = _tablet_type(46, 0x2004, is_unique=True, service_name='DBS_CONTROLLER', is_optional=True)
+    DDL_GATEWAY = _tablet_type(48, 0x2005, is_unique=True, service_name='DDL_GATEWAY', is_optional=True)
 
     USER_TYPE_START = _tablet_type(0xFF, 0)
     TYPE_INVALID = _tablet_type(0xFFFFFFFF, 0)
@@ -127,6 +128,7 @@ class TabletTypesFixed(enum.Enum):
     TENANT_SLOT_BROKER = _tablet_type(27, 0x2002, is_unique=True, service_name='TENANT_SLOT_BROKER')
     CONSOLE = _tablet_type(28, 0x2003, is_unique=True, service_name='CONSOLE')
     DBS_CONTROLLER = _tablet_type(46, 0x2004, is_unique=True, service_name='DBS_CONTROLLER', is_optional=True)
+    DDL_GATEWAY = _tablet_type(48, 0x2005, is_unique=True, service_name='DDL_GATEWAY', is_optional=True)
 
     USER_TYPE_START = _tablet_type(0xFF, 0)
     TYPE_INVALID = _tablet_type(0xFFFFFFFF, 0)

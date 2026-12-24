@@ -73,6 +73,9 @@ bool TBootstrapConfigValidator::CheckTablets(const NKikimrConfig::TAppConfig &co
     if (config.HasNbsConfig() && config.GetNbsConfig().GetEnabled()) {
         importantTablets.insert(NKikimrConfig::TBootstrap::DBS_CONTROLLER);
     }
+    if (config.GetFeatureFlags().GetEnableDdlGateway()) {
+        importantTablets.insert(NKikimrConfig::TBootstrap::DDL_GATEWAY);
+    }
 
     auto &cfg = config.GetBootstrapConfig();
     auto &nsCfg = config.GetNameserviceConfig();
