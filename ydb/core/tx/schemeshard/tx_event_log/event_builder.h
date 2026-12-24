@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/schemeshard/schemeshard_identificators.h>
 
 #include <util/datetime/base.h>
@@ -29,6 +30,13 @@ std::optional<NKikimrScheme::TTxEvent> BuildTxEvent(
     const TOperation& operation,
     TSchemeShard& schemeShard,
     ui64 maxEventBytes,
+    const NActors::TActorContext& ctx);
+
+TVector<TPathId> ListResyncPaths(const TSchemeShard& schemeShard);
+
+std::optional<NKikimrScheme::TTxEvent> BuildResyncTxEvent(
+    TPathId pathId,
+    TSchemeShard& schemeShard,
     const NActors::TActorContext& ctx);
 
 }

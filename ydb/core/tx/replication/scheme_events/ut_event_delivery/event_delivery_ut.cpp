@@ -1,4 +1,5 @@
 #include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/base.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/replication/scheme_events/replication_source/replication_source.h>
@@ -128,6 +129,11 @@ public:
                 *actor = {};
             }
         }
+    }
+
+    void SetMaxLogEntries(ui64 maxEntries) {
+        auto& controls = Env.GetRuntime().GetAppData().Icb->SchemeShardControls;
+        TControlBoard::SetValue(maxEntries, controls.TxEventLogMaxEntries);
     }
 
     void LetSchemeShardStartSender() {
@@ -362,6 +368,29 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         UNIT_ASSERT(events[4].HasTableTruncated());
         UNIT_ASSERT_VALUES_EQUAL(moved.size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(moved[0].GetTableMoved().GetPreviousTable().GetId(), events[0].GetEntity().GetId());
+    }
+
+    Y_UNIT_TEST(ShouldDeliverAllObjectsAndNextChangeWhenLogOverflows) {
+        // given
+        TSchemeEventsStand stand;
+        stand.SetMaxLogEntries(1);
+        stand.ExecuteSchemeQuery(CreateIndexedTableQuery);
+        stand.ExecuteSchemeQuery("CREATE VIEW report WITH (security_invoker = TRUE) AS SELECT 1");
+        stand.SetMaxLogEntries(1000);
+
+        // when
+        stand.StartReplicationSource();
+        const auto finished = stand.WaitForEvents(Database, NKikimrReplicationSchemeEvents::RESYNC_FINISHED);
+        stand.ExecuteSchemeQuery("DROP VIEW report");
+
+        // then
+        const auto views = stand.WaitForEvents("report", NKikimrReplicationSchemeEvents::VIEW_DROPPED);
+        UNIT_ASSERT(AnyOf(views, HasType(NKikimrReplicationSchemeEvents::VIEW_UPSERTED)));
+        UNIT_ASSERT(finished.front().HasResyncStarted());
+        const auto tables = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_UPSERTED);
+        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(tables[0].GetTableUpserted().GetDefinition().ColumnsSize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(tables[1].GetIndexUpserted().GetTable().GetId(), tables[0].GetEntity().GetId());
     }
 
     Y_UNIT_TEST(ShouldDeliverViewAndTopicEvents) {

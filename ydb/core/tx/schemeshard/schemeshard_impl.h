@@ -364,6 +364,8 @@ public:
     THashMap<TTxId, TPublicationInfo> Publications;
     THashMap<TOperationId, TTxState> TxInFlight;
     void Handle(TEvSchemeShard::TEvReadTxEvents::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvSchemeShard::TEvStartTxEventResync::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvSchemeShard::TEvReadResyncTxEvents::TPtr& ev, const TActorContext& ctx);
     THashMap<TPathId, TPathDbRef> OwnDbRefs; // path's own type info record ref
     THashMap<TOperationId, NKikimrSchemeOp::TLongIncrementalRestoreOp> LongIncrementalRestoreOps;
     // Inventory of durable rows, independent of active restore bookkeeping.

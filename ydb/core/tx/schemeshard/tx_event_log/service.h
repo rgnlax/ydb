@@ -6,6 +6,7 @@
 
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_identificators.h>
 
@@ -68,6 +69,14 @@ public:
         TEvSchemeShard::TEvReadTxEvents::TPtr& ev,
         const NActors::TActorContext& ctx);
 
+    void StartResync(
+        TEvSchemeShard::TEvStartTxEventResync::TPtr& ev,
+        const NActors::TActorContext& ctx);
+
+    void ReadResyncTxEvents(
+        TEvSchemeShard::TEvReadResyncTxEvents::TPtr& ev,
+        const NActors::TActorContext& ctx);
+
     void StartStaleEventsCleanup(const NActors::TActorContext& ctx);
 
     void DisconnectPipe(const NActors::TActorId& pipeServerId);
@@ -79,7 +88,14 @@ private:
         ui64 Cookie = 0;
     };
 
+    struct TResync {
+        ui64 SeqNo = 0;
+        TVector<TPathId> PathIds;
+    };
+
     struct TTxReadEventBatch;
+    struct TTxStartResync;
+    struct TTxReadResyncTxEvents;
     struct TTxDeleteStaleEvents;
 
     bool IsPartRecorded(TTxId txId, TSubTxId partId) const;
@@ -112,6 +128,7 @@ private:
     const TTxEventRequestRepository RequestRepository;
     const TTxEventLogControls& Controls;
     std::optional<TWaitingReader> WaitingReader;
+    std::optional<TResync> Resync;
     TInstant LastReadAt;
     NActors::TActorId InFlightReadPipeServerId;
     bool InFlightReadDisconnected = false;

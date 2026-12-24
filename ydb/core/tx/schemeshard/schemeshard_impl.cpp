@@ -6299,6 +6299,8 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
 
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
         HFuncTraced(TEvSchemeShard::TEvReadTxEvents, Handle);
+        HFuncTraced(TEvSchemeShard::TEvStartTxEventResync, Handle);
+        HFuncTraced(TEvSchemeShard::TEvReadResyncTxEvents, Handle);
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);
 
@@ -7316,6 +7318,18 @@ void TSchemeShard::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr &ev, const 
     );
     if (TxEventLogService) {
         TxEventLogService->DisconnectPipe(ev->Get()->ServerId);
+    }
+}
+
+void TSchemeShard::Handle(TEvSchemeShard::TEvStartTxEventResync::TPtr& ev, const TActorContext& ctx) {
+    if (TxEventLogService) {
+        TxEventLogService->StartResync(ev, ctx);
+    }
+}
+
+void TSchemeShard::Handle(TEvSchemeShard::TEvReadResyncTxEvents::TPtr& ev, const TActorContext& ctx) {
+    if (TxEventLogService) {
+        TxEventLogService->ReadResyncTxEvents(ev, ctx);
     }
 }
 
