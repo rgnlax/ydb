@@ -40,13 +40,31 @@ private:
 
 class TSchemeShardClientMock final : public ISchemeShardClient {
 public:
-    NActors::async<TReadTxEventsResult> ReadTxEvents(ui64 confirmedSeqNo, ui64) const override {
+    NActors::async<TReadTxEventsResult> ReadTxEvents(
+        ui64 confirmedSeqNo,
+        ui64,
+        bool resyncCompleted) const override
+    {
         ConfirmedSeqNos.push_back(confirmedSeqNo);
+        ResyncCompletedFlags.push_back(resyncCompleted);
         co_return co_await Batches.WaitForNext();
     }
 
+    NActors::async<TStartResyncResult> StartResync() const override {
+        co_return co_await StartedResyncs.WaitForNext();
+    }
+
+    NActors::async<TReadResyncTxEventsResult> ReadResyncTxEvents(ui64 resyncSeqNo, ui64 fromIndex) const override {
+        ResyncReads.push_back({resyncSeqNo, fromIndex});
+        co_return co_await ResyncBatches.WaitForNext();
+    }
+
     mutable TVector<ui64> ConfirmedSeqNos;
+    mutable TVector<bool> ResyncCompletedFlags;
+    mutable TVector<std::pair<ui64, ui64>> ResyncReads;
     mutable TResultQueue<TReadTxEventsResult> Batches;
+    mutable TResultQueue<TStartResyncResult> StartedResyncs;
+    mutable TResultQueue<TReadResyncTxEventsResult> ResyncBatches;
 };
 
 class TTopicWriterMock final : public ITopicWriter {

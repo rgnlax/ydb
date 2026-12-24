@@ -27,6 +27,7 @@ SRCS(
     replication_source/replication_source.cpp
     replication_source/scheme_events_sender.cpp
     replication_source/topic_writer.cpp
+    replication_source/upserted_events.cpp
     tx_event_objects.cpp
 )
 
