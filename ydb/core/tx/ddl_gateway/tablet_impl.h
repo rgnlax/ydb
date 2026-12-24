@@ -44,7 +44,8 @@ private:
         Closed,
         Opening,
         Open,
-        Deleted,
+        Closing,
+        Cleaning,
     };
 
     struct TJournal {
@@ -104,7 +105,7 @@ private:
     bool ApplyDatabaseState(
         const NSchemeCache::TSchemeCacheNavigate::TEntry& entry,
         const NActors::TActorContext& ctx);
-    void OpenJournal(
+    bool OpenJournal(
         const TString& database,
         const NSchemeCache::TSchemeCacheNavigate::TEntry& entry,
         const NActors::TActorContext& ctx);
@@ -117,6 +118,7 @@ private:
         ui64 schemeShardId,
         TVector<ui64> interruptedTxIds,
         const NActors::TActorContext& ctx);
+    void DeleteCleanJournal(NIceDb::TNiceDb& db, ui64 schemeShardId);
     TVector<ui64> CancelDdls(ui64 schemeShardId);
 
     bool TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 searchNumber);

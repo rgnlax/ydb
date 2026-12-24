@@ -56,6 +56,17 @@ public:
         return schemeShardId;
     }
 
+    void CreateLegacyDatabase(ui64 txId) {
+        TestCreateSubDomain(Runtime, txId, "/MyRoot", R"(
+            Name: "legacy"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )");
+        Env.TestWaitNotification(Runtime, txId);
+    }
+
     void RebootGateway() {
         RebootTablet(Runtime, MakeDdlGatewayID(), Runtime.AllocateEdgeActor());
     }
@@ -100,6 +111,19 @@ public:
         }
         UNIT_FAIL("A read of " << database << " does not return "
             << NKikimrScheme::TEvTxEventsBatch::EStatus_Name(status));
+    }
+
+    void WaitForTxId(const TString& database, ui64 txId) {
+        for (ui64 fromSeqNo = 1;;) {
+            const auto batch = ReadTxEvents(fromSeqNo, database);
+            UNIT_ASSERT(batch.GetStatus() == NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
+            for (const auto& txEvent : batch.GetItems()) {
+                if (txEvent.GetTxId() == txId) {
+                    return;
+                }
+                fromSeqNo = txEvent.GetSeqNo() + 1;
+            }
+        }
     }
 
     NKikimrScheme::TEvTxEventsBatch TryReadTxEvents(ui64 fromSeqNo, const TString& database) {
@@ -216,14 +240,7 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
     Y_UNIT_TEST(ShouldNameDatabaseOfObjectWhenSchemeShardServesSeveralDatabases) {
         // given
         TDdlJournalStand stand;
-        TestCreateSubDomain(stand.Runtime, 100, "/MyRoot", R"(
-            Name: "legacy"
-            PlanResolution: 50
-            Coordinators: 1
-            Mediators: 1
-            TimeCastBucketsPerMediator: 2
-        )");
-        stand.Env.TestWaitNotification(stand.Runtime, 100);
+        stand.CreateLegacyDatabase(100);
         stand.SetJournalDatabases({"/MyRoot"});
 
         // when
@@ -299,6 +316,25 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         UNIT_ASSERT_VALUES_UNEQUAL(oldSchemeShardId, newSchemeShardId);
         UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
+    }
+
+    Y_UNIT_TEST(ShouldRecordDdlWhenDatabaseIsRecreatedOnSameSchemeShard) {
+        // given
+        TDdlJournalStand stand;
+        stand.CreateLegacyDatabase(100);
+        stand.SetJournalDatabases({"/MyRoot/legacy"});
+        stand.SendMkDir(1000, "directory", "/MyRoot/legacy");
+        stand.ReadTxEvents(1, "/MyRoot/legacy");
+
+        // when
+        TestForceDropSubDomain(stand.Runtime, 110, "/MyRoot", "legacy");
+        stand.Env.TestWaitNotification(stand.Runtime, 110);
+        stand.WaitForReadStatus("/MyRoot/legacy", NKikimrScheme::TEvTxEventsBatch::STATUS_OVERLOADED);
+        stand.CreateLegacyDatabase(120);
+        stand.SendMkDir(1001, "directory", "/MyRoot/legacy");
+
+        // then
+        stand.WaitForTxId("/MyRoot/legacy", 1001);
     }
 
     Y_UNIT_TEST(ShouldRequireResyncWhenJournalLimitIsLoweredAndExceeded) {

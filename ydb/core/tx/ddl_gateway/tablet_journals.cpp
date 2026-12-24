@@ -87,8 +87,7 @@ bool TDdlGateway::ApplyDatabaseState(const TNavigate::TEntry& entry, const TActo
     }
     if (IsRunningDatabase(entry)) {
         CloseStaleJournals(database, entry.DomainInfo->ExtractSchemeShard(), ctx);
-        OpenJournal(database, entry, ctx);
-        return true;
+        return OpenJournal(database, entry, ctx);
     }
 
     if (!std::exchange(search->second.IsFailureLogged, true)) {
@@ -109,9 +108,12 @@ bool TDdlGateway::ApplyDatabaseState(const TNavigate::TEntry& entry, const TActo
     }
 }
 
-void TDdlGateway::OpenJournal(const TString& database, const TNavigate::TEntry& entry, const TActorContext& ctx) {
+bool TDdlGateway::OpenJournal(const TString& database, const TNavigate::TEntry& entry, const TActorContext& ctx) {
     const ui64 schemeShardId = entry.DomainInfo->ExtractSchemeShard();
     auto& journal = SchemeShardIdToJournal[schemeShardId];
+    if (journal.State == EJournalState::Closing || journal.State == EJournalState::Cleaning) {
+        return false;
+    }
     if (journal.State != EJournalState::Closed) {
         if (journal.Database.GetPath() != database) {
             YDB_LOG_WARN("DdlGateway already records DDLs of this SchemeShard for another database",
@@ -121,13 +123,14 @@ void TDdlGateway::OpenJournal(const TString& database, const TNavigate::TEntry& 
                 {"recordedDatabase", journal.Database.GetPath()});
             DatabaseToSearch.erase(database);
         }
-        return;
+        return true;
     }
 
     journal.State = EJournalState::Opening;
     journal.Database.SetPath(database);
     entry.DomainInfo->DomainKey.ToProto(journal.Database.MutablePathId());
     ExecuteOpenJournal(schemeShardId, ctx);
+    return true;
 }
 
 void TDdlGateway::FinishOpenJournal(ui64 schemeShardId) {
@@ -183,7 +186,7 @@ void TDdlGateway::CloseJournal(ui64 schemeShardId, const TActorContext& ctx) {
         {"tabletId", TabletID()},
         {"schemeShardId", schemeShardId},
         {"database", journal.Database.GetPath()});
-    StopRecording(schemeShardId, EJournalState::Deleted);
+    StopRecording(schemeShardId, EJournalState::Closing);
     journal.WaitingRead = {};
     ExecuteCloseJournal(schemeShardId, CancelDdls(schemeShardId), ctx);
 }

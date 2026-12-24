@@ -130,7 +130,8 @@ bool TDdlGateway::TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 sea
         case EJournalState::Opening:
             return false;
         case EJournalState::Closed:
-        case EJournalState::Deleted:
+        case EJournalState::Closing:
+        case EJournalState::Cleaning:
             break;
     }
     if (DatabaseToSearch.empty() || searchNumber <= CompletedSearches) {

@@ -118,9 +118,7 @@ public:
         auto& journal = Self->SchemeShardIdToJournal.at(SchemeShardId);
         journal.TxEventLog.DeleteStaleEvents(Self->JournalControls.GetSettings().MaxBatchSize);
         Self->JournalRepository.SaveLogChanges(db, SchemeShardId, journal.TxEventLog);
-        if (journal.State == EJournalState::Deleted && !journal.TxEventLog.HasStaleEvents()) {
-            Self->JournalRepository.DeleteJournal(db, SchemeShardId);
-        }
+        Self->DeleteCleanJournal(db, SchemeShardId);
         return true;
     }
 

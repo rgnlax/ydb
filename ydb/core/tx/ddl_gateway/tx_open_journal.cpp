@@ -41,12 +41,11 @@ public:
         for (const ui64 txId : InterruptedTxIds) {
             Self->IntentRepository.DeleteDdlIntent(db, txId);
         }
-        auto& txEventLog = Self->SchemeShardIdToJournal.at(SchemeShardId).TxEventLog;
-        txEventLog.ConfirmSentUpTo(Max<ui64>(), 0, Self->JournalControls.GetSettings());
-        Self->JournalRepository.SaveLogChanges(db, SchemeShardId, txEventLog);
-        if (!txEventLog.HasStaleEvents()) {
-            Self->JournalRepository.DeleteJournal(db, SchemeShardId);
-        }
+        auto& journal = Self->SchemeShardIdToJournal.at(SchemeShardId);
+        journal.State = EJournalState::Cleaning;
+        journal.TxEventLog.ConfirmSentUpTo(Max<ui64>(), 0, Self->JournalControls.GetSettings());
+        Self->JournalRepository.SaveLogChanges(db, SchemeShardId, journal.TxEventLog);
+        Self->DeleteCleanJournal(db, SchemeShardId);
         return true;
     }
 
@@ -58,6 +57,17 @@ private:
     const ui64 SchemeShardId;
     const TVector<ui64> InterruptedTxIds;
 };
+
+void TDdlGateway::DeleteCleanJournal(NIceDb::TNiceDb& db, ui64 schemeShardId) {
+    auto& journal = SchemeShardIdToJournal.at(schemeShardId);
+    if (journal.State != EJournalState::Cleaning || journal.TxEventLog.HasStaleEvents()) {
+        return;
+    }
+    JournalRepository.DeleteJournal(db, schemeShardId);
+    const bool cleanupInFlight = journal.CleanupInFlight;
+    journal = TJournal();
+    journal.CleanupInFlight = cleanupInFlight;
+}
 
 void TDdlGateway::ExecuteOpenJournal(ui64 schemeShardId, const TActorContext& ctx) {
     Execute(new TTxOpenJournal(this, schemeShardId), ctx);
