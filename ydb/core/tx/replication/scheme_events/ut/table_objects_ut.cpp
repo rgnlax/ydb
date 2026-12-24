@@ -34,13 +34,14 @@ TTxEventObject& AddIndex(TTxEvent& txEvent, ui64 localPathId, const TString& nam
 
 TTxEvent MakeCreateChangefeedTxEvent() {
     auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateCdcStream);
-    auto& description = *AddStream(txEvent, NSchemeShard::TxCreateCdcStream)
-        .MutableDescription()->MutableCdcStreamDescription();
+    AddStream(txEvent, NSchemeShard::TxCreateCdcStream);
+    auto& description = *AddTable(txEvent, NSchemeShard::TxCreateCdcStreamAtTableWithInitialScan)
+        .MutableDescription()->MutableTable()->AddCdcStreams();
+    description.SetName("changes");
     description.SetMode(NKikimrSchemeOp::ECdcStreamModeUpdate);
     description.SetFormat(NKikimrSchemeOp::ECdcStreamFormatJson);
     description.SetState(NKikimrSchemeOp::ECdcStreamStateScan);
     description.SetVirtualTimestamps(true);
-    AddTable(txEvent, NSchemeShard::TxCreateCdcStreamAtTableWithInitialScan);
     return txEvent;
 }
 
@@ -92,6 +93,20 @@ Y_UNIT_TEST_SUITE(TTableObjectEventsTest) {
         // then
         UNIT_ASSERT(createdHandled.Events.empty());
         UNIT_ASSERT(droppedHandled.Events.empty());
+    }
+
+    Y_UNIT_TEST(ShouldReportNotSupportedWhenChangefeedIsCreatedOnIndexTable) {
+        // given
+        auto txEvent = MakeCreateChangefeedTxEvent();
+        txEvent.MutableObjects(1)->SetParentPathType(NKikimrSchemeOp::EPathTypeTableIndex);
+        txEvent.MutableObjects(1)->ClearDescription();
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT_VALUES_EQUAL(handled.NotSupportedChanges.size(), 1u);
     }
 
     Y_UNIT_TEST(ShouldPublishOnlyDisablingWhenChangefeedIsAltered) {

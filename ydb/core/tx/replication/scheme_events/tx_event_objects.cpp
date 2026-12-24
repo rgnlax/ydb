@@ -79,21 +79,27 @@ NKikimrReplicationSchemeEvents::TEntityRef MakeEntityRef(
     return entity;
 }
 
+const NKikimrScheme::TTxEventObject* FindParent(
+    const NKikimrScheme::TTxEvent& txEvent,
+    const NKikimrScheme::TTxEventObject& child)
+{
+    const auto parentPath = TStringBuf(child.GetPath()).RBefore('/');
+    return FindIfPtr(txEvent.GetObjects(), [&](const auto& object) {
+        return object.GetPath() == parentPath;
+    });
+}
+
 NKikimrReplicationSchemeEvents::TEntityRef MakeTableRefOf(
     const NKikimrScheme::TTxEvent& txEvent,
     const NKikimrScheme::TTxEventObject& child)
 {
-    const TString tablePath(TStringBuf(child.GetPath()).RBefore('/'));
-    const auto* table = FindIfPtr(txEvent.GetObjects(), [&](const auto& object) {
-        return object.GetPath() == tablePath;
-    });
-    if (table) {
+    if (const auto* table = FindParent(txEvent, child)) {
         return MakeEntityRef(*table, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
     }
 
     NKikimrReplicationSchemeEvents::TEntityRef reference;
     reference.SetType(NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
-    reference.SetPath(tablePath);
+    reference.SetPath(TString(TStringBuf(child.GetPath()).RBefore('/')));
     return reference;
 }
 

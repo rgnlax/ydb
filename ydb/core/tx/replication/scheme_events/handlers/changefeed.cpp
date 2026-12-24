@@ -3,6 +3,8 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/replication/scheme_events/tx_event_objects.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NReplication::NSchemeEvents {
 
 namespace {
@@ -16,6 +18,12 @@ const char* const NotCarriedSettings = "changefeed_created does not carry compre
 
 TEvent MakeChangefeedEvent(const TTxEventObject& object, NKikimrReplicationSchemeEvents::EEventType type) {
     return MakeEvent(object, type, NKikimrReplicationSchemeEvents::ENTITY_TYPE_CHANGEFEED);
+}
+
+const NKikimrSchemeOp::TCdcStreamDescription* FindDescription(const TTxEventObject& table, const TString& streamName) {
+    return FindIfPtr(table.GetDescription().GetTable().GetCdcStreams(), [&](const auto& stream) {
+        return stream.GetName() == streamName;
+    });
 }
 
 TChangefeedDefinition MakeDefinition(const NKikimrSchemeOp::TCdcStreamDescription& stream) {
@@ -43,7 +51,15 @@ THandleResult HandleCreateChangefeed(const TTxEvent& txEvent) {
     if (stream->GetIsServiceStream()) {
         return THandledTxEvent{};
     }
-    if (!stream->GetDescription().HasCdcStreamDescription()) {
+    const auto* table = FindParent(txEvent, *stream);
+    if (!table) {
+        return MakeNoObjectError(txEvent, "table of a changefeed");
+    }
+    if (table->GetParentPathType() == NKikimrSchemeOp::EPathTypeTableIndex) {
+        return THandledTxEvent{.NotSupportedChanges = {"changefeed_created is not published yet for index tables"}};
+    }
+    const auto* description = FindDescription(*table, GetObjectName(*stream));
+    if (!description) {
         return MakeNoDescriptionError(txEvent, *stream);
     }
 
@@ -51,7 +67,7 @@ THandleResult HandleCreateChangefeed(const TTxEvent& txEvent) {
     auto& created = *event.MutableChangefeedCreated();
     created.SetName(GetObjectName(*stream));
     *created.MutableTable() = MakeTableRefOf(txEvent, *stream);
-    *created.MutableDefinition() = MakeDefinition(stream->GetDescription().GetCdcStreamDescription());
+    *created.MutableDefinition() = MakeDefinition(*description);
     return THandledTxEvent{.Events = {std::move(event)}, .NotSupportedChanges = {NotCarriedSettings}};
 }
 
