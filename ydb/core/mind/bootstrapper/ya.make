@@ -29,6 +29,7 @@ PEERDIR(
     ydb/core/test_tablet
     ydb/core/tx/coordinator
     ydb/core/tx/datashard
+    ydb/core/tx/ddl_gateway
     ydb/core/tx/mediator
     ydb/core/tx/replication/controller
     ydb/core/tx/schemeshard

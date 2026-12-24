@@ -77,6 +77,12 @@ class TestBootstrapTablets:
         actual = generate_bootstrap(fixed_tablet_types, {"dbs_controller": {"enabled": True}})
         assert actual == expected
 
+    def test_ddl_gateway_enabled(self, fixed_tablet_types):
+        expected = expected_bootstrap(fixed_tablet_types)
+        expected.Tablet.add().CopyFrom(expected_tablet("DDL_GATEWAY", 0x0100000000002005))
+        actual = generate_bootstrap(fixed_tablet_types, {"ddl_gateway": {"enabled": True}})
+        assert actual == expected
+
 
 def test_block82_erasure_metadata():
     erasure = types.Erasure.from_string("block-8-2")

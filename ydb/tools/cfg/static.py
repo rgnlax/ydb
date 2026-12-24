@@ -1295,6 +1295,7 @@ class StaticConfigGenerator(object):
                 (tablet_types.TENANT_SLOT_BROKER, 1),
                 (tablet_types.CONSOLE, 1),
                 (tablet_types.DBS_CONTROLLER, 1),
+                (tablet_types.DDL_GATEWAY, 1),
             ]
         return all_tablets
 

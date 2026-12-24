@@ -41,6 +41,8 @@ TTabletTypes::EType TryBootstrapperTypeToTabletType(ui32 type) {
         return TTabletTypes::Console;
     case NKikimrConfig::TBootstrap::DBS_CONTROLLER:
         return TTabletTypes::DbsController;
+    case NKikimrConfig::TBootstrap::DDL_GATEWAY:
+        return TTabletTypes::DdlGateway;
     default:
         return TTabletTypes::TypeInvalid;
     }
