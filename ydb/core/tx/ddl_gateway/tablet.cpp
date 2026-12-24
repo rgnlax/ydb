@@ -132,6 +132,13 @@ void TDdlGateway::StopWork() {
     }
 }
 
+bool TDdlGateway::IsJournalOpen(ui64 schemeShardId) const {
+    const auto journal = SchemeShardIdToJournal.find(schemeShardId);
+    return journal != SchemeShardIdToJournal.end()
+        && journal->second.IsRecording
+        && !DatabaseToSearch.contains(journal->second.Database.GetPath());
+}
+
 bool TDdlGateway::AreDatabasesChecked() const {
     return AllOf(DatabaseToSearch, [](const auto& item) {
         return item.second.IsChecked;
@@ -278,16 +285,15 @@ void TDdlGateway::CloseJournal(ui64 schemeShardId, const TActorContext& ctx) {
 }
 
 void TDdlGateway::ExecuteDelayedDdls() {
-    if (!AreDatabasesChecked()) {
-        return;
-    }
     for (auto& ev : std::exchange(DelayedDdls, {})) {
         Handle(ev);
     }
 }
 
 void TDdlGateway::Handle(TEvDdlGateway::TEvForwardDdl::TPtr& ev) {
-    if (!AreDatabasesChecked()) {
+    const auto& request = ev->Get()->Record;
+    const bool isJournalOpen = IsJournalOpen(request.GetSchemeShardId());
+    if (!isJournalOpen && !AreDatabasesChecked()) {
         if (DelayedDdls.empty()) {
             Schedule(WaitingDdlTimeout, new TEvDdlJournal::TEvDelayedDdlsExpired());
         }
@@ -295,11 +301,8 @@ void TDdlGateway::Handle(TEvDdlGateway::TEvForwardDdl::TPtr& ev) {
         return;
     }
 
-    const auto& request = ev->Get()->Record;
     const ui64 txId = GetDdlTxId(request);
-    const auto journal = SchemeShardIdToJournal.find(request.GetSchemeShardId());
-    const bool isRecorded = journal != SchemeShardIdToJournal.end()
-        && journal->second.IsRecording
+    const bool isRecorded = isJournalOpen
         && !TxIdToWaitingDdl.contains(txId)
         && !TxIdToRecorder.contains(txId);
     if (isRecorded) {

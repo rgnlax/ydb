@@ -1,4 +1,5 @@
 #include <ydb/core/base/tabletid.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
@@ -7,12 +8,16 @@
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/string/builder.h>
+
 namespace NKikimr::NDdlGateway {
 
 namespace {
 
 using namespace NSchemeShard;
 using namespace NSchemeShardUT_Private;
+
+constexpr size_t MaxAttempts = 100;
 
 class TDdlJournalStand {
 public:
@@ -22,16 +27,43 @@ public:
     {
     }
 
-    void SetJournalDatabase(const TString& database) {
-        Runtime.GetAppData().DdlGatewayConfig.SetJournalDatabase(database);
+    void SetJournalDatabases(const TVector<TString>& databases) {
+        for (const auto& database : databases) {
+            Runtime.GetAppData().DdlGatewayConfig.AddJournalDatabases(database);
+        }
         RebootGateway();
+    }
+
+    ui64 CreateDatabase(ui64 txId, const TString& name) {
+        TestCreateExtSubDomain(Runtime, txId, "/MyRoot", TStringBuilder() << "Name: \"" << name << "\"");
+        Env.TestWaitNotification(Runtime, txId);
+        TestAlterExtSubDomain(Runtime, txId + 1, "/MyRoot", TStringBuilder() << "Name: \"" << name << "\"" << R"(
+            ExternalSchemeShard: true
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+            StoragePools {
+                Name: "pool-1"
+                Kind: "pool-kind-1"
+            }
+        )");
+        Env.TestWaitNotification(Runtime, txId + 1);
+        ui64 schemeShardId = 0;
+        TestDescribeResult(DescribePath(Runtime, "/MyRoot/" + name), {NLs::ExtractTenantSchemeshard(&schemeShardId)});
+        return schemeShardId;
     }
 
     void RebootGateway() {
         RebootTablet(Runtime, MakeDdlGatewayID(), Runtime.AllocateEdgeActor());
     }
 
-    void SendMkDir(ui64 txId, const TString& name, const TString& workingDir = "/MyRoot", ui64 schemeShardId = TTestTxConfig::SchemeShard) {
+    void SendMkDir(
+        ui64 txId,
+        const TString& name,
+        const TString& workingDir = "/MyRoot",
+        ui64 schemeShardId = TTestTxConfig::SchemeShard)
+    {
         NKikimrScheme::TEvModifySchemeTransaction ddl;
         ddl.SetTxId(txId);
         ddl.SetTabletId(schemeShardId);
@@ -45,9 +77,34 @@ public:
             MakeHolder<TEvDdlGateway::TEvForwardDdl>(schemeShardId, std::move(ddl))));
     }
 
-    NKikimrScheme::TEvTxEventsBatch ReadTxEvents(ui64 fromSeqNo) {
+    NKikimrScheme::TEvTxEventsBatch ReadTxEvents(ui64 fromSeqNo, const TString& database = "/MyRoot") {
+        for (size_t attempt = 0; attempt < MaxAttempts; ++attempt) {
+            const auto batch = TryReadTxEvents(fromSeqNo, database);
+            if (batch.GetStatus() != NKikimrScheme::TEvTxEventsBatch::STATUS_OVERLOADED) {
+                return batch;
+            }
+            Env.SimulateSleep(Runtime, TDuration::MilliSeconds(100));
+        }
+        UNIT_FAIL("The journal of " << database << " is not opened");
+        return {};
+    }
+
+    void WaitForReadStatus(const TString& database, NKikimrScheme::TEvTxEventsBatch::EStatus status) {
+        for (size_t attempt = 0; attempt < MaxAttempts; ++attempt) {
+            if (TryReadTxEvents(1, database).GetStatus() == status) {
+                return;
+            }
+            Env.SimulateSleep(Runtime, TDuration::MilliSeconds(100));
+        }
+        UNIT_FAIL("A read of " << database << " does not return "
+            << NKikimrScheme::TEvTxEventsBatch::EStatus_Name(status));
+    }
+
+    NKikimrScheme::TEvTxEventsBatch TryReadTxEvents(ui64 fromSeqNo, const TString& database) {
+        auto request = MakeHolder<TEvSchemeShard::TEvReadTxEvents>(fromSeqNo);
+        request->Record.SetDatabase(database);
         const auto reader = Runtime.AllocateEdgeActor();
-        ForwardToTablet(Runtime, MakeDdlGatewayID(), reader, new TEvSchemeShard::TEvReadTxEvents(fromSeqNo));
+        ForwardToTablet(Runtime, MakeDdlGatewayID(), reader, request.Release());
         return Runtime.GrabEdgeEvent<TEvSchemeShard::TEvTxEventsBatch>(reader)->Get()->Record;
     }
 
@@ -62,7 +119,7 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
     Y_UNIT_TEST(ShouldRecordDdlOnceWhenGatewayRestartsBeforeOutcomeIsSaved) {
         // given
         TDdlJournalStand stand;
-        stand.SetJournalDatabase("/MyRoot");
+        stand.SetJournalDatabases({"/MyRoot"});
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> results(stand.Runtime);
         stand.SendMkDir(1000, "applied");
         stand.Runtime.WaitFor("a result of SchemeShard", [&] { return !results.empty(); });
@@ -82,7 +139,7 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
     Y_UNIT_TEST(ShouldNotRecordDdlWhenGatewayRestartsBeforeSendingIt) {
         // given
         TDdlJournalStand stand;
-        stand.SetJournalDatabase("/MyRoot");
+        stand.SetJournalDatabases({"/MyRoot"});
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> requests(stand.Runtime);
         stand.SendMkDir(1000, "lost");
         stand.Runtime.WaitFor("a request to SchemeShard", [&] { return !requests.empty(); });
@@ -102,7 +159,7 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
     Y_UNIT_TEST(ShouldNotRecordDdlWhenSchemeShardRejectsIt) {
         // given
         TDdlJournalStand stand;
-        stand.SetJournalDatabase("/MyRoot");
+        stand.SetJournalDatabases({"/MyRoot"});
         stand.SendMkDir(1000, "existing");
         stand.ReadTxEvents(1);
 
@@ -116,37 +173,97 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1002u);
     }
 
-    Y_UNIT_TEST(ShouldRecordDdlOfDatabaseWithItsOwnSchemeShard) {
+    Y_UNIT_TEST(ShouldKeepEventsApartWhenTwoDatabasesAreRecorded) {
         // given
         TDdlJournalStand stand;
-        TestCreateExtSubDomain(stand.Runtime, 100, "/MyRoot", R"(Name: "USER_0")");
-        stand.Env.TestWaitNotification(stand.Runtime, 100);
-        TestAlterExtSubDomain(stand.Runtime, 101, "/MyRoot", R"(
-            Name: "USER_0"
-            ExternalSchemeShard: true
-            PlanResolution: 50
-            Coordinators: 1
-            Mediators: 1
-            TimeCastBucketsPerMediator: 2
-            StoragePools {
-                Name: "pool-1"
-                Kind: "pool-kind-1"
-            }
-        )");
-        stand.Env.TestWaitNotification(stand.Runtime, 101);
-        ui64 schemeShardId = 0;
-        TestDescribeResult(DescribePath(stand.Runtime, "/MyRoot/USER_0"), {NLs::ExtractTenantSchemeshard(&schemeShardId)});
-        stand.SetJournalDatabase("/MyRoot/USER_0");
+        const ui64 schemeShardId = stand.CreateDatabase(100, "USER_0");
+        stand.SetJournalDatabases({"/MyRoot", "/MyRoot/USER_0"});
 
         // when
         stand.SendMkDir(1000, "root_directory");
         stand.SendMkDir(1001, "directory", "/MyRoot/USER_0", schemeShardId);
 
         // then
-        const auto batch = stand.ReadTxEvents(1);
+        const auto rootBatch = stand.ReadTxEvents(1);
+        UNIT_ASSERT_VALUES_EQUAL(rootBatch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(rootBatch.GetItems(0).GetTxId(), 1000u);
+        const auto batch = stand.ReadTxEvents(1, "/MyRoot/USER_0");
         UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
         UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetDatabase().GetPath(), "/MyRoot/USER_0");
+    }
+
+    Y_UNIT_TEST(ShouldNotRecordDdlOfDatabaseWithoutJournal) {
+        // given
+        TDdlJournalStand stand;
+        const ui64 schemeShardId = stand.CreateDatabase(100, "USER_0");
+        stand.SetJournalDatabases({"/MyRoot"});
+
+        // when
+        stand.SendMkDir(1000, "directory", "/MyRoot/USER_0", schemeShardId);
+        stand.SendMkDir(1001, "root_directory");
+
+        // then
+        const auto batch = stand.ReadTxEvents(1);
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
+    }
+
+    Y_UNIT_TEST(ShouldNameDatabaseOfObjectWhenSchemeShardServesSeveralDatabases) {
+        // given
+        TDdlJournalStand stand;
+        TestCreateSubDomain(stand.Runtime, 100, "/MyRoot", R"(
+            Name: "legacy"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )");
+        stand.Env.TestWaitNotification(stand.Runtime, 100);
+        stand.SetJournalDatabases({"/MyRoot"});
+
+        // when
+        stand.SendMkDir(1000, "directory", "/MyRoot/legacy");
+
+        // then
+        const auto batch = stand.ReadTxEvents(1);
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetDatabase().GetPath(), "/MyRoot/legacy");
+    }
+
+    Y_UNIT_TEST(ShouldCloseOnlyItsJournalWhenDatabaseIsDeleted) {
+        // given
+        TDdlJournalStand stand;
+        const ui64 schemeShardId = stand.CreateDatabase(100, "USER_0");
+        stand.SetJournalDatabases({"/MyRoot", "/MyRoot/USER_0"});
+        stand.SendMkDir(1000, "directory", "/MyRoot/USER_0", schemeShardId);
+        stand.ReadTxEvents(1, "/MyRoot/USER_0");
+
+        // when
+        TestForceDropExtSubDomain(stand.Runtime, 110, "/MyRoot", "USER_0");
+        stand.Env.TestWaitNotification(stand.Runtime, 110);
+
+        // then
+        stand.WaitForReadStatus("/MyRoot/USER_0", NKikimrScheme::TEvTxEventsBatch::STATUS_OVERLOADED);
+        stand.SendMkDir(1001, "root_directory");
+        const auto rootBatch = stand.ReadTxEvents(2);
+        UNIT_ASSERT_VALUES_EQUAL(rootBatch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(rootBatch.GetItems(0).GetTxId(), 1001u);
+    }
+
+    Y_UNIT_TEST(ShouldRequireResyncWhenJournalLimitIsLoweredAndExceeded) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "first");
+        stand.ReadTxEvents(1);
+        TControlBoard::SetValue(1, stand.Runtime.GetAppData().Icb->DdlGatewayControls.JournalMaxEntries);
+
+        // when
+        stand.SendMkDir(1001, "second");
+
+        // then
+        stand.WaitForReadStatus("/MyRoot", NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
     }
 }
 

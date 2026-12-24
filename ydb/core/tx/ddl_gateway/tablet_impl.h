@@ -86,6 +86,7 @@ private:
     void StartWork(THashMap<ui64, NKikimrDdlGateway::TDdlIntent> interruptedIntents, const NActors::TActorContext& ctx);
     void StopWork();
 
+    bool IsJournalOpen(ui64 schemeShardId) const;
     bool AreDatabasesChecked() const;
     void ResolveDatabases();
     void ScheduleDatabasesResolve();

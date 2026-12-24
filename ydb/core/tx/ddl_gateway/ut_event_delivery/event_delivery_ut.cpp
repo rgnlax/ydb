@@ -43,7 +43,7 @@ public:
 
         auto& runtime = Env.GetRuntime();
         auto& appData = runtime.GetAppData();
-        appData.DdlGatewayConfig.SetJournalDatabase(Database);
+        appData.DdlGatewayConfig.AddJournalDatabases(Database);
         appData.SchemeEventsSenderFactory = NReplication::NSchemeEvents::CreateSchemeEventsSender;
         appData.FeatureFlags.SetEnableDdlGateway(true);
         CreateTestBootstrapper(
