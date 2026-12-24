@@ -363,7 +363,9 @@ Y_UNIT_TEST_SUITE_F(TReplicationSourceTest, TReplicationSourceFixture) {
     Y_UNIT_TEST(ShouldContinueWhenTopicHasEventsOfUnconfirmedRecords) {
         // given
         TopicWriter->LastSeqNo = MakeEventSeqNo(7, 0, NKikimrReplicationSchemeEvents::RESOURCE_POOL_DROPPED);
-        auto batch = MakeBatch({MakeDropPoolTxEvent(7)});
+        auto txEvent = MakeDropPoolTxEvent(7);
+        txEvent.SetCreatedAtUs((TopicWriter->LastWrittenAt + TDuration::MilliSeconds(500)).MicroSeconds());
+        auto batch = MakeBatch({txEvent});
         batch.SetEndSeqNo(8);
         SchemeShard->Batches.Push(batch);
         PushSuccessfulWrites(1);
