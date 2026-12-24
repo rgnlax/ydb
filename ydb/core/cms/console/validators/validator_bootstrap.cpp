@@ -3,6 +3,7 @@
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/protos/bootstrap.pb.h>
 #include <ydb/core/protos/console_config.pb.h>
+#include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
 
 #include <util/string/builder.h>
