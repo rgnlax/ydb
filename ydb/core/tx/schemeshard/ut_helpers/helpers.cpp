@@ -120,12 +120,6 @@ namespace NSchemeShardUT_Private {
         }
     }
 
-    static void WaitDdlDelivery(TTestActorRuntime& runtime, ui32 ddlType) {
-        TDispatchOptions options;
-        options.FinalEvents.emplace_back(ddlType);
-        runtime.DispatchEvents(options, TDuration::Seconds(10));
-    }
-
     static void SendToSchemeShard(
         TTestActorRuntime& runtime,
         ui64 schemeShardId,
@@ -136,8 +130,13 @@ namespace NSchemeShardUT_Private {
         if (runtime.GetAppData(nodeIndex).FeatureFlags.GetEnableDdlGateway()) {
             const ui32 ddlType = request->Type();
             if (auto* forwardDdl = TryMakeForwardDdl(schemeShardId, request)) {
+                bool isDelivered = false;
+                const auto observer = runtime.AddObserver([&](IEventHandle::TPtr& event) {
+                    isDelivered = isDelivered || event->GetTypeRewrite() == ddlType;
+                });
                 ForwardToTablet(runtime, MakeDdlGatewayID(), sender, forwardDdl, nodeIndex);
-                return WaitDdlDelivery(runtime, ddlType);
+                runtime.WaitFor("SchemeShard to receive the DDL", [&] { return isDelivered; }, TDuration::Seconds(10));
+                return;
             }
         }
         ForwardToTablet(runtime, schemeShardId, sender, request, nodeIndex);
