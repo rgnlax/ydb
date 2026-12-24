@@ -110,6 +110,10 @@ TPrimaryKeyChanges MakePrimaryKeyChanges(const TTableDescription& request) {
     return changes;
 }
 
+bool IsMigrationOfLocalIndex(const NKikimrSchemeOp::TModifyScheme& modifyScheme) {
+    return modifyScheme.GetInternal() && modifyScheme.GetAlterTable().TableIndexesSize() > 0;
+}
+
 TEvent MakeTableEvent(const TTxEventObject& table, NKikimrReplicationSchemeEvents::EEventType type) {
     return MakeEvent(table, type, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
 }
@@ -134,6 +138,9 @@ THandleResult HandleAlterTable(const TTxEvent& txEvent) {
         return THandledTxEvent{.NotSupportedChanges = {"column_table_altered is not published yet"}};
     }
     const auto* object = FindMainTable(txEvent);
+    if (!object && IsMigrationOfLocalIndex(txEvent.GetModifyScheme())) {
+        return THandledTxEvent{};
+    }
     if (!object) {
         return HandleAlterIndexTable(txEvent);
     }

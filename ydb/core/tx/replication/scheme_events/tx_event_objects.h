@@ -15,6 +15,7 @@ TString MakeEntityId(const NKikimrProto::TPathID& pathId);
 bool HasTxType(const NKikimrScheme::TTxEventObject& object, NSchemeShard::ETxType txType);
 bool IsMainTable(const NKikimrScheme::TTxEvent& txEvent, const NKikimrScheme::TTxEventObject& object);
 const NKikimrScheme::TTxEventObject* FindMainTable(const NKikimrScheme::TTxEvent& txEvent);
+bool IsServicePath(const NKikimrScheme::TTxEvent& txEvent, TStringBuf path);
 bool IsTemporaryPath(const NKikimrScheme::TTxEvent& txEvent, const TString& path);
 const NKikimrScheme::TTxEventObject* FindObject(
     const NKikimrScheme::TTxEvent& txEvent,

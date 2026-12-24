@@ -23,10 +23,6 @@ bool IsRebuiltIndex(const TString& name) {
     return name.StartsWith(RebuiltIndexPrefix);
 }
 
-bool IsServiceIndex(const TString& name) {
-    return IsRebuiltIndex(name) || name == NTableIndex::NFulltext::RowIdUniqueIndexName;
-}
-
 NKikimrSchemeOp::TTableDescription MakeIndexImplTableDescription(const NKikimrSchemeOp::TTableDescription& source) {
     auto description = source;
     for (auto& family : *description.MutablePartitionConfig()->MutableColumnFamilies()) {
@@ -120,6 +116,10 @@ THandleResult MakeDescribedIndexCreated(const TTxEvent& txEvent, const TTxEventO
 
 }
 
+bool IsServiceIndex(const TString& name) {
+    return IsRebuiltIndex(name) || name == NTableIndex::NFulltext::RowIdUniqueIndexName;
+}
+
 TEvent MakeIndexDropped(const TTxEvent& txEvent, const TTxEventObject& index) {
     auto event = MakeEvent(
         index, NKikimrReplicationSchemeEvents::INDEX_DROPPED, NKikimrReplicationSchemeEvents::ENTITY_TYPE_INDEX);
@@ -163,6 +163,9 @@ THandleResult HandleApplyIndexBuild(const TTxEvent& txEvent) {
 }
 
 THandleResult HandleMoveIndex(const TTxEvent& txEvent) {
+    if (FindObject(txEvent, NKikimrSchemeOp::EPathTypeColumnTable)) {
+        return THandledTxEvent{.NotSupportedChanges = {"index_renamed is not published yet for column tables"}};
+    }
     const auto* table = FindMainTable(txEvent);
     const auto* moved = FindIfPtr(txEvent.GetObjects(), [](const auto& object) {
         return HasTxType(object, NSchemeShard::TxMoveTableIndex);

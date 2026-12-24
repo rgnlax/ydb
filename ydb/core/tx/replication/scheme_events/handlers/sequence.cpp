@@ -41,6 +41,10 @@ NKikimrReplicationSchemeEvents::TSequenceSettings MakeSettings(const NKikimrSche
     return settings;
 }
 
+bool IsStepOfIndexBuild(const TTxEvent& txEvent, const TTxEventObject& sequence) {
+    return txEvent.GetModifyScheme().GetInternal() && sequence.GetParentPathType() == NKikimrSchemeOp::EPathTypeTable;
+}
+
 void SetNextValue(
     NKikimrReplicationSchemeEvents::TSequenceSettings& settings,
     const NKikimrSchemeOp::TSequenceDescription::TSetVal& setVal)
@@ -57,6 +61,9 @@ THandleResult HandleSequence(const TTxEvent& txEvent) {
     const auto* sequence = FindObject(txEvent, NKikimrSchemeOp::EPathTypeSequence);
     if (!sequence) {
         return MakeNoObjectError(txEvent, "sequence");
+    }
+    if (IsStepOfIndexBuild(txEvent, *sequence)) {
+        return THandledTxEvent{};
     }
     if (HasTxType(*sequence, NSchemeShard::TxDropSequence)) {
         auto event = MakeSequenceEvent(*sequence, NKikimrReplicationSchemeEvents::SEQUENCE_DROPPED);
