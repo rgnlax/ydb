@@ -3,7 +3,6 @@
 #include "resync_tx_event.h"
 #include "scheme_reader.h"
 
-#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/tx_event_log/create_operation.h>
 #include <ydb/core/tx/schemeshard/tx_event_log/object_description.h>
@@ -15,6 +14,9 @@
 #include <ydb/library/services/services.pb.h>
 
 #include <util/generic/deque.h>
+
+#include <algorithm>
+#include <iterator>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
 
@@ -34,6 +36,18 @@ constexpr ui64 MaxBatchSize = 100;
 
 bool HasListedChildren(NKikimrSchemeOp::EPathType pathType) {
     return pathType == NKikimrSchemeOp::EPathTypeDir || pathType == NKikimrSchemeOp::EPathTypeColumnStore;
+}
+
+bool DependsOnOtherObjects(NKikimrSchemeOp::EPathType pathType) {
+    switch (pathType) {
+        case NKikimrSchemeOp::EPathTypeExternalTable:
+        case NKikimrSchemeOp::EPathTypeStreamingQuery:
+        case NKikimrSchemeOp::EPathTypeTransfer:
+        case NKikimrSchemeOp::EPathTypeView:
+            return true;
+        default:
+            return false;
+    }
 }
 
 NKikimrScheme::TTxEventPath MakeResyncObject(const TString& parentPath, const NKikimrSchemeOp::TDirEntry& child) {
@@ -89,6 +103,7 @@ private:
                 AddObject(path, child);
             }
         }
+        std::move(DependentObjects.begin(), DependentObjects.end(), std::back_inserter(Objects));
         co_return true;
     }
 
@@ -96,16 +111,19 @@ private:
         if (!child.GetCreateFinished() || !FindCreateOperation(child.GetPathType())) {
             return;
         }
-        Objects.push_back(MakeResyncObject(parentPath, child));
+        auto object = MakeResyncObject(parentPath, child);
         if (HasListedChildren(child.GetPathType())) {
-            PendingPaths.push_back(Objects.back().GetPath());
+            PendingPaths.push_back(object.GetPath());
         }
+        auto& objects = DependsOnOtherObjects(child.GetPathType()) ? DependentObjects : Objects;
+        objects.push_back(std::move(object));
     }
 
     const TActorId Gateway;
     const ui64 SchemeShardId;
     TDeque<TString> PendingPaths;
     TResyncObjects Objects;
+    TResyncObjects DependentObjects;
 };
 
 class TResyncReader final : public TActorBootstrapped<TResyncReader> {

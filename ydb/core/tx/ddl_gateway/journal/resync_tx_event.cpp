@@ -1,6 +1,5 @@
 #include "resync_tx_event.h"
 
-#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/tx_event_log/create_operation.h>
 
 namespace NKikimr::NDdlGateway {

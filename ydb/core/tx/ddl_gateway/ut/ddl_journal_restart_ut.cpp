@@ -102,8 +102,8 @@ public:
         return {};
     }
 
-    NKikimrScheme::TEvTxEventsBatch ReadTxEventsAfterResync(ui64 resyncSeqNo) {
-        auto request = MakeHolder<TEvSchemeShard::TEvReadTxEvents>(resyncSeqNo + 1, resyncSeqNo);
+    NKikimrScheme::TEvTxEventsBatch ReadTxEventsAfterResync(ui64 nextSeqNo) {
+        auto request = MakeHolder<TEvSchemeShard::TEvReadTxEvents>(nextSeqNo, nextSeqNo - 1);
         request->Record.SetDatabase("/MyRoot");
         request->Record.SetResyncCompleted(true);
         const auto reader = Runtime.AllocateEdgeActor();
@@ -431,9 +431,9 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         // then
         UNIT_ASSERT(isHeld);
         const auto started = stand.WaitResyncStarted(source);
-        const auto batch = stand.ReadTxEventsAfterResync(started.GetResyncSeqNo());
+        const auto batch = stand.ReadTxEventsAfterResync(started.GetNextSeqNo());
         UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
-        UNIT_ASSERT_GT(batch.GetItems(0).GetSeqNo(), started.GetResyncSeqNo());
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetSeqNo(), started.GetNextSeqNo());
     }
 
     Y_UNIT_TEST(ShouldReportVanishedWhenObjectIsDroppedDuringResync) {
@@ -452,6 +452,27 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         // then
         UNIT_ASSERT_VALUES_EQUAL(batch.VanishedSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(batch.GetVanished(0).GetPath(), "/MyRoot/temporary");
+    }
+
+    Y_UNIT_TEST(ShouldRequireNewResyncWhenJournalOverflowsDuringIt) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "first");
+        stand.ReadTxEvents(1);
+        const auto started = stand.WaitResyncStarted(stand.StartResync());
+        TControlBoard::SetValue(1, stand.Runtime.GetAppData().Icb->DdlGatewayControls.JournalMaxEntries);
+
+        // when
+        for (const ui64 txId : {1001, 1002}) {
+            TestMkDir(stand.Runtime, txId, "/MyRoot", TStringBuilder() << "directory" << txId);
+            stand.Env.TestWaitNotification(stand.Runtime, txId);
+        }
+        stand.Env.SimulateSleep(stand.Runtime, TDuration::Seconds(1));
+
+        // then
+        const auto batch = stand.ReadResync(started.GetResyncSeqNo());
+        UNIT_ASSERT(batch.GetStatus() == NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
     }
 
     Y_UNIT_TEST(ShouldRequireNewResyncWhenGatewayIsRestarted) {

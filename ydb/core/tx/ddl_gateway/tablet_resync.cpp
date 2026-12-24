@@ -14,6 +14,7 @@ using NSchemeShard::TEvSchemeShard::TEvTxEventResyncStarted;
 namespace {
 
 constexpr TDuration ResyncStartTimeout = TDuration::Seconds(10);
+constexpr ui64 MaxObjectsPerPath = 64;
 
 THolder<TEvTxEventResyncStarted> MakeResyncOverloaded() {
     auto response = MakeHolder<TEvTxEventResyncStarted>();
@@ -39,12 +40,14 @@ public:
             return true;
         }
         NIceDb::TNiceDb db(txc.DB);
-        journal.Resync = TResync{journal.TxEventLog.StartResync(), Objects};
+        const ui64 resyncSeqNo = journal.TxEventLog.StartResync((Objects->size() + 1) * MaxObjectsPerPath);
+        journal.Resync = TResync{resyncSeqNo, journal.TxEventLog.GetEndSeqNo(), Objects};
         Self->JournalRepository.SaveLogChanges(db, SchemeShardId, journal.TxEventLog);
 
         Response = MakeHolder<TEvTxEventResyncStarted>();
         Response->Record.SetStatus(TEvTxEventsBatch::STATUS_OK);
         Response->Record.SetResyncSeqNo(journal.Resync->SeqNo);
+        Response->Record.SetNextSeqNo(journal.Resync->NextSeqNo);
         Response->Record.SetObjectCount(Objects->size());
         *Response->Record.MutableDatabase() = journal.Database;
         return true;
@@ -161,7 +164,11 @@ void TDdlGateway::Handle(TEvReadResyncTxEvents::TPtr& ev) {
     const auto& record = ev->Get()->Record;
     const auto schemeShardId = FindOpenJournal(record.GetDatabase());
     const auto* journal = schemeShardId ? &SchemeShardIdToJournal.at(*schemeShardId) : nullptr;
-    if (!journal || !journal->Resync || journal->Resync->SeqNo != record.GetResyncSeqNo()) {
+    const bool isActual = journal
+        && journal->Resync
+        && journal->Resync->SeqNo == record.GetResyncSeqNo()
+        && journal->Resync->NextSeqNo == journal->TxEventLog.GetStartSeqNo();
+    if (!isActual) {
         auto response = MakeHolder<TEvResyncTxEventsBatch>();
         response->Record.SetStatus(TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
         Send(ev->Sender, response.Release(), 0, ev->Cookie);

@@ -62,6 +62,7 @@ private:
 
     struct TResync {
         ui64 SeqNo = 0;
+        ui64 NextSeqNo = 0;
         TResyncObjectsPtr Objects;
     };
 
