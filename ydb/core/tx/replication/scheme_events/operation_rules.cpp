@@ -12,6 +12,7 @@
 #include <ydb/core/tx/replication/scheme_events/handlers/sequence.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/streaming_query.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/table.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/table_alter.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/topic.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/view.h>
 #include <ydb/core/tx/schemeshard/generated/operation_registry.h>
@@ -39,6 +40,9 @@ constexpr TOperationRule Skip(NKikimrSchemeOp::EOperationType type, const char* 
 constexpr TOperationRule OperationRules[] = {
     Publish(NKikimrSchemeOp::ESchemeOpCreateTable, &HandleCreateTable),
     Publish(NKikimrSchemeOp::ESchemeOpCreateIndexedTable, &HandleCreateTable),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterTable, &HandleAlterTable),
+    Publish(NKikimrSchemeOp::ESchemeOpTruncateTable, &HandleTruncateTable),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables, &HandleCreateTable),
     Publish(NKikimrSchemeOp::ESchemeOpDropTable, &HandleDropTable),
     Publish(NKikimrSchemeOp::ESchemeOpMoveTable, &HandleMoveTable),
     Publish(NKikimrSchemeOp::ESchemeOpApplyIndexBuild, &HandleApplyIndexBuild),
@@ -82,11 +86,6 @@ constexpr TOperationRule OperationRules[] = {
     Publish(NKikimrSchemeOp::ESchemeOpAlterStreamingQuery, &HandleStreamingQuery),
     Publish(NKikimrSchemeOp::ESchemeOpDropStreamingQuery, &HandleStreamingQuery),
 
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterTable,
-        "table_altered, column_constraints_changed, index_altered are not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpTruncateTable, "table_truncated is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables,
-        "table_created is not published yet for copies"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpRestoreBackupCollection,
         "table_created is not published yet for restored tables"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpModifyACL, "grants_altered, owner_altered are not published yet"),
