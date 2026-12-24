@@ -159,6 +159,28 @@ Y_UNIT_TEST_SUITE(TTableChangeEventsTest) {
         UNIT_ASSERT_VALUES_EQUAL(changes.GetColumns(0).GetDefaultFromLiteral().value().int32_value(), 5);
     }
 
+    Y_UNIT_TEST(ShouldPublishSequenceWhenBuiltColumnTakesValuesFromIt) {
+        // given
+        auto txEvent = MakeAlterTableTxEvent();
+        txEvent.SetOperationType(static_cast<ui32>(NKikimrSchemeOp::ESchemeOpApplyIndexBuild));
+        auto& sequence = *txEvent.MutableObjects(0)->MutableDescription()->MutableTable()->AddSequences();
+        sequence.SetName("numbers");
+        sequence.MutablePathId()->SetOwnerId(SchemeShardId);
+        sequence.MutablePathId()->SetLocalId(80);
+        auto& built = *txEvent.MutableModifyScheme()->MutableInitiateColumnBuild()->add_column();
+        built.SetColumnName("amount");
+        built.set_default_from_sequence(TablePath + "/numbers");
+        built.mutable_default_from_literal()->mutable_type();
+
+        // when
+        const auto event = HandleSingleEvent(txEvent);
+
+        // then
+        const auto& column = event.GetColumnConstraintsChanged().GetChanges().GetColumns(0);
+        UNIT_ASSERT(!column.HasDefaultFromLiteral());
+        UNIT_ASSERT_VALUES_EQUAL(column.GetDefaultFromSequence().GetId(), "41:80");
+    }
+
     Y_UNIT_TEST(ShouldPublishColumnAndKeyWhenPrimaryKeyIsExtended) {
         // given
         auto txEvent = MakeAlterTableTxEvent();

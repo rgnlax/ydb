@@ -5,6 +5,7 @@
 #include <ydb/core/scheme/protos/pathid.pb.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/is_in.h>
 #include <util/generic/strbuf.h>
 #include <util/string/builder.h>
 
@@ -29,6 +30,13 @@ const NKikimrScheme::TTxEventObject* FindMainTable(const NKikimrScheme::TTxEvent
     return FindIfPtr(txEvent.GetObjects(), [&](const auto& object) {
         return IsMainTable(txEvent, object);
     });
+}
+
+bool IsServicePath(const NKikimrScheme::TTxEvent& txEvent, TStringBuf path) {
+    if (!path.SkipPrefix(txEvent.GetDatabase().GetPath()) || !path.SkipPrefix("/")) {
+        return false;
+    }
+    return IsIn({".metadata", ".sys", ".tmp", ".backups"}, path.Before('/'));
 }
 
 bool IsTemporaryPath(const NKikimrScheme::TTxEvent& txEvent, const TString& path) {

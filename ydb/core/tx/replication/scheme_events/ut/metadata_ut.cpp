@@ -465,6 +465,23 @@ Y_UNIT_TEST_SUITE(TMetadataEventsTest) {
         UNIT_ASSERT_VALUES_EQUAL(withoutValueEvent.GetSequenceAltered().GetChanges().GetNextValue(), 5);
     }
 
+    Y_UNIT_TEST(ShouldPublishNothingWhenSequenceBelongsToIndexBuild) {
+        // given
+        auto txEvent = MakeObjectTxEvent(
+            NKikimrSchemeOp::ESchemeOpAlterSequence,
+            NKikimrSchemeOp::EPathTypeSequence,
+            NSchemeShard::TxAlterSequence);
+        txEvent.MutableModifyScheme()->SetInternal(true);
+        txEvent.MutableObjects(0)->SetParentPathType(NKikimrSchemeOp::EPathTypeTable);
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
+    }
+
     Y_UNIT_TEST(ShouldPublishNameWhenSequenceIsDropped) {
         // given
         const auto txEvent = MakeObjectTxEvent(
