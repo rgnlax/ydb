@@ -5,6 +5,7 @@
 #include "request_repository.h"
 
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
@@ -91,7 +92,12 @@ private:
     struct TResync {
         ui64 SeqNo = 0;
         ui64 NextSeqNo = 0;
+        TVector<NKikimrSchemeOp::TAlterLogin> Logins;
         TVector<TPathId> PathIds;
+
+        ui64 CountItems() const {
+            return Logins.size() + PathIds.size();
+        }
     };
 
     struct TTxReadEventBatch;
@@ -99,7 +105,7 @@ private:
     struct TTxReadResyncTxEvents;
     struct TTxDeleteStaleEvents;
 
-    bool IsPartRecorded(TTxId txId, TSubTxId partId) const;
+    bool IsPartRecorded(const TOperation& operation, TSubTxId partId) const;
     bool HasPartWithoutRequest(
         const TOperation& operation,
         const TVector<NKikimrScheme::TTxEventRequest>& requests) const;

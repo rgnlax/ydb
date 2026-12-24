@@ -3,6 +3,7 @@
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/counters_schemeshard.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation.h>
@@ -36,6 +37,16 @@ bool IsInternalTxType(ETxType txType) {
         case TxMergeTablePartition:
         case TxCreateLock:
         case TxDropLock:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool IsDoneAtPropose(NKikimrSchemeOp::EOperationType operationType) {
+    switch (operationType) {
+        case NKikimrSchemeOp::ESchemeOpModifyACL:
+        case NKikimrSchemeOp::ESchemeOpAlterLogin:
             return true;
         default:
             return false;
@@ -244,10 +255,12 @@ struct TTxEventLogService::TTxStartResync : public NTabletFlatExecutor::TTransac
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
+        auto logins = ListResyncLogins(*Self);
         auto pathIds = ListResyncPaths(*Self);
-        const ui64 maxObjectCount = pathIds.size() * 2 + Self->Indexes.size() + 2;
+        const ui64 maxObjectCount = logins.size() + pathIds.size() * 3 + Self->Indexes.size() + 2;
         const ui64 resyncSeqNo = Service.Log.StartResync(maxObjectCount, Event->Get()->Record.GetMinSeqNo());
-        Service.Resync = TResync{resyncSeqNo, Service.Log.GetEndSeqNo(), std::move(pathIds)};
+        Service.Resync = TResync{
+            resyncSeqNo, Service.Log.GetEndSeqNo(), std::move(logins), std::move(pathIds)};
         Service.Repository.SaveLogChanges(db, Service.Log);
 
         const auto databasePathId = Self->GetCurrentSubDomainPathId();
@@ -255,7 +268,7 @@ struct TTxEventLogService::TTxStartResync : public NTabletFlatExecutor::TTransac
         Response->Record.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
         Response->Record.SetResyncSeqNo(Service.Resync->SeqNo);
         Response->Record.SetNextSeqNo(Service.Resync->NextSeqNo);
-        Response->Record.SetObjectCount(Service.Resync->PathIds.size());
+        Response->Record.SetObjectCount(Service.Resync->CountItems());
         Self->GetDomainKey(databasePathId).ToProto(Response->Record.MutableDatabase()->MutablePathId());
         Response->Record.MutableDatabase()->SetPath(TPath::Init(databasePathId, Self).PathString());
         return true;
@@ -302,21 +315,19 @@ struct TTxEventLogService::TTxReadResyncTxEvents : public NTabletFlatExecutor::T
             return true;
         }
 
-        const auto& pathIds = Service.Resync->PathIds;
+        const ui64 itemCount = Service.Resync->CountItems();
         const ui64 maxBatchBytes = Service.Controls.Snapshot().MaxBatchBytes;
-        const ui64 endIndex = std::min<ui64>(pathIds.size(), request.GetFromIndex() + MaxResyncBatchSize);
+        const ui64 endIndex = std::min<ui64>(itemCount, request.GetFromIndex() + MaxResyncBatchSize);
         ui64 index = request.GetFromIndex();
         for (ui64 batchBytes = 0; index < endIndex && batchBytes < maxBatchBytes; ++index) {
-            if (auto event = BuildResyncTxEvent(pathIds[index], *Self, ctx)) {
-                batchBytes += event->ByteSizeLong();
-                *record.AddItems() = std::move(*event);
-            } else {
-                AddVanished(pathIds[index]);
+            for (auto& event : BuildItem(index, ctx)) {
+                batchBytes += event.ByteSizeLong();
+                *record.AddItems() = std::move(event);
             }
         }
         record.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
         record.SetNextIndex(index);
-        record.SetFinished(index >= pathIds.size());
+        record.SetFinished(index >= itemCount);
         return true;
     }
 
@@ -325,6 +336,19 @@ struct TTxEventLogService::TTxReadResyncTxEvents : public NTabletFlatExecutor::T
     }
 
 private:
+    TVector<NKikimrScheme::TTxEvent> BuildItem(ui64 index, const TActorContext& ctx) {
+        const auto& logins = Service.Resync->Logins;
+        if (index < logins.size()) {
+            return {BuildResyncLoginTxEvent(logins[index], *Self, ctx)};
+        }
+        const auto pathId = Service.Resync->PathIds[index - logins.size()];
+        auto events = BuildResyncTxEvents(pathId, *Self, ctx);
+        if (events.empty()) {
+            AddVanished(pathId);
+        }
+        return events;
+    }
+
     void AddVanished(TPathId pathId) {
         auto& vanished = *Response->Record.AddVanished();
         pathId.ToProto(vanished.MutablePathId());
@@ -406,7 +430,7 @@ void TTxEventLogService::SaveRequests(
     const auto partIdsByRequest = GroupPartsByRequest(operation, record.TransactionSize());
     for (ui32 requestIndex = 0; requestIndex < partIdsByRequest.size(); ++requestIndex) {
         const auto& partIds = partIdsByRequest[requestIndex];
-        if (!AnyOf(partIds, [&](TSubTxId partId) { return IsPartRecorded(operation.TxId, partId); })) {
+        if (!AnyOf(partIds, [&](TSubTxId partId) { return IsPartRecorded(operation, partId); })) {
             continue;
         }
         auto request = BuildTxEventRequest(
@@ -468,9 +492,11 @@ TVector<NKikimrScheme::TTxEvent> TTxEventLogService::RegisterOperation(
     return events;
 }
 
-bool TTxEventLogService::IsPartRecorded(TTxId txId, TSubTxId partId) const {
-    const auto* txState = Self.FindTx(TOperationId(txId, partId));
-    return txState && !txState->Cancel && !IsInternalTxType(txState->TxType);
+bool TTxEventLogService::IsPartRecorded(const TOperation& operation, TSubTxId partId) const {
+    if (const auto* txState = Self.FindTx(TOperationId(operation.TxId, partId))) {
+        return !txState->Cancel && !IsInternalTxType(txState->TxType);
+    }
+    return IsDoneAtPropose(operation.Parts.at(partId)->GetModifyScheme().GetOperationType());
 }
 
 bool TTxEventLogService::HasPartWithoutRequest(
@@ -482,7 +508,7 @@ bool TTxEventLogService::HasPartWithoutRequest(
         partsWithRequest.insert(request.GetPartIds().begin(), request.GetPartIds().end());
     }
     for (TSubTxId partId = 0; partId < operation.Parts.size(); ++partId) {
-        if (!partsWithRequest.contains(partId) && IsPartRecorded(operation.TxId, partId)) {
+        if (!partsWithRequest.contains(partId) && IsPartRecorded(operation, partId)) {
             return true;
         }
     }

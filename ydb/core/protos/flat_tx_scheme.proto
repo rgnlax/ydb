@@ -488,6 +488,7 @@ message TTxEventRequest {
     optional uint32 OperationType = 5;
     repeated uint32 DroppedServicePartIds = 6;
     repeated TDroppedIndex DroppedIndexes = 7;
+    optional NKikimrProto.TPathID TargetPathId = 8;
 }
 
 message TTxEventPath {

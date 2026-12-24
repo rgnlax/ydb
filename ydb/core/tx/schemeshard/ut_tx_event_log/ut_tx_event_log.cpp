@@ -9,6 +9,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_subop_types.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/tx.h>
+#include <ydb/library/aclib/aclib.h>
 #include <ydb/public/lib/value/value.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -98,6 +99,25 @@ const NKikimrScheme::TTxEvent& GetResyncItem(
     }
     UNIT_FAIL("No item for " << path << " in " << batch.ShortDebugString());
     return batch.GetItems(0);
+}
+
+TVector<NKikimrScheme::TTxEvent> FindResyncItems(
+    const NKikimrScheme::TEvResyncTxEventsBatch& batch,
+    NKikimrSchemeOp::EOperationType type)
+{
+    TVector<NKikimrScheme::TTxEvent> items;
+    for (const auto& item : batch.GetItems()) {
+        if (item.GetOperationType() == static_cast<ui32>(type)) {
+            items.push_back(item);
+        }
+    }
+    return items;
+}
+
+TString MakeReadDiffAcl(const TString& sid) {
+    NACLib::TDiffACL diff;
+    diff.AddAccess(NACLib::EAccessType::Allow, NACLib::GenericRead, sid);
+    return diff.SerializeAsString();
 }
 
 NKikimrScheme::TEvTxEventsBatch ReadRecordedEvents(TTestActorRuntime& runtime) {
@@ -668,7 +688,34 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         UNIT_ASSERT_VALUES_EQUAL(after.ItemsSize(), before.ItemsSize());
     }
 
-    Y_UNIT_TEST(ShouldNeitherRecordNorSkipWhenOperationHasNoState) {
+    Y_UNIT_TEST(ShouldRecordOwnerAndFullListWhenPermissionsAreModified) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        TestMkDir(runtime, ++txId, "/MyRoot", "Dir");
+        env.TestWaitNotification(runtime, txId);
+        TestModifyACL(runtime, ++txId, "/MyRoot", "Dir", MakeReadDiffAcl("first@builtin"), TString());
+
+        // when
+        TestModifyACL(runtime, ++txId, "/MyRoot", "Dir", MakeReadDiffAcl("second@builtin"), "owner@builtin");
+
+        // then
+        const auto event = GetSingleEvent(ReadRecordedEvents(runtime), txId);
+        UNIT_ASSERT_VALUES_EQUAL(event.GetOperationType(), static_cast<ui32>(NKikimrSchemeOp::ESchemeOpModifyACL));
+        UNIT_ASSERT_VALUES_EQUAL(event.GetDatabase().GetPath(), "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(event.ObjectsSize(), 1u);
+        const auto& object = GetEventObject(event, "/MyRoot/Dir");
+        UNIT_ASSERT_VALUES_EQUAL(object.GetOwner(), "owner@builtin");
+        NACLib::TACL acl(object.GetACL());
+        UNIT_ASSERT(acl.HasAccess("first@builtin"));
+        UNIT_ASSERT(acl.HasAccess("second@builtin"));
+        UNIT_ASSERT(!object.HasDescription());
+        UNIT_ASSERT(ReadStoredRequests(runtime).empty());
+    }
+
+    Y_UNIT_TEST(ShouldNeitherRecordNorSkipWhenPermissionsAreRejected) {
         // given
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -678,12 +725,52 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         env.TestWaitNotification(runtime, txId);
 
         // when
-        TestModifyACL(runtime, ++txId, "/MyRoot", "Dir", TString(), "user0@builtin");
+        TestModifyACL(
+            runtime, ++txId, "/MyRoot", "Missing", TString(), "owner@builtin", NKikimrScheme::StatusPathDoesNotExist);
 
         // then
-        const auto batch = ReadRecordedEvents(runtime);
-        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(ReadRecordedEvents(runtime).ItemsSize(), 1u);
         UNIT_ASSERT(ReadStoredRequests(runtime).empty());
+    }
+
+    Y_UNIT_TEST(ShouldRequireResyncWhenPermissionsAreModifiedWhileLogIsDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        TestMkDir(runtime, ++txId, "/MyRoot", "Dir");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(false);
+        TestModifyACL(runtime, ++txId, "/MyRoot", "Dir", TString(), "owner@builtin");
+
+        // then
+        const auto reply = ReadTxEvents(runtime, runtime.AllocateEdgeActor(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(reply.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+    }
+
+    Y_UNIT_TEST(ShouldRecordDatabaseWithoutPasswordWhenUserIsCreated) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        const TString password = MakeTestPasswordHashes("password").HashedPassword;
+
+        // when
+        CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", "alice", password);
+
+        // then
+        const auto event = GetSingleEvent(ReadRecordedEvents(runtime), txId);
+        UNIT_ASSERT_VALUES_EQUAL(event.GetModifyScheme().GetAlterLogin().GetCreateUser().GetUser(), "alice");
+        UNIT_ASSERT_VALUES_EQUAL(event.GetDatabase().GetPath(), "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(event.ObjectsSize(), 1u);
+        GetEventObject(event, "/MyRoot");
+        UNIT_ASSERT(!event.SerializeAsString().Contains(password));
+        UNIT_ASSERT_VALUES_EQUAL(event.ClearedFieldsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(event.GetClearedFields(0), "AlterLogin.CreateUser.HashedPassword");
     }
 
     Y_UNIT_TEST(ShouldRecordEventForEveryRequestWhenMessageHasSeveral) {
@@ -1323,6 +1410,59 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         UNIT_ASSERT_VALUES_EQUAL(table.GetObjects(1).GetPath(), "/MyRoot/Table/Idx");
         UNIT_ASSERT_VALUES_EQUAL(next.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
         GetEventObject(GetSingleEvent(next, txId), "/MyRoot/Later");
+    }
+
+    Y_UNIT_TEST(ShouldReturnPermissionsUsersAndGroupsWhenResyncIsStarted) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+        const TString password = MakeTestPasswordHashes("password").HashedPassword;
+        TestMkDir(runtime, ++txId, "/MyRoot", "Dir");
+        env.TestWaitNotification(runtime, txId);
+        TestModifyACL(runtime, ++txId, "/MyRoot", "Dir", MakeReadDiffAcl("alice"), "owner@builtin");
+        CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", "alice", password);
+        CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "readers");
+        AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "alice", "readers");
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+
+        // when
+        const auto started = StartResync(runtime);
+        CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", "later", password);
+        const auto batch = ReadResync(runtime, started.GetResyncSeqNo());
+        const auto log = CompleteResync(runtime, runtime.AllocateEdgeActor(), started.GetNextSeqNo());
+
+        // then
+        const auto logins = FindResyncItems(batch, NKikimrSchemeOp::ESchemeOpAlterLogin);
+        const auto findLogin = [&](auto&& predicate) {
+            const size_t index = FindIndexIf(logins, [&](const auto& item) {
+                return predicate(item.GetModifyScheme().GetAlterLogin());
+            });
+            return index != NPOS ? index : logins.size();
+        };
+        const size_t user = findLogin([](const auto& login) { return login.GetCreateUser().GetUser() == "alice"; });
+        const size_t group = findLogin([](const auto& login) { return login.GetCreateGroup().GetGroup() == "readers"; });
+        const size_t member = findLogin([](const auto& login) {
+            return login.GetAddGroupMembership().GetMember() == "alice"
+                && login.GetAddGroupMembership().GetGroup() == "readers";
+        });
+        const size_t later = findLogin([](const auto& login) { return login.GetCreateUser().GetUser() == "later"; });
+        UNIT_ASSERT_LT(member, logins.size());
+        UNIT_ASSERT_LT(user, member);
+        UNIT_ASSERT_LT(group, member);
+        UNIT_ASSERT_VALUES_EQUAL(later, logins.size());
+        UNIT_ASSERT(!batch.SerializeAsString().Contains(password));
+
+        const auto permissions = FindResyncItems(batch, NKikimrSchemeOp::ESchemeOpModifyACL);
+        const auto* directory = FindIfPtr(permissions, [](const auto& item) {
+            return item.GetObjects(0).GetPath() == "/MyRoot/Dir";
+        });
+        UNIT_ASSERT(directory);
+        UNIT_ASSERT_VALUES_EQUAL(directory->GetObjects(0).GetOwner(), "owner@builtin");
+        UNIT_ASSERT(NACLib::TACL(directory->GetObjects(0).GetACL()).HasAccess("alice"));
+        UNIT_ASSERT_VALUES_EQUAL(permissions.front().GetObjects(0).GetPath(), "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetSingleEvent(log, txId).GetModifyScheme().GetAlterLogin().GetCreateUser().GetUser(), "later");
     }
 
     Y_UNIT_TEST(ShouldReportVanishedWhenObjectIsDroppedDuringResync) {

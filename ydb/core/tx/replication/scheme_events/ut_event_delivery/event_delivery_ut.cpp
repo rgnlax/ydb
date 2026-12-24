@@ -6,6 +6,7 @@
 #include <ydb/core/tx/replication/scheme_events/replication_source/scheme_events_sender.h>
 #include <ydb/core/tx/replication/scheme_events/proto/scheme_events.pb.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/library/aclib/protos/acl/acl.pb.h>
 #include <ydb/public/api/protos/ydb_value.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
@@ -62,6 +63,17 @@ auto HasType(EEventType type) {
     return [type](const TEvent& event) {
         return event.GetEventType() == type;
     };
+}
+
+TVector<TEvent> SkipPermissions(TVector<TEvent> events) {
+    EraseIf(events, [](const TEvent& event) {
+        return event.HasGrantsAltered() || event.HasOwnerAltered();
+    });
+    return events;
+}
+
+TString GetPathOrId(const NKikimrReplicationSchemeEvents::TEntityRef& entity) {
+    return entity.HasPath() ? entity.GetPath() : entity.GetId();
 }
 
 class TRefusingTopicWriter final : public ITopicWriter {
@@ -125,12 +137,12 @@ private:
         } else if (event.HasTableMoved()) {
             Move(event.GetTableMoved().GetPreviousTable().GetId(), entity.GetId(), entity.GetPath());
         } else if (type.EndsWith("_UPSERTED")) {
-            PathById[entity.GetId()] = entity.GetPath();
+            PathById[entity.GetId()] = GetPathOrId(entity);
             UpsertedIds.insert(entity.GetId());
         } else if (type.EndsWith("_CREATED")) {
-            PathById[entity.GetId()] = entity.GetPath();
+            PathById[entity.GetId()] = GetPathOrId(entity);
         } else if (type.EndsWith("_DROPPED")) {
-            EraseNodesIf(PathById, [path = entity.GetPath()](const auto& item) {
+            EraseNodesIf(PathById, [path = GetPathOrId(entity)](const auto& item) {
                 return IsSameOrInside(item.second, path);
             });
         }
@@ -290,7 +302,7 @@ private:
     TVector<TEvent> GetEvents(TStringBuf objectName) const {
         TVector<TEvent> found;
         CopyIf(Events.begin(), Events.end(), std::back_inserter(found), [&](const TEvent& event) {
-            return TStringBuf(event.GetEntity().GetPath()).Contains(objectName);
+            return TStringBuf(GetPathOrId(event.GetEntity())).Contains(objectName);
         });
         return found;
     }
@@ -488,7 +500,8 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         const auto views = stand.WaitForEvents("report", NKikimrReplicationSchemeEvents::VIEW_DROPPED);
         UNIT_ASSERT(AnyOf(views, HasType(NKikimrReplicationSchemeEvents::VIEW_UPSERTED)));
         UNIT_ASSERT(finished.front().HasResyncStarted());
-        const auto tables = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_UPSERTED);
+        const auto tables = SkipPermissions(
+            stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_UPSERTED));
         UNIT_ASSERT_VALUES_EQUAL(tables.size(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(tables[0].GetTableUpserted().GetDefinition().ColumnsSize(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(tables[1].GetIndexUpserted().GetTable().GetId(), tables[0].GetEntity().GetId());
@@ -508,9 +521,11 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         stand.WaitForEvents(Database, NKikimrReplicationSchemeEvents::RESYNC_FINISHED);
 
         // then
-        const auto topics = stand.WaitForEvents("inbox", NKikimrReplicationSchemeEvents::TOPIC_UPSERTED);
+        const auto topics = SkipPermissions(
+            stand.WaitForEvents("inbox", NKikimrReplicationSchemeEvents::TOPIC_UPSERTED));
         UNIT_ASSERT_VALUES_EQUAL(topics.size(), 1u);
-        const auto events = stand.WaitForEvents("prices", NKikimrReplicationSchemeEvents::CHANGEFEED_UPSERTED);
+        const auto events = SkipPermissions(
+            stand.WaitForEvents("prices", NKikimrReplicationSchemeEvents::CHANGEFEED_UPSERTED));
         UNIT_ASSERT_VALUES_EQUAL(events.size(), 3u);
         UNIT_ASSERT(events[0].HasTableUpserted());
         UNIT_ASSERT_VALUES_EQUAL(events[1].GetColumnConstraintsChanged().GetChanges().GetColumns(0).GetName(), "price");
@@ -570,6 +585,67 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         UNIT_ASSERT(schema.Contains("/Root/later"));
         UNIT_ASSERT(!schema.Contains("/Root/orders"));
         UNIT_ASSERT(!schema.Contains("/Root/inbox"));
+    }
+
+    Y_UNIT_TEST(ShouldDeliverUsersGroupsAndGrants) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+        stand.ExecuteSchemeQuery(CreateIndexedTableQuery);
+
+        // when
+        stand.ExecuteSchemeQuery("CREATE USER alice PASSWORD 'password'");
+        stand.ExecuteSchemeQuery("CREATE GROUP readers WITH USER alice");
+        stand.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/orders` TO readers");
+        stand.ExecuteSchemeQuery("REVOKE 'ydb.generic.read' ON `/Root/orders` FROM readers");
+        stand.ExecuteSchemeQuery("DROP USER alice");
+
+        // then
+        const auto users = stand.WaitForEvents("/alice", NKikimrReplicationSchemeEvents::USER_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(users.size(), 2u);
+        UNIT_ASSERT(users[0].GetUserCreated().GetDefinition().GetCanLogin());
+        const auto groups = stand.WaitForEvents("/readers", NKikimrReplicationSchemeEvents::GROUP_ALTERED);
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2u);
+        UNIT_ASSERT(groups[0].HasGroupCreated());
+        UNIT_ASSERT_VALUES_EQUAL(groups[1].GetGroupAltered().GetChanges().GetMember(), "alice");
+        const auto tables = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::GRANTS_ALTERED, 2);
+        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 4u);
+        const auto& granted = tables[2].GetGrantsAltered().GetChanges();
+        UNIT_ASSERT_VALUES_EQUAL(granted.GetDiff().DiffACESize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(granted.GetAcl().ACESize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(granted.GetAcl().GetACE(0).GetSID(), "readers");
+        UNIT_ASSERT_VALUES_EQUAL(tables[3].GetGrantsAltered().GetChanges().GetAcl().ACESize(), 0u);
+    }
+
+    Y_UNIT_TEST(ShouldDeliverUsersGroupsAndGrantsWhenLogOverflows) {
+        // given
+        TSchemeEventsStand stand;
+        stand.SetMaxLogEntries(1);
+        stand.ExecuteSchemeQuery(CreateIndexedTableQuery);
+        stand.ExecuteSchemeQuery("CREATE USER alice PASSWORD 'password'");
+        stand.ExecuteSchemeQuery("CREATE GROUP readers WITH USER alice");
+        stand.ExecuteSchemeQuery("GRANT 'ydb.generic.read' ON `/Root/orders` TO readers");
+        stand.SetMaxLogEntries(1000);
+
+        // when
+        stand.StartReplicationSource();
+        const auto events = stand.WaitForEvents(Database, NKikimrReplicationSchemeEvents::RESYNC_FINISHED);
+
+        // then
+        UNIT_ASSERT(AnyOf(events, HasType(NKikimrReplicationSchemeEvents::DATABASE_GRANTS_ALTERED)));
+        UNIT_ASSERT(AnyOf(events, HasType(NKikimrReplicationSchemeEvents::DATABASE_OWNER_ALTERED)));
+        const auto users = stand.WaitForEvents("/alice", NKikimrReplicationSchemeEvents::USER_UPSERTED);
+        UNIT_ASSERT_VALUES_EQUAL(users.size(), 1u);
+        const auto groups = stand.WaitForEvents("/readers", NKikimrReplicationSchemeEvents::GROUP_ALTERED);
+        UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2u);
+        UNIT_ASSERT(groups[0].HasGroupUpserted());
+        UNIT_ASSERT_VALUES_EQUAL(groups[1].GetGroupAltered().GetChanges().GetMember(), "alice");
+        const auto tables = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::OWNER_ALTERED);
+        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 4u);
+        UNIT_ASSERT(tables[0].HasTableUpserted());
+        UNIT_ASSERT(tables[1].HasIndexUpserted());
+        UNIT_ASSERT_VALUES_EQUAL(tables[2].GetGrantsAltered().GetChanges().GetAcl().GetACE(0).GetSID(), "readers");
+        UNIT_ASSERT(!tables[3].GetOwnerAltered().GetChanges().GetOwner().empty());
     }
 
     Y_UNIT_TEST(ShouldDeliverViewAndTopicEvents) {
