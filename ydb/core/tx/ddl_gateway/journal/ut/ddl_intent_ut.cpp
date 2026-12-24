@@ -138,6 +138,38 @@ NKikimrSchemeOp::TModifyScheme MakePublishedDdl(NKikimrSchemeOp::EOperationType 
 }
 
 Y_UNIT_TEST_SUITE(TDdlIntentTest) {
+    Y_UNIT_TEST(ShouldFindDirectoryOfEveryNamedObject) {
+        // given
+        auto moveTable = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpMoveTable);
+        moveTable.ClearWorkingDir();
+        moveTable.MutableMoveTable()->SetSrcPath("/Root/shop/draft");
+        moveTable.MutableMoveTable()->SetDstPath("/Root/archive/orders");
+        NKikimrDdlGateway::TEvForwardDdl import;
+        import.MutableCreateImport()->SetDatabaseName("/Root/shop");
+
+        // when
+        const auto moveDirectories = GetDdlDirectories(MakeRequest({moveTable}));
+        const auto importDirectories = GetDdlDirectories(import);
+
+        // then
+        const TVector<TString> expected = {"/Root/shop", "/Root/archive"};
+        UNIT_ASSERT_VALUES_EQUAL(moveDirectories, expected);
+        UNIT_ASSERT_VALUES_EQUAL(importDirectories, TVector<TString>{"/Root/shop"});
+    }
+
+    Y_UNIT_TEST(ShouldNotFindDirectoryWhenObjectIsGivenById) {
+        // given
+        auto dropTable = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpDropTable);
+        dropTable.ClearWorkingDir();
+        dropTable.MutableDrop()->SetId(42);
+
+        // when
+        const auto directories = GetDdlDirectories(MakeRequest({dropTable}));
+
+        // then
+        UNIT_ASSERT(directories.empty());
+    }
+
     Y_UNIT_TEST(ShouldFindPathWhenTableIsCreated) {
         // given
         auto modifyScheme = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
