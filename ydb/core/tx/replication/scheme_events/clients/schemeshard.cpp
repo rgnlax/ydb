@@ -48,9 +48,10 @@ NActors::async<ISchemeShardClient::TReadTxEventsResult> TSchemeShardClient::Read
         TabletId, std::move(request));
 }
 
-NActors::async<ISchemeShardClient::TStartResyncResult> TSchemeShardClient::StartResync() const {
+NActors::async<ISchemeShardClient::TStartResyncResult> TSchemeShardClient::StartResync(ui64 minSeqNo) const {
     auto request = MakeHolder<TEvSchemeShard::TEvStartTxEventResync>();
     request->Record.SetDatabase(Database);
+    request->Record.SetMinSeqNo(minSeqNo);
     co_return co_await CallForRecord<
         TEvSchemeShard::TEvTxEventResyncStarted, NKikimrScheme::TEvTxEventResyncStarted>(TabletId, std::move(request));
 }
