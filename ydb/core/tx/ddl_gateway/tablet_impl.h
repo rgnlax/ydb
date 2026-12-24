@@ -75,12 +75,15 @@ private:
     };
 
     struct TDatabaseSearch {
+        ui64 Number = 0;
+        ui64 CompletedNumber = 0;
+        bool IsRunning = false;
         bool IsFailureLogged = false;
     };
 
     struct TDelayedDdl {
         TEvDdlGateway::TEvForwardDdl::TPtr Request;
-        ui64 SearchNumber = 0;
+        ui64 PreviousSearchNumber = 0;
     };
 
     struct TRecorder {
@@ -108,6 +111,7 @@ private:
     void Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev);
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(TEvTxProxySchemeCache::TEvWatchNotifyDeleted::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvDdlJournal::TEvRetrySearch::TPtr& ev);
     void Handle(TEvDdlJournal::TEvSaveIntent::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(TEvDdlJournal::TEvDdlAccepted::TPtr& ev);
     void Handle(TEvDdlJournal::TEvDdlFinished::TPtr& ev, const NActors::TActorContext& ctx);
@@ -123,8 +127,8 @@ private:
 
     EJournalState GetJournalState(ui64 schemeShardId) const;
     std::optional<ui64> FindOpenJournal(const TString& database) const;
-    void HandleFindDatabases();
-    void FindDatabases();
+    void StartSearch(const TString& database);
+    TVector<TString> FindSearchedDatabases(const NKikimrDdlGateway::TEvForwardDdl& ddl) const;
     bool ApplyDatabaseState(
         const NSchemeCache::TSchemeCacheNavigate::TEntry& entry,
         const NActors::TActorContext& ctx);
@@ -144,7 +148,7 @@ private:
     void DeleteCleanJournal(NIceDb::TNiceDb& db, ui64 schemeShardId);
     TVector<ui64> CancelDdls(ui64 schemeShardId);
 
-    bool TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 searchNumber);
+    bool TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 previousSearchNumber);
     void ExecuteDelayedDdls();
 
     void CancelResync(ui64 schemeShardId);
@@ -170,10 +174,7 @@ private:
 
     THashMap<ui64, TJournal> SchemeShardIdToJournal;
     TMap<TString, TDatabaseSearch> DatabaseToSearch;
-    ui64 StartedSearches = 0;
-    ui64 CompletedSearches = 0;
-    bool SearchInFlight = false;
-    bool SearchScheduled = false;
+    ui64 LastSearchNumber = 0;
     TMap<ui64, TDelayedDdl> DelayedDdls;
     ui64 LastDelayedDdlId = 0;
 

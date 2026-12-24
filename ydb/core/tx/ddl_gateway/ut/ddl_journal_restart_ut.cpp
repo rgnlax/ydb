@@ -16,6 +16,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/unittest/tests_data.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/set.h>
 #include <util/string/builder.h>
 
@@ -380,6 +381,34 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
 
         // then
         const auto batch = stand.ReadTxEvents(1);
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
+    }
+
+    Y_UNIT_TEST(ShouldDelayOnlyDdlsOfDatabaseWhoseSearchHangs) {
+        // given
+        TDdlJournalStand stand;
+        const ui64 hungSchemeShardId = stand.CreateDatabase(100, "hung");
+        const ui64 recordedSchemeShardId = stand.CreateDatabase(110, "recorded");
+        const ui64 anotherSchemeShardId = stand.CreateDatabase(120, "another");
+        TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> searches(stand.Runtime, [](const auto& ev) {
+            const auto& entries = ev->Get()->Request->ResultSet;
+            return AnyOf(entries, [](const auto& entry) {
+                return entry.Path == TVector<TString>{"MyRoot", "hung"};
+            });
+        });
+        stand.SetJournalDatabases({"/MyRoot/hung", "/MyRoot/recorded"});
+
+        // when
+        stand.SendMkDir(1000, "directory", "/MyRoot/another", anotherSchemeShardId);
+        stand.WaitMkDirReply();
+        stand.SendMkDir(1001, "directory", "/MyRoot/recorded", recordedSchemeShardId);
+        stand.WaitMkDirReply();
+        stand.SendMkDir(1002, "directory", "/MyRoot/hung", hungSchemeShardId);
+
+        // then
+        stand.WaitMkDirRejected();
+        const auto batch = stand.ReadTxEvents(1, "/MyRoot/recorded");
         UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
     }

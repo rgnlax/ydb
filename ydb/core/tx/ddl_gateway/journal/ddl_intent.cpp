@@ -213,6 +213,24 @@ ui64 GetDdlTxId(const TEvForwardDdl& request) {
     }
 }
 
+TVector<TString> GetDdlDirectories(const TEvForwardDdl& request) {
+    TVector<TString> directories;
+    if (request.HasCreateImport()) {
+        directories.push_back(CanonizePath(request.GetCreateImport().GetDatabaseName()));
+    }
+    for (const auto& modifyScheme : GetModifySchemes(request)) {
+        if (!modifyScheme.GetWorkingDir().empty()) {
+            directories.push_back(CanonizePath(modifyScheme.GetWorkingDir()));
+        }
+        for (const auto& target : FindTargets(request.GetSchemeShardId(), modifyScheme)) {
+            if (target.HasPath()) {
+                directories.push_back(TString(ExtractParent(target.GetPath())));
+            }
+        }
+    }
+    return directories;
+}
+
 TDdlIntent MakeDdlIntent(const TEvForwardDdl& request, const NKikimrScheme::TTxEventPath& database) {
     TDdlIntent intent;
     intent.SetSchemeShardId(request.GetSchemeShardId());

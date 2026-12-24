@@ -44,7 +44,7 @@ STFUNC(TDdlGateway::StateWork) {
         HFunc(TEvTxProxySchemeCache::TEvWatchNotifyDeleted, Handle);
         IgnoreFunc(TEvTxProxySchemeCache::TEvWatchNotifyUpdated);
         IgnoreFunc(TEvTxProxySchemeCache::TEvWatchNotifyUnavailable);
-        sFunc(TEvDdlJournal::TEvFindDatabases, HandleFindDatabases);
+        hFunc(TEvDdlJournal::TEvRetrySearch, Handle);
         HFunc(TEvDdlJournal::TEvSaveIntent, Handle);
         hFunc(TEvDdlJournal::TEvDdlAccepted, Handle);
         HFunc(TEvDdlJournal::TEvDdlFinished, Handle);
@@ -92,7 +92,9 @@ void TDdlGateway::StartWork(
         });
     }
 
-    FindDatabases();
+    for (const auto& [database, _] : DatabaseToSearch) {
+        StartSearch(database);
+    }
     for (const auto& [schemeShardId, _] : SchemeShardIdToJournal) {
         StartStaleTxEventsCleanup(schemeShardId, ctx);
     }
@@ -118,16 +120,16 @@ void TDdlGateway::StopWork() {
 }
 
 void TDdlGateway::Handle(TEvDdlGateway::TEvForwardDdl::TPtr& ev) {
-    const ui64 searchNumber = StartedSearches + 1;
-    if (TryExecuteDdl(ev, searchNumber)) {
+    const ui64 previousSearchNumber = LastSearchNumber;
+    if (TryExecuteDdl(ev, previousSearchNumber)) {
         return;
     }
     const ui64 delayedDdlId = ++LastDelayedDdlId;
-    DelayedDdls.emplace(delayedDdlId, TDelayedDdl{std::move(ev), searchNumber});
+    DelayedDdls.emplace(delayedDdlId, TDelayedDdl{std::move(ev), previousSearchNumber});
     Schedule(WaitingDdlTimeout, new TEvDdlJournal::TEvDelayedDdlExpired(delayedDdlId));
 }
 
-bool TDdlGateway::TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 searchNumber) {
+bool TDdlGateway::TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 previousSearchNumber) {
     switch (GetJournalState(ev->Get()->Record.GetSchemeShardId())) {
         case EJournalState::Open:
             RecordDdl(std::move(ev));
@@ -139,17 +141,27 @@ bool TDdlGateway::TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 sea
         case EJournalState::Cleaning:
             break;
     }
-    if (DatabaseToSearch.empty() || searchNumber <= CompletedSearches) {
-        ForwardDdl(std::move(ev));
-        return true;
+
+    bool isFound = true;
+    for (const auto& database : FindSearchedDatabases(ev->Get()->Record)) {
+        const auto& search = DatabaseToSearch.at(database);
+        if (search.CompletedNumber > previousSearchNumber) {
+            continue;
+        }
+        isFound = false;
+        if (!search.IsRunning) {
+            StartSearch(database);
+        }
     }
-    FindDatabases();
-    return false;
+    if (isFound) {
+        ForwardDdl(std::move(ev));
+    }
+    return isFound;
 }
 
 void TDdlGateway::ExecuteDelayedDdls() {
     for (auto ddl = DelayedDdls.begin(); ddl != DelayedDdls.end();) {
-        const bool isExecuted = TryExecuteDdl(ddl->second.Request, ddl->second.SearchNumber);
+        const bool isExecuted = TryExecuteDdl(ddl->second.Request, ddl->second.PreviousSearchNumber);
         ddl = isExecuted ? DelayedDdls.erase(ddl) : std::next(ddl);
     }
 }

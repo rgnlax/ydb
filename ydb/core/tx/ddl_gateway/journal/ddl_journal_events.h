@@ -7,13 +7,14 @@
 #include <ydb/core/tx/ddl_gateway/protos/ddl_journal.pb.h>
 #include <ydb/library/actors/core/event_local.h>
 
+#include <util/generic/string.h>
 #include <util/generic/vector.h>
 
 namespace NKikimr::NDdlGateway {
 
 struct TEvDdlJournal {
     enum EEv {
-        EvFindDatabases = EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 256,
+        EvRetrySearch = EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 256,
         EvSaveIntent,
         EvIntentSaved,
         EvDdlAccepted,
@@ -23,7 +24,13 @@ struct TEvDdlJournal {
         EvResyncListed,
     };
 
-    struct TEvFindDatabases : public NActors::TEventLocal<TEvFindDatabases, EvFindDatabases> {
+    struct TEvRetrySearch : public NActors::TEventLocal<TEvRetrySearch, EvRetrySearch> {
+        explicit TEvRetrySearch(const TString& database)
+            : Database(database)
+        {
+        }
+
+        const TString Database;
     };
 
     struct TEvSaveIntent : public NActors::TEventLocal<TEvSaveIntent, EvSaveIntent> {
