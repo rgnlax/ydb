@@ -13,8 +13,11 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/string/builder.h>
 
+#include <atomic>
 #include <iterator>
 #include <optional>
 
@@ -63,16 +66,20 @@ auto HasType(EEventType type) {
 
 class TRefusingTopicWriter final : public ITopicWriter {
 public:
-    TRefusingTopicWriter(std::shared_ptr<const ITopicWriter> writer, EEventType refusedType)
+    TRefusingTopicWriter(
+        std::shared_ptr<const ITopicWriter> writer,
+        EEventType refusedType,
+        std::shared_ptr<const std::atomic<bool>> isRefusing)
         : Writer(std::move(writer))
         , RefusedType(refusedType)
+        , IsRefusing(std::move(isRefusing))
     {
     }
 
     NActors::async<TWriteResult> Write(ui64 seqNo, TString data, TDuration timeout) const override {
         TEvent event;
         UNIT_ASSERT(event.ParseFromString(data));
-        if (event.GetEventType() == RefusedType) {
+        if (*IsRefusing && event.GetEventType() == RefusedType) {
             co_return TError{Ydb::StatusIds::UNAVAILABLE, "refused"};
         }
         co_return co_await Writer->Write(seqNo, std::move(data), timeout);
@@ -85,6 +92,82 @@ public:
 private:
     const std::shared_ptr<const ITopicWriter> Writer;
     const EEventType RefusedType;
+    const std::shared_ptr<const std::atomic<bool>> IsRefusing;
+};
+
+class TReceivedSchema {
+public:
+    explicit TReceivedSchema(const TVector<TEvent>& events) {
+        for (const auto& event : events) {
+            Apply(event);
+        }
+    }
+
+    bool Contains(const TString& path) const {
+        return AnyOf(PathById, [&](const auto& item) {
+            return item.second == path;
+        });
+    }
+
+private:
+    static bool IsSameOrInside(TStringBuf path, TStringBuf container) {
+        return path.SkipPrefix(container) && (path.empty() || path.StartsWith('/'));
+    }
+
+    void Apply(const TEvent& event) {
+        const TString type(NKikimrReplicationSchemeEvents::EEventType_Name(event.GetEventType()));
+        const auto& entity = event.GetEntity();
+        if (event.HasResyncStarted()) {
+            ResyncId = event.GetResyncStarted().GetResyncId();
+            UpsertedIds.clear();
+        } else if (event.HasResyncFinished()) {
+            FinishResync(event.GetResyncFinished());
+        } else if (event.HasTableMoved()) {
+            Move(event.GetTableMoved().GetPreviousTable().GetId(), entity.GetId(), entity.GetPath());
+        } else if (type.EndsWith("_UPSERTED")) {
+            PathById[entity.GetId()] = entity.GetPath();
+            UpsertedIds.insert(entity.GetId());
+        } else if (type.EndsWith("_CREATED")) {
+            PathById[entity.GetId()] = entity.GetPath();
+        } else if (type.EndsWith("_DROPPED")) {
+            EraseNodesIf(PathById, [path = entity.GetPath()](const auto& item) {
+                return IsSameOrInside(item.second, path);
+            });
+        }
+    }
+
+    void FinishResync(const NKikimrReplicationSchemeEvents::TResyncFinished& finished) {
+        UNIT_ASSERT_VALUES_EQUAL(finished.GetResyncId(), ResyncId);
+        UNIT_ASSERT_VALUES_EQUAL(finished.GetUpsertedCount(), UpsertedIds.size());
+        TVector<TString> vanishedPaths;
+        for (const auto& vanished : finished.GetVanished()) {
+            if (const auto* path = PathById.FindPtr(vanished.GetId())) {
+                vanishedPaths.push_back(*path);
+            }
+        }
+        EraseNodesIf(PathById, [&](const auto& item) {
+            return !UpsertedIds.contains(item.first) && !AnyOf(vanishedPaths, [&](const TString& path) {
+                return IsSameOrInside(item.second, path);
+            });
+        });
+    }
+
+    void Move(const TString& previousId, const TString& id, const TString& path) {
+        const auto* found = PathById.FindPtr(previousId);
+        UNIT_ASSERT_C(found, "Moved table " << path << " has not been received");
+        const TString previousPath = *found;
+        for (auto& [_, childPath] : PathById) {
+            if (IsSameOrInside(childPath, previousPath)) {
+                childPath = path + childPath.substr(previousPath.size());
+            }
+        }
+        PathById.erase(previousId);
+        PathById[id] = path;
+    }
+
+    THashMap<TString, TString> PathById;
+    THashSet<TString> UpsertedIds;
+    ui64 ResyncId = 0;
 };
 
 class TSchemeEventsStand {
@@ -118,7 +201,8 @@ public:
         }));
         std::shared_ptr<const ITopicWriter> topicWriter = std::make_shared<TTopicWriterClient>(TopicWriterActor);
         if (refusedType) {
-            topicWriter = std::make_shared<TRefusingTopicWriter>(topicWriter, *refusedType);
+            IsRefusing = std::make_shared<std::atomic<bool>>(true);
+            topicWriter = std::make_shared<TRefusingTopicWriter>(topicWriter, *refusedType, IsRefusing);
         }
         ReplicationSourceActor = runtime.Register(CreateReplicationSource(SchemeShardId, Database, {
             .SchemeShard = std::make_shared<TSchemeShardClient>(SchemeShardId, Database),
@@ -133,6 +217,10 @@ public:
                 *actor = {};
             }
         }
+    }
+
+    void AcceptRefusedEvents() {
+        *IsRefusing = false;
     }
 
     void SetMaxLogEntries(ui64 maxEntries) {
@@ -213,8 +301,17 @@ private:
     std::shared_ptr<NYdb::NTopic::IReadSession> ReadSession;
     NActors::TActorId TopicWriterActor;
     NActors::TActorId ReplicationSourceActor;
+    std::shared_ptr<std::atomic<bool>> IsRefusing;
     TVector<TEvent> Events;
 };
+
+void PrepareLostSchema(TSchemeEventsStand& stand) {
+    stand.SetMaxLogEntries(1);
+    stand.ExecuteSchemeQuery(CreateIndexedTableQuery);
+    stand.ExecuteSchemeQuery("CREATE TOPIC inbox (CONSUMER reader)");
+    stand.ExecuteSchemeQuery("CREATE VIEW report WITH (security_invoker = TRUE) AS SELECT 1");
+    stand.SetMaxLogEntries(1000);
+}
 
 }
 
@@ -418,6 +515,61 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         UNIT_ASSERT(events[0].HasTableUpserted());
         UNIT_ASSERT_VALUES_EQUAL(events[1].GetColumnConstraintsChanged().GetChanges().GetColumns(0).GetName(), "price");
         UNIT_ASSERT_VALUES_EQUAL(events[2].GetChangefeedUpserted().GetTable().GetId(), events[0].GetEntity().GetId());
+    }
+
+    Y_UNIT_TEST(ShouldRestoreSchemaWhenSourceIsRestartedInMiddleOfResync) {
+        // given
+        TSchemeEventsStand stand;
+        PrepareLostSchema(stand);
+        stand.StartReplicationSource(NKikimrReplicationSchemeEvents::VIEW_UPSERTED);
+        stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_UPSERTED);
+        stand.WaitForEvents("/inbox", NKikimrReplicationSchemeEvents::TOPIC_UPSERTED);
+
+        // when
+        stand.StopReplicationSource();
+        stand.ExecuteSchemeQuery("DROP TOPIC inbox");
+        stand.ExecuteSchemeQuery("CREATE VIEW later WITH (security_invoker = TRUE) AS SELECT 2");
+        stand.StartReplicationSource();
+        stand.WaitForEvents(Database, NKikimrReplicationSchemeEvents::RESYNC_FINISHED);
+        stand.ExecuteSchemeQuery("DROP VIEW report");
+
+        // then
+        const auto events = stand.WaitForEvents(Database, NKikimrReplicationSchemeEvents::VIEW_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(CountIf(events, HasType(NKikimrReplicationSchemeEvents::RESYNC_STARTED)), 2);
+        UNIT_ASSERT_VALUES_EQUAL(CountIf(events, HasType(NKikimrReplicationSchemeEvents::RESYNC_FINISHED)), 1);
+        const TReceivedSchema schema(events);
+        UNIT_ASSERT(schema.Contains("/Root/orders"));
+        UNIT_ASSERT(schema.Contains("/Root/orders/by_name"));
+        UNIT_ASSERT(schema.Contains("/Root/later"));
+        UNIT_ASSERT(!schema.Contains("/Root/inbox"));
+        UNIT_ASSERT(!schema.Contains("/Root/report"));
+    }
+
+    Y_UNIT_TEST(ShouldRestoreSchemaWhenObjectsChangeDuringResync) {
+        // given
+        TSchemeEventsStand stand;
+        PrepareLostSchema(stand);
+        stand.StartReplicationSource(NKikimrReplicationSchemeEvents::VIEW_UPSERTED);
+        stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_UPSERTED);
+        stand.WaitForEvents("/inbox", NKikimrReplicationSchemeEvents::TOPIC_UPSERTED);
+
+        // when
+        stand.ExecuteSchemeQuery("ALTER TABLE orders RENAME TO archive");
+        stand.ExecuteSchemeQuery("CREATE VIEW later WITH (security_invoker = TRUE) AS SELECT 2");
+        stand.ExecuteSchemeQuery("DROP TOPIC inbox");
+        stand.AcceptRefusedEvents();
+
+        // then
+        const auto events = stand.WaitForEvents(Database, NKikimrReplicationSchemeEvents::TOPIC_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(CountIf(events, HasType(NKikimrReplicationSchemeEvents::RESYNC_STARTED)), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountIf(events, HasType(NKikimrReplicationSchemeEvents::RESYNC_FINISHED)), 1);
+        const TReceivedSchema schema(events);
+        UNIT_ASSERT(schema.Contains("/Root/archive"));
+        UNIT_ASSERT(schema.Contains("/Root/archive/by_name"));
+        UNIT_ASSERT(schema.Contains("/Root/report"));
+        UNIT_ASSERT(schema.Contains("/Root/later"));
+        UNIT_ASSERT(!schema.Contains("/Root/orders"));
+        UNIT_ASSERT(!schema.Contains("/Root/inbox"));
     }
 
     Y_UNIT_TEST(ShouldDeliverViewAndTopicEvents) {
