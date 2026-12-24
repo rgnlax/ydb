@@ -29,7 +29,10 @@ TTxEventLog::TTxEventLog(
 }
 
 bool TTxEventLog::HasSpaceFor(ui64 eventBytes, const TTxEventLogSettings& settings) const {
-    return EndSeqNo - StartSeqNo < std::max<ui64>(1, settings.MaxEntries)
+    if (StartSeqNo == EndSeqNo) {
+        return true;
+    }
+    return EndSeqNo - StartSeqNo < settings.MaxEntries
         && EndBytes - StartBytes + eventBytes <= settings.MaxBytes;
 }
 
