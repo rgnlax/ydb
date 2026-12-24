@@ -1,10 +1,10 @@
+#include "create_operation.h"
 #include "event_builder.h"
 #include "object_description.h"
 #include "sensitive_fields.h"
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path.h>
@@ -15,6 +15,7 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/ylimits.h>
 
+#include <algorithm>
 #include <optional>
 #include <utility>
 
@@ -120,47 +121,73 @@ NKikimrScheme::TTxEventObject BuildObject(
     return object;
 }
 
-struct TCreateOperation {
-    NKikimrSchemeOp::EOperationType OperationType;
-    ETxType TxType;
-};
-
-std::optional<TCreateOperation> FindCreateOperation(NKikimrSchemeOp::EPathType pathType) {
+bool DependsOnOtherObjects(NKikimrSchemeOp::EPathType pathType) {
     switch (pathType) {
-        case NKikimrSchemeOp::EPathTypeDir:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpMkDir, TxMkDir};
-        case NKikimrSchemeOp::EPathTypeTable:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateTable, TxCreateTable};
-        case NKikimrSchemeOp::EPathTypeCdcStream:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateCdcStream, TxCreateCdcStream};
-        case NKikimrSchemeOp::EPathTypePersQueueGroup:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup, TxCreatePQGroup};
-        case NKikimrSchemeOp::EPathTypeKesus:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateKesus, TxCreateKesus};
-        case NKikimrSchemeOp::EPathTypeSequence:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateSequence, TxCreateSequence};
-        case NKikimrSchemeOp::EPathTypeReplication:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateReplication, TxCreateReplication};
-        case NKikimrSchemeOp::EPathTypeTransfer:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateTransfer, TxCreateReplication};
         case NKikimrSchemeOp::EPathTypeExternalTable:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateExternalTable, TxCreateExternalTable};
-        case NKikimrSchemeOp::EPathTypeExternalDataSource:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateExternalDataSource, TxCreateExternalDataSource};
-        case NKikimrSchemeOp::EPathTypeView:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateView, TxCreateView};
-        case NKikimrSchemeOp::EPathTypeResourcePool:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateResourcePool, TxCreateResourcePool};
-        case NKikimrSchemeOp::EPathTypeSecret:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateSecret, TxCreateSecret};
         case NKikimrSchemeOp::EPathTypeStreamingQuery:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateStreamingQuery, TxCreateStreamingQuery};
-        case NKikimrSchemeOp::EPathTypeColumnStore:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateColumnStore, TxCreateOlapStore};
-        case NKikimrSchemeOp::EPathTypeColumnTable:
-            return TCreateOperation{NKikimrSchemeOp::ESchemeOpCreateColumnTable, TxCreateColumnTable};
+        case NKikimrSchemeOp::EPathTypeTransfer:
+        case NKikimrSchemeOp::EPathTypeView:
+            return true;
         default:
-            return std::nullopt;
+            return false;
+    }
+}
+
+bool HasListedChildren(const TPathElement& path) {
+    return path.IsDirectory() || path.IsTable() || path.IsOlapStore();
+}
+
+TVector<TPathId> ListCreatedPaths(const TSchemeShard& schemeShard) {
+    const auto rootPathId = schemeShard.GetCurrentSubDomainPathId();
+    TVector<TPathId> listed;
+    TVector<TPathId> pending = {rootPathId};
+    while (!pending.empty()) {
+        const auto pathId = pending.back();
+        pending.pop_back();
+
+        const auto& path = schemeShard.PathsById.at(pathId);
+        const bool isRoot = pathId == rootPathId;
+        if (!isRoot && (path->IsDomainRoot() || path->Dropped() || !path->IsCreateFinished())) {
+            continue;
+        }
+        if (!isRoot && FindCreateOperation(path->PathType) && !schemeShard.Operations.contains(path->CreateTxId)) {
+            listed.push_back(pathId);
+        }
+        if (!isRoot && !HasListedChildren(*path)) {
+            continue;
+        }
+        for (const auto& [_, childPathId] : path->GetChildren()) {
+            const auto* child = schemeShard.PathsById.FindPtr(childPathId);
+            if (child && (!path->IsTable() || (*child)->IsCdcStream())) {
+                pending.push_back(childPathId);
+            }
+        }
+    }
+    return listed;
+}
+
+bool IsDroppedByRunningOperation(TPathId pathId, const TSchemeShard& schemeShard) {
+    const auto* path = schemeShard.PathsById.FindPtr(pathId);
+    return path
+        && (*path)->Dropped()
+        && FindCreateOperation((*path)->PathType)
+        && schemeShard.GetDomainKey(pathId) == schemeShard.GetDomainKey(schemeShard.GetCurrentSubDomainPathId());
+}
+
+void AddPathsDroppedByRunningOperations(const TSchemeShard& schemeShard, TVector<TPathId>& listed) {
+    THashSet<TPathId> added;
+    for (const auto& [txId, operation] : schemeShard.Operations) {
+        for (TSubTxId partId = 0; partId < operation->Parts.size(); ++partId) {
+            const auto* txState = schemeShard.TxInFlight.FindPtr(TOperationId(txId, partId));
+            if (!txState) {
+                continue;
+            }
+            for (const auto pathId : {txState->TargetPathId, txState->SourcePathId}) {
+                if (IsDroppedByRunningOperation(pathId, schemeShard) && added.insert(pathId).second) {
+                    listed.push_back(pathId);
+                }
+            }
+        }
     }
 }
 
@@ -336,32 +363,11 @@ std::optional<NKikimrScheme::TTxEvent> BuildTxEvent(
 }
 
 TVector<TPathId> ListResyncPaths(const TSchemeShard& schemeShard) {
-    TVector<TPathId> listed;
-    TVector<TPathId> pending = {schemeShard.GetCurrentSubDomainPathId()};
-    while (!pending.empty()) {
-        const auto pathId = pending.back();
-        pending.pop_back();
-
-        const auto& path = schemeShard.PathsById.at(pathId);
-        const bool isRoot = pathId == schemeShard.GetCurrentSubDomainPathId();
-        if (!isRoot) {
-            if (path->IsDomainRoot() || path->Dropped() || !path->IsCreateFinished()) {
-                continue;
-            }
-            if (FindCreateOperation(path->PathType)) {
-                listed.push_back(pathId);
-            }
-        }
-        if (!isRoot && !path->IsDirectory() && !path->IsTable() && !path->IsOlapStore()) {
-            continue;
-        }
-        for (const auto& [_, childPathId] : path->GetChildren()) {
-            const auto* child = schemeShard.PathsById.FindPtr(childPathId);
-            if (child && (!path->IsTable() || (*child)->IsCdcStream())) {
-                pending.push_back(childPathId);
-            }
-        }
-    }
+    auto listed = ListCreatedPaths(schemeShard);
+    AddPathsDroppedByRunningOperations(schemeShard, listed);
+    std::stable_partition(listed.begin(), listed.end(), [&](TPathId pathId) {
+        return !DependsOnOtherObjects(schemeShard.PathsById.at(pathId)->PathType);
+    });
     return listed;
 }
 
@@ -392,7 +398,7 @@ std::optional<NKikimrScheme::TTxEvent> BuildResyncTxEvent(
     if ((*path)->IsTable()) {
         for (const auto& [_, childPathId] : (*path)->GetChildren()) {
             const auto* child = schemeShard.PathsById.FindPtr(childPathId);
-            if (child && (*child)->IsTableIndex() && (*child)->DropTxId == InvalidTxId) {
+            if (child && (*child)->IsTableIndex() && !(*child)->Dropped() && (*child)->IsCreateFinished()) {
                 *event.AddObjects() = BuildObject(TxCreateTableIndex, childPathId, InvalidPathId, schemeShard);
             }
         }

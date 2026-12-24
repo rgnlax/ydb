@@ -4,6 +4,7 @@
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_subop_types.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -1306,7 +1307,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         TestMkDir(runtime, ++txId, "/MyRoot", "Later");
         env.TestWaitNotification(runtime, txId);
         const auto batch = ReadResync(runtime, started.GetResyncSeqNo());
-        const auto next = CompleteResync(runtime, runtime.AllocateEdgeActor(), started.GetResyncSeqNo() + 1);
+        const auto next = CompleteResync(runtime, runtime.AllocateEdgeActor(), started.GetNextSeqNo());
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(started.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
@@ -1343,6 +1344,57 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
             return vanished.GetPathId().GetLocalId() == pathId;
         });
         UNIT_ASSERT_C(isVanished, batch.ShortDebugString());
+    }
+
+    Y_UNIT_TEST(ShouldLeaveMovedTableToLogWhenResyncStartsDuringMove) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        CreateTable(runtime, ++txId, "/MyRoot", "Old");
+        env.TestWaitNotification(runtime, txId);
+        const ui64 oldPathId = DescribePath(runtime, "/MyRoot/Old").GetPathDescription().GetSelf().GetPathId();
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> schemaChanged(runtime);
+        TestMoveTable(runtime, ++txId, "/MyRoot/Old", "/MyRoot/New");
+        runtime.WaitFor("the move to be applied on the shard", [&] { return !schemaChanged.empty(); });
+
+        // when
+        const auto started = StartResync(runtime);
+        schemaChanged.Stop().Unblock();
+        env.TestWaitNotification(runtime, txId);
+        const auto batch = ReadResync(runtime, started.GetResyncSeqNo());
+        const auto log = CompleteResync(runtime, runtime.AllocateEdgeActor(), started.GetNextSeqNo());
+
+        // then
+        const bool isOldVanished = AnyOf(batch.GetVanished(), [&](const auto& vanished) {
+            return vanished.GetPathId().GetLocalId() == oldPathId;
+        });
+        const bool isNewListed = AnyOf(batch.GetItems(), [](const auto& item) {
+            return item.GetObjects(0).GetPath() == "/MyRoot/New";
+        });
+        UNIT_ASSERT_C(isOldVanished, batch.ShortDebugString());
+        UNIT_ASSERT_C(!isNewListed, batch.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetEventObject(GetSingleEvent(log, txId), "/MyRoot/New").GetSourcePath(), "/MyRoot/Old");
+    }
+
+    Y_UNIT_TEST(ShouldStopResyncWhenLogSkipsOperationDuringIt) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        const auto started = StartResync(runtime);
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->SchemeShardControls.TxEventLogMaxEventBytes);
+
+        // when
+        TestMkDir(runtime, ++txId, "/MyRoot", "Dir");
+        env.TestWaitNotification(runtime, txId);
+        const auto batch = ReadResync(runtime, started.GetResyncSeqNo());
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
     }
 
     Y_UNIT_TEST(ShouldRequireNewResyncWhenSchemeShardRestartsDuringIt) {

@@ -292,6 +292,25 @@ Y_UNIT_TEST_SUITE(TMetadataEventsTest) {
         UNIT_ASSERT_VALUES_EQUAL(definition.GetDestination(), "/Root/replica");
     }
 
+    Y_UNIT_TEST(ShouldPublishPauseWhenReplicationIsCreatedPaused) {
+        // given
+        auto txEvent = MakeObjectTxEvent(
+            NKikimrSchemeOp::ESchemeOpCreateReplication,
+            NKikimrSchemeOp::EPathTypeReplication,
+            NSchemeShard::TxCreateReplication);
+        auto& replication = *GetDescription(txEvent).MutableReplicationDescription();
+        replication.MutableConfig()->MutableSpecific()->AddTargets()->SetSrcPath("/Source/table");
+        replication.MutableState()->MutablePaused();
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 2u);
+        UNIT_ASSERT(handled.Events[0].HasAsyncReplicationCreated());
+        UNIT_ASSERT(handled.Events[1].GetAsyncReplicationAltered().GetChanges().GetPaused());
+    }
+
     Y_UNIT_TEST(ShouldReportTargetsWhenReplicationHasSeveral) {
         // given
         auto txEvent = MakeObjectTxEvent(

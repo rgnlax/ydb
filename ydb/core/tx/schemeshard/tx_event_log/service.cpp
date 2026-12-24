@@ -244,13 +244,17 @@ struct TTxEventLogService::TTxStartResync : public NTabletFlatExecutor::TTransac
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
-        Service.Resync = TResync{Service.Log.StartResync(), ListResyncPaths(*Self)};
+        auto pathIds = ListResyncPaths(*Self);
+        const ui64 maxObjectCount = pathIds.size() * 2 + Self->Indexes.size() + 2;
+        const ui64 resyncSeqNo = Service.Log.StartResync(maxObjectCount);
+        Service.Resync = TResync{resyncSeqNo, Service.Log.GetEndSeqNo(), std::move(pathIds)};
         Service.Repository.SaveLogChanges(db, Service.Log);
 
         const auto databasePathId = Self->GetCurrentSubDomainPathId();
         Response = MakeHolder<TEvSchemeShard::TEvTxEventResyncStarted>();
         Response->Record.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
         Response->Record.SetResyncSeqNo(Service.Resync->SeqNo);
+        Response->Record.SetNextSeqNo(Service.Resync->NextSeqNo);
         Response->Record.SetObjectCount(Service.Resync->PathIds.size());
         Self->GetDomainKey(databasePathId).ToProto(Response->Record.MutableDatabase()->MutablePathId());
         Response->Record.MutableDatabase()->SetPath(TPath::Init(databasePathId, Self).PathString());
@@ -290,7 +294,10 @@ struct TTxEventLogService::TTxReadResyncTxEvents : public NTabletFlatExecutor::T
         Response = MakeHolder<TEvSchemeShard::TEvResyncTxEventsBatch>();
         auto& record = Response->Record;
         const auto& request = Event->Get()->Record;
-        if (!Service.Resync || Service.Resync->SeqNo != request.GetResyncSeqNo()) {
+        if (!Service.Resync
+            || Service.Resync->SeqNo != request.GetResyncSeqNo()
+            || Service.Resync->NextSeqNo != Service.Log.GetStartSeqNo())
+        {
             record.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
             return true;
         }
@@ -581,6 +588,12 @@ void TTxEventLogService::ReadResyncTxEvents(
     TEvSchemeShard::TEvReadResyncTxEvents::TPtr& ev,
     const NActors::TActorContext& ctx)
 {
+    if (!Controls.Snapshot().ReadEnabled) {
+        auto response = MakeHolder<TEvSchemeShard::TEvResyncTxEventsBatch>();
+        response->Record.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OVERLOADED);
+        ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+        return;
+    }
     Self.Execute(new TTxReadResyncTxEvents(&Self, *this, std::move(ev)), ctx);
 }
 

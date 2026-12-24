@@ -359,6 +359,8 @@ SRCS(
     schemeshard_user_attr_limits.h
     schemeshard_validate_ttl.cpp
     schemeshard_xxport__helpers.cpp
+    tx_event_log/create_operation.cpp
+    tx_event_log/create_operation.h
     tx_event_log/event_builder.cpp
     tx_event_log/event_builder.h
     tx_event_log/model.cpp

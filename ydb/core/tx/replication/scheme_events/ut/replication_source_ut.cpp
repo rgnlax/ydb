@@ -27,6 +27,7 @@ NKikimrScheme::TEvTxEventResyncStarted MakeResyncStarted(ui64 resyncSeqNo) {
     NKikimrScheme::TEvTxEventResyncStarted started;
     started.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
     started.SetResyncSeqNo(resyncSeqNo);
+    started.SetNextSeqNo(resyncSeqNo + 1);
     *started.MutableDatabase() = MakeTxEvent(0, NKikimrSchemeOp::ESchemeOpMkDir).GetDatabase();
     return started;
 }
@@ -298,6 +299,29 @@ Y_UNIT_TEST_SUITE_F(TReplicationSourceTest, TReplicationSourceFixture) {
         UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[1], 9u);
         UNIT_ASSERT(!SchemeShard->ResyncCompletedFlags[0]);
         UNIT_ASSERT(SchemeShard->ResyncCompletedFlags[1]);
+    }
+
+    Y_UNIT_TEST(ShouldPublishTableBeforeItsDefaultsWhenResyncIsRequired) {
+        // given
+        SchemeShard->Batches.Push(MakeResyncRequired());
+        SchemeShard->StartedResyncs.Push(MakeResyncStarted(9));
+        auto table = MakeCreateIndexedTableTxEvent(0);
+        table.MutableObjects(0)->MutableDescription()->MutableTable()->MutableColumns(1)->MutableDefaultFromLiteral();
+        auto batch = MakeResyncBatch({table}, 1);
+        batch.SetFinished(true);
+        SchemeShard->ResyncBatches.Push(batch);
+        PushSuccessfulWrites(5);
+
+        // when
+        StartReplicationSource();
+        WaitForReads(2);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(TopicWriter->Writes.size(), 5u);
+        UNIT_ASSERT(TopicWriter->Writes[1].Event.HasTableUpserted());
+        UNIT_ASSERT(TopicWriter->Writes[2].Event.HasColumnConstraintsChanged());
+        UNIT_ASSERT_LT(TopicWriter->Writes[1].SeqNo, TopicWriter->Writes[2].SeqNo);
+        UNIT_ASSERT_VALUES_EQUAL(TopicWriter->Writes[4].Event.GetResyncFinished().GetUpsertedCount(), 2u);
     }
 
     Y_UNIT_TEST(ShouldStartNewResyncWithGreaterSeqNosWhenPreviousOneIsLost) {

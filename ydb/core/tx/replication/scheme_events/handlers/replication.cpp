@@ -35,6 +35,26 @@ TEvent MakeTransferEvent(const TTxEventObject& object, NKikimrReplicationSchemeE
     return MakeEvent(object, type, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TRANSFER);
 }
 
+TEvent MakeReplicationAltered(const TTxEventObject& replication, bool isPaused) {
+    auto event = MakeReplicationEvent(replication, NKikimrReplicationSchemeEvents::ASYNC_REPLICATION_ALTERED);
+    auto& altered = *event.MutableAsyncReplicationAltered();
+    altered.SetName(GetObjectName(replication));
+    altered.MutableChanges()->SetPaused(isPaused);
+    return event;
+}
+
+TEvent MakeTransferAltered(const TTxEventObject& transfer, bool isPaused) {
+    auto event = MakeTransferEvent(transfer, NKikimrReplicationSchemeEvents::TRANSFER_ALTERED);
+    auto& altered = *event.MutableTransferAltered();
+    altered.SetName(GetObjectName(transfer));
+    altered.MutableChanges()->SetPaused(isPaused);
+    return event;
+}
+
+bool IsPaused(const TTxEventObject& object) {
+    return object.GetDescription().GetReplicationDescription().GetState().HasPaused();
+}
+
 bool HasRunState(const NKikimrReplication::TReplicationState& state) {
     return state.HasStandBy() || state.HasPaused();
 }
@@ -84,6 +104,9 @@ THandleResult HandleCreateReplication(const TTxEvent& txEvent) {
         handled.NotSupportedChanges.push_back(NotCarriedTargets);
     }
     handled.Events.push_back(std::move(event));
+    if (IsPaused(*replication)) {
+        handled.Events.push_back(MakeReplicationAltered(*replication, true));
+    }
     return handled;
 }
 
@@ -99,11 +122,7 @@ THandleResult HandleAlterReplication(const TTxEvent& txEvent) {
     const auto& changes = txEvent.GetModifyScheme().GetAlterReplication();
     THandledTxEvent handled{.NotSupportedChanges = FindNotCarriedChanges(changes, NotCarriedReplicationSettings)};
     if (HasRunState(changes.GetState())) {
-        auto event = MakeReplicationEvent(*replication, NKikimrReplicationSchemeEvents::ASYNC_REPLICATION_ALTERED);
-        auto& altered = *event.MutableAsyncReplicationAltered();
-        altered.SetName(GetObjectName(*replication));
-        altered.MutableChanges()->SetPaused(changes.GetState().HasPaused());
-        handled.Events.push_back(std::move(event));
+        handled.Events.push_back(MakeReplicationAltered(*replication, changes.GetState().HasPaused()));
     }
     return handled;
 }
@@ -143,7 +162,11 @@ THandleResult HandleCreateTransfer(const TTxEvent& txEvent) {
         definition.SetBatchSizeBytes(batching.GetBatchSizeBytes());
         definition.SetFlushIntervalMs(batching.GetFlushIntervalMilliSeconds());
     }
-    return THandledTxEvent{.Events = {std::move(event)}, .NotSupportedChanges = {NotCarriedTransferSettings}};
+    THandledTxEvent handled{.Events = {std::move(event)}, .NotSupportedChanges = {NotCarriedTransferSettings}};
+    if (IsPaused(*transfer)) {
+        handled.Events.push_back(MakeTransferAltered(*transfer, true));
+    }
+    return handled;
 }
 
 THandleResult HandleAlterTransfer(const TTxEvent& txEvent) {
@@ -155,11 +178,7 @@ THandleResult HandleAlterTransfer(const TTxEvent& txEvent) {
     const auto& changes = txEvent.GetModifyScheme().GetAlterReplication();
     THandledTxEvent handled{.NotSupportedChanges = FindNotCarriedChanges(changes, NotCarriedTransferSettings)};
     if (HasRunState(changes.GetState())) {
-        auto event = MakeTransferEvent(*transfer, NKikimrReplicationSchemeEvents::TRANSFER_ALTERED);
-        auto& altered = *event.MutableTransferAltered();
-        altered.SetName(GetObjectName(*transfer));
-        altered.MutableChanges()->SetPaused(changes.GetState().HasPaused());
-        handled.Events.push_back(std::move(event));
+        handled.Events.push_back(MakeTransferAltered(*transfer, changes.GetState().HasPaused()));
     }
     return handled;
 }

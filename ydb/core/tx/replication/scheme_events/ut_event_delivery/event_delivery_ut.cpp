@@ -393,6 +393,29 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         UNIT_ASSERT_VALUES_EQUAL(tables[1].GetIndexUpserted().GetTable().GetId(), tables[0].GetEntity().GetId());
     }
 
+    Y_UNIT_TEST(ShouldDeliverDefaultsTopicAndChangefeedWhenLogOverflows) {
+        // given
+        TSchemeEventsStand stand;
+        stand.SetMaxLogEntries(1);
+        stand.ExecuteSchemeQuery("CREATE TOPIC inbox (CONSUMER reader)");
+        stand.ExecuteSchemeQuery("CREATE TABLE prices (id Uint64, price Int32 DEFAULT 5, PRIMARY KEY (id))");
+        stand.ExecuteSchemeQuery("ALTER TABLE prices ADD CHANGEFEED changes WITH (MODE = 'UPDATES', FORMAT = 'JSON')");
+        stand.SetMaxLogEntries(1000);
+
+        // when
+        stand.StartReplicationSource();
+        stand.WaitForEvents(Database, NKikimrReplicationSchemeEvents::RESYNC_FINISHED);
+
+        // then
+        const auto topics = stand.WaitForEvents("inbox", NKikimrReplicationSchemeEvents::TOPIC_UPSERTED);
+        UNIT_ASSERT_VALUES_EQUAL(topics.size(), 1u);
+        const auto events = stand.WaitForEvents("prices", NKikimrReplicationSchemeEvents::CHANGEFEED_UPSERTED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 3u);
+        UNIT_ASSERT(events[0].HasTableUpserted());
+        UNIT_ASSERT_VALUES_EQUAL(events[1].GetColumnConstraintsChanged().GetChanges().GetColumns(0).GetName(), "price");
+        UNIT_ASSERT_VALUES_EQUAL(events[2].GetChangefeedUpserted().GetTable().GetId(), events[0].GetEntity().GetId());
+    }
+
     Y_UNIT_TEST(ShouldDeliverViewAndTopicEvents) {
         // given
         TSchemeEventsStand stand;

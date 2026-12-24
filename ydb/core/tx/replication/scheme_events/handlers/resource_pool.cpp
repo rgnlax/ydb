@@ -28,7 +28,7 @@ THandleResult HandleCreateResourcePool(const NKikimrScheme::TTxEvent& txEvent) {
     if (!pool) {
         return MakeNoObjectError(txEvent, "resource pool");
     }
-    if (GetObjectName(*pool) == NResourcePool::DEFAULT_POOL_ID) {
+    if (GetObjectName(*pool) == NResourcePool::DEFAULT_POOL_ID && !txEvent.GetIsResync()) {
         return THandledTxEvent{};
     }
     if (!pool->GetDescription().HasResourcePoolDescription()) {
