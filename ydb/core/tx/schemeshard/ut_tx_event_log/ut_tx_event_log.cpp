@@ -299,6 +299,41 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
             GetEventObject(event, "/MyRoot/NewTable").GetDescription().GetTable().GetName(), "NewTable");
     }
 
+    Y_UNIT_TEST(ShouldRecordDifferentObjectsWhenTableIsMovedOverAnother) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        CreateTable(runtime, ++txId, "/MyRoot", "Old");
+        env.TestWaitNotification(runtime, txId);
+        CreateTable(runtime, ++txId, "/MyRoot", "New");
+        env.TestWaitNotification(runtime, txId);
+        const ui64 oldPathId = DescribePath(runtime, "/MyRoot/Old").GetPathDescription().GetSelf().GetPathId();
+
+        // when
+        ++txId;
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, CombineSchemeTransactions({
+            DropTableRequest(txId, "/MyRoot", "Old"),
+            MoveTableRequest(txId, "/MyRoot/New", "/MyRoot/Old"),
+        }));
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto events = FindEvents(ReadRecordedEvents(runtime), txId);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2u);
+        const auto& dropped = GetEventObject(events[0], "/MyRoot/Old");
+        const auto& moved = GetEventObject(events[1], "/MyRoot/Old");
+        UNIT_ASSERT_VALUES_EQUAL(dropped.GetTxType(), static_cast<ui32>(ETxType::TxDropTable));
+        UNIT_ASSERT_VALUES_EQUAL(dropped.GetPathId().GetLocalId(), oldPathId);
+        UNIT_ASSERT_VALUES_EQUAL(moved.GetTxType(), static_cast<ui32>(ETxType::TxMoveTable));
+        UNIT_ASSERT_VALUES_UNEQUAL(moved.GetPathId().GetLocalId(), oldPathId);
+        UNIT_ASSERT_VALUES_EQUAL(moved.GetSourcePath(), "/MyRoot/New");
+        UNIT_ASSERT(!events[0].GetAborted());
+        UNIT_ASSERT(!events[1].GetAborted());
+    }
+
     Y_UNIT_TEST(ShouldRecordPathWithoutDescriptionWhenTableIsDropped) {
         // given
         TTestBasicRuntime runtime;
