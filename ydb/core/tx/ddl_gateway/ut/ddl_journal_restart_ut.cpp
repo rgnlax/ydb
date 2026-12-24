@@ -143,9 +143,10 @@ public:
         }
     }
 
-    TActorId StartResync(const TString& database = "/MyRoot") {
+    TActorId StartResync(ui64 minSeqNo = 0) {
         auto request = MakeHolder<TEvSchemeShard::TEvStartTxEventResync>();
-        request->Record.SetDatabase(database);
+        request->Record.SetDatabase("/MyRoot");
+        request->Record.SetMinSeqNo(minSeqNo);
         const auto source = Runtime.AllocateEdgeActor();
         ForwardToTablet(Runtime, MakeDdlGatewayID(), source, request.Release());
         return source;
@@ -466,6 +467,21 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         const auto batch = stand.ReadTxEventsAfterResync(started.GetNextSeqNo());
         UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
         UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetSeqNo(), started.GetNextSeqNo());
+    }
+
+    Y_UNIT_TEST(ShouldNumberResyncAfterTopicWhenJournalIsBehindIt) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "first");
+        stand.ReadTxEvents(1);
+
+        // when
+        const auto started = stand.WaitResyncStarted(stand.StartResync(500));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(started.GetResyncSeqNo(), 500u);
+        UNIT_ASSERT_GT(started.GetNextSeqNo(), 500u);
     }
 
     Y_UNIT_TEST(ShouldReportVanishedWhenObjectIsDroppedDuringResync) {

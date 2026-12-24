@@ -73,6 +73,11 @@ public:
                 txEventLog.RegisterTxEvent(txEvent, settings);
             }
         }
+        if (Event->Get()->NeedsResync) {
+            txEventLog.Activate();
+            txEventLog.SkipTxEvent();
+            Self->CancelResyncStart(SchemeShardId);
+        }
         Self->JournalRepository.SaveLogChanges(db, SchemeShardId, txEventLog);
         if (auto* recorder = Self->TxIdToRecorder.FindPtr(Event->Get()->TxId)) {
             recorder->IsRecorded = true;

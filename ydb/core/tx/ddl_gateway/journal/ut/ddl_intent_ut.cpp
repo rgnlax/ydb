@@ -1,4 +1,5 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/import.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/ddl_gateway/journal/ddl_intent.h>
 #include <ydb/core/tx/replication/scheme_events/operation_rules.h>
@@ -246,6 +247,21 @@ Y_UNIT_TEST_SUITE(TDdlIntentTest) {
         UNIT_ASSERT_VALUES_EQUAL(modifyScheme.GetMoveIndex().GetSrcPath(), "__ydb_rebuild_560");
         UNIT_ASSERT_VALUES_EQUAL(modifyScheme.GetMoveIndex().GetDstPath(), "by_name");
         UNIT_ASSERT_VALUES_EQUAL(GetExclusivePaths(intent), TVector<TString>{"/Root/orders"});
+    }
+
+    Y_UNIT_TEST(ShouldNeedResyncWhenTablesAreImported) {
+        // given
+        NKikimrDdlGateway::TEvForwardDdl request;
+        request.SetSchemeShardId(SchemeShardId);
+        request.MutableCreateImport()->SetTxId(TxId);
+
+        // when
+        const auto intent = MakeDdlIntent(request, MakeDatabase());
+
+        // then
+        UNIT_ASSERT(intent.GetNeedsResync());
+        UNIT_ASSERT(intent.GetIsLongOperation());
+        UNIT_ASSERT_VALUES_EQUAL(intent.ChangesSize(), 0u);
     }
 
     Y_UNIT_TEST(ShouldKeepColumnWhenItIsAddedWithDefault) {

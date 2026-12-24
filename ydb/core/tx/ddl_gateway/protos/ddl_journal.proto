@@ -20,4 +20,5 @@ message TDdlIntent {
     optional uint64 SchemeShardId = 1;
     repeated TDdlChange Changes = 2;
     optional bool IsLongOperation = 3;
+    optional bool NeedsResync = 4;
 }

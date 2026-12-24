@@ -41,7 +41,8 @@ public:
         auto list = std::make_shared<const TResyncList>(MakeResyncList(
             Event->Get()->Objects, journal.ResyncStart->RecordedChanges, Self->GetRunningDdls(schemeShardId)));
         NIceDb::TNiceDb db(txc.DB);
-        const ui64 resyncSeqNo = journal.TxEventLog.StartResync((list->size() + 1) * MaxObjectsPerPath);
+        const ui64 resyncSeqNo = journal.TxEventLog.StartResync(
+            (list->size() + 1) * MaxObjectsPerPath, journal.ResyncStart->Request->Get()->Record.GetMinSeqNo());
         journal.Resync = TResync{resyncSeqNo, journal.TxEventLog.GetEndSeqNo(), std::move(list)};
         Self->JournalRepository.SaveLogChanges(db, schemeShardId, journal.TxEventLog);
 

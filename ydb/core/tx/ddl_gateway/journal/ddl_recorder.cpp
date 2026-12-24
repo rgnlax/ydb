@@ -58,6 +58,10 @@ bool MayDdlBeApplied(IEventHandle& reply) {
         }
         case TEvSetColumnConstraint::TEvCreateResponse::EventType:
             return reply.Get<TEvSetColumnConstraint::TEvCreateResponse>()->Record.GetStatus() == Ydb::StatusIds::SUCCESS;
+        case TEvImport::TEvCreateImportResponse::EventType: {
+            const auto& response = reply.Get<TEvImport::TEvCreateImportResponse>()->Record.GetResponse();
+            return response.GetEntry().GetStatus() == Ydb::StatusIds::SUCCESS;
+        }
         default:
             return true;
     }
@@ -147,7 +151,8 @@ private:
             txEvents = co_await CollectTxEvents();
         }
 
-        Send(Gateway, new TEvDdlJournal::TEvDdlFinished(TxId, std::move(txEvents)));
+        const bool needsResync = mayBeApplied && Intent.GetNeedsResync();
+        Send(Gateway, new TEvDdlJournal::TEvDdlFinished(TxId, std::move(txEvents), needsResync));
         PassAway();
     }
 

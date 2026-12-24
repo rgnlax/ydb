@@ -169,7 +169,7 @@ void TDdlGateway::RecordDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev) {
     }
 
     auto intent = MakeDdlIntent(request, SchemeShardIdToJournal.at(request.GetSchemeShardId()).Database);
-    if (intent.ChangesSize() == 0) {
+    if (intent.ChangesSize() == 0 && !intent.GetNeedsResync()) {
         YDB_LOG_WARN("DdlGateway does not record a DDL of this kind yet",
             {"tabletId", TabletID()},
             {"txId", txId},

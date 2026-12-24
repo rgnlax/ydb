@@ -213,6 +213,7 @@ TDdlIntent MakeDdlIntent(const TEvForwardDdl& request, const NKikimrScheme::TTxE
     TDdlIntent intent;
     intent.SetSchemeShardId(request.GetSchemeShardId());
     intent.SetIsLongOperation(!request.HasModifyScheme());
+    intent.SetNeedsResync(request.HasCreateImport());
     for (auto& modifyScheme : GetModifySchemes(request)) {
         if (IsInternalOperation(modifyScheme)) {
             continue;

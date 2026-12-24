@@ -77,14 +77,16 @@ struct TEvDdlJournal {
     };
 
     struct TEvDdlFinished : public NActors::TEventLocal<TEvDdlFinished, EvDdlFinished> {
-        TEvDdlFinished(ui64 txId, TVector<NKikimrScheme::TTxEvent> txEvents)
+        TEvDdlFinished(ui64 txId, TVector<NKikimrScheme::TTxEvent> txEvents, bool needsResync)
             : TxId(txId)
             , TxEvents(std::move(txEvents))
+            , NeedsResync(needsResync)
         {
         }
 
         const ui64 TxId;
         const TVector<NKikimrScheme::TTxEvent> TxEvents;
+        const bool NeedsResync;
     };
 };
 
