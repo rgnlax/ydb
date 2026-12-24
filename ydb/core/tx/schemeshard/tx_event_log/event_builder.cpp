@@ -98,6 +98,8 @@ NKikimrScheme::TTxEventObject BuildObject(
     object.SetPathType(path.Base()->PathType);
     if (path.Base()->DropTxId == InvalidTxId) {
         object.SetVersion(schemeShard.GetPathVersion(path).GetGeneralVersion());
+        object.SetOwner(path.Base()->Owner);
+        object.SetACL(path.Base()->ACL);
     }
     if (const auto* parent = schemeShard.PathsById.FindPtr(path.Base()->ParentPathId); parent && !path.Base()->IsRoot()) {
         object.SetParentPathType((*parent)->PathType);
@@ -122,14 +124,6 @@ NKikimrScheme::TTxEventObject BuildObject(
     if (const auto indexType = FindIndexType(pathId, schemeShard)) {
         object.SetIndexType(*indexType);
     }
-    return object;
-}
-
-NKikimrScheme::TTxEventObject BuildObjectWithPermissions(TPathId pathId, TSchemeShard& schemeShard) {
-    auto object = BuildObject(TxInvalid, pathId, InvalidPathId, schemeShard);
-    const auto& path = schemeShard.PathsById.at(pathId);
-    object.SetOwner(path->Owner);
-    object.SetACL(path->ACL);
     return object;
 }
 
@@ -307,43 +301,6 @@ NKikimrScheme::TTxEvent MakeResyncTxEvent(
     return event;
 }
 
-NKikimrScheme::TTxEvent BuildResyncCreatedTxEvent(
-    TPathId pathId,
-    TSchemeShard& schemeShard,
-    const TActorContext& ctx)
-{
-    const auto& path = schemeShard.PathsById.at(pathId);
-    const auto operation = FindCreateOperation(path->PathType);
-    Y_ENSURE(operation, "Path " << pathId << " cannot be a part of a resync");
-
-    auto event = MakeResyncTxEvent(operation->OperationType, pathId, schemeShard, ctx);
-    *event.AddObjects() = BuildObject(
-        operation->TxType, pathId, FindResyncSource(pathId, schemeShard), schemeShard);
-    if (path->IsCdcStream()) {
-        *event.AddObjects() = BuildObject(TxCreateCdcStreamAtTable, path->ParentPathId, InvalidPathId, schemeShard);
-    }
-    if (path->IsTable()) {
-        for (const auto& [_, childPathId] : path->GetChildren()) {
-            const auto* child = schemeShard.PathsById.FindPtr(childPathId);
-            if (child && (*child)->IsTableIndex() && !(*child)->Dropped() && (*child)->IsCreateFinished()) {
-                *event.AddObjects() = BuildObject(TxCreateTableIndex, childPathId, InvalidPathId, schemeShard);
-            }
-        }
-    }
-    AddDescriptions(event, schemeShard, Max<ui64>(), ctx);
-    return event;
-}
-
-NKikimrScheme::TTxEvent BuildResyncPermissionsTxEvent(
-    TPathId pathId,
-    TSchemeShard& schemeShard,
-    const TActorContext& ctx)
-{
-    auto event = MakeResyncTxEvent(NKikimrSchemeOp::ESchemeOpModifyACL, pathId, schemeShard, ctx);
-    *event.AddObjects() = BuildObjectWithPermissions(pathId, schemeShard);
-    return event;
-}
-
 }
 
 NKikimrScheme::TTxEventRequest BuildTxEventRequest(
@@ -432,8 +389,9 @@ std::optional<NKikimrScheme::TTxEvent> BuildTxEvent(
     }
     if (request.HasTargetPathId()) {
         const auto pathId = TPathId::FromProto(request.GetTargetPathId());
-        if (schemeShard.PathsById.contains(pathId)) {
-            *event.AddObjects() = BuildObjectWithPermissions(pathId, schemeShard);
+        const auto* path = schemeShard.PathsById.FindPtr(pathId);
+        if (path && !(*path)->Dropped()) {
+            *event.AddObjects() = BuildObject(TxInvalid, pathId, InvalidPathId, schemeShard);
         }
     }
 
@@ -441,7 +399,7 @@ std::optional<NKikimrScheme::TTxEvent> BuildTxEvent(
         *event.MutableDatabase() = BuildDatabase(
             TPathId::FromProto(event.GetObjects(0).GetPathId()), schemeShard);
     }
-    if (IsOperationAborted(operation, schemeShard)) {
+    if (!request.HasTargetPathId() && IsOperationAborted(operation, schemeShard)) {
         event.SetAborted(true);
         return event;
     }
@@ -489,26 +447,46 @@ NKikimrScheme::TTxEvent BuildResyncLoginTxEvent(
     const auto databasePathId = schemeShard.GetCurrentSubDomainPathId();
     auto event = MakeResyncTxEvent(NKikimrSchemeOp::ESchemeOpAlterLogin, databasePathId, schemeShard, ctx);
     *event.MutableModifyScheme()->MutableAlterLogin() = login;
-    *event.AddObjects() = BuildObjectWithPermissions(databasePathId, schemeShard);
+    *event.AddObjects() = BuildObject(TxInvalid, databasePathId, InvalidPathId, schemeShard);
     return event;
 }
 
-TVector<NKikimrScheme::TTxEvent> BuildResyncTxEvents(
+std::optional<NKikimrScheme::TTxEvent> BuildResyncTxEvent(
     TPathId pathId,
     TSchemeShard& schemeShard,
     const TActorContext& ctx)
 {
     const auto* path = schemeShard.PathsById.FindPtr(pathId);
     if (!path || (*path)->DropTxId != InvalidTxId) {
-        return {};
+        return std::nullopt;
     }
 
-    TVector<NKikimrScheme::TTxEvent> events;
-    if (pathId != schemeShard.GetCurrentSubDomainPathId()) {
-        events.push_back(BuildResyncCreatedTxEvent(pathId, schemeShard, ctx));
+    if (pathId == schemeShard.GetCurrentSubDomainPathId()) {
+        auto event = MakeResyncTxEvent(NKikimrSchemeOp::ESchemeOpModifyACL, pathId, schemeShard, ctx);
+        *event.AddObjects() = BuildObject(TxInvalid, pathId, InvalidPathId, schemeShard);
+        return event;
     }
-    events.push_back(BuildResyncPermissionsTxEvent(pathId, schemeShard, ctx));
-    return events;
+
+    const auto operation = FindCreateOperation((*path)->PathType);
+    Y_ENSURE(operation, "Path " << pathId << " cannot be a part of a resync");
+
+    auto event = MakeResyncTxEvent(operation->OperationType, pathId, schemeShard, ctx);
+    *event.AddObjects() = BuildObject(
+        operation->TxType, pathId, FindResyncSource(pathId, schemeShard), schemeShard);
+    if ((*path)->IsCdcStream()) {
+        *event.AddObjects() = BuildObject(
+            TxCreateCdcStreamAtTable, (*path)->ParentPathId, InvalidPathId, schemeShard);
+    }
+    if ((*path)->IsTable()) {
+        for (const auto& [_, childPathId] : (*path)->GetChildren()) {
+            const auto* child = schemeShard.PathsById.FindPtr(childPathId);
+            if (child && (*child)->IsTableIndex() && !(*child)->Dropped() && (*child)->IsCreateFinished()) {
+                *event.AddObjects() = BuildObject(TxCreateTableIndex, childPathId, InvalidPathId, schemeShard);
+            }
+        }
+    }
+    AddDescriptions(event, schemeShard, Max<ui64>(), ctx);
+    return event;
 }
 
 }

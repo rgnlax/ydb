@@ -715,6 +715,70 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         UNIT_ASSERT(ReadStoredRequests(runtime).empty());
     }
 
+    Y_UNIT_TEST(ShouldRecordGrantsOfTableWhenTheyAreGivenBeforeItIsCreated) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        TPlanBlock planBlock(runtime);
+        CreateTable(runtime, ++txId, "/MyRoot", "Table");
+        const ui64 createTxId = txId;
+        WaitForPlanRequest(runtime, planBlock);
+
+        // when
+        TestModifyACL(runtime, ++txId, "/MyRoot", "Table", MakeReadDiffAcl("user0@builtin"), "owner@builtin");
+        planBlock.Stop().Unblock();
+        env.TestWaitNotification(runtime, createTxId);
+
+        // then
+        const auto batch = ReadRecordedEvents(runtime);
+        UNIT_ASSERT_LT(GetSingleEvent(batch, txId).GetSeqNo(), GetSingleEvent(batch, createTxId).GetSeqNo());
+        const auto created = GetSingleEvent(batch, createTxId);
+        const auto& table = GetEventObject(created, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL(table.GetOwner(), "owner@builtin");
+        UNIT_ASSERT(NACLib::TACL(table.GetACL()).HasAccess("user0@builtin"));
+    }
+
+    Y_UNIT_TEST(ShouldRecordPermissionsWhenAnotherRequestOfMessageIsAborted) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        TestMkDir(runtime, ++txId, "/MyRoot", "Dir");
+        TestMkDir(runtime, ++txId, "/MyRoot", "Other");
+        env.TestWaitNotification(runtime, {txId - 1, txId});
+        const ui64 dirPathId = DescribePath(runtime, "/MyRoot/Dir").GetPathDescription().GetSelf().GetPathId();
+        TPlanBlock planBlock(runtime);
+        const ui64 combinedTxId = ++txId;
+        auto* permissions = new TEvSchemeShard::TEvModifySchemeTransaction(combinedTxId, TTestTxConfig::SchemeShard);
+        auto& modifyAcl = *permissions->Record.AddTransaction();
+        modifyAcl.SetWorkingDir("/MyRoot");
+        modifyAcl.SetOperationType(NKikimrSchemeOp::ESchemeOpModifyACL);
+        modifyAcl.MutableModifyACL()->SetName("Other");
+        modifyAcl.MutableModifyACL()->SetNewOwner("owner@builtin");
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, CombineSchemeTransactions({
+            CreateTableRequest(combinedTxId, "/MyRoot/Dir",
+                R"(Name: "Table" Columns { Name: "key" Type: "Uint32" } KeyColumnNames: ["key"])"),
+            permissions,
+        }));
+        TestModificationResult(runtime, combinedTxId, NKikimrScheme::StatusSuccess);
+        WaitForPlanRequest(runtime, planBlock);
+        planBlock.Stop();
+
+        // when
+        TestForceDropUnsafe(runtime, ++txId, dirPathId);
+        env.TestWaitNotification(runtime, {combinedTxId, txId});
+
+        // then
+        const auto events = FindEvents(ReadRecordedEvents(runtime), combinedTxId);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2u);
+        UNIT_ASSERT(events[0].GetAborted());
+        UNIT_ASSERT(!events[1].GetAborted());
+        UNIT_ASSERT_VALUES_EQUAL(GetEventObject(events[1], "/MyRoot/Other").GetOwner(), "owner@builtin");
+    }
+
     Y_UNIT_TEST(ShouldNeitherRecordNorSkipWhenPermissionsAreRejected) {
         // given
         TTestBasicRuntime runtime;
@@ -1420,10 +1484,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         const TString password = MakeTestPasswordHashes("password").HashedPassword;
         TestMkDir(runtime, ++txId, "/MyRoot", "Dir");
         env.TestWaitNotification(runtime, txId);
-        TestModifyACL(runtime, ++txId, "/MyRoot", "Dir", MakeReadDiffAcl("alice"), "owner@builtin");
         CreateAlterLoginCreateUser(runtime, ++txId, "/MyRoot", "alice", password);
         CreateAlterLoginCreateGroup(runtime, ++txId, "/MyRoot", "readers");
         AlterLoginAddGroupMembership(runtime, ++txId, "/MyRoot", "alice", "readers");
+        TestModifyACL(runtime, ++txId, "/MyRoot", "Dir", MakeReadDiffAcl("alice"), "owner@builtin");
         runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
 
         // when
@@ -1454,13 +1518,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         UNIT_ASSERT(!batch.SerializeAsString().Contains(password));
 
         const auto permissions = FindResyncItems(batch, NKikimrSchemeOp::ESchemeOpModifyACL);
-        const auto* directory = FindIfPtr(permissions, [](const auto& item) {
+        UNIT_ASSERT_VALUES_EQUAL(permissions.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(permissions[0].GetObjects(0).GetPath(), "/MyRoot");
+        UNIT_ASSERT(permissions[0].GetObjects(0).HasOwner());
+        const auto directories = FindResyncItems(batch, NKikimrSchemeOp::ESchemeOpMkDir);
+        const auto* directory = FindIfPtr(directories, [](const auto& item) {
             return item.GetObjects(0).GetPath() == "/MyRoot/Dir";
         });
         UNIT_ASSERT(directory);
         UNIT_ASSERT_VALUES_EQUAL(directory->GetObjects(0).GetOwner(), "owner@builtin");
         UNIT_ASSERT(NACLib::TACL(directory->GetObjects(0).GetACL()).HasAccess("alice"));
-        UNIT_ASSERT_VALUES_EQUAL(permissions.front().GetObjects(0).GetPath(), "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL(
             GetSingleEvent(log, txId).GetModifyScheme().GetAlterLogin().GetCreateUser().GetUser(), "later");
     }

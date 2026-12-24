@@ -21,11 +21,13 @@
 #include <atomic>
 #include <iterator>
 #include <optional>
+#include <utility>
 
 namespace NKikimr::NReplication::NSchemeEvents {
 
 namespace {
 
+using NKikimrReplicationSchemeEvents::EEntityType;
 using NKikimrReplicationSchemeEvents::EEventType;
 using NKikimrReplicationSchemeEvents::TEvent;
 
@@ -33,6 +35,7 @@ const TString Database = "/Root";
 const TString TopicPath = "/Root/scheme_events_outbox";
 constexpr TStringBuf PoolName = "/pool27";
 constexpr TStringBuf TableName = "/orders";
+constexpr TStringBuf AnyObject = "";
 
 const TString CreateIndexedTableQuery = R"(
     CREATE TABLE orders (
@@ -63,13 +66,6 @@ auto HasType(EEventType type) {
     return [type](const TEvent& event) {
         return event.GetEventType() == type;
     };
-}
-
-TVector<TEvent> SkipPermissions(TVector<TEvent> events) {
-    EraseIf(events, [](const TEvent& event) {
-        return event.HasGrantsAltered() || event.HasOwnerAltered();
-    });
-    return events;
 }
 
 TString GetPathOrId(const NKikimrReplicationSchemeEvents::TEntityRef& entity) {
@@ -116,14 +112,29 @@ public:
     }
 
     bool Contains(const TString& path) const {
-        return AnyOf(PathById, [&](const auto& item) {
-            return item.second == path;
+        return AnyOf(ObjectById, [&](const auto& item) {
+            return item.second.Path == path;
         });
     }
 
+    bool HasMember(const TString& group, const TString& member) const {
+        return Members.contains(std::pair(group, member));
+    }
+
 private:
+    struct TReceivedObject {
+        TString Path;
+        EEntityType Type = NKikimrReplicationSchemeEvents::ENTITY_TYPE_UNSPECIFIED;
+    };
+
     static bool IsSameOrInside(TStringBuf path, TStringBuf container) {
         return path.SkipPrefix(container) && (path.empty() || path.StartsWith('/'));
+    }
+
+    static bool IsCoveredBy(const TReceivedObject& object, const TReceivedObject& vanished) {
+        return vanished.Type == NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE
+            ? IsSameOrInside(object.Path, vanished.Path)
+            : object.Path == vanished.Path;
     }
 
     void Apply(const TEvent& event) {
@@ -132,53 +143,73 @@ private:
         if (event.HasResyncStarted()) {
             ResyncId = event.GetResyncStarted().GetResyncId();
             UpsertedIds.clear();
+            UpsertedMembers.clear();
         } else if (event.HasResyncFinished()) {
             FinishResync(event.GetResyncFinished());
         } else if (event.HasTableMoved()) {
-            Move(event.GetTableMoved().GetPreviousTable().GetId(), entity.GetId(), entity.GetPath());
+            Move(event.GetTableMoved().GetPreviousTable().GetId(), entity);
+        } else if (event.HasGroupAltered()) {
+            ChangeMembers(event.GetGroupAltered());
         } else if (type.EndsWith("_UPSERTED")) {
-            PathById[entity.GetId()] = GetPathOrId(entity);
+            AddObject(entity);
             UpsertedIds.insert(entity.GetId());
         } else if (type.EndsWith("_CREATED")) {
-            PathById[entity.GetId()] = GetPathOrId(entity);
+            AddObject(entity);
         } else if (type.EndsWith("_DROPPED")) {
-            EraseNodesIf(PathById, [path = GetPathOrId(entity)](const auto& item) {
-                return IsSameOrInside(item.second, path);
+            EraseNodesIf(ObjectById, [path = GetPathOrId(entity)](const auto& item) {
+                return IsSameOrInside(item.second.Path, path);
             });
+        }
+    }
+
+    void AddObject(const NKikimrReplicationSchemeEvents::TEntityRef& entity) {
+        ObjectById[entity.GetId()] = {GetPathOrId(entity), entity.GetType()};
+    }
+
+    void ChangeMembers(const NKikimrReplicationSchemeEvents::TGroupAltered& altered) {
+        const std::pair<TString, TString> member(altered.GetName(), altered.GetChanges().GetMember());
+        if (altered.GetChanges().GetAdd()) {
+            Members.insert(member);
+            UpsertedMembers.insert(member);
+        } else {
+            Members.erase(member);
         }
     }
 
     void FinishResync(const NKikimrReplicationSchemeEvents::TResyncFinished& finished) {
         UNIT_ASSERT_VALUES_EQUAL(finished.GetResyncId(), ResyncId);
         UNIT_ASSERT_VALUES_EQUAL(finished.GetUpsertedCount(), UpsertedIds.size());
-        TVector<TString> vanishedPaths;
+        TVector<TReceivedObject> vanishedObjects;
         for (const auto& vanished : finished.GetVanished()) {
-            if (const auto* path = PathById.FindPtr(vanished.GetId())) {
-                vanishedPaths.push_back(*path);
+            if (const auto* object = ObjectById.FindPtr(vanished.GetId())) {
+                vanishedObjects.push_back(*object);
             }
         }
-        EraseNodesIf(PathById, [&](const auto& item) {
-            return !UpsertedIds.contains(item.first) && !AnyOf(vanishedPaths, [&](const TString& path) {
-                return IsSameOrInside(item.second, path);
+        EraseNodesIf(ObjectById, [&](const auto& item) {
+            return !UpsertedIds.contains(item.first) && !AnyOf(vanishedObjects, [&](const auto& vanished) {
+                return IsCoveredBy(item.second, vanished);
             });
         });
+        Members = UpsertedMembers;
     }
 
-    void Move(const TString& previousId, const TString& id, const TString& path) {
-        const auto* found = PathById.FindPtr(previousId);
-        UNIT_ASSERT_C(found, "Moved table " << path << " has not been received");
-        const TString previousPath = *found;
-        for (auto& [_, childPath] : PathById) {
-            if (IsSameOrInside(childPath, previousPath)) {
-                childPath = path + childPath.substr(previousPath.size());
+    void Move(const TString& previousId, const NKikimrReplicationSchemeEvents::TEntityRef& entity) {
+        const auto* found = ObjectById.FindPtr(previousId);
+        UNIT_ASSERT_C(found, "Moved table " << entity.GetPath() << " has not been received");
+        const TString previousPath = found->Path;
+        for (auto& [_, object] : ObjectById) {
+            if (IsSameOrInside(object.Path, previousPath)) {
+                object.Path = entity.GetPath() + object.Path.substr(previousPath.size());
             }
         }
-        PathById.erase(previousId);
-        PathById[id] = path;
+        ObjectById.erase(previousId);
+        AddObject(entity);
     }
 
-    THashMap<TString, TString> PathById;
+    THashMap<TString, TReceivedObject> ObjectById;
     THashSet<TString> UpsertedIds;
+    THashSet<std::pair<TString, TString>> Members;
+    THashSet<std::pair<TString, TString>> UpsertedMembers;
     ui64 ResyncId = 0;
 };
 
@@ -500,8 +531,7 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         const auto views = stand.WaitForEvents("report", NKikimrReplicationSchemeEvents::VIEW_DROPPED);
         UNIT_ASSERT(AnyOf(views, HasType(NKikimrReplicationSchemeEvents::VIEW_UPSERTED)));
         UNIT_ASSERT(finished.front().HasResyncStarted());
-        const auto tables = SkipPermissions(
-            stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_UPSERTED));
+        const auto tables = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_UPSERTED);
         UNIT_ASSERT_VALUES_EQUAL(tables.size(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(tables[0].GetTableUpserted().GetDefinition().ColumnsSize(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(tables[1].GetIndexUpserted().GetTable().GetId(), tables[0].GetEntity().GetId());
@@ -521,11 +551,9 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         stand.WaitForEvents(Database, NKikimrReplicationSchemeEvents::RESYNC_FINISHED);
 
         // then
-        const auto topics = SkipPermissions(
-            stand.WaitForEvents("inbox", NKikimrReplicationSchemeEvents::TOPIC_UPSERTED));
+        const auto topics = stand.WaitForEvents("inbox", NKikimrReplicationSchemeEvents::TOPIC_UPSERTED);
         UNIT_ASSERT_VALUES_EQUAL(topics.size(), 1u);
-        const auto events = SkipPermissions(
-            stand.WaitForEvents("prices", NKikimrReplicationSchemeEvents::CHANGEFEED_UPSERTED));
+        const auto events = stand.WaitForEvents("prices", NKikimrReplicationSchemeEvents::CHANGEFEED_UPSERTED);
         UNIT_ASSERT_VALUES_EQUAL(events.size(), 3u);
         UNIT_ASSERT(events[0].HasTableUpserted());
         UNIT_ASSERT_VALUES_EQUAL(events[1].GetColumnConstraintsChanged().GetChanges().GetColumns(0).GetName(), "price");
@@ -640,12 +668,36 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         UNIT_ASSERT_VALUES_EQUAL(groups.size(), 2u);
         UNIT_ASSERT(groups[0].HasGroupUpserted());
         UNIT_ASSERT_VALUES_EQUAL(groups[1].GetGroupAltered().GetChanges().GetMember(), "alice");
-        const auto tables = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::OWNER_ALTERED);
-        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 4u);
-        UNIT_ASSERT(tables[0].HasTableUpserted());
-        UNIT_ASSERT(tables[1].HasIndexUpserted());
-        UNIT_ASSERT_VALUES_EQUAL(tables[2].GetGrantsAltered().GetChanges().GetAcl().GetACE(0).GetSID(), "readers");
-        UNIT_ASSERT(!tables[3].GetOwnerAltered().GetChanges().GetOwner().empty());
+        const auto tables = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_UPSERTED);
+        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 2u);
+        const auto& permissions = tables[0].GetTableUpserted().GetPermissions();
+        UNIT_ASSERT(!permissions.GetOwner().empty());
+        UNIT_ASSERT_VALUES_EQUAL(permissions.GetAcl().ACESize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(permissions.GetAcl().GetACE(0).GetSID(), "readers");
+    }
+
+    Y_UNIT_TEST(ShouldForgetMemberOfGroupWhenItsRemovalIsLost) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+        stand.ExecuteSchemeQuery("CREATE USER alice PASSWORD 'password'");
+        stand.ExecuteSchemeQuery("CREATE GROUP readers WITH USER alice");
+        const auto received = stand.WaitForEvents(AnyObject, NKikimrReplicationSchemeEvents::GROUP_ALTERED);
+        stand.StopReplicationSource();
+        stand.SetMaxLogEntries(1);
+        stand.ExecuteSchemeQuery("ALTER GROUP readers DROP USER alice");
+        stand.ExecuteSchemeQuery("CREATE VIEW report WITH (security_invoker = TRUE) AS SELECT 1");
+        stand.ExecuteSchemeQuery("CREATE VIEW later WITH (security_invoker = TRUE) AS SELECT 2");
+        stand.SetMaxLogEntries(1000);
+
+        // when
+        stand.StartReplicationSource();
+        const auto events = stand.WaitForEvents(AnyObject, NKikimrReplicationSchemeEvents::RESYNC_FINISHED);
+
+        // then
+        UNIT_ASSERT(TReceivedSchema(received).HasMember("readers", "alice"));
+        UNIT_ASSERT(!TReceivedSchema(events).HasMember("readers", "alice"));
+        UNIT_ASSERT(TReceivedSchema(events).Contains("/Root/report"));
     }
 
     Y_UNIT_TEST(ShouldDeliverViewAndTopicEvents) {

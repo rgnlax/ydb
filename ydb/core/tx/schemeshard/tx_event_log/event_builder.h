@@ -42,7 +42,7 @@ NKikimrScheme::TTxEvent BuildResyncLoginTxEvent(
     TSchemeShard& schemeShard,
     const NActors::TActorContext& ctx);
 
-TVector<NKikimrScheme::TTxEvent> BuildResyncTxEvents(
+std::optional<NKikimrScheme::TTxEvent> BuildResyncTxEvent(
     TPathId pathId,
     TSchemeShard& schemeShard,
     const NActors::TActorContext& ctx);

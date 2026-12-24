@@ -257,7 +257,7 @@ struct TTxEventLogService::TTxStartResync : public NTabletFlatExecutor::TTransac
         NIceDb::TNiceDb db(txc.DB);
         auto logins = ListResyncLogins(*Self);
         auto pathIds = ListResyncPaths(*Self);
-        const ui64 maxObjectCount = logins.size() + pathIds.size() * 3 + Self->Indexes.size() + 2;
+        const ui64 maxObjectCount = logins.size() + pathIds.size() * 2 + Self->Indexes.size() + 2;
         const ui64 resyncSeqNo = Service.Log.StartResync(maxObjectCount, Event->Get()->Record.GetMinSeqNo());
         Service.Resync = TResync{
             resyncSeqNo, Service.Log.GetEndSeqNo(), std::move(logins), std::move(pathIds)};
@@ -320,9 +320,9 @@ struct TTxEventLogService::TTxReadResyncTxEvents : public NTabletFlatExecutor::T
         const ui64 endIndex = std::min<ui64>(itemCount, request.GetFromIndex() + MaxResyncBatchSize);
         ui64 index = request.GetFromIndex();
         for (ui64 batchBytes = 0; index < endIndex && batchBytes < maxBatchBytes; ++index) {
-            for (auto& event : BuildItem(index, ctx)) {
-                batchBytes += event.ByteSizeLong();
-                *record.AddItems() = std::move(event);
+            if (auto event = BuildItem(index, ctx)) {
+                batchBytes += event->ByteSizeLong();
+                *record.AddItems() = std::move(*event);
             }
         }
         record.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
@@ -336,17 +336,17 @@ struct TTxEventLogService::TTxReadResyncTxEvents : public NTabletFlatExecutor::T
     }
 
 private:
-    TVector<NKikimrScheme::TTxEvent> BuildItem(ui64 index, const TActorContext& ctx) {
+    std::optional<NKikimrScheme::TTxEvent> BuildItem(ui64 index, const TActorContext& ctx) {
         const auto& logins = Service.Resync->Logins;
         if (index < logins.size()) {
-            return {BuildResyncLoginTxEvent(logins[index], *Self, ctx)};
+            return BuildResyncLoginTxEvent(logins[index], *Self, ctx);
         }
         const auto pathId = Service.Resync->PathIds[index - logins.size()];
-        auto events = BuildResyncTxEvents(pathId, *Self, ctx);
-        if (events.empty()) {
+        auto event = BuildResyncTxEvent(pathId, *Self, ctx);
+        if (!event) {
             AddVanished(pathId);
         }
-        return events;
+        return event;
     }
 
     void AddVanished(TPathId pathId) {
