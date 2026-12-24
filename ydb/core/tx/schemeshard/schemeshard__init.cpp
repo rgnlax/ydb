@@ -1628,6 +1628,18 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
+        {
+            auto loadResult = Self->TxEventLogRepository.LoadEventLogHeader(db);
+            if (!loadResult.Ready) {
+                return false;
+            }
+            Self->TxEventLogService.emplace(
+                *Self,
+                std::move(loadResult.Log),
+                Self->TxEventLogRepository,
+                Self->TxEventLogControls);
+        }
+
         // Read SubDomains
         {
             TSchemeLimits rootLimits = TSchemeShard::DefaultLimits;
@@ -4191,6 +4203,10 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 if (!txInFlightRowset.Next())
                     return false;
             }
+        }
+
+        if (!Self->TxEventLogService->LoadRequests(db)) {
+            return false;
         }
 
         // Read olap stores

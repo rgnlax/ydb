@@ -21,6 +21,7 @@ YQL_LAST_ABI_VERSION()
 SRCS(
     ut_model.cpp
     ut_sensitive_fields.cpp
+    ut_tx_event_log.cpp
 )
 
 END()

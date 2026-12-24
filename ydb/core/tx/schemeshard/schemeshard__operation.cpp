@@ -401,6 +401,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
 
     TVector<TTxTransaction> transactions;
     TVector<TTxTransaction> generatedTransactions;
+    TVector<ui32> generatedRequestIndexes;
 
     // # Phase One
     // Generate MkDir transactions based on object name.
@@ -414,6 +415,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
         }
 
         std::move(splitResult.Transactions.begin(), splitResult.Transactions.end(), std::back_inserter(generatedTransactions));
+        generatedRequestIndexes.resize(generatedTransactions.size(), transactions.size());
         if (splitResult.Transaction) {
             transactions.push_back(*splitResult.Transaction);
         }
@@ -428,9 +430,10 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
     // For generated MkDirs parts are constructed and proposed.
     // It is done to simplify checks in dependent (splitted) transactions
 
-    for (const auto& transaction : generatedTransactions) {
-        auto parts = operation->ConstructParts(transaction, context);
+    for (size_t index = 0; index < generatedTransactions.size(); ++index) {
+        auto parts = operation->ConstructParts(generatedTransactions[index], context);
         operation->PreparedParts += parts.size();
+        operation->RequestIndexByPart.resize(operation->PreparedParts, generatedRequestIndexes[index]);
 
         if (!ProcessOperationParts(parts, txId, record, prevProposeUndoSafe, operation, response, context)) {
             return response;
@@ -440,9 +443,10 @@ THolder<TEvSchemeShard::TEvModifySchemeTransactionResult> TSchemeShard::IgniteOp
     // # Phase Three
     // For all initial transactions parts are constructed and proposed
 
-    for (const auto& transaction : transactions) {
-        auto parts = operation->ConstructParts(transaction, context);
+    for (size_t index = 0; index < transactions.size(); ++index) {
+        auto parts = operation->ConstructParts(transactions[index], context);
         operation->PreparedParts += parts.size();
+        operation->RequestIndexByPart.resize(operation->PreparedParts, index);
 
         if (!ProcessOperationParts(parts, txId, record, prevProposeUndoSafe, operation, response, context)) {
             return response;
@@ -573,6 +577,8 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
         TProposeContext context{Self, txc, ctx, OnComplete, memChanges, dbChanges, std::move(userToken)};
         context.PeerName = PeerName;
 
+        const bool isRetry = Self->Operations.contains(txId);
+
         //NOTE: Successful IgniteOperation will leave created operation in Self->Operations and accumulated changes in the context.
         // Unsuccessful IgniteOperation will leave no operation and context will also be clean.
         Response = Self->IgniteOperation(*Request->Get(), context);
@@ -611,6 +617,9 @@ struct TSchemeShard::TTxOperationPropose: public NTabletFlatExecutor::TTransacti
                         {"schemeshard", context.SS->SelfTabletId()},
                     );
                 }
+            } else if (!isRetry) {
+                NIceDb::TNiceDb db(txc.DB);
+                Self->TxEventLogService->SaveRequests(db, record, *Self->Operations.at(txId));
             }
         }
 

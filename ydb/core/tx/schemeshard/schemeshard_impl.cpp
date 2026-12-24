@@ -377,6 +377,10 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
         GetDomainKey(subDomainPathId), sysViewProcessorId ? sysViewProcessorId.GetValue() : 0);
     Send(SysPartitionStatsCollector, evInit.Release());
 
+    if (!TxEventLogService) {
+        TxEventLogService.emplace(*this, TTxEventLog(), TxEventLogRepository, TxEventLogControls);
+    }
+
     Execute(CreateTxInitPopulator(std::move(opts.DelayPublications)), ctx);
 
     DatabaseSpaceSubscriptionsActive = true;
@@ -813,6 +817,7 @@ void TSchemeShard::Clear() {
 
     ShardsWithBorrowed.clear();
     ShardsWithLoaned.clear();
+    TxEventLogService.reset();
 
     for(ui32 idx = 0; idx < TabletCounters->Simple().Size(); ++idx) {
         TabletCounters->Simple()[idx].Set(0);
@@ -6096,6 +6101,8 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
 
     IncrementalRestoreSettings.Register(appData->Icb);
 
+    TxEventLogControls.Register(appData->Icb);
+
     Executor()->RegisterExternalTabletCounters(TabletCountersPtr);
     Execute(CreateTxInitSchema(), ctx);
 
@@ -6271,6 +6278,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvProcessingRequest, Handle);
 
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
+        HFuncTraced(TEvSchemeShard::TEvReadTxEvents, Handle);
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);
 
@@ -7286,6 +7294,15 @@ void TSchemeShard::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr &ev, const 
         {"tablet", ev->Get()->TabletId},
         {"schemeshard", TabletID()},
     );
+    if (TxEventLogService) {
+        TxEventLogService->DisconnectPipe(ev->Get()->ServerId);
+    }
+}
+
+void TSchemeShard::Handle(TEvSchemeShard::TEvReadTxEvents::TPtr& ev, const TActorContext& ctx) {
+    if (TxEventLogService) {
+        TxEventLogService->ReadEventBatch(ev, ctx);
+    }
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev, const TActorContext& ctx) {

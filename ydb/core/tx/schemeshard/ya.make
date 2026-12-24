@@ -359,14 +359,20 @@ SRCS(
     schemeshard_user_attr_limits.h
     schemeshard_validate_ttl.cpp
     schemeshard_xxport__helpers.cpp
+    tx_event_log/event_builder.cpp
+    tx_event_log/event_builder.h
     tx_event_log/model.cpp
     tx_event_log/model.h
     tx_event_log/object_description.cpp
     tx_event_log/object_description.h
     tx_event_log/repository.cpp
     tx_event_log/repository.h
+    tx_event_log/request_repository.cpp
+    tx_event_log/request_repository.h
     tx_event_log/sensitive_fields.cpp
     tx_event_log/sensitive_fields.h
+    tx_event_log/service.cpp
+    tx_event_log/service.h
     user_attributes.cpp
 )
 
