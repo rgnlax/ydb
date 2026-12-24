@@ -135,7 +135,11 @@ namespace NSchemeShardUT_Private {
                     isDelivered = isDelivered || event->GetTypeRewrite() == ddlType;
                 });
                 ForwardToTablet(runtime, MakeDdlGatewayID(), sender, forwardDdl, nodeIndex);
-                runtime.WaitFor("SchemeShard to receive the DDL", [&] { return isDelivered; }, TDuration::Seconds(10));
+                TDispatchOptions options;
+                options.CustomFinalCondition = [&] { return isDelivered; };
+                options.FinalEvents.emplace_back([](IEventHandle&) { return false; });
+                runtime.DispatchEvents(options, TDuration::Seconds(10));
+                UNIT_ASSERT_C(isDelivered, "The DDL has not reached SchemeShard " << schemeShardId);
                 return;
             }
         }
