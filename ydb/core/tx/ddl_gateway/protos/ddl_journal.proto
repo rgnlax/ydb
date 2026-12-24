@@ -8,6 +8,7 @@ message TDdlTarget {
     optional NKikimrProto.TPathID PathId = 2;
     optional NKikimrScheme.TTxEventObject ObjectBefore = 3;
     repeated NKikimrScheme.TTxEventObject ChildrenBefore = 4;
+    optional NKikimrProto.TPathID DatabasePathIdBefore = 5;
 }
 
 message TDdlChange {

@@ -33,8 +33,9 @@ private:
 
 class TDdlGateway::TTxFinishDdl final : public NTabletFlatExecutor::TTransactionBase<TDdlGateway> {
 public:
-    TTxFinishDdl(TDdlGateway* self, TEvDdlJournal::TEvDdlFinished::TPtr ev)
+    TTxFinishDdl(TDdlGateway* self, ui64 schemeShardId, TEvDdlJournal::TEvDdlFinished::TPtr ev)
         : TTransactionBase(self)
+        , SchemeShardId(schemeShardId)
         , Event(std::move(ev))
     {
     }
@@ -42,39 +43,47 @@ public:
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
         Self->IntentRepository.DeleteDdlIntent(db, Event->Get()->TxId);
+
+        auto& txEventLog = Self->SchemeShardIdToJournal[SchemeShardId].TxEventLog;
+        const auto settings = Self->JournalControls.GetSettings();
         for (const auto& txEvent : Event->Get()->TxEvents) {
-            if (static_cast<ui64>(txEvent.ByteSizeLong()) > Self->TxEventLogSettings.MaxEventBytes) {
+            if (static_cast<ui64>(txEvent.ByteSizeLong()) > settings.MaxEventBytes) {
                 YDB_LOG_WARN("DdlGateway does not store a too large tx event",
                     {"tabletId", Self->TabletID()},
                     {"txId", Event->Get()->TxId},
                     {"eventBytes", txEvent.ByteSizeLong()});
-                Self->TxEventLog.Activate();
-                Self->TxEventLog.SkipTxEvent();
+                txEventLog.Activate();
+                txEventLog.SkipTxEvent();
             } else {
-                Self->TxEventLog.RegisterTxEvent(txEvent, Self->TxEventLogSettings);
+                txEventLog.RegisterTxEvent(txEvent, settings);
             }
         }
-        Self->TxEventLogRepository.SaveLogChanges(db, Self->TxEventLog);
+        Self->JournalRepository.SaveLogChanges(db, SchemeShardId, txEventLog);
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
         Self->TxIdToRecorder.erase(Event->Get()->TxId);
         Self->ReleaseDdlQueue(Event->Get()->TxId);
-        Self->ResumeWaitingRead(ctx);
-        Self->StartStaleTxEventsCleanup(ctx);
+        Self->ResumeWaitingRead(SchemeShardId, ctx);
+        Self->StartStaleTxEventsCleanup(SchemeShardId, ctx);
     }
 
 private:
+    const ui64 SchemeShardId;
     const TEvDdlJournal::TEvDdlFinished::TPtr Event;
 };
 
 void TDdlGateway::Handle(TEvDdlJournal::TEvSaveIntent::TPtr& ev, const TActorContext& ctx) {
-    Execute(new TTxSaveIntent(this, std::move(ev)), ctx);
+    if (TxIdToRecorder.contains(ev->Get()->TxId)) {
+        Execute(new TTxSaveIntent(this, std::move(ev)), ctx);
+    }
 }
 
 void TDdlGateway::Handle(TEvDdlJournal::TEvDdlFinished::TPtr& ev, const TActorContext& ctx) {
-    Execute(new TTxFinishDdl(this, std::move(ev)), ctx);
+    if (const auto* recorder = TxIdToRecorder.FindPtr(ev->Get()->TxId)) {
+        Execute(new TTxFinishDdl(this, recorder->SchemeShardId, std::move(ev)), ctx);
+    }
 }
 
 }

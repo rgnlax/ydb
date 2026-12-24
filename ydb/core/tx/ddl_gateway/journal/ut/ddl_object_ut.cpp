@@ -1,3 +1,4 @@
+#include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/scheme/protos/pathid.pb.h>
 #include <ydb/core/tx/ddl_gateway/journal/ddl_object.h>
 
@@ -82,6 +83,27 @@ Y_UNIT_TEST_SUITE(TDdlObjectTest) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(described.Object.GetSourcePath(), "/Root/storage");
+    }
+
+    Y_UNIT_TEST(ShouldMarkObjectAsServiceWhenItIsReplica) {
+        // given
+        auto topic = MakeResult("/Root/inbox", NKikimrSchemeOp::EPathTypePersQueueGroup);
+        topic.MutablePathDescription()->MutablePersQueueGroup()->MutablePQTabletConfig()
+            ->MutablePartitionConfig()->MutableMirrorFrom();
+        auto secret = MakeResult("/Root/token", NKikimrSchemeOp::EPathTypeSecret);
+        secret.MutablePathDescription()->MutableSecretDescription()->SetMode(
+            NKikimrSchemeOp::TSecretDescription::READ_ONLY);
+        const auto ordinaryTopic = MakeResult("/Root/outbox", NKikimrSchemeOp::EPathTypePersQueueGroup);
+
+        // when
+        const auto topicObject = ParseDdlObject(topic).Object;
+        const auto secretObject = ParseDdlObject(secret).Object;
+        const auto ordinaryTopicObject = ParseDdlObject(ordinaryTopic).Object;
+
+        // then
+        UNIT_ASSERT(topicObject.GetIsServiceObject());
+        UNIT_ASSERT(secretObject.GetIsServiceObject());
+        UNIT_ASSERT(!ordinaryTopicObject.HasIsServiceObject());
     }
 }
 

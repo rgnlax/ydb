@@ -2,6 +2,7 @@
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/generic/vector.h>
 
@@ -11,6 +12,7 @@ struct TDdlObject {
     NKikimrScheme::TTxEventObject Object;
     TVector<NKikimrScheme::TTxEventObject> Children;
     NKikimrSchemeOp::TPathDescription Description;
+    TPathId DatabasePathId;
     ui64 CreateTxId = 0;
     ui64 CreateStep = 0;
 };

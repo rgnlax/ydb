@@ -74,6 +74,23 @@ bool MayDdlBeApplied(IEventHandle& reply) {
     }
 }
 
+TPathId FindDatabasePathId(
+    const NKikimrDdlGateway::TDdlChange& change,
+    const TVector<std::optional<TDdlObject>>& objectsAfter)
+{
+    for (const auto& object : objectsAfter) {
+        if (object) {
+            return object->DatabasePathId;
+        }
+    }
+    for (const auto& target : change.GetTargets()) {
+        if (target.HasDatabasePathIdBefore()) {
+            return TPathId::FromProto(target.GetDatabasePathIdBefore());
+        }
+    }
+    return {};
+}
+
 class TDdlRecorder final : public TActorBootstrapped<TDdlRecorder> {
 public:
     static constexpr char ActorName[] = "DDL_GATEWAY_RECORDER";
@@ -104,8 +121,20 @@ private:
             fFunc(TEvImport::TEvCreateImportResponse::EventType, SaveReply);
             fFunc(TEvDdlGateway::TEvSchemeShardUnavailable::EventType, SaveReply);
             IgnoreFunc(TEvents::TEvGone);
-            sFunc(TEvents::TEvPoison, PassAway);
+            sFunc(TEvents::TEvPoison, Stop);
         }
+    }
+
+    void Stop() {
+        if (Request && !IsReplied) {
+            RejectRequest();
+        }
+        PassAway();
+    }
+
+    void RejectRequest() {
+        IsReplied = true;
+        Send(Request->Sender, new TEvDdlGateway::TEvSchemeShardUnavailable(Intent.GetSchemeShardId()), 0, Request->Cookie);
     }
 
     void SaveReply(TAutoPtr<IEventHandle>& ev) {
@@ -132,7 +161,7 @@ private:
     async<bool> ExecuteRequest() {
         const bool objectsRead = co_await ReadObjectsBefore();
         if (!objectsRead) {
-            Send(Request->Sender, new TEvDdlGateway::TEvSchemeShardUnavailable(Intent.GetSchemeShardId()), 0, Request->Cookie);
+            RejectRequest();
             co_return false;
         }
         co_await ActorRequest<TEvDdlJournal::TEvIntentSaved>(Gateway, new TEvDdlJournal::TEvSaveIntent(TxId, Intent));
@@ -144,6 +173,7 @@ private:
         co_await ReplyReceived.Wait();
         Forwarder = {};
 
+        IsReplied = true;
         const bool mayBeApplied = MayDdlBeApplied(*Reply);
         Forward(Reply, sender);
         if (Intent.GetIsLongOperation()) {
@@ -162,6 +192,7 @@ private:
                     co_return false;
                 }
                 if (*object) {
+                    (*object)->DatabasePathId.ToProto(target.MutableDatabasePathIdBefore());
                     *target.MutableObjectBefore() = std::move((*object)->Object);
                     for (auto& child : (*object)->Children) {
                         *target.AddChildrenBefore() = std::move(child);
@@ -204,6 +235,7 @@ private:
             for (const auto& target : change.GetTargets()) {
                 objectsAfter.push_back(co_await ReadObjectAfter(MakeDescribeRequest(target)));
             }
+            co_await CorrectDatabase(change, objectsAfter);
             auto createdDirectories = co_await ReadCreatedDirectories(
                 change.GetTxEvent().GetDatabase().GetPath(), objectsAfter);
             auto txEvent = CompleteTxEvent(
@@ -217,6 +249,22 @@ private:
             }
         }
         co_return txEvents;
+    }
+
+    async<void> CorrectDatabase(
+        NKikimrDdlGateway::TDdlChange& change,
+        const TVector<std::optional<TDdlObject>>& objectsAfter)
+    {
+        const auto databasePathId = FindDatabasePathId(change, objectsAfter);
+        auto& database = *change.MutableTxEvent()->MutableDatabase();
+        if (!databasePathId || databasePathId == TPathId::FromProto(database.GetPathId())) {
+            co_return;
+        }
+        const auto described = co_await ReadObjectAfter(MakeTxEventDescribeRequest(databasePathId));
+        if (described) {
+            database.SetPath(described->Object.GetPath());
+            databasePathId.ToProto(database.MutablePathId());
+        }
     }
 
     async<TVector<TDdlObject>> ReadCreatedDirectories(
@@ -334,6 +382,7 @@ private:
     THashSet<TString> VisitedDirectories;
     TActorId Forwarder;
     TAutoPtr<IEventHandle> Reply;
+    bool IsReplied = false;
     TAsyncEvent ReplyReceived;
 };
 

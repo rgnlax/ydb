@@ -11,7 +11,7 @@ namespace NKikimr::NDdlGateway {
 
 struct TEvDdlJournal {
     enum EEv {
-        EvResolveDatabase = EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 256,
+        EvResolveDatabases = EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 256,
         EvSaveIntent,
         EvIntentSaved,
         EvDdlAccepted,
@@ -20,7 +20,7 @@ struct TEvDdlJournal {
         EvDelayedDdlsExpired,
     };
 
-    struct TEvResolveDatabase : public NActors::TEventLocal<TEvResolveDatabase, EvResolveDatabase> {
+    struct TEvResolveDatabases : public NActors::TEventLocal<TEvResolveDatabases, EvResolveDatabases> {
     };
 
     struct TEvSaveIntent : public NActors::TEventLocal<TEvSaveIntent, EvSaveIntent> {

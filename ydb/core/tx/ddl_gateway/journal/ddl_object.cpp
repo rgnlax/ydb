@@ -1,6 +1,7 @@
 #include "ddl_object.h"
 
-#include <ydb/core/scheme/scheme_pathid.h>
+#include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/protos/subdomains.pb.h>
 #include <ydb/core/tx/schemeshard/user_attributes.h>
 
 #include <util/generic/algorithm.h>
@@ -41,6 +42,13 @@ std::optional<NKikimrSchemeOp::EPathType> FindParentPathType(const NKikimrScheme
 bool IsServiceTable(const NKikimrSchemeOp::TTableDescription& table) {
     return table.GetIsBackup()
         || table.GetReplicationConfig().GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY;
+}
+
+bool IsReplica(const NKikimrSchemeOp::TPathDescription& description) {
+    const auto& topicConfig = description.GetPersQueueGroup().GetPQTabletConfig();
+    return topicConfig.GetPartitionConfig().HasMirrorFrom()
+        || !topicConfig.GetReplicationSourceConsumer().empty()
+        || description.GetSecretDescription().GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY;
 }
 
 bool IsServiceStream(const NKikimrSchemeOp::TCdcStreamDescription& stream) {
@@ -102,6 +110,9 @@ TDdlObject ParseDdlObject(const NKikimrScheme::TEvDescribeSchemeResult& result) 
         }
         described.Children = ParseTableChildren(result.GetPath(), description.GetTable());
     }
+    if (IsReplica(description)) {
+        object.SetIsServiceObject(true);
+    }
     if (description.HasTableIndex()) {
         object.SetIndexType(description.GetTableIndex().GetType());
     }
@@ -110,6 +121,9 @@ TDdlObject ParseDdlObject(const NKikimrScheme::TEvDescribeSchemeResult& result) 
     }
     if (description.HasExternalTableDescription()) {
         object.SetSourcePath(description.GetExternalTableDescription().GetDataSourcePath());
+    }
+    if (description.HasDomainDescription()) {
+        described.DatabasePathId = TPathId::FromDomainKey(description.GetDomainDescription().GetDomainKey());
     }
     described.CreateTxId = self.GetCreateTxId();
     described.CreateStep = self.GetCreateStep();
