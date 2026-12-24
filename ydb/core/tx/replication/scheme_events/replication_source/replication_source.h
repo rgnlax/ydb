@@ -13,6 +13,9 @@ struct TReplicationSourceClients {
     std::shared_ptr<const ITopicWriter> TopicWriter;
 };
 
-NActors::IActor* CreateReplicationSource(ui64 schemeShardId, TReplicationSourceClients clients);
+NActors::IActor* CreateReplicationSource(
+    ui64 schemeShardId,
+    const TString& database,
+    TReplicationSourceClients clients);
 
 }

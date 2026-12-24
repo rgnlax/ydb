@@ -728,6 +728,32 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         UNIT_ASSERT_VALUES_EQUAL(reply.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
     }
 
+    Y_UNIT_TEST(ShouldRequireResyncWhenPreviousGenerationDidNotKeepLog) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        TestMkDir(runtime, ++txId, "/MyRoot", "Dir");
+        env.TestWaitNotification(runtime, txId);
+        const auto recorded = ReadRecordedEvents(runtime);
+        LocalMiniKQL(runtime, TTestTxConfig::SchemeShard, R"(
+            (
+                (let key '('('SeqNo (Uint64 '0))))
+                (let update '('('Generation (Uint64 '0))))
+                (return (AsList (UpdateRow 'TxEventLog key update)))
+            )
+        )");
+
+        // when
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(recorded.ItemsSize(), 1u);
+        const auto reply = ReadTxEvents(runtime, runtime.AllocateEdgeActor(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(reply.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+    }
+
     Y_UNIT_TEST(ShouldMarkEventAbortedWhenDirectoryIsForceDroppedDuringCreateTable) {
         // given
         TTestBasicRuntime runtime;

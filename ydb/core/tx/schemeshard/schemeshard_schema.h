@@ -2809,6 +2809,7 @@ struct Schema : NIceDb::Schema {
         struct FirstStoredSeqNo : Column<7, NScheme::NTypeIds::Uint64> {};
         struct StartBytes : Column<8, NScheme::NTypeIds::Uint64> {};
         struct EndBytes : Column<9, NScheme::NTypeIds::Uint64> {};
+        struct Generation : Column<10, NScheme::NTypeIds::Uint64> {};
 
         using Precharge = NoAutoPrecharge;
         using TKey = TableKey<SeqNo>;
@@ -2821,7 +2822,8 @@ struct Schema : NIceDb::Schema {
             ResyncRequired,
             FirstStoredSeqNo,
             StartBytes,
-            EndBytes
+            EndBytes,
+            Generation
         >;
     };
 

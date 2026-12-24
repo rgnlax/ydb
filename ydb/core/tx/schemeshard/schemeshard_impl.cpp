@@ -392,7 +392,9 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
     Send(SysPartitionStatsCollector, evInit.Release());
 
     if (!TxEventLogService) {
-        TxEventLogService.emplace(*this, TTxEventLog(), TxEventLogRepository, TxEventLogControls);
+        TTxEventLog log;
+        log.StartGeneration(Generation());
+        TxEventLogService.emplace(*this, std::move(log), TxEventLogRepository, TxEventLogControls);
     }
     StartSchemeEventsSender(ctx);
 

@@ -113,7 +113,7 @@ public:
         if (refusedType) {
             topicWriter = std::make_shared<TRefusingTopicWriter>(topicWriter, *refusedType);
         }
-        ReplicationSourceActor = runtime.Register(CreateReplicationSource(SchemeShardId, {
+        ReplicationSourceActor = runtime.Register(CreateReplicationSource(SchemeShardId, Database, {
             .SchemeShard = std::make_shared<TSchemeShardClient>(SchemeShardId),
             .TopicWriter = topicWriter,
         }));

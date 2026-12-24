@@ -257,6 +257,11 @@ TTxEventLogService::TTxEventLogService(
 {
 }
 
+void TTxEventLogService::StartGeneration(NIceDb::TNiceDb& db) {
+    Log.StartGeneration(Self.Generation());
+    Repository.SaveLogChanges(db, Log);
+}
+
 bool TTxEventLogService::LoadRequests(NIceDb::TNiceDb& db) {
     auto loadResult = RequestRepository.LoadRequests(db);
     if (!loadResult.Ready) {

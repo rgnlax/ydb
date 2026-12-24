@@ -16,6 +16,7 @@
 #include <google/protobuf/timestamp.pb.h>
 
 #include <util/generic/deque.h>
+#include <util/string/builder.h>
 
 #include <optional>
 
@@ -57,8 +58,9 @@ class TReplicationSource final : public NActors::TActorBootstrapped<TReplication
 public:
     static constexpr char ActorName[] = "REPLICATION_SOURCE";
 
-    TReplicationSource(ui64 schemeShardId, TReplicationSourceClients clients)
+    TReplicationSource(ui64 schemeShardId, const TString& database, TReplicationSourceClients clients)
         : SchemeShardId(schemeShardId)
+        , Database(database)
         , Clients(std::move(clients))
     {
     }
@@ -83,7 +85,7 @@ private:
         for (;;) {
             const auto txEvent = co_await ReadNextTxEvent();
 
-            auto result = HandleTxEvent(txEvent);
+            auto result = HandleTxEventOfDatabase(txEvent);
             if (const auto* error = std::get_if<TError>(&result)) {
                 LogTxEventFailure("Cannot handle a scheme event", txEvent, *error);
                 co_await PauseAfterFailure();
@@ -101,6 +103,14 @@ private:
             ReportNotSupportedChanges(txEvent, handled.NotSupportedChanges);
             co_await PublishAndConfirm(txEvent, std::move(std::get<TVector<TNumberedEvent>>(numbered)));
         }
+    }
+
+    THandleResult HandleTxEventOfDatabase(const TTxEvent& txEvent) const {
+        const auto& database = txEvent.GetDatabase().GetPath();
+        if (database != Database) {
+            return THandledTxEvent{.NotSupportedChanges = {TStringBuilder() << "it belongs to database " << database}};
+        }
+        return HandleTxEvent(txEvent);
     }
 
     NActors::async<TTxEvent> ReadNextTxEvent() {
@@ -208,6 +218,7 @@ private:
     }
 
     const ui64 SchemeShardId;
+    const TString Database;
     const TReplicationSourceClients Clients;
     TSchemeEventControls Controls;
     ::NMonitoring::TDynamicCounters::TCounterPtr NotSupportedChanges;
@@ -218,8 +229,12 @@ private:
 
 }
 
-NActors::IActor* CreateReplicationSource(ui64 schemeShardId, TReplicationSourceClients clients) {
-    return new TReplicationSource(schemeShardId, std::move(clients));
+NActors::IActor* CreateReplicationSource(
+    ui64 schemeShardId,
+    const TString& database,
+    TReplicationSourceClients clients)
+{
+    return new TReplicationSource(schemeShardId, database, std::move(clients));
 }
 
 }

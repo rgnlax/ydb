@@ -1,94 +1,100 @@
 #include "model.h"
 
+#include <util/generic/algorithm.h>
 #include <util/generic/ylimits.h>
 
 #include <algorithm>
+#include <utility>
 
 namespace NKikimr::NSchemeShard {
 
-TTxEventLog::TTxEventLog(
-    ui64 firstStoredSeqNo,
-    ui64 startSeqNo,
-    ui64 endSeqNo,
-    ui64 startBytes,
-    ui64 endBytes,
-    bool overflowed,
-    bool resyncRequired)
-    : FirstStoredSeqNo(std::max<ui64>(1, firstStoredSeqNo))
-    , StartSeqNo(std::max<ui64>(1, startSeqNo))
-    , EndSeqNo(std::max(StartSeqNo, endSeqNo))
-    , StartBytes(startBytes)
-    , EndBytes(std::max(StartBytes, endBytes))
-    , Overflowed(overflowed)
-    , ResyncRequired(overflowed || resyncRequired)
+TTxEventLog::TTxEventLog(const TTxEventLogHeader& header)
+    : Header(header)
     , Activated(true)
 {
-    if (Overflowed) {
+    Header.FirstStoredSeqNo = std::max<ui64>(1, Header.FirstStoredSeqNo);
+    Header.StartSeqNo = std::max<ui64>(1, Header.StartSeqNo);
+    Header.EndSeqNo = std::max(Header.StartSeqNo, Header.EndSeqNo);
+    Header.EndBytes = std::max(Header.StartBytes, Header.EndBytes);
+    if (Header.Overflowed) {
+        Header.ResyncRequired = true;
         ForgetUnconfirmedEvents();
     }
 }
 
+void TTxEventLog::StartGeneration(ui64 generation) {
+    const bool isPreviousSkipped = Header.Generation + 1 != generation;
+    Header.Generation = generation;
+    if (!Activated) {
+        return;
+    }
+    HeaderDirty = true;
+    if (isPreviousSkipped && !Header.Overflowed) {
+        SkipTxEvent();
+    }
+}
+
 bool TTxEventLog::HasSpaceFor(ui64 eventBytes, const TTxEventLogSettings& settings) const {
-    if (StartSeqNo == EndSeqNo) {
+    if (Header.StartSeqNo == Header.EndSeqNo) {
         return true;
     }
-    return EndSeqNo - StartSeqNo < settings.MaxEntries
-        && EndBytes - StartBytes + eventBytes <= settings.MaxBytes;
+    return Header.EndSeqNo - Header.StartSeqNo < settings.MaxEntries
+        && Header.EndBytes - Header.StartBytes + eventBytes <= settings.MaxBytes;
 }
 
 void TTxEventLog::ForgetUnconfirmedEvents() {
-    StartSeqNo = EndSeqNo;
-    StartBytes = EndBytes;
+    Header.StartSeqNo = Header.EndSeqNo;
+    Header.StartBytes = Header.EndBytes;
 }
 
 void TTxEventLog::ReopenAfterOverflow() {
-    Overflowed = false;
+    Header.Overflowed = false;
     ResyncPositionReported = true;
-    PendingChanges.HeaderDirty = true;
+    HeaderDirty = true;
 }
 
 std::optional<NKikimrScheme::TTxEvent> TTxEventLog::RegisterTxEvent(
     NKikimrScheme::TTxEvent event,
     const TTxEventLogSettings& settings)
 {
-    if (Overflowed) {
+    if (Header.Overflowed) {
         return std::nullopt;
     }
 
-    event.SetSeqNo(EndSeqNo);
+    event.SetSeqNo(Header.EndSeqNo);
     const ui64 eventBytes = event.ByteSizeLong();
     if (!HasSpaceFor(eventBytes, settings)) {
         ForgetUnconfirmedEvents();
-        Overflowed = true;
-        ResyncRequired = true;
+        Header.Overflowed = true;
+        Header.ResyncRequired = true;
         ResyncPositionReported = false;
-        PendingChanges.HeaderDirty = true;
+        HeaderDirty = true;
         return std::nullopt;
     }
 
-    ++EndSeqNo;
-    EndBytes += eventBytes;
+    ++Header.EndSeqNo;
+    Header.EndBytes += eventBytes;
 
     Activated = true;
-    PendingChanges.InsertedEvents.push_back({event, EndBytes});
-    PendingChanges.HeaderDirty = true;
+    PendingChanges.InsertedEvents.push_back({event, Header.EndBytes});
+    HeaderDirty = true;
     return event;
 }
 
 void TTxEventLog::ConfirmSentUpTo(ui64 seqNo, ui64 confirmedBytes, const TTxEventLogSettings& settings) {
-    if (Overflowed || seqNo < StartSeqNo) {
+    if (Header.Overflowed || seqNo < Header.StartSeqNo) {
         return;
     }
 
-    const ui64 candidateStart = seqNo == Max<ui64>() ? EndSeqNo : seqNo + 1;
-    const ui64 newStart = std::min(candidateStart, EndSeqNo);
-    if (newStart <= StartSeqNo) {
+    const ui64 candidateStart = seqNo == Max<ui64>() ? Header.EndSeqNo : seqNo + 1;
+    const ui64 newStart = std::min(candidateStart, Header.EndSeqNo);
+    if (newStart <= Header.StartSeqNo) {
         return;
     }
 
-    StartSeqNo = newStart;
-    StartBytes = StartSeqNo == EndSeqNo ? EndBytes : confirmedBytes;
-    PendingChanges.HeaderDirty = true;
+    Header.StartSeqNo = newStart;
+    Header.StartBytes = Header.StartSeqNo == Header.EndSeqNo ? Header.EndBytes : confirmedBytes;
+    HeaderDirty = true;
     DeleteStaleEvents(settings.MaxBatchSize);
 }
 
@@ -97,13 +103,13 @@ void TTxEventLog::DeleteStaleEvents(ui64 maxDeleteCount) {
         return;
     }
 
-    const ui64 deleteCount = std::min(StartSeqNo - FirstStoredSeqNo, std::max<ui64>(1, maxDeleteCount));
+    const ui64 deleteCount = std::min(Header.StartSeqNo - Header.FirstStoredSeqNo, std::max<ui64>(1, maxDeleteCount));
     if (PendingChanges.DeleteFromSeqNo == 0) {
-        PendingChanges.DeleteFromSeqNo = FirstStoredSeqNo;
+        PendingChanges.DeleteFromSeqNo = Header.FirstStoredSeqNo;
     }
-    FirstStoredSeqNo += deleteCount;
-    PendingChanges.DeleteToSeqNo = FirstStoredSeqNo - 1;
-    PendingChanges.HeaderDirty = true;
+    Header.FirstStoredSeqNo += deleteCount;
+    PendingChanges.DeleteToSeqNo = Header.FirstStoredSeqNo - 1;
+    HeaderDirty = true;
 }
 
 void TTxEventLog::Activate() {
@@ -111,18 +117,18 @@ void TTxEventLog::Activate() {
         return;
     }
     Activated = true;
-    PendingChanges.HeaderDirty = true;
+    HeaderDirty = true;
 }
 
 bool TTxEventLog::SkipTxEvent() {
-    if (!Activated || (ResyncRequired && !ResyncPositionReported)) {
+    if (!Activated || (Header.ResyncRequired && !ResyncPositionReported)) {
         return false;
     }
-    ++EndSeqNo;
+    ++Header.EndSeqNo;
     ForgetUnconfirmedEvents();
-    ResyncRequired = true;
+    Header.ResyncRequired = true;
     ResyncPositionReported = false;
-    PendingChanges.HeaderDirty = true;
+    HeaderDirty = true;
     return true;
 }
 
@@ -131,39 +137,50 @@ void TTxEventLog::ReportResyncPosition() {
 }
 
 void TTxEventLog::RequireResync() {
-    if (ResyncRequired) {
+    if (Header.ResyncRequired) {
         return;
     }
-    ResyncRequired = true;
-    PendingChanges.HeaderDirty = true;
+    Header.ResyncRequired = true;
+    HeaderDirty = true;
 }
 
 void TTxEventLog::CompleteResync() {
-    if (Overflowed || !ResyncRequired) {
+    if (Header.Overflowed || !Header.ResyncRequired) {
         return;
     }
-    ResyncRequired = false;
-    PendingChanges.HeaderDirty = true;
+    Header.ResyncRequired = false;
+    HeaderDirty = true;
+}
+
+TTxEventLogChanges TTxEventLog::TakeChanges() {
+    auto changes = std::exchange(PendingChanges, {});
+    EraseIf(changes.InsertedEvents, [&](const auto& inserted) {
+        return inserted.Event.GetSeqNo() < Header.StartSeqNo;
+    });
+    if (std::exchange(HeaderDirty, false)) {
+        changes.Header = Header;
+    }
+    return changes;
 }
 
 ui64 TTxEventLog::GetStartSeqNo() const {
-    return StartSeqNo;
+    return Header.StartSeqNo;
 }
 
 ui64 TTxEventLog::GetEndSeqNo() const {
-    return EndSeqNo;
+    return Header.EndSeqNo;
 }
 
 bool TTxEventLog::IsOverflowed() const {
-    return Overflowed;
+    return Header.Overflowed;
 }
 
 bool TTxEventLog::IsResyncRequired() const {
-    return ResyncRequired;
+    return Header.ResyncRequired;
 }
 
 bool TTxEventLog::HasStaleEvents() const {
-    return FirstStoredSeqNo < StartSeqNo;
+    return Header.FirstStoredSeqNo < Header.StartSeqNo;
 }
 
 }

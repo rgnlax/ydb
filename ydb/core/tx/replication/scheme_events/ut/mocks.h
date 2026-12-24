@@ -67,6 +67,7 @@ public:
 };
 
 constexpr ui64 SchemeShardId = 41;
+inline const TString DatabasePath = "/Root";
 inline const TString PoolPath = "/Root/.metadata/workload_manager/pools/pool27";
 inline const TString TablePath = "/Root/orders";
 
@@ -80,7 +81,7 @@ inline NKikimrScheme::TTxEvent MakeTxEvent(ui64 seqNo, NKikimrSchemeOp::EOperati
     txEvent.MutableModifyScheme()->SetOperationType(operationType);
     txEvent.MutableDatabase()->MutablePathId()->SetOwnerId(40);
     txEvent.MutableDatabase()->MutablePathId()->SetLocalId(9);
-    txEvent.MutableDatabase()->SetPath("/Root");
+    txEvent.MutableDatabase()->SetPath(DatabasePath);
     return txEvent;
 }
 
