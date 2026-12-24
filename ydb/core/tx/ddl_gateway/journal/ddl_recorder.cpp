@@ -74,21 +74,21 @@ bool MayDdlBeApplied(IEventHandle& reply) {
     }
 }
 
-TPathId FindDatabasePathId(
-    const NKikimrDdlGateway::TDdlChange& change,
-    const TVector<std::optional<TDdlObject>>& objectsAfter)
-{
-    for (const auto& object : objectsAfter) {
-        if (object) {
-            return object->DatabasePathId;
-        }
-    }
-    for (const auto& target : change.GetTargets()) {
-        if (target.HasDatabasePathIdBefore()) {
-            return TPathId::FromProto(target.GetDatabasePathIdBefore());
-        }
-    }
-    return {};
+TPathId FindDatabasePathId(const TVector<std::optional<TDdlObject>>& objects) {
+    const auto* object = FindIfPtr(objects, [](const auto& item) { return item.has_value(); });
+    return object ? (*object)->DatabasePathId : TPathId();
+}
+
+const NKikimrScheme::TTxEventPath* FindDatabaseBefore(const NKikimrDdlGateway::TDdlChange& change) {
+    const auto* target = FindIfPtr(change.GetTargets(), [](const auto& item) { return item.HasDatabaseBefore(); });
+    return target ? &target->GetDatabaseBefore() : nullptr;
+}
+
+NKikimrScheme::TTxEventPath MakeDatabase(const TDdlObject& object) {
+    NKikimrScheme::TTxEventPath database;
+    database.SetPath(object.Object.GetPath());
+    *database.MutablePathId() = object.Object.GetPathId();
+    return database;
 }
 
 class TDdlRecorder final : public TActorBootstrapped<TDdlRecorder> {
@@ -134,7 +134,11 @@ private:
 
     void RejectRequest() {
         IsReplied = true;
-        Send(Request->Sender, new TEvDdlGateway::TEvSchemeShardUnavailable(Intent.GetSchemeShardId()), 0, Request->Cookie);
+        Send(
+            Request->Sender,
+            new TEvDdlGateway::TEvSchemeShardUnavailable(Intent.GetSchemeShardId()),
+            0,
+            Request->Cookie);
     }
 
     void SaveReply(TAutoPtr<IEventHandle>& ev) {
@@ -192,13 +196,37 @@ private:
                     co_return false;
                 }
                 if (*object) {
-                    (*object)->DatabasePathId.ToProto(target.MutableDatabasePathIdBefore());
+                    const bool isDatabaseRead = co_await ReadDatabaseBefore(
+                        (*object)->DatabasePathId, change.GetTxEvent().GetDatabase(), target);
+                    if (!isDatabaseRead) {
+                        co_return false;
+                    }
                     *target.MutableObjectBefore() = std::move((*object)->Object);
                     for (auto& child : (*object)->Children) {
                         *target.AddChildrenBefore() = std::move(child);
                     }
                 }
             }
+        }
+        co_return true;
+    }
+
+    async<bool> ReadDatabaseBefore(
+        TPathId databasePathId,
+        const NKikimrScheme::TTxEventPath& journalDatabase,
+        NKikimrDdlGateway::TDdlTarget& target)
+    {
+        if (databasePathId == TPathId::FromProto(journalDatabase.GetPathId())) {
+            co_return true;
+        }
+        const auto result = co_await ReadObjectBefore(MakeTxEventDescribeRequest(databasePathId));
+        const auto* database = std::get_if<std::optional<TDdlObject>>(&result);
+        if (!database) {
+            LogReadFailure(result);
+            co_return false;
+        }
+        if (*database) {
+            *target.MutableDatabaseBefore() = MakeDatabase(**database);
         }
         co_return true;
     }
@@ -255,15 +283,17 @@ private:
         NKikimrDdlGateway::TDdlChange& change,
         const TVector<std::optional<TDdlObject>>& objectsAfter)
     {
-        const auto databasePathId = FindDatabasePathId(change, objectsAfter);
         auto& database = *change.MutableTxEvent()->MutableDatabase();
+        if (const auto* databaseBefore = FindDatabaseBefore(change)) {
+            database = *databaseBefore;
+        }
+        const auto databasePathId = FindDatabasePathId(objectsAfter);
         if (!databasePathId || databasePathId == TPathId::FromProto(database.GetPathId())) {
             co_return;
         }
         const auto described = co_await ReadObjectAfter(MakeTxEventDescribeRequest(databasePathId));
         if (described) {
-            database.SetPath(described->Object.GetPath());
-            databasePathId.ToProto(database.MutablePathId());
+            database = MakeDatabase(*described);
         }
     }
 

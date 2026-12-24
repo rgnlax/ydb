@@ -25,7 +25,10 @@ TLoadJournalsResult TJournalRepository::LoadJournals(NIceDb::TNiceDb& db) const 
         header.ResyncRequired = rowset.GetValueOrDefault<Schema::Journals::ResyncRequired>(false);
         schemeShardIdToJournal.emplace(
             rowset.GetValue<Schema::Journals::SchemeShardId>(),
-            TStoredJournal{rowset.GetValue<Schema::Journals::Database>(), NSchemeShard::TTxEventLog(header)});
+            TStoredJournal{
+                rowset.GetValueOrDefault<Schema::Journals::Database>(TString()),
+                NSchemeShard::TTxEventLog(header),
+            });
         if (!rowset.Next()) {
             return {};
         }
@@ -36,6 +39,10 @@ TLoadJournalsResult TJournalRepository::LoadJournals(NIceDb::TNiceDb& db) const 
 void TJournalRepository::SaveDatabase(NIceDb::TNiceDb& db, ui64 schemeShardId, const TString& database) const {
     db.Table<Schema::Journals>().Key(schemeShardId).Update(
         NIceDb::TUpdate<Schema::Journals::Database>(database));
+}
+
+void TJournalRepository::DeleteJournal(NIceDb::TNiceDb& db, ui64 schemeShardId) const {
+    db.Table<Schema::Journals>().Key(schemeShardId).Delete();
 }
 
 void TJournalRepository::SaveLogChanges(

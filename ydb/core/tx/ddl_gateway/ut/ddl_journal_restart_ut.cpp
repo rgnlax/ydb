@@ -4,7 +4,9 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/ddl_gateway/public/client.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -105,7 +107,9 @@ public:
         request->Record.SetDatabase(database);
         const auto reader = Runtime.AllocateEdgeActor();
         ForwardToTablet(Runtime, MakeDdlGatewayID(), reader, request.Release());
-        return Runtime.GrabEdgeEvent<TEvSchemeShard::TEvTxEventsBatch>(reader)->Get()->Record;
+        const auto batch = Runtime.GrabEdgeEvent<TEvSchemeShard::TEvTxEventsBatch>(reader, TDuration::Seconds(60));
+        UNIT_ASSERT_C(batch, "No answer to a read of " << database << " from " << fromSeqNo);
+        return batch->Get()->Record;
     }
 
     TTestBasicRuntime Runtime;
@@ -245,10 +249,56 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
 
         // then
         stand.WaitForReadStatus("/MyRoot/USER_0", NKikimrScheme::TEvTxEventsBatch::STATUS_OVERLOADED);
+        stand.ReadTxEvents(1);
         stand.SendMkDir(1001, "root_directory");
         const auto rootBatch = stand.ReadTxEvents(2);
         UNIT_ASSERT_VALUES_EQUAL(rootBatch.ItemsSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(rootBatch.GetItems(0).GetTxId(), 1001u);
+    }
+
+    Y_UNIT_TEST(ShouldRecordFirstDdlWhenDatabaseIsCreatedAfterGatewayStart) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot/USER_0"});
+        const ui64 schemeShardId = stand.CreateDatabase(100, "USER_0");
+
+        // when
+        stand.SendMkDir(1000, "directory", "/MyRoot/USER_0", schemeShardId);
+
+        // then
+        const auto batch = stand.ReadTxEvents(1, "/MyRoot/USER_0");
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1000u);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRecordSamePathWhenDatabaseIsRecreated, DeletedWithoutNotification) {
+        // given
+        TDdlJournalStand stand;
+        const ui64 oldSchemeShardId = stand.CreateDatabase(100, "USER_0");
+        stand.SetJournalDatabases({"/MyRoot/USER_0"});
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> interruptedDdls(stand.Runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == 1000;
+        });
+        stand.SendMkDir(1000, "directory", "/MyRoot/USER_0", oldSchemeShardId);
+        stand.Runtime.WaitFor("an interrupted DDL", [&] { return !interruptedDdls.empty(); });
+        TBlockEvents<TEvTxProxySchemeCache::TEvWatchNotifyDeleted> notifications(stand.Runtime, [](const auto&) {
+            return DeletedWithoutNotification;
+        });
+
+        // when
+        TestForceDropExtSubDomain(stand.Runtime, 110, "/MyRoot", "USER_0");
+        stand.Env.TestWaitNotification(stand.Runtime, 110);
+        if (DeletedWithoutNotification) {
+            stand.RebootGateway();
+        }
+        const ui64 newSchemeShardId = stand.CreateDatabase(120, "USER_0");
+        stand.SendMkDir(1001, "directory", "/MyRoot/USER_0", newSchemeShardId);
+
+        // then
+        const auto batch = stand.ReadTxEvents(1, "/MyRoot/USER_0");
+        UNIT_ASSERT_VALUES_UNEQUAL(oldSchemeShardId, newSchemeShardId);
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
     }
 
     Y_UNIT_TEST(ShouldRequireResyncWhenJournalLimitIsLoweredAndExceeded) {

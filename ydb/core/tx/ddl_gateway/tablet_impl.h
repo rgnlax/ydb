@@ -15,6 +15,7 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/map.h>
 
 namespace NKikimr::NDdlGateway {
 
@@ -39,18 +40,29 @@ private:
     class TTxReadTxEvents;
     class TTxDeleteStaleTxEvents;
 
+    enum class EJournalState {
+        Closed,
+        Opening,
+        Open,
+        Deleted,
+    };
+
     struct TJournal {
         NKikimrScheme::TTxEventPath Database;
         NSchemeShard::TTxEventLog TxEventLog;
-        bool IsRecording = false;
+        EJournalState State = EJournalState::Closed;
         bool CleanupInFlight = false;
         NActors::TActorId SchemeEventsSender;
         TEvReadTxEvents::TPtr WaitingRead;
     };
 
     struct TDatabaseSearch {
-        bool IsChecked = false;
         bool IsFailureLogged = false;
+    };
+
+    struct TDelayedDdl {
+        TEvDdlGateway::TEvForwardDdl::TPtr Request;
+        ui64 SearchNumber = 0;
     };
 
     struct TRecorder {
@@ -80,31 +92,35 @@ private:
     void Handle(TEvDdlJournal::TEvDdlAccepted::TPtr& ev);
     void Handle(TEvDdlJournal::TEvDdlFinished::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(TEvDdlJournal::TEvWaitingDdlExpired::TPtr& ev);
-    void RejectDelayedDdls();
+    void Handle(TEvDdlJournal::TEvDelayedDdlExpired::TPtr& ev);
     void Handle(TEvReadTxEvents::TPtr& ev, const NActors::TActorContext& ctx);
 
     void StartWork(THashMap<ui64, NKikimrDdlGateway::TDdlIntent> interruptedIntents, const NActors::TActorContext& ctx);
     void StopWork();
 
-    bool IsJournalOpen(ui64 schemeShardId) const;
-    bool AreDatabasesChecked() const;
-    void ResolveDatabases();
-    void ScheduleDatabasesResolve();
-    void ExecuteDelayedDdls();
-
+    EJournalState GetJournalState(ui64 schemeShardId) const;
+    void HandleFindDatabases();
+    void FindDatabases();
+    bool ApplyDatabaseState(
+        const NSchemeCache::TSchemeCacheNavigate::TEntry& entry,
+        const NActors::TActorContext& ctx);
     void OpenJournal(
         const TString& database,
         const NSchemeCache::TSchemeCacheNavigate::TEntry& entry,
         const NActors::TActorContext& ctx);
     void ExecuteOpenJournal(ui64 schemeShardId, const NActors::TActorContext& ctx);
-    void StartSchemeEventsSender(ui64 schemeShardId);
+    void FinishOpenJournal(ui64 schemeShardId);
+    void StopRecording(ui64 schemeShardId, EJournalState nextState);
+    void CloseStaleJournals(const TString& database, ui64 schemeShardId, const NActors::TActorContext& ctx);
     void CloseJournal(ui64 schemeShardId, const NActors::TActorContext& ctx);
     void ExecuteCloseJournal(
         ui64 schemeShardId,
         TVector<ui64> interruptedTxIds,
         const NActors::TActorContext& ctx);
-    void StopSchemeEventsSender(ui64 schemeShardId);
+    TVector<ui64> CancelDdls(ui64 schemeShardId);
 
+    bool TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 searchNumber);
+    void ExecuteDelayedDdls();
     void ForwardDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev);
     void RecordDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev);
     void StartRecorder(ui64 txId);
@@ -124,9 +140,13 @@ private:
     TJournalControls JournalControls;
 
     THashMap<ui64, TJournal> SchemeShardIdToJournal;
-    THashMap<TString, TDatabaseSearch> DatabaseToSearch;
-    bool DatabasesResolveScheduled = false;
-    TVector<TEvDdlGateway::TEvForwardDdl::TPtr> DelayedDdls;
+    TMap<TString, TDatabaseSearch> DatabaseToSearch;
+    ui64 StartedSearches = 0;
+    ui64 CompletedSearches = 0;
+    bool SearchInFlight = false;
+    bool SearchScheduled = false;
+    TMap<ui64, TDelayedDdl> DelayedDdls;
+    ui64 LastDelayedDdlId = 0;
 
     TDdlQueue DdlQueue;
     THashMap<ui64, TWaitingDdl> TxIdToWaitingDdl;

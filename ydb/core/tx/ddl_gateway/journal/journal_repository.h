@@ -26,6 +26,7 @@ class TJournalRepository {
 public:
     TLoadJournalsResult LoadJournals(NIceDb::TNiceDb& db) const;
     void SaveDatabase(NIceDb::TNiceDb& db, ui64 schemeShardId, const TString& database) const;
+    void DeleteJournal(NIceDb::TNiceDb& db, ui64 schemeShardId) const;
     void SaveLogChanges(NIceDb::TNiceDb& db, ui64 schemeShardId, NSchemeShard::TTxEventLog& txEventLog) const;
 
     NSchemeShard::TLoadConfirmedBytesResult LoadConfirmedBytes(

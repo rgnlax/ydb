@@ -12,6 +12,7 @@ SRCS(
     journal/journal_repository.cpp
     journal/object_change.cpp
     tablet.cpp
+    tablet_journals.cpp
     tx_init.cpp
     tx_open_journal.cpp
     tx_read_tx_events.cpp

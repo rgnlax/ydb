@@ -20,7 +20,7 @@ public:
     }
 
     void Complete(const TActorContext&) override {
-        Self->StartSchemeEventsSender(SchemeShardId);
+        Self->FinishOpenJournal(SchemeShardId);
     }
 
 private:
@@ -44,6 +44,9 @@ public:
         auto& txEventLog = Self->SchemeShardIdToJournal.at(SchemeShardId).TxEventLog;
         txEventLog.ConfirmSentUpTo(Max<ui64>(), 0, Self->JournalControls.GetSettings());
         Self->JournalRepository.SaveLogChanges(db, SchemeShardId, txEventLog);
+        if (!txEventLog.HasStaleEvents()) {
+            Self->JournalRepository.DeleteJournal(db, SchemeShardId);
+        }
         return true;
     }
 

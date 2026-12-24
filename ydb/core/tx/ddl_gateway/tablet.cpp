@@ -2,10 +2,7 @@
 #include "tablet.h"
 #include "tablet_impl.h"
 
-#include <ydb/core/base/appdata.h>
-#include <ydb/core/base/path.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
-#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/ddl_gateway/journal/ddl_intent.h>
 #include <ydb/core/tx/ddl_gateway/journal/ddl_recorder.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -13,8 +10,8 @@
 #include <ydb/library/services/services.pb.h>
 
 #include <util/generic/algorithm.h>
-#include <util/string/builder.h>
 
+#include <iterator>
 #include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
@@ -22,27 +19,10 @@
 namespace NKikimr::NDdlGateway {
 
 using namespace NActors;
-using TNavigate = NSchemeCache::TSchemeCacheNavigate;
 
 namespace {
 
-constexpr TDuration ResolveDatabasesInterval = TDuration::Seconds(1);
 constexpr TDuration WaitingDdlTimeout = TDuration::Seconds(30);
-constexpr TStringBuf TopicName = "/scheme_events_gateway";
-
-bool IsRunningDatabase(const TNavigate::TEntry& entry) {
-    if (entry.Status != TNavigate::EStatus::Ok || !entry.DomainInfo) {
-        return false;
-    }
-    switch (entry.Kind) {
-        case TNavigate::KindExtSubdomain:
-            return entry.DomainInfo->Params.HasSchemeShard();
-        case TNavigate::KindSubdomain:
-            return true;
-        default:
-            return entry.Path.size() == 1;
-    }
-}
 
 }
 
@@ -64,12 +44,12 @@ STFUNC(TDdlGateway::StateWork) {
         HFunc(TEvTxProxySchemeCache::TEvWatchNotifyDeleted, Handle);
         IgnoreFunc(TEvTxProxySchemeCache::TEvWatchNotifyUpdated);
         IgnoreFunc(TEvTxProxySchemeCache::TEvWatchNotifyUnavailable);
-        sFunc(TEvDdlJournal::TEvResolveDatabases, ResolveDatabases);
+        sFunc(TEvDdlJournal::TEvFindDatabases, HandleFindDatabases);
         HFunc(TEvDdlJournal::TEvSaveIntent, Handle);
         hFunc(TEvDdlJournal::TEvDdlAccepted, Handle);
         HFunc(TEvDdlJournal::TEvDdlFinished, Handle);
         hFunc(TEvDdlJournal::TEvWaitingDdlExpired, Handle);
-        sFunc(TEvDdlJournal::TEvDelayedDdlsExpired, RejectDelayedDdls);
+        hFunc(TEvDdlJournal::TEvDelayedDdlExpired, Handle);
         HFunc(TEvReadTxEvents, Handle);
         IgnoreFunc(TEvTabletPipe::TEvServerConnected);
         hFunc(TEvTabletPipe::TEvServerDisconnected, Handle);
@@ -108,7 +88,7 @@ void TDdlGateway::StartWork(
         });
     }
 
-    ResolveDatabases();
+    FindDatabases();
     for (const auto& [schemeShardId, _] : SchemeShardIdToJournal) {
         StartStaleTxEventsCleanup(schemeShardId, ctx);
     }
@@ -128,187 +108,43 @@ void TDdlGateway::StopWork() {
     TxIdToRecorder.clear();
 
     for (const auto& [schemeShardId, _] : SchemeShardIdToJournal) {
-        StopSchemeEventsSender(schemeShardId);
-    }
-}
-
-bool TDdlGateway::IsJournalOpen(ui64 schemeShardId) const {
-    const auto journal = SchemeShardIdToJournal.find(schemeShardId);
-    return journal != SchemeShardIdToJournal.end()
-        && journal->second.IsRecording
-        && !DatabaseToSearch.contains(journal->second.Database.GetPath());
-}
-
-bool TDdlGateway::AreDatabasesChecked() const {
-    return AllOf(DatabaseToSearch, [](const auto& item) {
-        return item.second.IsChecked;
-    });
-}
-
-void TDdlGateway::ResolveDatabases() {
-    DatabasesResolveScheduled = false;
-    if (DatabaseToSearch.empty()) {
-        return;
-    }
-    auto navigate = MakeHolder<TNavigate>();
-    for (const auto& [database, _] : DatabaseToSearch) {
-        auto& entry = navigate->ResultSet.emplace_back();
-        entry.Path = SplitPath(database);
-        entry.Operation = TNavigate::OpPath;
-        entry.RedirectRequired = false;
-    }
-    Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()));
-}
-
-void TDdlGateway::ScheduleDatabasesResolve() {
-    if (!std::exchange(DatabasesResolveScheduled, true)) {
-        Schedule(ResolveDatabasesInterval, new TEvDdlJournal::TEvResolveDatabases());
-    }
-}
-
-void TDdlGateway::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const TActorContext& ctx) {
-    for (const auto& entry : ev->Get()->Request->ResultSet) {
-        const TString database = CanonizePath(entry.Path);
-        const auto search = DatabaseToSearch.find(database);
-        if (search == DatabaseToSearch.end()) {
-            continue;
-        }
-        if (IsRunningDatabase(entry)) {
-            OpenJournal(database, entry, ctx);
-            continue;
-        }
-
-        const bool isMissing = entry.Status == TNavigate::EStatus::Ok
-            || entry.Status == TNavigate::EStatus::PathErrorUnknown
-            || entry.Status == TNavigate::EStatus::RootUnknown;
-        search->second.IsChecked = search->second.IsChecked || isMissing;
-        if (!std::exchange(search->second.IsFailureLogged, true)) {
-            YDB_LOG_WARN("DdlGateway cannot resolve a journal database",
-                {"tabletId", TabletID()},
-                {"database", database},
-                {"status", TStringBuilder() << entry.Status});
-        }
-        ScheduleDatabasesResolve();
-    }
-    ExecuteDelayedDdls();
-}
-
-void TDdlGateway::OpenJournal(const TString& database, const TNavigate::TEntry& entry, const TActorContext& ctx) {
-    const ui64 schemeShardId = entry.DomainInfo->ExtractSchemeShard();
-    auto& journal = SchemeShardIdToJournal[schemeShardId];
-    if (journal.IsRecording) {
-        if (journal.Database.GetPath() != database) {
-            YDB_LOG_WARN("DdlGateway already records DDLs of this SchemeShard for another database",
-                {"tabletId", TabletID()},
-                {"schemeShardId", schemeShardId},
-                {"database", database},
-                {"recordedDatabase", journal.Database.GetPath()});
-            DatabaseToSearch.erase(database);
-        }
-        return;
-    }
-
-    journal.IsRecording = true;
-    journal.Database.SetPath(database);
-    entry.DomainInfo->DomainKey.ToProto(journal.Database.MutablePathId());
-    ExecuteOpenJournal(schemeShardId, ctx);
-}
-
-void TDdlGateway::StartSchemeEventsSender(ui64 schemeShardId) {
-    auto& journal = SchemeShardIdToJournal.at(schemeShardId);
-    const auto& database = journal.Database.GetPath();
-    if (const auto factory = AppData()->SchemeEventsSenderFactory) {
-        journal.SchemeEventsSender = Register(factory(TabletID(), schemeShardId, database, database + TopicName));
-    }
-    Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchPathId(
-        TPathId::FromProto(journal.Database.GetPathId()), schemeShardId));
-    DatabaseToSearch.erase(database);
-    ExecuteDelayedDdls();
-}
-
-void TDdlGateway::StopSchemeEventsSender(ui64 schemeShardId) {
-    auto& journal = SchemeShardIdToJournal.at(schemeShardId);
-    if (!std::exchange(journal.IsRecording, false)) {
-        return;
-    }
-    Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchRemove(schemeShardId));
-    if (const auto sender = std::exchange(journal.SchemeEventsSender, {})) {
-        Send(sender, new TEvents::TEvPoison());
-    }
-}
-
-void TDdlGateway::Handle(TEvTxProxySchemeCache::TEvWatchNotifyDeleted::TPtr& ev, const TActorContext& ctx) {
-    const auto journal = SchemeShardIdToJournal.find(ev->Get()->Key);
-    if (journal != SchemeShardIdToJournal.end() && journal->second.IsRecording) {
-        CloseJournal(ev->Get()->Key, ctx);
-    }
-}
-
-void TDdlGateway::CloseJournal(ui64 schemeShardId, const TActorContext& ctx) {
-    auto& journal = SchemeShardIdToJournal.at(schemeShardId);
-    YDB_LOG_NOTICE("DdlGateway closes the journal of a deleted database",
-        {"tabletId", TabletID()},
-        {"schemeShardId", schemeShardId},
-        {"database", journal.Database.GetPath()});
-    StopSchemeEventsSender(schemeShardId);
-    journal.WaitingRead = {};
-
-    TVector<ui64> waitingTxIds;
-    for (const auto& [txId, ddl] : TxIdToWaitingDdl) {
-        if (ddl.Intent.GetSchemeShardId() == schemeShardId) {
-            waitingTxIds.push_back(txId);
-        }
-    }
-    for (const ui64 txId : waitingTxIds) {
-        RejectDdl(TxIdToWaitingDdl.at(txId).Request);
-        TxIdToWaitingDdl.erase(txId);
-        DdlQueue.Cancel(txId);
-    }
-
-    TVector<ui64> recordedTxIds;
-    for (const auto& [txId, recorder] : TxIdToRecorder) {
-        if (recorder.SchemeShardId == schemeShardId) {
-            Send(recorder.ActorId, new TEvents::TEvPoison());
-            recordedTxIds.push_back(txId);
-        }
-    }
-    for (const ui64 txId : recordedTxIds) {
-        TxIdToRecorder.erase(txId);
-        if (DdlQueue.Contains(txId)) {
-            DdlQueue.Release(txId);
-        }
-    }
-
-    ExecuteCloseJournal(schemeShardId, std::move(recordedTxIds), ctx);
-    DatabaseToSearch[journal.Database.GetPath()].IsChecked = true;
-    ScheduleDatabasesResolve();
-}
-
-void TDdlGateway::ExecuteDelayedDdls() {
-    for (auto& ev : std::exchange(DelayedDdls, {})) {
-        Handle(ev);
+        StopRecording(schemeShardId, EJournalState::Closed);
     }
 }
 
 void TDdlGateway::Handle(TEvDdlGateway::TEvForwardDdl::TPtr& ev) {
-    const auto& request = ev->Get()->Record;
-    const bool isJournalOpen = IsJournalOpen(request.GetSchemeShardId());
-    if (!isJournalOpen && !AreDatabasesChecked()) {
-        if (DelayedDdls.empty()) {
-            Schedule(WaitingDdlTimeout, new TEvDdlJournal::TEvDelayedDdlsExpired());
-        }
-        DelayedDdls.push_back(std::move(ev));
+    const ui64 searchNumber = StartedSearches + 1;
+    if (TryExecuteDdl(ev, searchNumber)) {
         return;
     }
+    const ui64 delayedDdlId = ++LastDelayedDdlId;
+    DelayedDdls.emplace(delayedDdlId, TDelayedDdl{std::move(ev), searchNumber});
+    Schedule(WaitingDdlTimeout, new TEvDdlJournal::TEvDelayedDdlExpired(delayedDdlId));
+}
 
-    const ui64 txId = GetDdlTxId(request);
-    const bool isRecorded = isJournalOpen
-        && !TxIdToWaitingDdl.contains(txId)
-        && !TxIdToRecorder.contains(txId);
-    if (isRecorded) {
-        RecordDdl(std::move(ev));
-    } else {
+bool TDdlGateway::TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 searchNumber) {
+    switch (GetJournalState(ev->Get()->Record.GetSchemeShardId())) {
+        case EJournalState::Open:
+            RecordDdl(std::move(ev));
+            return true;
+        case EJournalState::Opening:
+            return false;
+        case EJournalState::Closed:
+        case EJournalState::Deleted:
+            break;
+    }
+    if (DatabaseToSearch.empty() || searchNumber <= CompletedSearches) {
         ForwardDdl(std::move(ev));
+        return true;
+    }
+    FindDatabases();
+    return false;
+}
+
+void TDdlGateway::ExecuteDelayedDdls() {
+    for (auto ddl = DelayedDdls.begin(); ddl != DelayedDdls.end();) {
+        const bool isExecuted = TryExecuteDdl(ddl->second.Request, ddl->second.SearchNumber);
+        ddl = isExecuted ? DelayedDdls.erase(ddl) : std::next(ddl);
     }
 }
 
@@ -321,16 +157,20 @@ void TDdlGateway::ForwardDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev) {
 
 void TDdlGateway::RecordDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev) {
     const auto& request = ev->Get()->Record;
+    const ui64 txId = GetDdlTxId(request);
+    if (TxIdToWaitingDdl.contains(txId) || TxIdToRecorder.contains(txId)) {
+        return ForwardDdl(std::move(ev));
+    }
+
     auto intent = MakeDdlIntent(request, SchemeShardIdToJournal.at(request.GetSchemeShardId()).Database);
     if (intent.ChangesSize() == 0) {
         YDB_LOG_WARN("DdlGateway does not record a DDL of this kind yet",
             {"tabletId", TabletID()},
-            {"txId", GetDdlTxId(request)},
+            {"txId", txId},
             {"kind", static_cast<int>(request.GetDdlCase())});
         return ForwardDdl(std::move(ev));
     }
 
-    const ui64 txId = GetDdlTxId(request);
     const bool isReady = DdlQueue.Enqueue(txId, GetExclusivePaths(intent));
     TxIdToWaitingDdl.emplace(txId, TWaitingDdl{std::move(intent), std::move(ev)});
     if (isReady) {
@@ -375,12 +215,11 @@ void TDdlGateway::RejectDdl(const TEvDdlGateway::TEvForwardDdl::TPtr& ev) {
         ev->Cookie);
 }
 
-void TDdlGateway::RejectDelayedDdls() {
-    if (AreDatabasesChecked()) {
-        return;
-    }
-    for (const auto& ev : std::exchange(DelayedDdls, {})) {
-        RejectDdl(ev);
+void TDdlGateway::Handle(TEvDdlJournal::TEvDelayedDdlExpired::TPtr& ev) {
+    const auto ddl = DelayedDdls.find(ev->Get()->DelayedDdlId);
+    if (ddl != DelayedDdls.end()) {
+        RejectDdl(ddl->second.Request);
+        DelayedDdls.erase(ddl);
     }
 }
 
@@ -419,8 +258,8 @@ void TDdlGateway::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev) {
             journal.WaitingRead = {};
         }
     }
-    EraseIf(DelayedDdls, [&](const auto& ddl) {
-        return ddl->Recipient == pipeServer;
+    EraseNodesIf(DelayedDdls, [&](const auto& item) {
+        return item.second.Request->Recipient == pipeServer;
     });
     TVector<ui64> abandonedTxIds;
     for (const auto& [txId, ddl] : TxIdToWaitingDdl) {

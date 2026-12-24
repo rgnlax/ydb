@@ -115,9 +115,12 @@ public:
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
-        auto& txEventLog = Self->SchemeShardIdToJournal.at(SchemeShardId).TxEventLog;
-        txEventLog.DeleteStaleEvents(Self->JournalControls.GetSettings().MaxBatchSize);
-        Self->JournalRepository.SaveLogChanges(db, SchemeShardId, txEventLog);
+        auto& journal = Self->SchemeShardIdToJournal.at(SchemeShardId);
+        journal.TxEventLog.DeleteStaleEvents(Self->JournalControls.GetSettings().MaxBatchSize);
+        Self->JournalRepository.SaveLogChanges(db, SchemeShardId, journal.TxEventLog);
+        if (journal.State == EJournalState::Deleted && !journal.TxEventLog.HasStaleEvents()) {
+            Self->JournalRepository.DeleteJournal(db, SchemeShardId);
+        }
         return true;
     }
 
@@ -133,7 +136,7 @@ private:
 void TDdlGateway::Handle(TEvReadTxEvents::TPtr& ev, const TActorContext& ctx) {
     const auto& database = ev->Get()->Record.GetDatabase();
     const auto journal = FindIf(SchemeShardIdToJournal, [&](const auto& item) {
-        return item.second.IsRecording && item.second.Database.GetPath() == database;
+        return item.second.State == EJournalState::Open && item.second.Database.GetPath() == database;
     });
     if (journal == SchemeShardIdToJournal.end()) {
         ctx.Send(
