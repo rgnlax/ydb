@@ -9,6 +9,7 @@ SRCS(
     handlers/table.cpp
     operation_rules.cpp
     replication_source/replication_source.cpp
+    replication_source/scheme_events_sender.cpp
     replication_source/topic_writer.cpp
     tx_event_objects.cpp
 )
