@@ -25,3 +25,7 @@ RECURSE(
     protos
     public
 )
+
+RECURSE_FOR_TESTS(
+    ut
+)

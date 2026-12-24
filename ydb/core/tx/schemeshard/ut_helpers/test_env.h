@@ -39,6 +39,7 @@ namespace NSchemeShardUT_Private {
         OPTION(ui32, NChannels, 4);
         OPTION(NActors::NLog::EPriority, SchemeShardLogPriority, NActors::NLog::PRI_DEBUG);
         OPTION(bool, EnablePipeRetries, true);
+        OPTION(bool, EnableDdlGateway, false);
         OPTION(bool, RunFakeConfigDispatcher, false);
         OPTION(bool, InitYdbDriver, false);
         OPTION(bool, EnableFulltextIndexPrefix, true);
