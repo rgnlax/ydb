@@ -1086,10 +1086,8 @@ void TSideEffects::DoPublishTxEvents(TSchemeShard* ss, const TActorContext& ctx)
         PendingTxEvents.clear();
         return;
     }
-    if (!PendingTxEvents.empty()) {
-        ss->TxEventLogService->PublishTxEvents(PendingTxEvents, ctx);
-        PendingTxEvents.clear();
-    }
+    ss->TxEventLogService->PublishTxEvents(PendingTxEvents, ctx);
+    PendingTxEvents.clear();
     ss->TxEventLogService->StartStaleEventsCleanup(ctx);
 }
 
@@ -1153,19 +1151,16 @@ void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTr
             DetachOperationFromPipe(TOperationId(txId, pipeCookie), tabletId);
         }
 
+        if (ss->TxEventLogService) {
+            auto events = ss->TxEventLogService->RegisterOperation(db, *operation, ctx);
+            std::move(events.begin(), events.end(), std::back_inserter(PendingTxEvents));
+        }
+
         for (ui32 partId = 0; partId < operation->Parts.size(); ++partId) {
             YDB_LOG_NOTICE_CTX(ctx, "Operation and all the parts is done",
                 {"operationId", TOperationId(txId, partId)},
             );
-            const TOperationId operationId(txId, partId);
-            if (const auto* txState = ss->FindTx(operationId); ss->TxEventLogService && txState && !txState->Cancel) {
-                if (!AppData(ctx)->FeatureFlags.GetEnableSchemeShardTxEventLog()) {
-                    ss->TxEventLogService->SkipTxEvent(db);
-                } else if (auto event = ss->TxEventLogService->RegisterTxEvent(db, txId, *txState, ctx.Now())) {
-                    PendingTxEvents.push_back(std::move(*event));
-                }
-            }
-            ss->RemoveTx(ctx, db, operationId, nullptr);
+            ss->RemoveTx(ctx, db, TOperationId(txId, partId), nullptr);
         }
 
         if (!operation->IsPublished()) {

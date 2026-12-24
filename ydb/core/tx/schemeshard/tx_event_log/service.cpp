@@ -1,15 +1,21 @@
+#include "event_builder.h"
 #include "service.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/counters_schemeshard.pb.h>
 #include <ydb/core/tablet_flat/flat_cxx_database.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
+#include <ydb/core/tx/schemeshard/schemeshard__operation.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
-#include <ydb/core/tx/schemeshard/schemeshard_path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_tx_infly.h>
 
 #include <ydb/library/actors/core/log.h>
 
+#include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
+
 #include <algorithm>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
 
@@ -21,48 +27,40 @@ NActors::TActorId ExtractPipeServerId(const NActors::TActorId& recipient, const 
     return recipient != selfId ? recipient : NActors::TActorId();
 }
 
-void FillTxEventPath(
-    const TPathId& pathId,
-    TSchemeShard& schemeShard,
-    NKikimrScheme::TTxEventPath& out)
-{
-    pathId.ToProto(out.MutablePathId());
-    if (!schemeShard.PathsById.contains(pathId)) {
-        return;
-    }
-
-    const TPath path = TPath::Init(pathId, &schemeShard);
-    out.SetPath(path.PathString());
-    out.SetVersion(schemeShard.GetPathVersion(path).GetGeneralVersion());
-    if (path.Base()
-        && !path.Base()->IsRoot()
-        && path.Base()->ParentPathId != InvalidPathId
-        && schemeShard.PathsById.contains(path.Base()->ParentPathId))
-    {
-        out.SetParentPathType(schemeShard.PathsById.at(path.Base()->ParentPathId)->PathType);
+bool IsInternalTxType(ETxType txType) {
+    switch (txType) {
+        case TxSplitTablePartition:
+        case TxMergeTablePartition:
+        case TxCreateLock:
+        case TxDropLock:
+            return true;
+        default:
+            return false;
     }
 }
 
-NKikimrScheme::TTxEvent BuildTxEvent(
-    TTxId txId,
-    const TTxState& txState,
-    TInstant now,
-    TSchemeShard& schemeShard)
+TVector<TVector<TSubTxId>> GroupPartsByRequest(const TOperation& operation, size_t requestCount) {
+    TVector<TVector<TSubTxId>> partIdsByRequest(requestCount);
+    for (TSubTxId partId = 0; partId < operation.RequestIndexByPart.size(); ++partId) {
+        partIdsByRequest.at(operation.RequestIndexByPart[partId]).push_back(partId);
+    }
+    return partIdsByRequest;
+}
+
+TVector<NKikimrScheme::TTxEvent> TakeBatch(
+    const TVector<NKikimrScheme::TTxEvent>& events,
+    const TTxEventLogSettings& settings)
 {
-    NKikimrScheme::TTxEvent event;
-    event.SetTxId(ui64(txId));
-    if (txState.PlanStep != InvalidStepId) {
-        event.SetPlanStep(ui64(txState.PlanStep));
+    TVector<NKikimrScheme::TTxEvent> batch;
+    ui64 batchBytes = 0;
+    for (const auto& event : events) {
+        batchBytes += event.ByteSizeLong();
+        if (!batch.empty() && (batch.size() >= settings.MaxBatchSize || batchBytes > settings.MaxBatchBytes)) {
+            break;
+        }
+        batch.push_back(event);
     }
-    event.SetTxType(static_cast<ui32>(txState.TxType));
-    event.SetCreatedAtUs(now.MicroSeconds());
-    if (txState.TargetPathId != InvalidPathId) {
-        FillTxEventPath(txState.TargetPathId, schemeShard, *event.MutableTarget());
-    }
-    if (txState.SourcePathId != InvalidPathId) {
-        FillTxEventPath(txState.SourcePathId, schemeShard, *event.MutableSource());
-    }
-    return event;
+    return batch;
 }
 
 }
@@ -70,6 +68,8 @@ NKikimrScheme::TTxEvent BuildTxEvent(
 TTxEventLogControls::TTxEventLogControls()
     : MaxEntries(100000, 1, 1000000)
     , MaxBatchSize(1000, 1, 10000)
+    , MaxBatchBytes(16 << 20, 1, 128 << 20)
+    , MaxEventBytes(32 << 20, 1, 128 << 20)
     , ReadEnabled(1, 0, 1)
     , ReadIntervalDelayMs(0, 0, 60000)
 {
@@ -78,6 +78,8 @@ TTxEventLogControls::TTxEventLogControls()
 void TTxEventLogControls::Register(TIntrusivePtr<NKikimr::TControlBoard>& icb) {
     TControlBoard::RegisterSharedControl(MaxEntries, icb->SchemeShardControls.TxEventLogMaxEntries);
     TControlBoard::RegisterSharedControl(MaxBatchSize, icb->SchemeShardControls.TxEventLogMaxBatchSize);
+    TControlBoard::RegisterSharedControl(MaxBatchBytes, icb->SchemeShardControls.TxEventLogMaxBatchBytes);
+    TControlBoard::RegisterSharedControl(MaxEventBytes, icb->SchemeShardControls.TxEventLogMaxEventBytes);
     TControlBoard::RegisterSharedControl(ReadEnabled, icb->SchemeShardControls.TxEventLogReadEnabled);
     TControlBoard::RegisterSharedControl(ReadIntervalDelayMs, icb->SchemeShardControls.TxEventLogReadIntervalDelayMs);
 }
@@ -86,6 +88,8 @@ TTxEventLogSettings TTxEventLogControls::Snapshot() const {
     TTxEventLogSettings settings;
     settings.MaxEntries = static_cast<ui64>(static_cast<i64>(MaxEntries));
     settings.MaxBatchSize = static_cast<ui64>(static_cast<i64>(MaxBatchSize));
+    settings.MaxBatchBytes = static_cast<ui64>(static_cast<i64>(MaxBatchBytes));
+    settings.MaxEventBytes = static_cast<ui64>(static_cast<i64>(MaxEventBytes));
     settings.ReadEnabled = static_cast<i64>(ReadEnabled) != 0;
     settings.ReadIntervalDelay = TDuration::MilliSeconds(
         static_cast<ui64>(static_cast<i64>(ReadIntervalDelayMs)));
@@ -133,16 +137,16 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
         ShouldWait = !NeedsResync && fromSeqNo == Service.Log.GetEndSeqNo();
         Events.clear();
 
+        const auto settings = Service.Controls.Snapshot();
         NIceDb::TNiceDb db(txc.DB);
         if (!NeedsResync && !ShouldWait) {
-            auto readResult = Service.Repository.ReadEventBatch(db, fromSeqNo, BatchSize);
+            auto readResult = Service.Repository.ReadEventBatch(db, fromSeqNo, BatchSize, settings.MaxBatchBytes);
             if (!readResult.Ready) {
                 return false;
             }
             Events = std::move(readResult.Events);
         }
 
-        const auto settings = Service.Controls.Snapshot();
         Service.Log.Activate();
         if (Service.Log.IsOverflowed()) {
             Service.Log.ReopenAfterOverflow();
@@ -246,18 +250,122 @@ TTxEventLogService::TTxEventLogService(
 {
 }
 
-std::optional<NKikimrScheme::TTxEvent> TTxEventLogService::RegisterTxEvent(
-    NIceDb::TNiceDb& db,
-    TTxId txId,
-    const TTxState& txState,
-    TInstant now)
-{
-    if (Log.IsOverflowed()) {
-        return std::nullopt;
+bool TTxEventLogService::LoadRequests(NIceDb::TNiceDb& db) {
+    auto loadResult = RequestRepository.LoadRequests(db);
+    if (!loadResult.Ready) {
+        return false;
     }
-    auto event = Log.RegisterTxEvent(BuildTxEvent(txId, txState, now, Self), Controls.Snapshot());
-    Repository.SaveLogChanges(db, Log);
-    return event;
+    for (auto& [txId, requests] : loadResult.Requests) {
+        if (const auto* operation = Self.Operations.FindPtr(txId)) {
+            (*operation)->TxEventRequests = std::move(requests);
+        } else {
+            RequestRepository.DeleteRequests(db, txId, requests);
+            Log.Activate();
+            SkipTxEvent(db);
+        }
+    }
+    return true;
+}
+
+void TTxEventLogService::SaveRequests(
+    NIceDb::TNiceDb& db,
+    const NKikimrScheme::TEvModifySchemeTransaction& record,
+    TOperation& operation)
+{
+    if (!AppData()->FeatureFlags.GetEnableSchemeShardTxEventLog() || Log.IsOverflowed()) {
+        return;
+    }
+
+    const auto partIdsByRequest = GroupPartsByRequest(operation, record.TransactionSize());
+    for (ui32 requestIndex = 0; requestIndex < partIdsByRequest.size(); ++requestIndex) {
+        const auto& partIds = partIdsByRequest[requestIndex];
+        if (!AnyOf(partIds, [&](TSubTxId partId) { return IsPartRecorded(operation.TxId, partId); })) {
+            continue;
+        }
+        auto request = BuildTxEventRequest(requestIndex, record.GetTransaction(requestIndex), partIds);
+        if (!FitsLimits(db, request.ByteSizeLong())) {
+            YDB_LOG_WARN("Tx event request is too large and is not saved",
+                {"tabletId", Self.TabletID()},
+                {"txId", operation.TxId},
+                {"requestBytes", request.ByteSizeLong()});
+            continue;
+        }
+        RequestRepository.InsertRequest(db, operation.TxId, request);
+        operation.TxEventRequests.push_back(std::move(request));
+    }
+}
+
+TVector<NKikimrScheme::TTxEvent> TTxEventLogService::RegisterOperation(
+    NIceDb::TNiceDb& db,
+    TOperation& operation,
+    const NActors::TActorContext& ctx)
+{
+    auto requests = std::exchange(operation.TxEventRequests, {});
+    RequestRepository.DeleteRequests(db, operation.TxId, requests);
+    if (Log.IsOverflowed()) {
+        return {};
+    }
+
+    const bool enabled = AppData(ctx)->FeatureFlags.GetEnableSchemeShardTxEventLog();
+    if (enabled || !requests.empty()) {
+        Log.Activate();
+    }
+    if (!enabled) {
+        requests.clear();
+    }
+    if (HasPartWithoutRequest(operation, requests)) {
+        SkipTxEvent(db);
+    }
+
+    const auto settings = Controls.Snapshot();
+    TVector<NKikimrScheme::TTxEvent> events;
+    for (auto& request : requests) {
+        auto event = BuildTxEvent(std::move(request), operation.TxId, Self, ctx);
+        if (event.ObjectsSize() == 0) {
+            continue;
+        }
+        const ui64 eventBytes = event.ByteSizeLong();
+        if (!FitsLimits(db, eventBytes)) {
+            YDB_LOG_WARN("Tx event is too large and is not stored",
+                {"tabletId", Self.TabletID()},
+                {"txId", operation.TxId},
+                {"eventBytes", eventBytes});
+            SkipTxEvent(db);
+            continue;
+        }
+        if (auto registered = Log.RegisterTxEvent(std::move(event), settings)) {
+            events.push_back(std::move(*registered));
+        }
+        Repository.SaveLogChanges(db, Log);
+    }
+    return events;
+}
+
+bool TTxEventLogService::IsPartRecorded(TTxId txId, TSubTxId partId) const {
+    const auto* txState = Self.FindTx(TOperationId(txId, partId));
+    return txState && !txState->Cancel && !IsInternalTxType(txState->TxType);
+}
+
+bool TTxEventLogService::HasPartWithoutRequest(
+    const TOperation& operation,
+    const TVector<NKikimrScheme::TTxEventRequest>& requests) const
+{
+    THashSet<TSubTxId> partsWithRequest;
+    for (const auto& request : requests) {
+        partsWithRequest.insert(request.GetPartIds().begin(), request.GetPartIds().end());
+    }
+    for (TSubTxId partId = 0; partId < operation.Parts.size(); ++partId) {
+        if (!partsWithRequest.contains(partId) && IsPartRecorded(operation.TxId, partId)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TTxEventLogService::FitsLimits(const NIceDb::TNiceDb& db, ui64 recordBytes) const {
+    const ui64 commitRedoLimit = (ui64(Self.MaxCommitRedoMB) - 1) << 20;
+    return recordBytes <= Controls.Snapshot().MaxEventBytes
+        && db.GetDatabase().GetCommitRedoBytes() + recordBytes < commitRedoLimit;
 }
 
 void TTxEventLogService::SkipTxEvent(NIceDb::TNiceDb& db) {
@@ -270,7 +378,7 @@ void TTxEventLogService::PublishTxEvents(
     const TVector<NKikimrScheme::TTxEvent>& events,
     const NActors::TActorContext& ctx)
 {
-    if (!WaitingReader || events.empty()) {
+    if (!WaitingReader || (events.empty() && !Log.IsResyncRequired())) {
         return;
     }
 
@@ -297,13 +405,15 @@ void TTxEventLogService::PublishTxEvents(
         return;
     }
 
+    auto batch = TakeBatch(events, Controls.Snapshot());
+    const ui64 nextSeqNo = batch.back().GetSeqNo() + 1;
     SendBatch(
         reader.ActorId,
         reader.Cookie,
         NKikimrScheme::TEvTxEventsBatch::STATUS_OK,
-        events,
+        std::move(batch),
         Log.GetStartSeqNo(),
-        events.back().GetSeqNo() + 1,
+        nextSeqNo,
         0,
         ctx);
 }

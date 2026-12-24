@@ -1859,6 +1859,16 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 60000,
             DefaultValue: 0 }];
+        optional uint64 TxEventLogMaxBatchBytes = 28 [(ControlOptions) = {
+            Description: "Max bytes of tx events returned by one read; at least one event is always returned",
+            MinValue: 1,
+            MaxValue: 134217728,
+            DefaultValue: 16777216 }];
+        optional uint64 TxEventLogMaxEventBytes = 29 [(ControlOptions) = {
+            Description: "Max bytes of one tx event; a larger event is not stored and the reader is told to resync",
+            MinValue: 1,
+            MaxValue: 134217728,
+            DefaultValue: 33554432 }];
     }
 
     message TTCMallocControls {

@@ -15,6 +15,8 @@ class TTxEventLogRepository;
 struct TTxEventLogSettings {
     ui64 MaxEntries = 100000;
     ui64 MaxBatchSize = 1000;
+    ui64 MaxBatchBytes = 16ull << 20;
+    ui64 MaxEventBytes = 32ull << 20;
     bool ReadEnabled = true;
     TDuration ReadIntervalDelay = TDuration::Zero();
 };

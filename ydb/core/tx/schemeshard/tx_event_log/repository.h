@@ -28,7 +28,8 @@ public:
     TReadEventBatchResult ReadEventBatch(
         NIceDb::TNiceDb& db,
         ui64 fromSeqNo,
-        ui64 maxBatchSize) const;
+        ui64 maxBatchSize,
+        ui64 maxBatchBytes) const;
     void SaveLogChanges(NIceDb::TNiceDb& db, TTxEventLog& log) const;
 };
 

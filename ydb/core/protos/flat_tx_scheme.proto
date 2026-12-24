@@ -499,21 +499,41 @@ message TEvDatabaseFreezeResult {
     optional string Issue = 5;
 }
 
+message TTxEventRequest {
+    optional uint32 RequestIndex = 1;
+    optional NKikimrSchemeOp.TModifyScheme ModifyScheme = 2;
+    repeated string ClearedFields = 3;
+    repeated uint32 PartIds = 4;
+}
+
 message TTxEventPath {
     optional NKikimrProto.TPathID PathId = 1;
     optional string Path = 2;
-    optional uint64 Version = 3;
+}
+
+message TTxEventObject {
+    optional NKikimrProto.TPathID PathId = 1;
+    optional string Path = 2;
+    optional NKikimrSchemeOp.EPathType PathType = 3;
     optional NKikimrSchemeOp.EPathType ParentPathType = 4;
+    optional uint32 TxType = 5;
+    optional uint64 Version = 6;
+    optional NKikimrProto.TPathID SourcePathId = 7;
+    optional string SourcePath = 8;
+    optional NKikimrSchemeOp.TPathDescription Description = 9;
 }
 
 message TTxEvent {
     optional uint64 SeqNo = 1;
     optional uint64 TxId = 2;
     optional uint64 PlanStep = 3;
-    optional uint32 TxType = 4;
-    optional TTxEventPath Target = 5;
-    optional TTxEventPath Source = 6;
-    optional uint64 CreatedAtUs = 7;
+    optional uint64 CreatedAtUs = 4;
+    optional TTxEventPath Database = 5;
+    optional uint32 OperationType = 6;
+    optional NKikimrSchemeOp.TModifyScheme ModifyScheme = 7;
+    repeated string ClearedFields = 8;
+    repeated TTxEventObject Objects = 9;
+    optional bool Aborted = 10;
 }
 
 message TEvReadTxEvents {
