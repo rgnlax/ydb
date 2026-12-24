@@ -1,5 +1,7 @@
 #pragma once
 
+#include "resync_list.h"
+
 #include <ydb/core/base/events.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/tx/ddl_gateway/protos/ddl_journal.pb.h>
@@ -19,6 +21,7 @@ struct TEvDdlJournal {
         EvDdlFinished,
         EvWaitingDdlExpired,
         EvDelayedDdlExpired,
+        EvResyncListed,
     };
 
     struct TEvRetrySearch : public NActors::TEventLocal<TEvRetrySearch, EvRetrySearch> {
@@ -73,15 +76,28 @@ struct TEvDdlJournal {
         const ui64 DelayedDdlId;
     };
 
+    struct TEvResyncListed : public NActors::TEventLocal<TEvResyncListed, EvResyncListed> {
+        TEvResyncListed(ui64 schemeShardId, TVector<TListedObject> objects)
+            : SchemeShardId(schemeShardId)
+            , Objects(std::move(objects))
+        {
+        }
+
+        const ui64 SchemeShardId;
+        const TVector<TListedObject> Objects;
+    };
+
     struct TEvDdlFinished : public NActors::TEventLocal<TEvDdlFinished, EvDdlFinished> {
-        TEvDdlFinished(ui64 txId, TVector<NKikimrScheme::TTxEvent> txEvents)
+        TEvDdlFinished(ui64 txId, TVector<NKikimrScheme::TTxEvent> txEvents, bool needsResync)
             : TxId(txId)
             , TxEvents(std::move(txEvents))
+            , NeedsResync(needsResync)
         {
         }
 
         const ui64 TxId;
         const TVector<NKikimrScheme::TTxEvent> TxEvents;
+        const bool NeedsResync;
     };
 };
 

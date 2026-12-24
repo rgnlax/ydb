@@ -46,6 +46,13 @@ TDdlGateway::EJournalState TDdlGateway::GetJournalState(ui64 schemeShardId) cons
     return journal ? journal->State : EJournalState::Closed;
 }
 
+std::optional<ui64> TDdlGateway::FindOpenJournal(const TString& database) const {
+    const auto journal = FindIf(SchemeShardIdToJournal, [&](const auto& item) {
+        return item.second.State == EJournalState::Open && item.second.Database.GetPath() == database;
+    });
+    return journal != SchemeShardIdToJournal.end() ? std::make_optional(journal->first) : std::nullopt;
+}
+
 TVector<TString> TDdlGateway::FindSearchedDatabases(const NKikimrDdlGateway::TEvForwardDdl& ddl) const {
     if (DatabaseToSearch.empty()) {
         return {};
@@ -226,6 +233,7 @@ void TDdlGateway::CloseJournal(ui64 schemeShardId, const TActorContext& ctx) {
         {"database", journal.Database.GetPath()});
     StopRecording(schemeShardId, EJournalState::Closing);
     journal.WaitingRead = {};
+    CancelResync(schemeShardId);
     ExecuteCloseJournal(schemeShardId, CancelDdls(schemeShardId), ctx);
 }
 

@@ -2,17 +2,22 @@
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/core/protos/import.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/ddl_gateway/journal/ddl_journal_events.h>
 #include <ydb/core/tx/ddl_gateway/public/client.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/wrappers/ut_helpers/s3_mock.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/api/protos/ydb_import.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+#include <library/cpp/testing/unittest/tests_data.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/set.h>
 #include <util/string/builder.h>
 
 namespace NKikimr::NDdlGateway {
@@ -93,6 +98,24 @@ public:
             MakeHolder<TEvDdlGateway::TEvForwardDdl>(schemeShardId, std::move(ddl))));
     }
 
+    void SendImport(ui64 txId, ui16 s3Port) {
+        Runtime.SetFastSimulatedTime(false);
+        NKikimrImport::TEvCreateImportRequest ddl;
+        ddl.SetTxId(txId);
+        ddl.SetDatabaseName("/MyRoot");
+        auto& settings = *ddl.MutableRequest()->MutableImportFromS3Settings();
+        settings.set_endpoint(TStringBuilder() << "localhost:" << s3Port);
+        settings.set_scheme(Ydb::Import::ImportFromS3Settings::HTTP);
+        settings.set_bucket("bucket");
+        auto& item = *settings.add_items();
+        item.set_source_prefix("source");
+        item.set_destination_path("/MyRoot/imported");
+        Runtime.Register(CreateDdlGatewayClient(
+            Owner,
+            ESchemeShardConnection::Pipe,
+            MakeHolder<TEvDdlGateway::TEvForwardDdl>(TTestTxConfig::SchemeShard, std::move(ddl))));
+    }
+
     void WaitMkDirReply() {
         UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvSchemeShard::TEvModifySchemeTransactionResult>(
             Owner, TDuration::Seconds(60)));
@@ -114,9 +137,24 @@ public:
         return {};
     }
 
-    void WaitForReadStatus(const TString& database, NKikimrScheme::TEvTxEventsBatch::EStatus status) {
+    NKikimrScheme::TEvTxEventsBatch ReadTxEventsAfterResync(ui64 nextSeqNo) {
+        auto request = MakeHolder<TEvSchemeShard::TEvReadTxEvents>(nextSeqNo, nextSeqNo - 1);
+        request->Record.SetDatabase("/MyRoot");
+        request->Record.SetResyncCompleted(true);
+        const auto reader = Runtime.AllocateEdgeActor();
+        ForwardToTablet(Runtime, MakeDdlGatewayID(), reader, request.Release());
+        const auto batch = Runtime.GrabEdgeEvent<TEvSchemeShard::TEvTxEventsBatch>(reader, TDuration::Seconds(60));
+        UNIT_ASSERT(batch);
+        return batch->Get()->Record;
+    }
+
+    void WaitForReadStatus(
+        const TString& database,
+        NKikimrScheme::TEvTxEventsBatch::EStatus status,
+        ui64 fromSeqNo = 1)
+    {
         for (size_t attempt = 0; attempt < MaxAttempts; ++attempt) {
-            if (TryReadTxEvents(1, database).GetStatus() == status) {
+            if (TryReadTxEvents(fromSeqNo, database).GetStatus() == status) {
                 return;
             }
             Env.SimulateSleep(Runtime, TDuration::MilliSeconds(100));
@@ -136,6 +174,45 @@ public:
                 fromSeqNo = txEvent.GetSeqNo() + 1;
             }
         }
+    }
+
+    TActorId StartResync(ui64 minSeqNo = 0) {
+        auto request = MakeHolder<TEvSchemeShard::TEvStartTxEventResync>();
+        request->Record.SetDatabase("/MyRoot");
+        request->Record.SetMinSeqNo(minSeqNo);
+        const auto source = Runtime.AllocateEdgeActor();
+        ForwardToTablet(Runtime, MakeDdlGatewayID(), source, request.Release());
+        return source;
+    }
+
+    NKikimrScheme::TEvTxEventResyncStarted WaitResyncStarted(const TActorId& source) {
+        const auto started = Runtime.GrabEdgeEvent<TEvSchemeShard::TEvTxEventResyncStarted>(
+            source, TDuration::Seconds(60));
+        UNIT_ASSERT(started);
+        return started->Get()->Record;
+    }
+
+    NKikimrScheme::TEvResyncTxEventsBatch ReadResync(ui64 resyncSeqNo, const TString& database = "/MyRoot") {
+        auto request = MakeHolder<TEvSchemeShard::TEvReadResyncTxEvents>();
+        request->Record.SetResyncSeqNo(resyncSeqNo);
+        request->Record.SetDatabase(database);
+        const auto source = Runtime.AllocateEdgeActor();
+        ForwardToTablet(Runtime, MakeDdlGatewayID(), source, request.Release());
+        const auto batch = Runtime.GrabEdgeEvent<TEvSchemeShard::TEvResyncTxEventsBatch>(
+            source, TDuration::Seconds(60));
+        UNIT_ASSERT(batch);
+        return batch->Get()->Record;
+    }
+
+    TSet<TString> ReadResyncPaths(ui64 resyncSeqNo) {
+        const auto batch = ReadResync(resyncSeqNo);
+        UNIT_ASSERT(batch.GetStatus() == NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
+        UNIT_ASSERT(batch.GetFinished());
+        TSet<TString> paths;
+        for (const auto& txEvent : batch.GetItems()) {
+            paths.insert(txEvent.GetObjects(0).GetPath());
+        }
+        return paths;
     }
 
     NKikimrScheme::TEvTxEventsBatch TryReadTxEvents(ui64 fromSeqNo, const TString& database) {
@@ -455,6 +532,212 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
 
         // then
         stand.WaitForTxId("/MyRoot/legacy", 1001);
+    }
+
+    Y_UNIT_TEST(ShouldDescribeParentBeforeChildWhenResyncIsRead) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "shop/parts");
+        stand.ReadTxEvents(1);
+
+        // when
+        const auto started = stand.WaitResyncStarted(stand.StartResync());
+        const auto batch = stand.ReadResync(started.GetResyncSeqNo());
+
+        // then
+        UNIT_ASSERT(started.GetStatus() == NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
+        UNIT_ASSERT_VALUES_EQUAL(started.GetDatabase().GetPath(), "/MyRoot");
+        UNIT_ASSERT(batch.GetFinished());
+        TVector<TString> paths;
+        for (const auto& txEvent : batch.GetItems()) {
+            if (txEvent.GetObjects(0).GetPath().StartsWith("/MyRoot/shop")) {
+                paths.push_back(txEvent.GetObjects(0).GetPath());
+            }
+        }
+        const TVector<TString> expected = {"/MyRoot/shop", "/MyRoot/shop/parts"};
+        UNIT_ASSERT_VALUES_EQUAL(paths, expected);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldKeepRenameWhenItFinishesDuringListing, RenamedBeforeListing) {
+        // given
+        TDdlJournalStand stand;
+        TestCreateTable(stand.Runtime, 1000, "/MyRoot", R"(
+            Name: "orders"
+            Columns { Name: "id" Type: "Uint64" }
+            KeyColumnNames: ["id"]
+        )");
+        stand.Env.TestWaitNotification(stand.Runtime, 1000);
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.WaitForReadStatus("/MyRoot", NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED, 100);
+        TBlockEvents<TEvSchemeShard::TEvDescribeScheme> requests(stand.Runtime, [](const auto& ev) {
+            return RenamedBeforeListing && ev->Get()->Record.GetOptions().GetReturnChildren();
+        });
+        TBlockEvents<TEvDdlJournal::TEvResyncListed> listings(stand.Runtime);
+        const auto source = stand.StartResync();
+        stand.Runtime.WaitFor("a listing", [&] { return !requests.empty() || !listings.empty(); });
+
+        // when
+        TestMoveTable(stand.Runtime, 1001, "/MyRoot/orders", "/MyRoot/archive");
+        stand.Env.TestWaitNotification(stand.Runtime, 1001);
+        stand.Env.SimulateSleep(stand.Runtime, TDuration::Seconds(1));
+        requests.Stop().Unblock();
+        listings.Stop().Unblock();
+
+        // then
+        const auto started = stand.WaitResyncStarted(source);
+        const auto resync = stand.ReadResync(started.GetResyncSeqNo());
+        UNIT_ASSERT_VALUES_EQUAL(resync.VanishedSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(resync.GetVanished(0).GetPath(), "/MyRoot/orders");
+        UNIT_ASSERT(!stand.ReadResyncPaths(started.GetResyncSeqNo()).contains("/MyRoot/archive"));
+        const auto batch = stand.ReadTxEventsAfterResync(started.GetNextSeqNo());
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetSeqNo(), started.GetNextSeqNo());
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetObjects(0).GetSourcePath(), "/MyRoot/orders");
+    }
+
+    Y_UNIT_TEST(ShouldNumberDdlAfterResyncWhenItIsStillRunning) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "first");
+        stand.ReadTxEvents(1);
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> results(stand.Runtime);
+        stand.SendMkDir(1001, "second");
+        stand.Runtime.WaitFor("a result of SchemeShard", [&] { return !results.empty(); });
+
+        // when
+        const auto started = stand.WaitResyncStarted(stand.StartResync());
+        results.Stop().Unblock();
+
+        // then
+        const auto batch = stand.ReadTxEventsAfterResync(started.GetNextSeqNo());
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetSeqNo(), started.GetNextSeqNo());
+    }
+
+    Y_UNIT_TEST(ShouldRejectResyncWhenJournalOverflowsDuringListing) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "first");
+        stand.WaitMkDirReply();
+        stand.ReadTxEvents(1);
+        TControlBoard::SetValue(1, stand.Runtime.GetAppData().Icb->DdlGatewayControls.JournalMaxEntries);
+        TBlockEvents<TEvDdlJournal::TEvResyncListed> listings(stand.Runtime);
+        const auto source = stand.StartResync();
+        stand.Runtime.WaitFor("a listing", [&] { return !listings.empty(); });
+
+        // when
+        for (const ui64 txId : {1001, 1002}) {
+            TestMkDir(stand.Runtime, txId, "/MyRoot", TStringBuilder() << "directory" << txId);
+            stand.Env.TestWaitNotification(stand.Runtime, txId);
+        }
+        stand.Env.SimulateSleep(stand.Runtime, TDuration::Seconds(1));
+        listings.Stop().Unblock();
+
+        // then
+        UNIT_ASSERT(stand.WaitResyncStarted(source).GetStatus()
+            == NKikimrScheme::TEvTxEventsBatch::STATUS_OVERLOADED);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRequireResyncWhenImportIsFinished, GatewayIsRestarted) {
+        // given
+        TPortManager portManager;
+        const ui16 s3Port = portManager.GetPort();
+        NWrappers::NTestHelpers::TS3Mock emptyS3({}, NWrappers::NTestHelpers::TS3Mock::TSettings(s3Port));
+        UNIT_ASSERT(emptyS3.Start());
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "first");
+        stand.WaitMkDirReply();
+        stand.ReadTxEvents(1);
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> completions(stand.Runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == 1001;
+        });
+        stand.SendImport(1001, s3Port);
+        stand.Runtime.WaitFor("the end of the import", [&] { return !completions.empty(); });
+
+        // when
+        if (GatewayIsRestarted) {
+            stand.RebootGateway();
+        }
+        completions.Stop().Unblock();
+
+        // then
+        stand.WaitForReadStatus("/MyRoot", NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED, 2);
+    }
+
+    Y_UNIT_TEST(ShouldNumberResyncAfterTopicWhenJournalIsBehindIt) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "first");
+        stand.ReadTxEvents(1);
+
+        // when
+        const auto started = stand.WaitResyncStarted(stand.StartResync(500));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(started.GetResyncSeqNo(), 500u);
+        UNIT_ASSERT_GT(started.GetNextSeqNo(), 500u);
+    }
+
+    Y_UNIT_TEST(ShouldReportVanishedWhenObjectIsDroppedDuringResync) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "temporary");
+        stand.WaitMkDirReply();
+        stand.ReadTxEvents(1);
+        const auto started = stand.WaitResyncStarted(stand.StartResync());
+
+        // when
+        TestRmDir(stand.Runtime, 1001, "/MyRoot", "temporary");
+        stand.Env.TestWaitNotification(stand.Runtime, 1001);
+        const auto batch = stand.ReadResync(started.GetResyncSeqNo());
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(batch.VanishedSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetVanished(0).GetPath(), "/MyRoot/temporary");
+    }
+
+    Y_UNIT_TEST(ShouldRequireNewResyncWhenJournalOverflowsDuringIt) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "first");
+        stand.WaitMkDirReply();
+        stand.ReadTxEvents(1);
+        const auto started = stand.WaitResyncStarted(stand.StartResync());
+        TControlBoard::SetValue(1, stand.Runtime.GetAppData().Icb->DdlGatewayControls.JournalMaxEntries);
+
+        // when
+        for (const ui64 txId : {1001, 1002}) {
+            TestMkDir(stand.Runtime, txId, "/MyRoot", TStringBuilder() << "directory" << txId);
+            stand.Env.TestWaitNotification(stand.Runtime, txId);
+        }
+        stand.Env.SimulateSleep(stand.Runtime, TDuration::Seconds(1));
+
+        // then
+        const auto batch = stand.ReadResync(started.GetResyncSeqNo());
+        UNIT_ASSERT(batch.GetStatus() == NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+    }
+
+    Y_UNIT_TEST(ShouldRequireNewResyncWhenGatewayIsRestarted) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "first");
+        stand.ReadTxEvents(1);
+        const auto started = stand.WaitResyncStarted(stand.StartResync());
+
+        // when
+        stand.RebootGateway();
+        stand.WaitForReadStatus("/MyRoot", NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+        const auto batch = stand.ReadResync(started.GetResyncSeqNo());
+
+        // then
+        UNIT_ASSERT(batch.GetStatus() == NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
     }
 
     Y_UNIT_TEST(ShouldRequireResyncWhenEventIsLargerThanLimit) {

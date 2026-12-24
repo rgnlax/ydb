@@ -51,6 +51,9 @@ STFUNC(TDdlGateway::StateWork) {
         hFunc(TEvDdlJournal::TEvWaitingDdlExpired, Handle);
         hFunc(TEvDdlJournal::TEvDelayedDdlExpired, Handle);
         HFunc(TEvReadTxEvents, Handle);
+        HFunc(TEvStartTxEventResync, Handle);
+        hFunc(TEvReadResyncTxEvents, Handle);
+        hFunc(TEvDdlJournal::TEvResyncListed, Handle);
         IgnoreFunc(TEvTabletPipe::TEvServerConnected);
         hFunc(TEvTabletPipe::TEvServerDisconnected, Handle);
         default:
@@ -84,7 +87,8 @@ void TDdlGateway::StartWork(
         const ui64 schemeShardId = intent.GetSchemeShardId();
         TxIdToRecorder.emplace(txId, TRecorder{
             .SchemeShardId = schemeShardId,
-            .ActorId = Register(CreateInterruptedDdlRecorder(SelfId(), txId, std::move(intent))),
+            .ActorId = Register(CreateInterruptedDdlRecorder(SelfId(), txId, intent)),
+            .SavedIntent = std::move(intent),
         });
     }
 
@@ -111,6 +115,7 @@ void TDdlGateway::StopWork() {
 
     for (const auto& [schemeShardId, _] : SchemeShardIdToJournal) {
         StopRecording(schemeShardId, EJournalState::Closed);
+        CancelResync(schemeShardId);
     }
 }
 
@@ -176,7 +181,7 @@ void TDdlGateway::RecordDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev) {
     }
 
     auto intent = MakeDdlIntent(request, SchemeShardIdToJournal.at(request.GetSchemeShardId()).Database);
-    if (intent.ChangesSize() == 0) {
+    if (intent.ChangesSize() == 0 && !intent.GetNeedsResync()) {
         YDB_LOG_WARN("DdlGateway does not record a DDL of this kind yet",
             {"tabletId", TabletID()},
             {"txId", txId},
@@ -201,6 +206,7 @@ void TDdlGateway::StartRecorder(ui64 txId) {
     TxIdToRecorder.emplace(txId, TRecorder{
         .SchemeShardId = schemeShardId,
         .ActorId = Register(CreateDdlRecorder(SelfId(), txId, std::move(ddl.Intent), std::move(ddl.Request))),
+        .SavedIntent = {},
     });
 }
 
@@ -269,6 +275,11 @@ void TDdlGateway::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev) {
     for (auto& [_, journal] : SchemeShardIdToJournal) {
         if (journal.WaitingRead && journal.WaitingRead->Recipient == pipeServer) {
             journal.WaitingRead = {};
+        }
+    }
+    for (const auto& [schemeShardId, journal] : SchemeShardIdToJournal) {
+        if (journal.Resync && journal.Resync->Request && journal.Resync->Request->Recipient == pipeServer) {
+            CancelResync(schemeShardId);
         }
     }
     EraseNodesIf(DelayedDdls, [&](const auto& item) {

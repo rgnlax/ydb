@@ -14,6 +14,8 @@ SRCS(
     ddl_object_ut.cpp
     ddl_outcome_ut.cpp
     ddl_queue_ut.cpp
+    resync_list_ut.cpp
+    resync_tx_event_ut.cpp
 )
 
 YQL_LAST_ABI_VERSION()

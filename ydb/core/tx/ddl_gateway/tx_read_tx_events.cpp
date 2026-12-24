@@ -1,7 +1,5 @@
 #include "tablet_impl.h"
 
-#include <util/generic/algorithm.h>
-
 #include <algorithm>
 
 namespace NKikimr::NDdlGateway {
@@ -34,7 +32,8 @@ public:
     }
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
-        auto& txEventLog = Self->SchemeShardIdToJournal.at(SchemeShardId).TxEventLog;
+        auto& journal = Self->SchemeShardIdToJournal.at(SchemeShardId);
+        auto& txEventLog = journal.TxEventLog;
         const auto settings = Self->JournalControls.GetSettings();
         const auto& request = Event->Get()->Record;
         const ui64 confirmedSeqNo = request.GetConfirmedSeqNo();
@@ -69,6 +68,7 @@ public:
         } else {
             if (!needsResync) {
                 txEventLog.CompleteResync();
+                journal.Resync.reset();
             } else if (fromSeqNo > txEventLog.GetEndSeqNo()) {
                 txEventLog.RequireResync();
             }
@@ -132,11 +132,8 @@ private:
 };
 
 void TDdlGateway::Handle(TEvReadTxEvents::TPtr& ev, const TActorContext& ctx) {
-    const auto& database = ev->Get()->Record.GetDatabase();
-    const auto journal = FindIf(SchemeShardIdToJournal, [&](const auto& item) {
-        return item.second.State == EJournalState::Open && item.second.Database.GetPath() == database;
-    });
-    if (journal == SchemeShardIdToJournal.end()) {
+    const auto schemeShardId = FindOpenJournal(ev->Get()->Record.GetDatabase());
+    if (!schemeShardId) {
         ctx.Send(
             ev->Sender,
             MakeTxEventsBatch(TEvTxEventsBatch::STATUS_OVERLOADED, NSchemeShard::TTxEventLog()).Release(),
@@ -144,7 +141,7 @@ void TDdlGateway::Handle(TEvReadTxEvents::TPtr& ev, const TActorContext& ctx) {
             ev->Cookie);
         return;
     }
-    Execute(new TTxReadTxEvents(this, journal->first, std::move(ev)), ctx);
+    Execute(new TTxReadTxEvents(this, *schemeShardId, std::move(ev)), ctx);
 }
 
 void TDdlGateway::WaitForTxEvents(ui64 schemeShardId, TEvReadTxEvents::TPtr ev) {

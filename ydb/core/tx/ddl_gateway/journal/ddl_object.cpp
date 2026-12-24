@@ -2,6 +2,7 @@
 
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/subdomains.pb.h>
+#include <ydb/core/tx/schemeshard/tx_event_log/object_description.h>
 #include <ydb/core/tx/schemeshard/user_attributes.h>
 
 #include <util/generic/algorithm.h>
@@ -13,6 +14,7 @@ namespace NKikimr::NDdlGateway {
 
 namespace {
 
+using NKikimrScheme::TTxEvent;
 using NKikimrScheme::TTxEventObject;
 
 constexpr TStringBuf ContinuousBackupStreamSuffix = "_continuousBackupImpl";
@@ -129,6 +131,19 @@ TDdlObject ParseDdlObject(const NKikimrScheme::TEvDescribeSchemeResult& result) 
     described.CreateStep = self.GetCreateStep();
     described.Description = description;
     return described;
+}
+
+void AddObjectWithDescription(TTxEvent& txEvent, TDdlObject described, NSchemeShard::ETxType txType) {
+    if (!described.Object.GetIsServiceTable()) {
+        for (const auto& field : NSchemeShard::ClearTxEventDescription(described.Description)) {
+            txEvent.AddClearedFields(field);
+        }
+        *described.Object.MutableDescription() = std::move(described.Description);
+    }
+    if (txType != NSchemeShard::TxInvalid) {
+        described.Object.SetTxType(static_cast<ui32>(txType));
+    }
+    *txEvent.AddObjects() = std::move(described.Object);
 }
 
 }
