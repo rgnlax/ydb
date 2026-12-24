@@ -10,6 +10,7 @@
 #include <ydb/core/tx/schemeshard/tx_event_log/sensitive_fields.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/tx/tx.h>
+#include <ydb/public/lib/value/value.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
