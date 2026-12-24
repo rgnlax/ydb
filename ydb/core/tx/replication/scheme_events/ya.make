@@ -37,6 +37,7 @@ PEERDIR(
     ydb/core/kqp/gateway/behaviour/streaming_query/common
     ydb/core/persqueue/writer
     ydb/core/protos
+    ydb/core/resource_pools
     ydb/core/scheme/protos
     ydb/core/tablet
     ydb/core/tx/replication/scheme_events/proto

@@ -40,6 +40,19 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         UNIT_ASSERT_VALUES_EQUAL(created.GetDefinition().GetProperties().at("concurrent_query_limit"), "5");
     }
 
+    Y_UNIT_TEST(ShouldPublishNothingWhenDefaultResourcePoolIsCreated) {
+        // given
+        auto txEvent = MakeCreatePoolTxEvent(7);
+        txEvent.MutableObjects(0)->SetPath("/Root/.metadata/workload_manager/pools/default");
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
+    }
+
     Y_UNIT_TEST(ShouldPublishOnlyRequestedPropertiesWhenResourcePoolIsAltered) {
         // given
         const auto txEvent = MakeAlterPoolTxEvent(7, "2");
