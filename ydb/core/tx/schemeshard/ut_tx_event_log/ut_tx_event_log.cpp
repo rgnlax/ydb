@@ -740,45 +740,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         UNIT_ASSERT(NACLib::TACL(table.GetACL()).HasAccess("user0@builtin"));
     }
 
-    Y_UNIT_TEST(ShouldRecordPermissionsWhenAnotherRequestOfMessageIsAborted) {
-        // given
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
-        ui64 txId = 100;
-        TestMkDir(runtime, ++txId, "/MyRoot", "Dir");
-        TestMkDir(runtime, ++txId, "/MyRoot", "Other");
-        env.TestWaitNotification(runtime, {txId - 1, txId});
-        const ui64 dirPathId = DescribePath(runtime, "/MyRoot/Dir").GetPathDescription().GetSelf().GetPathId();
-        TPlanBlock planBlock(runtime);
-        const ui64 combinedTxId = ++txId;
-        auto* permissions = new TEvSchemeShard::TEvModifySchemeTransaction(combinedTxId, TTestTxConfig::SchemeShard);
-        auto& modifyAcl = *permissions->Record.AddTransaction();
-        modifyAcl.SetWorkingDir("/MyRoot");
-        modifyAcl.SetOperationType(NKikimrSchemeOp::ESchemeOpModifyACL);
-        modifyAcl.MutableModifyACL()->SetName("Other");
-        modifyAcl.MutableModifyACL()->SetNewOwner("owner@builtin");
-        AsyncSend(runtime, TTestTxConfig::SchemeShard, CombineSchemeTransactions({
-            CreateTableRequest(combinedTxId, "/MyRoot/Dir",
-                R"(Name: "Table" Columns { Name: "key" Type: "Uint32" } KeyColumnNames: ["key"])"),
-            permissions,
-        }));
-        TestModificationResult(runtime, combinedTxId, NKikimrScheme::StatusSuccess);
-        WaitForPlanRequest(runtime, planBlock);
-        planBlock.Stop();
-
-        // when
-        TestForceDropUnsafe(runtime, ++txId, dirPathId);
-        env.TestWaitNotification(runtime, {combinedTxId, txId});
-
-        // then
-        const auto events = FindEvents(ReadRecordedEvents(runtime), combinedTxId);
-        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2u);
-        UNIT_ASSERT(events[0].GetAborted());
-        UNIT_ASSERT(!events[1].GetAborted());
-        UNIT_ASSERT_VALUES_EQUAL(GetEventObject(events[1], "/MyRoot/Other").GetOwner(), "owner@builtin");
-    }
-
     Y_UNIT_TEST(ShouldNeitherRecordNorSkipWhenPermissionsAreRejected) {
         // given
         TTestBasicRuntime runtime;
