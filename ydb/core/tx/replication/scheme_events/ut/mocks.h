@@ -1,9 +1,11 @@
 #pragma once
 
-#include <ydb/core/tx/replication/scheme_events/clients/scheme_cache.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/scheme/protos/pathid.pb.h>
 #include <ydb/core/tx/replication/scheme_events/clients/schemeshard.h>
-#include <ydb/core/tx/replication/scheme_events/replication_source/topic_writer.h>
 #include <ydb/core/tx/replication/scheme_events/proto/scheme_events.pb.h>
+#include <ydb/core/tx/replication/scheme_events/replication_source/topic_writer.h>
 #include <ydb/core/tx/schemeshard/schemeshard_subop_types.h>
 #include <ydb/library/actors/async/sleep.h>
 
@@ -34,22 +36,6 @@ private:
     TDeque<TResult> Results;
 };
 
-class TSchemeCacheClientMock final : public ISchemeCacheClient {
-public:
-    struct TCall {
-        TPathId PathId;
-        ui64 MinVersion = 0;
-    };
-
-    NActors::async<TDescribePathResult> DescribePath(TPathId pathId, ui64 minVersion) const override {
-        Calls.push_back({pathId, minVersion});
-        co_return co_await Results.WaitForNext();
-    }
-
-    mutable TVector<TCall> Calls;
-    mutable TResultQueue<TDescribePathResult> Results;
-};
-
 class TSchemeShardClientMock final : public ISchemeShardClient {
 public:
     NActors::async<TReadTxEventsResult> ReadTxEvents(ui64 confirmedSeqNo, ui64) const override {
@@ -57,28 +43,21 @@ public:
         co_return co_await Batches.WaitForNext();
     }
 
-    NActors::async<TFindPathResult> FindPath(TPathId pathId) const override {
-        FoundPathIds.push_back(pathId);
-        co_return co_await FindPathResults.WaitForNext();
-    }
-
     mutable TVector<ui64> ConfirmedSeqNos;
-    mutable TVector<TPathId> FoundPathIds;
     mutable TResultQueue<TReadTxEventsResult> Batches;
-    mutable TResultQueue<TFindPathResult> FindPathResults;
 };
 
 class TTopicWriterMock final : public ITopicWriter {
 public:
     struct TWrite {
         ui64 SeqNo = 0;
-        NKikimrReplicationSchemeEvents::TEventBatch Batch;
+        NKikimrReplicationSchemeEvents::TEvent Event;
     };
 
     NActors::async<TWriteResult> Write(ui64 seqNo, TString data, TDuration) const override {
         auto& write = Writes.emplace_back();
         write.SeqNo = seqNo;
-        UNIT_ASSERT(write.Batch.ParseFromString(data));
+        UNIT_ASSERT(write.Event.ParseFromString(data));
         co_return co_await Results.WaitForNext();
     }
 
@@ -86,45 +65,112 @@ public:
     mutable TResultQueue<TWriteResult> Results;
 };
 
-inline const TPathId PoolPathId = TPathId(41, 57);
+constexpr ui64 SchemeShardId = 41;
+constexpr ui64 EventsPerTxEvent = 1ull << 20;
 inline const TString PoolPath = "/Root/.metadata/workload_manager/pools/pool27";
+inline const TString TablePath = "/Root/orders";
 
-inline NKikimrScheme::TTxEvent MakeTxEvent(ui64 seqNo, ui32 txType) {
+inline NKikimrScheme::TTxEvent MakeTxEvent(ui64 seqNo, NKikimrSchemeOp::EOperationType operationType) {
     NKikimrScheme::TTxEvent txEvent;
     txEvent.SetSeqNo(seqNo);
     txEvent.SetTxId(560);
     txEvent.SetPlanStep(9100);
-    txEvent.SetTxType(txType);
-    txEvent.SetCreatedAtUs(1000);
-    auto& target = *txEvent.MutableTarget();
-    PoolPathId.ToProto(target.MutablePathId());
-    target.SetPath(PoolPath);
-    target.SetVersion(4);
+    txEvent.SetCreatedAtUs(1500000);
+    txEvent.SetOperationType(static_cast<ui32>(operationType));
+    txEvent.MutableModifyScheme()->SetOperationType(operationType);
+    txEvent.MutableDatabase()->MutablePathId()->SetOwnerId(40);
+    txEvent.MutableDatabase()->MutablePathId()->SetLocalId(9);
+    txEvent.MutableDatabase()->SetPath("/Root");
     return txEvent;
 }
 
-inline ISchemeCacheClient::TPathEntry MakePoolEntry(const TString& queryLimit) {
-    using TNavigate = NSchemeCache::TSchemeCacheNavigate;
-
-    auto self = MakeIntrusive<TNavigate::TDirEntryInfo>();
-    self->Info.SetOwner("owner@builtin");
-    self->Info.SetACL("acl");
-
-    auto pool = MakeIntrusive<TNavigate::TResourcePoolInfo>();
-    pool->Description.SetName("pool27");
-    PoolPathId.ToProto(pool->Description.MutablePathId());
-    (*pool->Description.MutableProperties()->MutableProperties())["concurrent_query_limit"] = queryLimit;
-
-    ISchemeCacheClient::TPathEntry entry;
-    entry.Status = TNavigate::EStatus::Ok;
-    entry.Self = self;
-    entry.ResourcePoolInfo = pool;
-    return entry;
+inline NKikimrScheme::TTxEventObject& AddObject(
+    NKikimrScheme::TTxEvent& txEvent,
+    ui64 localPathId,
+    const TString& path,
+    NKikimrSchemeOp::EPathType pathType,
+    NSchemeShard::ETxType txType)
+{
+    auto& object = *txEvent.AddObjects();
+    object.MutablePathId()->SetOwnerId(SchemeShardId);
+    object.MutablePathId()->SetLocalId(localPathId);
+    object.SetPath(path);
+    object.SetPathType(pathType);
+    object.SetParentPathType(NKikimrSchemeOp::EPathTypeDir);
+    object.SetTxType(static_cast<ui32>(txType));
+    return object;
 }
 
-inline TString GetQueryLimit(const NKikimrReplicationSchemeEvents::TEvent& event) {
-    const auto& properties = event.GetResourcePoolUpserted().GetDescription().GetProperties().GetProperties();
-    return properties.at("concurrent_query_limit");
+inline NKikimrScheme::TTxEvent MakeCreatePoolTxEvent(ui64 seqNo) {
+    auto txEvent = MakeTxEvent(seqNo, NKikimrSchemeOp::ESchemeOpCreateResourcePool);
+    auto& pool = AddObject(
+        txEvent, 57, PoolPath, NKikimrSchemeOp::EPathTypeResourcePool, NSchemeShard::TxCreateResourcePool);
+    pool.SetVersion(3);
+    auto& described = *pool.MutableDescription()->MutableResourcePoolDescription()->MutableProperties();
+    (*described.MutableProperties())["concurrent_query_limit"] = "5";
+    (*described.MutableProperties())["queue_size"] = "100";
+    return txEvent;
+}
+
+inline NKikimrScheme::TTxEvent MakeAlterPoolTxEvent(ui64 seqNo, const TString& queryLimit) {
+    auto txEvent = MakeTxEvent(seqNo, NKikimrSchemeOp::ESchemeOpAlterResourcePool);
+    auto& requested = *txEvent.MutableModifyScheme()->MutableCreateResourcePool()->MutableProperties();
+    (*requested.MutableProperties())["concurrent_query_limit"] = queryLimit;
+    auto& pool = AddObject(
+        txEvent, 57, PoolPath, NKikimrSchemeOp::EPathTypeResourcePool, NSchemeShard::TxAlterResourcePool);
+    pool.SetVersion(4);
+    auto& described = *pool.MutableDescription()->MutableResourcePoolDescription()->MutableProperties();
+    (*described.MutableProperties())["concurrent_query_limit"] = queryLimit;
+    (*described.MutableProperties())["queue_size"] = "100";
+    return txEvent;
+}
+
+inline NKikimrScheme::TTxEvent MakeDropPoolTxEvent(ui64 seqNo) {
+    auto txEvent = MakeTxEvent(seqNo, NKikimrSchemeOp::ESchemeOpDropResourcePool);
+    AddObject(txEvent, 57, PoolPath, NKikimrSchemeOp::EPathTypeResourcePool, NSchemeShard::TxDropResourcePool);
+    return txEvent;
+}
+
+inline void AddIndexObjects(
+    NKikimrScheme::TTxEvent& txEvent,
+    NSchemeShard::ETxType indexTxType,
+    NSchemeShard::ETxType implTableTxType)
+{
+    auto& index = AddObject(
+        txEvent, 43, TablePath + "/by_name", NKikimrSchemeOp::EPathTypeTableIndex, indexTxType);
+    index.SetParentPathType(NKikimrSchemeOp::EPathTypeTable);
+    auto& implTable = AddObject(
+        txEvent, 44, TablePath + "/by_name/indexImplTable", NKikimrSchemeOp::EPathTypeTable, implTableTxType);
+    implTable.SetParentPathType(NKikimrSchemeOp::EPathTypeTableIndex);
+}
+
+inline void DescribeIndexedTable(NKikimrScheme::TTxEventObject& object) {
+    auto& table = *object.MutableDescription()->MutableTable();
+    table.SetName("orders");
+    auto& id = *table.AddColumns();
+    id.SetName("id");
+    id.SetType("Uint64");
+    id.SetNotNull(true);
+    auto& name = *table.AddColumns();
+    name.SetName("name");
+    name.SetType("Utf8");
+    table.AddKeyColumnNames("id");
+    auto& index = *table.AddTableIndexes();
+    index.SetName("by_name");
+    index.SetPathOwnerId(SchemeShardId);
+    index.SetLocalPathId(43);
+    index.SetType(NKikimrSchemeOp::EIndexTypeGlobal);
+    index.SetState(NKikimrSchemeOp::EIndexStateReady);
+    index.AddKeyColumnNames("name");
+}
+
+inline NKikimrScheme::TTxEvent MakeCreateIndexedTableTxEvent(ui64 seqNo) {
+    auto txEvent = MakeTxEvent(seqNo, NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
+    auto& table = AddObject(txEvent, 42, TablePath, NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxCreateTable);
+    table.SetVersion(1);
+    DescribeIndexedTable(table);
+    AddIndexObjects(txEvent, NSchemeShard::TxCreateTableIndex, NSchemeShard::TxCreateTable);
+    return txEvent;
 }
 
 inline TError MakeUnavailable() {

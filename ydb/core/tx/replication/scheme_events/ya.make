@@ -1,34 +1,30 @@
 YQL_LIBRARY()
 
 SRCS(
-    clients/scheme_cache.cpp
     clients/schemeshard.cpp
     clients/tablet_call.cpp
     controls.cpp
     dispatcher.cpp
-    events_buffer.cpp
-    handlers/alter_resource_pool.cpp
-    handlers/create_resource_pool.cpp
-    handlers/drop_resource_pool.cpp
-    handlers/ignore.cpp
-    handlers/not_supported.cpp
-    handlers/unknown_operation.cpp
-    readers/dropped_path.cpp
-    readers/resource_pool.cpp
+    handlers/resource_pool.cpp
+    handlers/table.cpp
+    operation_rules.cpp
     replication_source/replication_source.cpp
     replication_source/topic_writer.cpp
+    tx_event_objects.cpp
 )
 
 PEERDIR(
     ydb/core/base
     ydb/core/control/lib
+    ydb/core/kqp/common/simple
     ydb/core/persqueue/writer
     ydb/core/protos
-    ydb/core/scheme
+    ydb/core/scheme/protos
     ydb/core/tablet
     ydb/core/tx/replication/scheme_events/proto
     ydb/core/tx/scheme_cache
     ydb/core/tx/schemeshard
+    ydb/core/tx/schemeshard/generated
     ydb/core/util
     ydb/library/actors/async
     ydb/library/actors/core

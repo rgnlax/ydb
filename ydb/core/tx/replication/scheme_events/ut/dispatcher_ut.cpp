@@ -1,10 +1,6 @@
 #include "mocks.h"
 
-#include <ydb/core/testlib/basics/appdata.h>
-#include <ydb/core/testlib/basics/runtime.h>
-#include <ydb/core/tx/replication/scheme_events/controls.h>
 #include <ydb/core/tx/replication/scheme_events/dispatcher.h>
-#include <ydb/library/actors/core/actor_bootstrapped.h>
 
 namespace NKikimr::NReplication::NSchemeEvents {
 
@@ -12,246 +8,283 @@ using namespace NTesting;
 
 namespace {
 
-struct TEvHandled : public NActors::TEventLocal<TEvHandled, EventSpaceBegin(NActors::TEvents::ES_USERSPACE) + 512> {
-    explicit TEvHandled(TResponse response)
-        : Response(std::move(response))
-    {
+THandledTxEvent HandleSuccessfully(const NKikimrScheme::TTxEvent& txEvent) {
+    auto result = HandleTxEvent(txEvent);
+    if (const auto* error = std::get_if<TError>(&result)) {
+        UNIT_FAIL(error->Message);
     }
+    return std::get<THandledTxEvent>(std::move(result));
+}
 
-    TResponse Response;
-};
-
-class THandleActor final : public NActors::TActorBootstrapped<THandleActor> {
-public:
-    THandleActor(
-        NActors::TActorId replyTo,
-        const TSchemeEventControls& controls,
-        NKikimrScheme::TTxEvent txEvent,
-        THandleContext ctx)
-        : ReplyTo(replyTo)
-        , Dispatcher(controls)
-        , TxEvent(std::move(txEvent))
-        , Ctx(std::move(ctx))
-    {
-    }
-
-    void Bootstrap() {
-        Become(&TThis::StateWork);
-        Run();
-    }
-
-private:
-    STFUNC(StateWork) {
-        Y_UNUSED(ev);
-    }
-
-    void Run() {
-        auto response = co_await Dispatcher.Handle(TxEvent, Ctx);
-        Send(ReplyTo, new TEvHandled(std::move(response)));
-        PassAway();
-    }
-
-    const NActors::TActorId ReplyTo;
-    const TDispatcher Dispatcher;
-    const NKikimrScheme::TTxEvent TxEvent;
-    const THandleContext Ctx;
-};
-
-class TDispatcherFixture : public NUnitTest::TBaseFixture {
-public:
-    void SetUp(NUnitTest::TTestContext&) override {
-        Runtime.Initialize(TAppPrepare().Unwrap());
-        Runtime.SetScheduledEventFilter([](auto&&, auto&&, auto&&, auto&&) {
-            return false;
-        });
-        Controls.Register(Icb);
-    }
-
-    TResponse Dispatch(const NKikimrScheme::TTxEvent& txEvent) {
-        const auto sender = Runtime.AllocateEdgeActor();
-        Runtime.Register(new THandleActor(sender, Controls, txEvent, THandleContext{
-            .SchemeCache = SchemeCache,
-            .SchemeShard = SchemeShard,
-            .EventsBuffer = EventsBuffer,
-        }));
-        return Runtime.GrabEdgeEvent<TEvHandled>(sender)->Get()->Response;
-    }
-
-    TTestBasicRuntime Runtime;
-    TIntrusivePtr<TControlBoard> Icb = MakeIntrusive<TControlBoard>();
-    TSchemeEventControls Controls;
-    const std::shared_ptr<TSchemeCacheClientMock> SchemeCache = std::make_shared<TSchemeCacheClientMock>();
-    const std::shared_ptr<TSchemeShardClientMock> SchemeShard = std::make_shared<TSchemeShardClientMock>();
-    const std::shared_ptr<TEventsBuffer> EventsBuffer = std::make_shared<TEventsBuffer>();
-};
+void AssertUnsupported(const NKikimrScheme::TTxEvent& txEvent) {
+    const auto result = HandleTxEvent(txEvent);
+    UNIT_ASSERT(std::holds_alternative<TError>(result));
+    UNIT_ASSERT_VALUES_EQUAL(
+        static_cast<int>(std::get<TError>(result).Code),
+        static_cast<int>(Ydb::StatusIds::UNSUPPORTED));
+}
 
 }
 
-Y_UNIT_TEST_SUITE_F(TSchemeEventDispatcherTest, TDispatcherFixture) {
-    Y_UNIT_TEST(ShouldRegisterUpsertedWithOwnerAndAclWhenResourcePoolIsCreated) {
+Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
+    Y_UNIT_TEST(ShouldPublishDescribedPropertiesWhenResourcePoolIsCreated) {
         // given
-        SchemeCache->Results.Push(MakePoolEntry("5"));
+        const auto txEvent = MakeCreatePoolTxEvent(7);
 
         // when
-        const auto response = Dispatch(MakeTxEvent(7, NSchemeShard::TxCreateResourcePool));
+        const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT(std::holds_alternative<TOk>(response));
-        const auto events = EventsBuffer->ExtractEvents();
-        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(GetQueryLimit(events[0]), "5");
-        UNIT_ASSERT_VALUES_EQUAL(events[0].GetOwner(), "owner@builtin");
-        UNIT_ASSERT_VALUES_EQUAL(events[0].GetACL(), "acl");
-        UNIT_ASSERT(!events[0].GetResourcePoolUpserted().GetDescription().HasPathId());
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 1u);
+        const auto& event = handled.Events[0];
+        UNIT_ASSERT(event.GetEventType() == NKikimrReplicationSchemeEvents::RESOURCE_POOL_CREATED);
+        UNIT_ASSERT(event.GetEntity().GetType() == NKikimrReplicationSchemeEvents::ENTITY_TYPE_RESOURCE_POOL);
+        UNIT_ASSERT_VALUES_EQUAL(event.GetEntity().GetId(), "41:57");
+        UNIT_ASSERT_VALUES_EQUAL(event.GetEntity().GetPath(), PoolPath);
+        UNIT_ASSERT_VALUES_EQUAL(event.GetEntity().GetVersion(), 3u);
+        const auto& created = event.GetResourcePoolCreated();
+        UNIT_ASSERT_VALUES_EQUAL(created.GetName(), "pool27");
+        UNIT_ASSERT_VALUES_EQUAL(created.GetDatabase().GetId(), "40:9");
+        UNIT_ASSERT_VALUES_EQUAL(created.GetDatabase().GetPath(), "/Root");
+        UNIT_ASSERT_VALUES_EQUAL(created.GetDefinition().GetProperties().size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(created.GetDefinition().GetProperties().at("concurrent_query_limit"), "5");
     }
 
-    Y_UNIT_TEST(ShouldRequestVersionNotOlderThanEventWhenResourcePoolIsAltered) {
+    Y_UNIT_TEST(ShouldPublishOnlyRequestedPropertiesWhenResourcePoolIsAltered) {
         // given
-        SchemeCache->Results.Push(MakePoolEntry("2"));
+        const auto txEvent = MakeAlterPoolTxEvent(7, "2");
 
         // when
-        const auto response = Dispatch(MakeTxEvent(7, NSchemeShard::TxAlterResourcePool));
+        const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT(std::holds_alternative<TOk>(response));
-        UNIT_ASSERT_VALUES_EQUAL(SchemeCache->Calls.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(SchemeCache->Calls[0].PathId, PoolPathId);
-        UNIT_ASSERT_VALUES_EQUAL(SchemeCache->Calls[0].MinVersion, 4u);
-        const auto events = EventsBuffer->ExtractEvents();
-        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(GetQueryLimit(events[0]), "2");
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 1u);
+        UNIT_ASSERT(handled.Events[0].GetEventType() == NKikimrReplicationSchemeEvents::RESOURCE_POOL_ALTERED);
+        const auto& changes = handled.Events[0].GetResourcePoolAltered().GetChanges().GetProperties();
+        UNIT_ASSERT_VALUES_EQUAL(changes.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(changes.at("concurrent_query_limit"), "2");
     }
 
-    Y_UNIT_TEST(ShouldRegisterDroppedWithoutReadingWhenResourcePoolIsDropped) {
+    Y_UNIT_TEST(ShouldPublishNameWithoutVersionWhenResourcePoolIsDropped) {
         // given
-        const auto txEvent = MakeTxEvent(7, NSchemeShard::TxDropResourcePool);
+        const auto txEvent = MakeDropPoolTxEvent(7);
 
         // when
-        const auto response = Dispatch(txEvent);
+        const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT(std::holds_alternative<TOk>(response));
-        const auto events = EventsBuffer->ExtractEvents();
-        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1u);
-        UNIT_ASSERT(events[0].HasResourcePoolDropped());
-        UNIT_ASSERT(SchemeCache->Calls.empty());
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 1u);
+        UNIT_ASSERT(handled.Events[0].GetEventType() == NKikimrReplicationSchemeEvents::RESOURCE_POOL_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events[0].GetResourcePoolDropped().GetName(), "pool27");
+        UNIT_ASSERT(!handled.Events[0].GetEntity().HasVersion());
     }
 
-    Y_UNIT_TEST(ShouldRegisterNothingWhenResourcePoolIsAlreadyDropped) {
+    Y_UNIT_TEST(ShouldPublishTableAndIndexWhenIndexedTableIsCreated) {
         // given
-        SchemeCache->Results.Push(std::optional<ISchemeCacheClient::TPathEntry>());
-        SchemeShard->FindPathResults.Push(false);
+        const auto txEvent = MakeCreateIndexedTableTxEvent(7);
 
         // when
-        const auto response = Dispatch(MakeTxEvent(7, NSchemeShard::TxAlterResourcePool));
+        const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT(std::holds_alternative<TOk>(response));
-        UNIT_ASSERT(EventsBuffer->ExtractEvents().empty());
-        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->FoundPathIds.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->FoundPathIds[0], PoolPathId);
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 2u);
+
+        const auto& table = handled.Events[0];
+        UNIT_ASSERT(table.GetEventType() == NKikimrReplicationSchemeEvents::TABLE_CREATED);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetEntity().GetId(), "41:42");
+        UNIT_ASSERT_VALUES_EQUAL(table.GetTableCreated().GetName(), "orders");
+        const auto& definition = table.GetTableCreated().GetDefinition();
+        UNIT_ASSERT_VALUES_EQUAL(definition.ColumnsSize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(definition.GetColumns(0).GetName(), "id");
+        UNIT_ASSERT_VALUES_EQUAL(definition.GetColumns(0).GetType(), "Uint64");
+        UNIT_ASSERT(definition.GetColumns(0).GetNotNull());
+        UNIT_ASSERT_VALUES_EQUAL(definition.PrimaryKeySize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(definition.GetPrimaryKey(0), "id");
+
+        const auto& index = handled.Events[1];
+        UNIT_ASSERT(index.GetEventType() == NKikimrReplicationSchemeEvents::INDEX_CREATED);
+        UNIT_ASSERT_VALUES_EQUAL(index.GetEntity().GetId(), "41:43");
+        UNIT_ASSERT_VALUES_EQUAL(index.GetEntity().GetPath(), "/Root/orders/by_name");
+        UNIT_ASSERT_VALUES_EQUAL(index.GetIndexCreated().GetName(), "by_name");
+        UNIT_ASSERT_VALUES_EQUAL(index.GetIndexCreated().GetTable().GetId(), "41:42");
+        UNIT_ASSERT_VALUES_EQUAL(index.GetIndexCreated().GetDefinition().GetKeyColumnNames(0), "name");
     }
 
-    Y_UNIT_TEST(ShouldRetryWhenSchemeCacheHasNotSeenExistingResourcePool) {
+    Y_UNIT_TEST(ShouldPublishNothingWhenBackupTableIsCreated) {
         // given
-        SchemeCache->Results.Push(std::optional<ISchemeCacheClient::TPathEntry>());
-        SchemeShard->FindPathResults.Push(true);
-        SchemeCache->Results.Push(MakePoolEntry("5"));
+        auto txEvent = MakeCreateIndexedTableTxEvent(7);
+        txEvent.MutableObjects(0)->MutableDescription()->MutableTable()->SetIsBackup(true);
 
         // when
-        const auto response = Dispatch(MakeTxEvent(7, NSchemeShard::TxCreateResourcePool));
+        const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT(std::holds_alternative<TOk>(response));
-        UNIT_ASSERT_VALUES_EQUAL(SchemeCache->Calls.size(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(EventsBuffer->ExtractEvents().size(), 1u);
+        UNIT_ASSERT(handled.Events.empty());
     }
 
-    Y_UNIT_TEST(ShouldReturnBadRequestWhenPathIsNotResourcePool) {
+    Y_UNIT_TEST(ShouldReportDirectoryWhenItIsCreatedWithTable) {
         // given
-        auto entry = MakePoolEntry("5");
-        entry.ResourcePoolInfo = nullptr;
-        TControlBoard::SetValue(1, Icb->ReplicationControls.SchemeEvents.HandlerAttempts);
-        SchemeCache->Results.Push(entry);
+        auto txEvent = MakeCreateIndexedTableTxEvent(7);
+        AddObject(txEvent, 41, "/Root/dir", NKikimrSchemeOp::EPathTypeDir, NSchemeShard::TxMkDir);
 
         // when
-        const auto response = Dispatch(MakeTxEvent(7, NSchemeShard::TxAlterResourcePool));
+        const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT(std::holds_alternative<TError>(response));
-        UNIT_ASSERT_VALUES_EQUAL(
-            static_cast<int>(std::get<TError>(response).Code),
-            static_cast<int>(Ydb::StatusIds::BAD_REQUEST));
-        UNIT_ASSERT(EventsBuffer->ExtractEvents().empty());
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(handled.NotSupportedChanges.size(), 1u);
     }
 
-    Y_UNIT_TEST(ShouldRegisterNothingWhenPartitionIsSplit) {
+    Y_UNIT_TEST(ShouldPublishOneEventWhenIndexedTableIsDropped) {
         // given
-        const auto txEvent = MakeTxEvent(7, NSchemeShard::TxSplitTablePartition);
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpDropTable);
+        AddObject(txEvent, 42, TablePath, NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxDropTable);
+        AddIndexObjects(txEvent, NSchemeShard::TxDropTableIndex, NSchemeShard::TxDropTable);
 
         // when
-        const auto response = Dispatch(txEvent);
+        const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT(std::holds_alternative<TOk>(response));
-        UNIT_ASSERT(EventsBuffer->ExtractEvents().empty());
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 1u);
+        UNIT_ASSERT(handled.Events[0].GetEventType() == NKikimrReplicationSchemeEvents::TABLE_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events[0].GetTableDropped().GetName(), "orders");
     }
 
-    Y_UNIT_TEST(ShouldReturnUnsupportedWhenOperationTypeIsUnknown) {
+    Y_UNIT_TEST(ShouldPublishIndexWhenIndexBuildIsApplied) {
         // given
-        const auto txEvent = MakeTxEvent(7, 100500);
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
+        txEvent.MutableModifyScheme()->MutableApplyIndexBuild()->SetIndexName("by_name");
+        DescribeIndexedTable(AddObject(
+            txEvent, 42, TablePath, NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxFinalizeBuildIndex));
+        AddIndexObjects(txEvent, NSchemeShard::TxAlterTableIndex, NSchemeShard::TxAlterTable);
 
         // when
-        const auto response = Dispatch(txEvent);
+        const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT(std::holds_alternative<TError>(response));
-        UNIT_ASSERT_VALUES_EQUAL(
-            static_cast<int>(std::get<TError>(response).Code),
-            static_cast<int>(Ydb::StatusIds::UNSUPPORTED));
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 1u);
+        UNIT_ASSERT(handled.Events[0].GetEventType() == NKikimrReplicationSchemeEvents::INDEX_CREATED);
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events[0].GetEntity().GetId(), "41:43");
     }
 
-    Y_UNIT_TEST(ShouldStopAfterConfiguredAttemptsWhenSchemeCacheFails) {
+    Y_UNIT_TEST(ShouldPublishNothingWhenTemporaryIndexOfRebuildIsApplied) {
         // given
-        TControlBoard::SetValue(2, Icb->ReplicationControls.SchemeEvents.HandlerAttempts);
-        for (int failure = 0; failure < 3; ++failure) {
-            SchemeCache->Results.Push(MakeUnavailable());
-        }
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
+        txEvent.MutableModifyScheme()->MutableApplyIndexBuild()->SetIndexName("__ydb_rebuild_281474976710760");
 
         // when
-        const auto response = Dispatch(MakeTxEvent(7, NSchemeShard::TxAlterResourcePool));
+        const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT(std::holds_alternative<TError>(response));
-        UNIT_ASSERT_VALUES_EQUAL(SchemeCache->Calls.size(), 2u);
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
     }
 
-    Y_UNIT_TEST(ShouldRetryWhenInitialDelayExceedsMaxDelay) {
+    Y_UNIT_TEST(ShouldReportNotSupportedWhenColumnBuildIsApplied) {
         // given
-        TControlBoard::SetValue(5000, Icb->ReplicationControls.SchemeEvents.RetryInitialDelayMs);
-        TControlBoard::SetValue(1, Icb->ReplicationControls.SchemeEvents.RetryMaxDelayMs);
-        SchemeCache->Results.Push(MakeUnavailable());
-        SchemeCache->Results.Push(MakePoolEntry("2"));
+        const auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
 
         // when
-        const auto response = Dispatch(MakeTxEvent(7, NSchemeShard::TxAlterResourcePool));
+        const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT(std::holds_alternative<TOk>(response));
-        UNIT_ASSERT_VALUES_EQUAL(SchemeCache->Calls.size(), 2u);
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT_VALUES_EQUAL(handled.NotSupportedChanges.size(), 1u);
     }
 
-    Y_UNIT_TEST(ShouldReturnTimeoutWhenSchemeCacheDoesNotAnswer) {
+    Y_UNIT_TEST(ShouldReportDifferentReasonsWhenTableIsMovedAndCreatedFromQuery) {
         // given
-        TControlBoard::SetValue(1, Icb->ReplicationControls.SchemeEvents.HandlerAttempts);
-        TControlBoard::SetValue(500, Icb->ReplicationControls.SchemeEvents.HandlerTimeoutMs);
+        auto moved = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpMoveTable);
+        AddObject(moved, 45, TablePath, NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxMoveTable)
+            .SetSourcePath("/Root/old_orders");
+        auto createdFromQuery = MakeTxEvent(8, NKikimrSchemeOp::ESchemeOpMoveTable);
+        AddObject(createdFromQuery, 45, TablePath, NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxMoveTable)
+            .SetSourcePath("/Root/.tmp/sessions/session/Root/orders");
 
         // when
-        const auto response = Dispatch(MakeTxEvent(7, NSchemeShard::TxAlterResourcePool));
+        const auto handledMoved = HandleSuccessfully(moved);
+        const auto handledCreatedFromQuery = HandleSuccessfully(createdFromQuery);
 
         // then
-        UNIT_ASSERT(std::holds_alternative<TTimeout>(response));
-        UNIT_ASSERT(EventsBuffer->ExtractEvents().empty());
+        UNIT_ASSERT(handledMoved.Events.empty());
+        UNIT_ASSERT(handledCreatedFromQuery.Events.empty());
+        UNIT_ASSERT_VALUES_EQUAL(handledMoved.NotSupportedChanges.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(handledCreatedFromQuery.NotSupportedChanges.size(), 1u);
+        UNIT_ASSERT_VALUES_UNEQUAL(
+            handledMoved.NotSupportedChanges[0], handledCreatedFromQuery.NotSupportedChanges[0]);
+    }
+
+    Y_UNIT_TEST(ShouldPublishNothingWhenOperationIsAborted) {
+        // given
+        auto txEvent = MakeCreateIndexedTableTxEvent(7);
+        txEvent.SetAborted(true);
+        txEvent.MutableObjects(0)->ClearDescription();
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
+    }
+
+    Y_UNIT_TEST(ShouldPublishNothingWhenOperationIsSkipped) {
+        // given
+        const auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateIndexBuild);
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
+    }
+
+    Y_UNIT_TEST(ShouldReportNotSupportedWhenViewIsCreated) {
+        // given
+        const auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView);
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT_VALUES_EQUAL(handled.NotSupportedChanges.size(), 1u);
+    }
+
+    Y_UNIT_TEST(ShouldFailWhenOperationTypeIsUnknown) {
+        // given
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView);
+
+        // when
+        txEvent.SetOperationType(100500);
+
+        // then
+        AssertUnsupported(txEvent);
+    }
+
+    Y_UNIT_TEST(ShouldFailWhenOperationTypeIsAbsent) {
+        // given
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView);
+
+        // when
+        txEvent.ClearOperationType();
+
+        // then
+        AssertUnsupported(txEvent);
+    }
+
+    Y_UNIT_TEST(ShouldFailWhenCreatedTableIsNotDescribed) {
+        // given
+        auto txEvent = MakeCreateIndexedTableTxEvent(7);
+        txEvent.MutableObjects(0)->ClearDescription();
+
+        // when
+        const auto result = HandleTxEvent(txEvent);
+
+        // then
+        UNIT_ASSERT(std::holds_alternative<TError>(result));
     }
 }
 

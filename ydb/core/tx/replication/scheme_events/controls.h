@@ -9,8 +9,6 @@ namespace NKikimr::NReplication::NSchemeEvents {
 struct TSchemeEventSettings {
     bool Enabled = true;
     ui64 ReadBatchSize = 0;
-    TDuration HandlerTimeout;
-    ui64 HandlerAttempts = 0;
     TDuration PublishTimeout;
     TDuration RetryInitialDelay;
     TDuration RetryMaxDelay;
@@ -26,8 +24,6 @@ public:
 private:
     TControlWrapper Enabled;
     TControlWrapper ReadBatchSize;
-    TControlWrapper HandlerTimeoutMs;
-    TControlWrapper HandlerAttempts;
     TControlWrapper PublishTimeoutMs;
     TControlWrapper RetryInitialDelayMs;
     TControlWrapper RetryMaxDelayMs;

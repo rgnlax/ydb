@@ -1,6 +1,8 @@
 #include "replication_source.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/counters.h>
+#include <ydb/core/protos/base.pb.h>
 #include <ydb/core/tx/replication/scheme_events/controls.h>
 #include <ydb/core/tx/replication/scheme_events/dispatcher.h>
 #include <ydb/core/util/backoff.h>
@@ -9,6 +11,8 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
+
+#include <google/protobuf/timestamp.pb.h>
 
 #include <util/generic/deque.h>
 
@@ -20,11 +24,12 @@ namespace NKikimr::NReplication::NSchemeEvents {
 
 namespace {
 
-using NKikimrReplicationSchemeEvents::TEventBatch;
+using NKikimrReplicationSchemeEvents::TEvent;
 using NKikimrScheme::TEvTxEventsBatch;
 using NKikimrScheme::TTxEvent;
 
 constexpr TDuration DisabledCheckInterval = TDuration::Seconds(1);
+constexpr ui64 MaxEventsPerTxEvent = 1ull << 20;
 
 template <typename TResult>
 TError GetError(const TResult& result) {
@@ -34,40 +39,40 @@ TError GetError(const TResult& result) {
     return std::get<TError>(result);
 }
 
-TEventBatch MakeEventBatch(const TTxEvent& txEvent, TVector<TEventsBuffer::TEvent> events) {
-    const auto& target = txEvent.GetTarget();
-    TEventBatch batch;
-    for (auto& registered : events) {
-        auto& event = *batch.AddEvents();
-        event = std::move(registered);
-        event.SetSeqNo(txEvent.GetSeqNo());
-        event.SetCreatedAtUs(txEvent.GetCreatedAtUs());
+ui64 MakeEventSeqNo(const TTxEvent& txEvent, size_t eventIndex) {
+    Y_ABORT_UNLESS(eventIndex < MaxEventsPerTxEvent);
+    return txEvent.GetSeqNo() * MaxEventsPerTxEvent + eventIndex;
+}
 
-        auto& entity = *event.MutableEntity();
-        entity.SetPath(target.GetPath());
-        entity.SetPathOwnerId(target.GetPathId().GetOwnerId());
-        entity.SetLocalPathId(target.GetPathId().GetLocalId());
+void FillEventHeader(TEvent& event, const TTxEvent& txEvent, ui64 schemeShardId, ui64 eventSeqNo) {
+    event.MutableEventId()->SetProducerId(schemeShardId);
+    event.MutableEventId()->SetSeqNo(eventSeqNo);
 
-        auto& version = *event.MutableVersion();
-        version.SetTxId(txEvent.GetTxId());
-        version.SetPlanStep(txEvent.GetPlanStep());
-        version.SetObjectVersion(target.GetVersion());
+    const auto createdAt = TInstant::MicroSeconds(txEvent.GetCreatedAtUs());
+    event.MutableCreatedTs()->set_seconds(createdAt.Seconds());
+    event.MutableCreatedTs()->set_nanos(createdAt.NanoSecondsOfSecond());
+
+    event.MutableCreatedVersion()->SetTxId(txEvent.GetTxId());
+    if (txEvent.HasPlanStep()) {
+        event.MutableCreatedVersion()->SetStep(txEvent.GetPlanStep());
     }
-    return batch;
 }
 
 class TReplicationSource final : public NActors::TActorBootstrapped<TReplicationSource> {
 public:
     static constexpr char ActorName[] = "REPLICATION_SOURCE";
 
-    explicit TReplicationSource(TReplicationSourceClients clients)
-        : Clients(std::move(clients))
-        , Dispatcher(Controls)
+    TReplicationSource(ui64 schemeShardId, TReplicationSourceClients clients)
+        : SchemeShardId(schemeShardId)
+        , Clients(std::move(clients))
     {
     }
 
     void Bootstrap() {
         Controls.Register(AppData()->Icb);
+        NotSupportedChanges = GetServiceCounters(AppData()->Counters, "replication")
+            ->GetSubgroup("subsystem", "scheme_events")
+            ->GetCounter("NotSupportedChanges", true);
         Become(&TThis::StateWork);
         Run();
     }
@@ -82,16 +87,17 @@ private:
     void Run() {
         for (;;) {
             const auto txEvent = co_await ReadNextTxEvent();
-            const auto ctx = CreateContext();
 
-            const auto response = co_await Dispatcher.Handle(txEvent, ctx);
-            if (!std::holds_alternative<TOk>(response)) {
-                LogTxEventFailure("Cannot handle a scheme event", txEvent, GetError(response));
+            auto result = HandleTxEvent(txEvent);
+            if (const auto* error = std::get_if<TError>(&result)) {
+                LogTxEventFailure("Cannot handle a scheme event", txEvent, *error);
                 co_await PauseAfterFailure();
                 continue;
             }
 
-            co_await PublishAndConfirm(txEvent, ctx.EventsBuffer->ExtractEvents());
+            auto& handled = std::get<THandledTxEvent>(result);
+            ReportNotSupportedChanges(txEvent, handled.NotSupportedChanges);
+            co_await PublishAndConfirm(txEvent, std::move(handled.Events));
         }
     }
 
@@ -144,29 +150,33 @@ private:
         }
     }
 
-    THandleContext CreateContext() const {
-        return {
-            .SchemeCache = Clients.SchemeCache,
-            .SchemeShard = Clients.SchemeShard,
-            .EventsBuffer = std::make_shared<TEventsBuffer>(),
-        };
+    void ReportNotSupportedChanges(const TTxEvent& txEvent, const TVector<TString>& changes) const {
+        for (const auto& change : changes) {
+            NotSupportedChanges->Inc();
+            YDB_LOG_WARN("A scheme change is not replicated",
+                {"seqNo", txEvent.GetSeqNo()},
+                {"txId", txEvent.GetTxId()},
+                {"operationType", txEvent.GetOperationType()},
+                {"reason", change});
+        }
     }
 
-    NActors::async<void> PublishAndConfirm(const TTxEvent& txEvent, TVector<TEventsBuffer::TEvent> events) {
-        if (!events.empty()) {
-            const auto batch = MakeEventBatch(txEvent, std::move(events));
-            co_await WriteToTopic(txEvent, batch.SerializeAsString());
+    NActors::async<void> PublishAndConfirm(const TTxEvent& txEvent, TVector<TEvent> events) {
+        for (size_t index = 0; index < events.size(); ++index) {
+            const ui64 eventSeqNo = MakeEventSeqNo(txEvent, index);
+            FillEventHeader(events[index], txEvent, SchemeShardId, eventSeqNo);
+            co_await WriteToTopic(txEvent, eventSeqNo, events[index].SerializeAsString());
         }
         ResetFailures();
         ConfirmedSeqNo = txEvent.GetSeqNo();
         UnconfirmedTxEvents.pop_front();
     }
 
-    NActors::async<void> WriteToTopic(const TTxEvent& txEvent, TString data) {
+    NActors::async<void> WriteToTopic(const TTxEvent& txEvent, ui64 eventSeqNo, TString data) {
         for (;;) {
             co_await WaitUntilEnabled();
             const auto result = co_await Clients.TopicWriter->Write(
-                txEvent.GetSeqNo(), data, Controls.GetSettings().PublishTimeout);
+                eventSeqNo, data, Controls.GetSettings().PublishTimeout);
             if (std::holds_alternative<TOk>(result)) {
                 co_return;
             }
@@ -190,15 +200,16 @@ private:
     void LogTxEventFailure(TStringBuf message, const TTxEvent& txEvent, const TError& error) const {
         YDB_LOG_ERROR(message,
             {"seqNo", txEvent.GetSeqNo()},
-            {"txType", txEvent.GetTxType()},
-            {"path", txEvent.GetTarget().GetPath()},
+            {"txId", txEvent.GetTxId()},
+            {"operationType", txEvent.GetOperationType()},
             {"code", Ydb::StatusIds::StatusCode_Name(error.Code)},
             {"message", error.Message});
     }
 
+    const ui64 SchemeShardId;
     const TReplicationSourceClients Clients;
     TSchemeEventControls Controls;
-    const TDispatcher Dispatcher;
+    ::NMonitoring::TDynamicCounters::TCounterPtr NotSupportedChanges;
     TDeque<TTxEvent> UnconfirmedTxEvents;
     ui64 ConfirmedSeqNo = 0;
     std::optional<TBackoff> FailureBackoff;
@@ -206,8 +217,8 @@ private:
 
 }
 
-NActors::IActor* CreateReplicationSource(TReplicationSourceClients clients) {
-    return new TReplicationSource(std::move(clients));
+NActors::IActor* CreateReplicationSource(ui64 schemeShardId, TReplicationSourceClients clients) {
+    return new TReplicationSource(schemeShardId, std::move(clients));
 }
 
 }
