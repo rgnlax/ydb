@@ -4,6 +4,7 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/scheme/protos/pathid.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/strbuf.h>
 #include <util/string/builder.h>
 
@@ -19,6 +20,37 @@ bool HasTxType(const NKikimrScheme::TTxEventObject& object, NSchemeShard::ETxTyp
 
 bool IsTemporaryPath(const NKikimrScheme::TTxEvent& txEvent, const TString& path) {
     return path.StartsWith(NKqp::GetSessionDirsBasePath(txEvent.GetDatabase().GetPath()) + "/");
+}
+
+const NKikimrScheme::TTxEventObject* FindObject(
+    const NKikimrScheme::TTxEvent& txEvent,
+    NKikimrSchemeOp::EPathType pathType)
+{
+    return FindIfPtr(txEvent.GetObjects(), [&](const auto& object) {
+        return object.GetPathType() == pathType;
+    });
+}
+
+TError MakeNoObjectError(const NKikimrScheme::TTxEvent& txEvent, TStringBuf objectName) {
+    return {
+        Ydb::StatusIds::INTERNAL_ERROR,
+        TStringBuilder() << "Tx event " << txEvent.GetSeqNo() << " has no " << objectName,
+    };
+}
+
+TError MakeNoDescriptionError(const NKikimrScheme::TTxEvent& txEvent, const NKikimrScheme::TTxEventObject& object) {
+    return {
+        Ydb::StatusIds::INTERNAL_ERROR,
+        TStringBuilder() << "Tx event " << txEvent.GetSeqNo() << " does not describe " << object.GetPath(),
+    };
+}
+
+TError MakeUnexpectedTxTypeError(const NKikimrScheme::TTxEvent& txEvent, const NKikimrScheme::TTxEventObject& object) {
+    return {
+        Ydb::StatusIds::INTERNAL_ERROR,
+        TStringBuilder() << "Tx event " << txEvent.GetSeqNo() << " has unexpected type " << object.GetTxType()
+                         << " of a part for " << object.GetPath(),
+    };
 }
 
 TString GetObjectName(const NKikimrScheme::TTxEventObject& object) {
@@ -38,6 +70,17 @@ NKikimrReplicationSchemeEvents::TEntityRef MakeEntityRef(
         entity.SetVersion(object.GetVersion());
     }
     return entity;
+}
+
+NKikimrReplicationSchemeEvents::TEvent MakeEvent(
+    const NKikimrScheme::TTxEventObject& object,
+    NKikimrReplicationSchemeEvents::EEventType eventType,
+    NKikimrReplicationSchemeEvents::EEntityType entityType)
+{
+    NKikimrReplicationSchemeEvents::TEvent event;
+    event.SetEventType(eventType);
+    *event.MutableEntity() = MakeEntityRef(object, entityType);
+    return event;
 }
 
 NKikimrReplicationSchemeEvents::TEntityRef MakeDatabaseRef(const NKikimrScheme::TTxEvent& txEvent) {

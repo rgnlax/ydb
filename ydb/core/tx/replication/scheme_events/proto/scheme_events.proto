@@ -9,6 +9,7 @@ import "ydb/core/protos/compaction.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/protos/follower_group.proto";
 import "ydb/core/protos/table_metrics_settings.proto";
+import "ydb/public/api/protos/ydb_coordination.proto";
 
 message TEventId {
     optional uint64 ProducerId = 1;
@@ -19,8 +20,18 @@ enum EEntityType {
     ENTITY_TYPE_UNSPECIFIED = 0;
     ENTITY_TYPE_TABLE = 1;
     ENTITY_TYPE_INDEX = 2;
+    ENTITY_TYPE_DIRECTORY = 8;
+    ENTITY_TYPE_VIEW = 9;
+    ENTITY_TYPE_SEQUENCE = 10;
     ENTITY_TYPE_DATABASE = 11;
+    ENTITY_TYPE_COORDINATION_NODE = 14;
     ENTITY_TYPE_RESOURCE_POOL = 16;
+    ENTITY_TYPE_SECRET = 18;
+    ENTITY_TYPE_EXTERNAL_DATA_SOURCE = 19;
+    ENTITY_TYPE_EXTERNAL_TABLE = 20;
+    ENTITY_TYPE_ASYNC_REPLICATION = 21;
+    ENTITY_TYPE_TRANSFER = 22;
+    ENTITY_TYPE_STREAMING_QUERY = 23;
 }
 
 message TEntityRef {
@@ -34,11 +45,39 @@ message TEntityRef {
 
 enum EEventType {
     EVENT_TYPE_UNSPECIFIED = 0;
+    DIRECTORY_CREATED = 103;
+    DIRECTORY_DROPPED = 104;
+    VIEW_CREATED = 111;
+    VIEW_DROPPED = 112;
+    SEQUENCE_CREATED = 113;
+    SEQUENCE_ALTERED = 114;
+    SEQUENCE_DROPPED = 115;
+    COORDINATION_NODE_CREATED = 116;
+    COORDINATION_NODE_ALTERED = 117;
+    COORDINATION_NODE_DROPPED = 118;
     RESOURCE_POOL_CREATED = 119;
     RESOURCE_POOL_ALTERED = 120;
     RESOURCE_POOL_DROPPED = 121;
+    EXTERNAL_DATA_SOURCE_CREATED = 126;
+    EXTERNAL_DATA_SOURCE_ALTERED = 127;
+    EXTERNAL_DATA_SOURCE_DROPPED = 128;
+    EXTERNAL_TABLE_CREATED = 129;
+    EXTERNAL_TABLE_ALTERED = 130;
+    EXTERNAL_TABLE_DROPPED = 131;
     TABLE_CREATED = 132;
     TABLE_DROPPED = 134;
+    SECRET_CREATED = 143;
+    SECRET_ALTERED = 144;
+    SECRET_DROPPED = 145;
+    STREAMING_QUERY_CREATED = 146;
+    STREAMING_QUERY_ALTERED = 147;
+    STREAMING_QUERY_DROPPED = 148;
+    TRANSFER_CREATED = 152;
+    TRANSFER_ALTERED = 153;
+    TRANSFER_DROPPED = 154;
+    ASYNC_REPLICATION_CREATED = 155;
+    ASYNC_REPLICATION_ALTERED = 156;
+    ASYNC_REPLICATION_DROPPED = 157;
     INDEX_CREATED = 161;
 }
 
@@ -50,11 +89,39 @@ message TEvent {
     optional google.protobuf.Timestamp CreatedTs = 7;
     optional NKikimrProto.TRowVersion CreatedVersion = 9;
     oneof Payload {
+        TDirectoryCreated DirectoryCreated = 103;
+        TDirectoryDropped DirectoryDropped = 104;
+        TViewCreated ViewCreated = 111;
+        TViewDropped ViewDropped = 112;
+        TSequenceCreated SequenceCreated = 113;
+        TSequenceAltered SequenceAltered = 114;
+        TSequenceDropped SequenceDropped = 115;
+        TCoordinationNodeCreated CoordinationNodeCreated = 116;
+        TCoordinationNodeAltered CoordinationNodeAltered = 117;
+        TCoordinationNodeDropped CoordinationNodeDropped = 118;
         TResourcePoolCreated ResourcePoolCreated = 119;
         TResourcePoolAltered ResourcePoolAltered = 120;
         TResourcePoolDropped ResourcePoolDropped = 121;
+        TExternalDataSourceCreated ExternalDataSourceCreated = 126;
+        TExternalDataSourceAltered ExternalDataSourceAltered = 127;
+        TExternalDataSourceDropped ExternalDataSourceDropped = 128;
+        TExternalTableCreated ExternalTableCreated = 129;
+        TExternalTableAltered ExternalTableAltered = 130;
+        TExternalTableDropped ExternalTableDropped = 131;
         TTableCreated TableCreated = 132;
         TTableDropped TableDropped = 134;
+        TSecretCreated SecretCreated = 143;
+        TSecretAltered SecretAltered = 144;
+        TSecretDropped SecretDropped = 145;
+        TStreamingQueryCreated StreamingQueryCreated = 146;
+        TStreamingQueryAltered StreamingQueryAltered = 147;
+        TStreamingQueryDropped StreamingQueryDropped = 148;
+        TTransferCreated TransferCreated = 152;
+        TTransferAltered TransferAltered = 153;
+        TTransferDropped TransferDropped = 154;
+        TAsyncReplicationCreated AsyncReplicationCreated = 155;
+        TAsyncReplicationAltered AsyncReplicationAltered = 156;
+        TAsyncReplicationDropped AsyncReplicationDropped = 157;
         TIndexCreated IndexCreated = 161;
     }
 }
@@ -137,4 +204,192 @@ message TResourcePoolAltered {
 message TResourcePoolDropped {
     optional string Name = 1;
     optional TEntityRef Database = 10;
+}
+
+message TDirectoryCreated {
+    optional string Name = 1;
+}
+
+message TDirectoryDropped {
+    optional string Name = 1;
+}
+
+message TViewDefinition {
+    optional string QueryText = 1;
+    optional string PathPrefix = 2;
+    optional uint32 SyntaxVersion = 3;
+    optional bool AnsiLexer = 4;
+    optional bool PgParser = 5;
+    repeated string Pragmas = 6;
+}
+
+message TViewCreated {
+    optional string Name = 1;
+    optional TViewDefinition Definition = 2;
+}
+
+message TViewDropped {
+    optional string Name = 1;
+}
+
+message TSequenceSettings {
+    optional sint64 MinValue = 1;
+    optional sint64 MaxValue = 2;
+    optional sint64 StartValue = 3;
+    optional uint64 Cache = 4;
+    optional sint64 Increment = 5;
+    optional bool Cycle = 6;
+    optional string DataType = 7;
+    optional sint64 NextValue = 8;
+    optional bool NextUsed = 9;
+}
+
+message TSequenceCreated {
+    optional string Name = 1;
+    optional TSequenceSettings Definition = 2;
+}
+
+message TSequenceAltered {
+    optional string Name = 1;
+    optional TSequenceSettings Changes = 2;
+}
+
+message TSequenceDropped {
+    optional string Name = 1;
+}
+
+message TCoordinationNodeCreated {
+    optional string Name = 1;
+    optional Ydb.Coordination.Config Definition = 2;
+}
+
+message TCoordinationNodeAltered {
+    optional string Name = 1;
+    optional Ydb.Coordination.Config Changes = 2;
+}
+
+message TCoordinationNodeDropped {
+    optional string Name = 1;
+}
+
+message TExternalDataSourceSettings {
+    optional string Location = 1;
+}
+
+message TExternalDataSourceCreated {
+    optional string Name = 1;
+    optional TExternalDataSourceSettings Definition = 2;
+}
+
+message TExternalDataSourceAltered {
+    optional string Name = 1;
+    optional TExternalDataSourceSettings Changes = 2;
+}
+
+message TExternalDataSourceDropped {
+    optional string Name = 1;
+}
+
+message TExternalTableSettings {
+    reserved 2;
+    optional string Location = 1;
+    repeated TColumn Columns = 3;
+}
+
+message TExternalTableCreated {
+    optional string Name = 1;
+    optional TEntityRef DataSource = 10;
+    optional TExternalTableSettings Definition = 2;
+}
+
+message TExternalTableAltered {
+    optional string Name = 1;
+    optional TEntityRef DataSource = 10;
+    optional TExternalTableSettings Changes = 2;
+}
+
+message TExternalTableDropped {
+    optional string Name = 1;
+    optional TEntityRef DataSource = 10;
+}
+
+message TSecretCreated {
+    optional string Name = 1;
+}
+
+message TSecretAltered {
+    optional string Name = 1;
+}
+
+message TSecretDropped {
+    optional string Name = 1;
+}
+
+message TStreamingQuerySettings {
+    optional string QueryText = 1;
+}
+
+message TStreamingQueryCreated {
+    optional string Name = 1;
+    optional TStreamingQuerySettings Definition = 2;
+}
+
+message TStreamingQueryAltered {
+    optional string Name = 1;
+    optional TStreamingQuerySettings Changes = 2;
+}
+
+message TStreamingQueryDropped {
+    optional string Name = 1;
+}
+
+message TReplicationState {
+    reserved 2;
+    optional bool Paused = 1;
+}
+
+message TTransferDefinition {
+    reserved 8;
+    optional string Endpoint = 1;
+    optional string Database = 2;
+    optional string Source = 3;
+    optional string Destination = 4;
+    optional string TransformLambda = 5;
+    optional uint64 BatchSizeBytes = 6;
+    optional uint64 FlushIntervalMs = 7;
+}
+
+message TTransferCreated {
+    optional string Name = 1;
+    optional TTransferDefinition Definition = 2;
+}
+
+message TTransferAltered {
+    optional string Name = 1;
+    optional TReplicationState Changes = 2;
+}
+
+message TTransferDropped {
+    optional string Name = 1;
+}
+
+message TAsyncReplicationDefinition {
+    optional string Endpoint = 1;
+    optional string Database = 2;
+    optional string Source = 3;
+    optional string Destination = 4;
+}
+
+message TAsyncReplicationCreated {
+    optional string Name = 1;
+    optional TAsyncReplicationDefinition Definition = 2;
+}
+
+message TAsyncReplicationAltered {
+    optional string Name = 1;
+    optional TReplicationState Changes = 2;
+}
+
+message TAsyncReplicationDropped {
+    optional string Name = 1;
 }

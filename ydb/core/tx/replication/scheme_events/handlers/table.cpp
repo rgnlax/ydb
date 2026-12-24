@@ -74,13 +74,6 @@ NKikimrSchemeOp::TTableDescription MakeIndexImplTableDescription(const NKikimrSc
     return description;
 }
 
-TError MakeNoDescriptionError(const TTxEvent& txEvent, const TTxEventObject& table) {
-    return {
-        Ydb::StatusIds::INTERNAL_ERROR,
-        TStringBuilder() << "Tx event " << txEvent.GetSeqNo() << " does not describe table " << table.GetPath(),
-    };
-}
-
 NKikimrReplicationSchemeEvents::TTableSettings MakeTableSettings(const NKikimrSchemeOp::TTableDescription& table) {
     NKikimrReplicationSchemeEvents::TTableSettings settings;
     const auto& config = table.GetPartitionConfig();
@@ -116,9 +109,8 @@ NKikimrReplicationSchemeEvents::TTableSettings MakeTableSettings(const NKikimrSc
 }
 
 TEvent MakeTableCreated(const TTxEventObject& object) {
-    TEvent event;
-    event.SetEventType(NKikimrReplicationSchemeEvents::TABLE_CREATED);
-    *event.MutableEntity() = MakeEntityRef(object, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
+    auto event = MakeEvent(
+        object, NKikimrReplicationSchemeEvents::TABLE_CREATED, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
 
     const auto& table = object.GetDescription().GetTable();
     auto& created = *event.MutableTableCreated();
@@ -138,9 +130,8 @@ TEvent MakeTableCreated(const TTxEventObject& object) {
 }
 
 TEvent MakeTableDropped(const TTxEventObject& object) {
-    TEvent event;
-    event.SetEventType(NKikimrReplicationSchemeEvents::TABLE_DROPPED);
-    *event.MutableEntity() = MakeEntityRef(object, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
+    auto event = MakeEvent(
+        object, NKikimrReplicationSchemeEvents::TABLE_DROPPED, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
     event.MutableTableDropped()->SetName(GetObjectName(object));
     return event;
 }
@@ -202,10 +193,10 @@ TEvent MakeIndexCreated(
     const TTxEventObject& table,
     const NKikimrSchemeOp::TIndexDescription& index)
 {
-    TEvent event;
-    event.SetEventType(NKikimrReplicationSchemeEvents::INDEX_CREATED);
-    *event.MutableEntity() = MakeEntityRef(
-        MakeIndexObject(txEvent, table, index), NKikimrReplicationSchemeEvents::ENTITY_TYPE_INDEX);
+    auto event = MakeEvent(
+        MakeIndexObject(txEvent, table, index),
+        NKikimrReplicationSchemeEvents::INDEX_CREATED,
+        NKikimrReplicationSchemeEvents::ENTITY_TYPE_INDEX);
 
     auto& created = *event.MutableIndexCreated();
     created.SetName(index.GetName());
