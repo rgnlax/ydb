@@ -60,7 +60,7 @@ TResyncList MakeOrderedList(const TPathToType& pathToType) {
     TResyncList list;
     TResyncList dependentObjects;
     for (const auto& [path, pathType] : pathToType) {
-        if (tablePaths.contains(ExtractParent(path.first))) {
+        if (pathType == NKikimrSchemeOp::EPathTypeSequence && tablePaths.contains(ExtractParent(path.first))) {
             continue;
         }
         auto& item = (DependsOnOtherObjects(pathType) ? dependentObjects : list).emplace_back();

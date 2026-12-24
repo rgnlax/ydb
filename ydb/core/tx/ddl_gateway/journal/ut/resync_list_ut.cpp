@@ -214,6 +214,19 @@ Y_UNIT_TEST_SUITE(TResyncListTest) {
         UNIT_ASSERT_VALUES_EQUAL(GetPaths(list), TVector<TString>{"/Root/orders:9"});
     }
 
+    Y_UNIT_TEST(ShouldReturnTableWhenItsDirectoryReplacesDroppedTable) {
+        // given
+        const TVector<TListedObject> listed = {MakeDirectory(8, "/Root/orders"), MakeObject(12, "/Root/orders/new")};
+        const auto ddl = MakeDdl(FirstTxId, NKikimrSchemeOp::ESchemeOpDropTable, {MakeObject(4, "/Root/orders")});
+
+        // when
+        const auto list = MakeResyncList(listed, {ddl});
+
+        // then
+        const TVector<TString> expected = {"/Root/orders:4", "/Root/orders:8", "/Root/orders/new:12"};
+        UNIT_ASSERT_VALUES_EQUAL(GetPaths(list), expected);
+    }
+
     Y_UNIT_TEST(ShouldNotListSequenceOfTableWhenItIsDropped) {
         // given
         const TVector<TListedObject> listed = {MakeObject(42, "/Root/orders")};

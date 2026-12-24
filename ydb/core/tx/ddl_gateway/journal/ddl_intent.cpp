@@ -33,6 +33,10 @@ bool IsInternalOperation(const TModifyScheme& modifyScheme) {
     }
 }
 
+bool CreatesUnnamedObjects(const TModifyScheme& modifyScheme) {
+    return modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpRestoreBackupCollection;
+}
+
 bool HasRelativeAuditPath(NKikimrSchemeOp::EOperationType operationType) {
     switch (operationType) {
         case NKikimrSchemeOp::ESchemeOpCreateResourcePool:
@@ -217,6 +221,9 @@ TDdlIntent MakeDdlIntent(const TEvForwardDdl& request, const NKikimrScheme::TTxE
     for (auto& modifyScheme : GetModifySchemes(request)) {
         if (IsInternalOperation(modifyScheme)) {
             continue;
+        }
+        if (CreatesUnnamedObjects(modifyScheme)) {
+            intent.SetNeedsResync(true);
         }
         auto& change = *intent.AddChanges();
         for (auto& target : FindTargets(request.GetSchemeShardId(), modifyScheme)) {

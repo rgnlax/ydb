@@ -249,6 +249,21 @@ Y_UNIT_TEST_SUITE(TDdlIntentTest) {
         UNIT_ASSERT_VALUES_EQUAL(GetExclusivePaths(intent), TVector<TString>{"/Root/orders"});
     }
 
+    Y_UNIT_TEST(ShouldNeedResyncWhenBackupCollectionIsRestored) {
+        // given
+        auto restore = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpRestoreBackupCollection);
+        restore.MutableRestoreBackupCollection()->SetName("nightly");
+
+        // when
+        const auto restoreIntent = MakeDdlIntent(MakeRequest({restore}), MakeDatabase());
+        const auto tableIntent = MakeDdlIntent(
+            MakeRequest({MakePublishedDdl(NKikimrSchemeOp::ESchemeOpCreateTable)}), MakeDatabase());
+
+        // then
+        UNIT_ASSERT(restoreIntent.GetNeedsResync());
+        UNIT_ASSERT(!tableIntent.GetNeedsResync());
+    }
+
     Y_UNIT_TEST(ShouldNeedResyncWhenTablesAreImported) {
         // given
         NKikimrDdlGateway::TEvForwardDdl request;
