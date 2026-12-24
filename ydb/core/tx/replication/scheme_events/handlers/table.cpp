@@ -54,6 +54,9 @@ TVector<TString> FindNotSupportedParts(const NKikimrSchemeOp::TTableDescription&
 NKikimrReplicationSchemeEvents::TTableDefinition MakeDefinition(const NKikimrSchemeOp::TTableDescription& table) {
     NKikimrReplicationSchemeEvents::TTableDefinition definition;
     for (const auto& description : table.GetColumns()) {
+        if (description.GetIsBuildInProgress()) {
+            continue;
+        }
         auto& column = *definition.AddColumns();
         column.SetId(description.GetId());
         column.SetName(description.GetName());
@@ -106,7 +109,7 @@ void AddCreatedTable(const TTxEvent& txEvent, const TTxEventObject& object, THan
         handled.Events.push_back(std::move(*defaults));
     }
     for (const auto& index : table.GetTableIndexes()) {
-        if (!IsServiceIndex(index.GetName())) {
+        if (!IsServiceIndex(index.GetName()) && index.GetState() == NKikimrSchemeOp::EIndexStateReady) {
             handled.Events.push_back(MakeIndexCreated(txEvent, object, index));
         }
     }

@@ -62,6 +62,7 @@ NActors::async<ISchemeShardClient::TReadResyncTxEventsResult> TSchemeShardClient
     auto request = MakeHolder<TEvSchemeShard::TEvReadResyncTxEvents>();
     request->Record.SetResyncSeqNo(resyncSeqNo);
     request->Record.SetFromIndex(fromIndex);
+    request->Record.SetDatabase(Database);
     co_return co_await CallForRecord<
         TEvSchemeShard::TEvResyncTxEventsBatch, NKikimrScheme::TEvResyncTxEventsBatch>(TabletId, std::move(request));
 }

@@ -175,7 +175,7 @@ Y_UNIT_TEST_SUITE(TTxEventLogTest) {
         UNIT_ASSERT(!log.RegisterTxEvent(MakeSampleTxEvent(102), settings).has_value());
 
         // when
-        const ui64 resyncSeqNo = log.StartResync();
+        const ui64 resyncSeqNo = log.StartResync(10);
         const auto next = log.RegisterTxEvent(MakeSampleTxEvent(103), settings);
 
         // then
@@ -187,10 +187,22 @@ Y_UNIT_TEST_SUITE(TTxEventLogTest) {
         UNIT_ASSERT_VALUES_EQUAL(log.GetStartSeqNo(), 3u);
     }
 
+    Y_UNIT_TEST(ShouldReserveSeqNosWhenResyncHasManyObjects) {
+        // given
+        TTxEventLog log;
+
+        // when
+        const ui64 resyncSeqNo = log.StartResync(MaxObjectsPerSeqNo * 2 + 1);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(resyncSeqNo, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(log.GetStartSeqNo(), 4u);
+    }
+
     Y_UNIT_TEST(ShouldMoveStartWhenOperationIsSkippedDuringResync) {
         // given
         TTxEventLog log;
-        const ui64 resyncSeqNo = log.StartResync();
+        const ui64 resyncSeqNo = log.StartResync(10);
 
         // when
         const bool skipped = log.SkipTxEvent();
