@@ -362,6 +362,8 @@ SRCS(
     tx_event_log/model.h
     tx_event_log/repository.cpp
     tx_event_log/repository.h
+    tx_event_log/sensitive_fields.cpp
+    tx_event_log/sensitive_fields.h
     tx_event_log/service.cpp
     tx_event_log/service.h
     user_attributes.cpp

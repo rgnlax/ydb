@@ -5,9 +5,13 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_subop_types.h>
 #include <ydb/core/tx/schemeshard/tx_event_log/model.h>
+#include <ydb/core/tx/schemeshard/tx_event_log/sensitive_fields.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <google/protobuf/message.h>
+#include <google/protobuf/unknown_field_set.h>
 
 using namespace NKikimr;
 using namespace NKikimr::NSchemeShard;
@@ -172,6 +176,81 @@ Y_UNIT_TEST_SUITE(TTxEventLogTest) {
         UNIT_ASSERT(hasStaleAfterSecondBatch);
         UNIT_ASSERT(!log.HasStaleEvents());
         UNIT_ASSERT_VALUES_EQUAL(log.GetStartSeqNo(), 6u);
+    }
+}
+
+Y_UNIT_TEST_SUITE(TTxEventSecretsTest) {
+    Y_UNIT_TEST(ShouldClearMarkedFieldAndReportItsName) {
+        // given
+        NKikimrSchemeOp::TModifyScheme modifyScheme;
+        modifyScheme.MutableCreateSecret()->SetName("secret");
+        modifyScheme.MutableCreateSecret()->SetValue("value");
+
+        // when
+        const auto clearedFields = ClearTxEventSecrets(modifyScheme);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(clearedFields.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(clearedFields[0], "CreateSecret.Value");
+        UNIT_ASSERT(!modifyScheme.GetCreateSecret().HasValue());
+        UNIT_ASSERT_VALUES_EQUAL(modifyScheme.GetCreateSecret().GetName(), "secret");
+    }
+
+    Y_UNIT_TEST(ShouldNotReportEmptyMarkedField) {
+        // given
+        NKikimrSchemeOp::TModifyScheme modifyScheme;
+        modifyScheme.MutableAssignBlockStoreVolume()->SetName("volume");
+        modifyScheme.MutableAssignBlockStoreVolume()->SetNewMountToken("");
+
+        // when
+        const auto clearedFields = ClearTxEventSecrets(modifyScheme);
+
+        // then
+        UNIT_ASSERT(clearedFields.empty());
+        UNIT_ASSERT(!modifyScheme.GetAssignBlockStoreVolume().HasNewMountToken());
+    }
+
+    Y_UNIT_TEST(ShouldKeepTokenSecretNameOfExternalDataSource) {
+        // given
+        NKikimrSchemeOp::TModifyScheme modifyScheme;
+        auto& auth = *modifyScheme.MutableCreateExternalDataSource()->MutableAuth();
+        auth.MutableToken()->SetTokenSecretName("token-secret");
+
+        // when
+        const auto clearedFields = ClearTxEventSecrets(modifyScheme);
+
+        // then
+        UNIT_ASSERT(clearedFields.empty());
+        UNIT_ASSERT_VALUES_EQUAL(
+            modifyScheme.GetCreateExternalDataSource().GetAuth().GetToken().GetTokenSecretName(), "token-secret");
+    }
+
+    Y_UNIT_TEST(ShouldClearUserTokenOfStreamingQuery) {
+        // given
+        NKikimrSchemeOp::TModifyScheme modifyScheme;
+        auto& properties = *modifyScheme.MutableCreateStreamingQuery()->MutableProperties()->MutableProperties();
+        properties["__operation_owner_user_token"] = "token";
+        properties["run"] = "true";
+
+        // when
+        const auto clearedFields = ClearTxEventSecrets(modifyScheme);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(clearedFields.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(properties.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(properties.at("run"), "true");
+    }
+
+    Y_UNIT_TEST(ShouldDiscardUnknownFields) {
+        // given
+        NKikimrSchemeOp::TModifyScheme modifyScheme;
+        modifyScheme.GetReflection()->MutableUnknownFields(&modifyScheme)->AddLengthDelimited(100500, "unknown");
+
+        // when
+        ClearTxEventSecrets(modifyScheme);
+
+        // then
+        UNIT_ASSERT(modifyScheme.GetReflection()->GetUnknownFields(modifyScheme).empty());
     }
 }
 
