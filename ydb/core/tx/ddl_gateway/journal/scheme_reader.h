@@ -17,7 +17,12 @@ using TChildren = TVector<NKikimrSchemeOp::TDirEntry>;
 using TReadChildrenResult = NReplication::NSchemeEvents::TCallResult<std::optional<TChildren>>;
 
 NKikimrSchemeOp::TDescribePath MakeDescribeRequest(const TString& path);
-TString GetErrorMessage(const TReadObjectResult& result);
+
+template <typename TResult>
+TString GetErrorMessage(const TResult& result) {
+    const auto* error = std::get_if<NReplication::NSchemeEvents::TError>(&result);
+    return error ? error->Message : TString();
+}
 
 NActors::async<TReadObjectResult> ReadDdlObject(ui64 schemeShardId, NKikimrSchemeOp::TDescribePath request);
 NActors::async<TReadChildrenResult> ReadChildren(ui64 schemeShardId, TString path);

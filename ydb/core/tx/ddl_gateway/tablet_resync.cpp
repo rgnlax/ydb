@@ -2,6 +2,8 @@
 
 #include <ydb/core/tx/ddl_gateway/journal/resync_objects.h>
 
+#include <utility>
+
 namespace NKikimr::NDdlGateway {
 
 using namespace NActors;
@@ -11,9 +13,7 @@ using NSchemeShard::TEvSchemeShard::TEvTxEventResyncStarted;
 
 namespace {
 
-constexpr ui64 MaxTableIndexes = 20;
-constexpr ui64 MaxTableStreams = 5;
-constexpr ui64 MaxObjectsPerPath = 2 * (1 + MaxTableIndexes + 2 * MaxTableStreams);
+constexpr ui64 MaxObjectsPerResync = (1ull << 28) - 1;
 
 THolder<TEvTxEventResyncStarted> MakeResyncOverloaded() {
     auto response = MakeHolder<TEvTxEventResyncStarted>();
@@ -25,49 +25,44 @@ THolder<TEvTxEventResyncStarted> MakeResyncOverloaded() {
 
 class TDdlGateway::TTxStartResync final : public NTabletFlatExecutor::TTransactionBase<TDdlGateway> {
 public:
-    TTxStartResync(TDdlGateway* self, TEvDdlJournal::TEvResyncListed::TPtr ev)
+    TTxStartResync(TDdlGateway* self, ui64 schemeShardId, TEvStartTxEventResync::TPtr request)
         : TTransactionBase(self)
-        , Event(std::move(ev))
+        , SchemeShardId(schemeShardId)
+        , Request(std::move(request))
     {
     }
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
-        const ui64 schemeShardId = Event->Get()->SchemeShardId;
-        auto& journal = Self->SchemeShardIdToJournal.at(schemeShardId);
-        if (!journal.ResyncStart || journal.ResyncStart->Lister != Event->Sender) {
-            return true;
-        }
+        Self->CancelResync(SchemeShardId);
+        auto& journal = Self->SchemeShardIdToJournal.at(SchemeShardId);
+        SeqNo = journal.TxEventLog.StartResync(MaxObjectsPerResync, Request->Get()->Record.GetMinSeqNo());
+        journal.Resync = TResync{
+            .SeqNo = SeqNo,
+            .NextSeqNo = journal.TxEventLog.GetEndSeqNo(),
+            .Request = std::move(Request),
+            .Lister = {},
+            .OverlappingDdls = Self->GetRunningDdls(SchemeShardId),
+            .List = {},
+        };
 
-        auto list = std::make_shared<const TResyncList>(MakeResyncList(
-            Event->Get()->Objects, journal.ResyncStart->RecordedChanges, Self->GetRunningDdls(schemeShardId)));
         NIceDb::TNiceDb db(txc.DB);
-        const ui64 resyncSeqNo = journal.TxEventLog.StartResync(
-            (list->size() + 1) * MaxObjectsPerPath, journal.ResyncStart->Request->Get()->Record.GetMinSeqNo());
-        journal.Resync = TResync{resyncSeqNo, journal.TxEventLog.GetEndSeqNo(), std::move(list)};
-        Self->JournalRepository.SaveLogChanges(db, schemeShardId, journal.TxEventLog);
-
-        Request = std::move(journal.ResyncStart->Request);
-        journal.ResyncStart.reset();
-        Response = MakeHolder<TEvTxEventResyncStarted>();
-        Response->Record.SetStatus(TEvTxEventsBatch::STATUS_OK);
-        Response->Record.SetResyncSeqNo(journal.Resync->SeqNo);
-        Response->Record.SetNextSeqNo(journal.Resync->NextSeqNo);
-        Response->Record.SetObjectCount(journal.Resync->List->size());
-        *Response->Record.MutableDatabase() = journal.Database;
+        Self->JournalRepository.SaveLogChanges(db, SchemeShardId, journal.TxEventLog);
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        if (Response) {
-            ctx.Send(Request->Sender, Response.Release(), 0, Request->Cookie);
-            Self->StartStaleTxEventsCleanup(Event->Get()->SchemeShardId, ctx);
+        auto& journal = Self->SchemeShardIdToJournal.at(SchemeShardId);
+        if (journal.State == EJournalState::Open && journal.Resync && journal.Resync->SeqNo == SeqNo) {
+            journal.Resync->Lister = Self->Register(
+                CreateResyncLister(Self->SelfId(), SchemeShardId, journal.Database.GetPath()));
         }
+        Self->StartStaleTxEventsCleanup(SchemeShardId, ctx);
     }
 
 private:
-    const TEvDdlJournal::TEvResyncListed::TPtr Event;
+    const ui64 SchemeShardId;
     TEvStartTxEventResync::TPtr Request;
-    THolder<TEvTxEventResyncStarted> Response;
+    ui64 SeqNo = 0;
 };
 
 TVector<NKikimrDdlGateway::TDdlIntent> TDdlGateway::GetRunningDdls(ui64 schemeShardId) const {
@@ -80,33 +75,52 @@ TVector<NKikimrDdlGateway::TDdlIntent> TDdlGateway::GetRunningDdls(ui64 schemeSh
     return runningDdls;
 }
 
-void TDdlGateway::Handle(TEvStartTxEventResync::TPtr& ev) {
-    const auto schemeShardId = FindOpenJournal(ev->Get()->Record.GetDatabase());
-    if (!schemeShardId) {
+void TDdlGateway::Handle(TEvStartTxEventResync::TPtr& ev, const TActorContext& ctx) {
+    if (const auto schemeShardId = FindOpenJournal(ev->Get()->Record.GetDatabase())) {
+        Execute(new TTxStartResync(this, *schemeShardId, std::move(ev)), ctx);
+    } else {
         Send(ev->Sender, MakeResyncOverloaded().Release(), 0, ev->Cookie);
-        return;
     }
-    CancelResyncStart(*schemeShardId);
-
-    auto& journal = SchemeShardIdToJournal.at(*schemeShardId);
-    auto& start = journal.ResyncStart.emplace();
-    start.Request = std::move(ev);
-    start.Lister = Register(CreateResyncLister(SelfId(), *schemeShardId, journal.Database.GetPath()));
 }
 
-void TDdlGateway::Handle(TEvDdlJournal::TEvResyncListed::TPtr& ev, const TActorContext& ctx) {
-    Execute(new TTxStartResync(this, std::move(ev)), ctx);
-}
-
-void TDdlGateway::CancelResyncStart(ui64 schemeShardId) {
+void TDdlGateway::Handle(TEvDdlJournal::TEvResyncListed::TPtr& ev) {
+    const ui64 schemeShardId = ev->Get()->SchemeShardId;
     auto& journal = SchemeShardIdToJournal.at(schemeShardId);
-    if (!journal.ResyncStart) {
+    if (!journal.Resync || journal.Resync->Lister != ev->Sender) {
         return;
     }
-    const auto& start = *journal.ResyncStart;
-    Send(start.Request->Sender, MakeResyncOverloaded().Release(), 0, start.Request->Cookie);
-    Send(start.Lister, new TEvents::TEvPoison());
-    journal.ResyncStart.reset();
+    auto& resync = *journal.Resync;
+    resync.Lister = {};
+    if (resync.NextSeqNo != journal.TxEventLog.GetStartSeqNo()) {
+        return CancelResync(schemeShardId);
+    }
+
+    resync.List = std::make_shared<const TResyncList>(
+        MakeResyncList(journal.Database.GetPath(), ev->Get()->Objects, resync.OverlappingDdls));
+    resync.OverlappingDdls.clear();
+    const auto request = std::exchange(resync.Request, {});
+
+    auto response = MakeHolder<TEvTxEventResyncStarted>();
+    response->Record.SetStatus(TEvTxEventsBatch::STATUS_OK);
+    response->Record.SetResyncSeqNo(resync.SeqNo);
+    response->Record.SetNextSeqNo(resync.NextSeqNo);
+    response->Record.SetObjectCount(resync.List->size());
+    *response->Record.MutableDatabase() = journal.Database;
+    Send(request->Sender, response.Release(), 0, request->Cookie);
+}
+
+void TDdlGateway::CancelResync(ui64 schemeShardId) {
+    auto& journal = SchemeShardIdToJournal.at(schemeShardId);
+    if (!journal.Resync) {
+        return;
+    }
+    if (const auto& request = journal.Resync->Request) {
+        Send(request->Sender, MakeResyncOverloaded().Release(), 0, request->Cookie);
+    }
+    if (journal.Resync->Lister) {
+        Send(journal.Resync->Lister, new TEvents::TEvPoison());
+    }
+    journal.Resync.reset();
 }
 
 void TDdlGateway::Handle(TEvReadResyncTxEvents::TPtr& ev) {
@@ -115,6 +129,7 @@ void TDdlGateway::Handle(TEvReadResyncTxEvents::TPtr& ev) {
     const auto* journal = schemeShardId ? &SchemeShardIdToJournal.at(*schemeShardId) : nullptr;
     const bool isActual = journal
         && journal->Resync
+        && journal->Resync->List
         && journal->Resync->SeqNo == record.GetResyncSeqNo()
         && journal->Resync->NextSeqNo == journal->TxEventLog.GetStartSeqNo();
     if (!isActual) {

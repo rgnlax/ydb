@@ -50,11 +50,6 @@ NKikimrSchemeOp::TDescribePath MakeDescribeRequest(const TString& path) {
     return request;
 }
 
-TString GetErrorMessage(const TReadObjectResult& result) {
-    const auto* error = std::get_if<TError>(&result);
-    return error ? error->Message : TString();
-}
-
 async<TReadObjectResult> ReadDdlObject(ui64 schemeShardId, NKikimrSchemeOp::TDescribePath request) {
     auto result = co_await DescribeObject(schemeShardId, std::move(request));
     auto* object = std::get_if<std::optional<TDdlObject>>(&result);

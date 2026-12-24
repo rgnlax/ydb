@@ -1,23 +1,25 @@
+#include "object_change.h"
 #include "resync_list.h"
 
+#include <ydb/core/base/path.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
-#include <ydb/core/tx/schemeshard/schemeshard_subop_types.h>
 #include <ydb/core/tx/schemeshard/tx_event_log/create_operation.h>
 
 #include <util/generic/algorithm.h>
-#include <util/generic/hash.h>
-
-#include <algorithm>
+#include <util/generic/map.h>
 
 namespace NKikimr::NDdlGateway {
 
 namespace {
 
+using NKikimrDdlGateway::TDdlChange;
+using NKikimrDdlGateway::TDdlTarget;
 using NKikimrScheme::TTxEventObject;
-using TPathIdToObject = THashMap<TPathId, TTxEventObject>;
 
-bool IsListed(const TTxEventObject& object) {
-    return !object.HasParentPathType() && NSchemeShard::FindCreateOperation(object.GetPathType());
+bool HasListedChildren(const TTxEventObject& object) {
+    return object.GetPathType() == NKikimrSchemeOp::EPathTypeDir
+        || object.GetPathType() == NKikimrSchemeOp::EPathTypeColumnStore;
 }
 
 bool DependsOnOtherObjects(const TTxEventObject& object) {
@@ -32,71 +34,103 @@ bool DependsOnOtherObjects(const TTxEventObject& object) {
     }
 }
 
-void ApplyRecordedChange(const TTxEventObject& change, TPathIdToObject& objects) {
-    const auto txType = static_cast<NSchemeShard::ETxType>(change.GetTxType());
-    if (txType == NSchemeShard::TxMoveTable) {
-        objects.erase(TPathId::FromProto(change.GetSourcePathId()));
-    }
-    const auto pathId = TPathId::FromProto(change.GetPathId());
-    if (change.HasTxType() && NSchemeShard::IsDrop(txType)) {
-        objects.erase(pathId);
-    } else if (IsListed(change)) {
-        objects.insert_or_assign(pathId, change);
-    }
+auto IsObject(const NKikimrProto::TPathID& pathId) {
+    return [pathId = TPathId::FromProto(pathId)](const TTxEventObject& object) {
+        return TPathId::FromProto(object.GetPathId()) == pathId;
+    };
 }
 
-void RestoreStateBefore(const TVector<NKikimrDdlGateway::TDdlIntent>& runningDdls, TPathIdToObject& objects) {
-    THashMap<TString, TPathId> pathToPathIdBefore;
-    for (const auto& ddl : runningDdls) {
-        for (const auto& change : ddl.GetChanges()) {
+class TListedTree {
+public:
+    TListedTree(const TString& database, const TVector<TTxEventObject>& listedObjects)
+        : Database(database)
+    {
+        for (const auto& object : listedObjects) {
+            PathToObjects[object.GetPath()].push_back(object);
+        }
+    }
+
+    void UndoChange(const TDdlChange& change) {
+        const auto operationType = change.GetTxEvent().GetModifyScheme().GetOperationType();
+        if (operationType == NKikimrSchemeOp::ESchemeOpMoveTable && change.TargetsSize() == 2) {
+            RemoveNewObject(change.GetTargets(1));
+            RestoreOldObject(change.GetTargets(0));
+        } else if (IsDropDdl(operationType)) {
             for (const auto& target : change.GetTargets()) {
-                const auto& before = target.GetObjectBefore();
-                const auto pathId = target.HasObjectBefore() ? TPathId::FromProto(before.GetPathId()) : TPathId();
-                pathToPathIdBefore.emplace(target.HasPath() ? target.GetPath() : before.GetPath(), pathId);
-                if (target.HasObjectBefore() && IsListed(before)) {
-                    objects.emplace(pathId, before);
+                RestoreOldObject(target);
+            }
+        }
+    }
+
+    TResyncList MakeList() const {
+        TResyncList list;
+        AddObjects(false, list);
+        AddObjects(true, list);
+        return list;
+    }
+
+private:
+    void RemoveNewObject(const TDdlTarget& target) {
+        const auto objects = PathToObjects.find(target.GetPath());
+        if (objects != PathToObjects.end()) {
+            const auto isOld = IsObject(target.GetObjectBefore().GetPathId());
+            EraseIf(objects->second, [&](const auto& object) {
+                return !target.HasObjectBefore() || !isOld(object);
+            });
+        }
+    }
+
+    void RestoreOldObject(const TDdlTarget& target) {
+        const auto& object = target.GetObjectBefore();
+        const bool isListed = target.HasObjectBefore()
+            && !target.HasDatabaseBefore()
+            && NSchemeShard::FindCreateOperation(object.GetPathType())
+            && IsContainer(TString(ExtractParent(object.GetPath())));
+        if (!isListed) {
+            return;
+        }
+        auto& objects = PathToObjects[object.GetPath()];
+        if (!AnyOf(objects, IsObject(object.GetPathId()))) {
+            objects.push_back(object);
+        }
+    }
+
+    bool IsContainer(const TString& path) const {
+        const auto objects = PathToObjects.find(path);
+        return path == Database || (objects != PathToObjects.end() && AnyOf(objects->second, HasListedChildren));
+    }
+
+    void AddObjects(bool dependent, TResyncList& list) const {
+        for (const auto& [_, objects] : PathToObjects) {
+            for (const auto& object : objects) {
+                if (DependsOnOtherObjects(object) == dependent) {
+                    auto& path = list.emplace_back();
+                    path.SetPath(object.GetPath());
+                    *path.MutablePathId() = object.GetPathId();
                 }
             }
         }
     }
-    EraseNodesIf(objects, [&](const auto& item) {
-        const auto* pathIdBefore = pathToPathIdBefore.FindPtr(item.second.GetPath());
-        return pathIdBefore && *pathIdBefore != item.first;
-    });
-}
+
+    const TString Database;
+    TMap<TString, TVector<TTxEventObject>> PathToObjects;
+};
 
 }
 
 TResyncList MakeResyncList(
+    const TString& database,
     const TVector<TTxEventObject>& listedObjects,
-    const TVector<TTxEventObject>& recordedChanges,
-    const TVector<NKikimrDdlGateway::TDdlIntent>& runningDdls)
+    const TVector<NKikimrDdlGateway::TDdlIntent>& overlappingDdls)
 {
-    TPathIdToObject pathIdToObject;
-    for (const auto& object : listedObjects) {
-        pathIdToObject.emplace(TPathId::FromProto(object.GetPathId()), object);
+    TListedTree tree(database, listedObjects);
+    for (auto ddl = overlappingDdls.rbegin(); ddl != overlappingDdls.rend(); ++ddl) {
+        const auto& changes = ddl->GetChanges();
+        for (auto change = changes.rbegin(); change != changes.rend(); ++change) {
+            tree.UndoChange(*change);
+        }
     }
-    for (const auto& change : recordedChanges) {
-        ApplyRecordedChange(change, pathIdToObject);
-    }
-    RestoreStateBefore(runningDdls, pathIdToObject);
-
-    TVector<const TTxEventObject*> objects;
-    for (const auto& [_, object] : pathIdToObject) {
-        objects.push_back(&object);
-    }
-    SortBy(objects, [](const auto* object) { return object->GetPath(); });
-    std::stable_partition(objects.begin(), objects.end(), [](const auto* object) {
-        return !DependsOnOtherObjects(*object);
-    });
-
-    TResyncList list;
-    for (const auto* object : objects) {
-        auto& path = list.emplace_back();
-        path.SetPath(object->GetPath());
-        *path.MutablePathId() = object->GetPathId();
-    }
-    return list;
+    return tree.MakeList();
 }
 
 }

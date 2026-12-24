@@ -55,15 +55,12 @@ private:
         Cleaning,
     };
 
-    struct TResyncStart {
-        TEvStartTxEventResync::TPtr Request;
-        NActors::TActorId Lister;
-        TVector<NKikimrScheme::TTxEventObject> RecordedChanges;
-    };
-
     struct TResync {
         ui64 SeqNo = 0;
         ui64 NextSeqNo = 0;
+        TEvStartTxEventResync::TPtr Request;
+        NActors::TActorId Lister;
+        TVector<NKikimrDdlGateway::TDdlIntent> OverlappingDdls;
         std::shared_ptr<const TResyncList> List;
     };
 
@@ -74,7 +71,6 @@ private:
         bool CleanupInFlight = false;
         NActors::TActorId SchemeEventsSender;
         TEvReadTxEvents::TPtr WaitingRead;
-        std::optional<TResyncStart> ResyncStart;
         std::optional<TResync> Resync;
     };
 
@@ -118,9 +114,9 @@ private:
     void Handle(TEvDdlJournal::TEvWaitingDdlExpired::TPtr& ev);
     void Handle(TEvDdlJournal::TEvDelayedDdlExpired::TPtr& ev);
     void Handle(TEvReadTxEvents::TPtr& ev, const NActors::TActorContext& ctx);
-    void Handle(TEvStartTxEventResync::TPtr& ev);
+    void Handle(TEvStartTxEventResync::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(TEvReadResyncTxEvents::TPtr& ev);
-    void Handle(TEvDdlJournal::TEvResyncListed::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvDdlJournal::TEvResyncListed::TPtr& ev);
 
     void StartWork(THashMap<ui64, NKikimrDdlGateway::TDdlIntent> interruptedIntents, const NActors::TActorContext& ctx);
     void StopWork();
@@ -151,7 +147,7 @@ private:
     bool TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 searchNumber);
     void ExecuteDelayedDdls();
 
-    void CancelResyncStart(ui64 schemeShardId);
+    void CancelResync(ui64 schemeShardId);
     TVector<NKikimrDdlGateway::TDdlIntent> GetRunningDdls(ui64 schemeShardId) const;
 
     void ForwardDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev);

@@ -51,9 +51,9 @@ STFUNC(TDdlGateway::StateWork) {
         hFunc(TEvDdlJournal::TEvWaitingDdlExpired, Handle);
         hFunc(TEvDdlJournal::TEvDelayedDdlExpired, Handle);
         HFunc(TEvReadTxEvents, Handle);
-        hFunc(TEvStartTxEventResync, Handle);
+        HFunc(TEvStartTxEventResync, Handle);
         hFunc(TEvReadResyncTxEvents, Handle);
-        HFunc(TEvDdlJournal::TEvResyncListed, Handle);
+        hFunc(TEvDdlJournal::TEvResyncListed, Handle);
         IgnoreFunc(TEvTabletPipe::TEvServerConnected);
         hFunc(TEvTabletPipe::TEvServerDisconnected, Handle);
         default:
@@ -113,7 +113,7 @@ void TDdlGateway::StopWork() {
 
     for (const auto& [schemeShardId, _] : SchemeShardIdToJournal) {
         StopRecording(schemeShardId, EJournalState::Closed);
-        CancelResyncStart(schemeShardId);
+        CancelResync(schemeShardId);
     }
 }
 
@@ -266,8 +266,8 @@ void TDdlGateway::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev) {
         }
     }
     for (const auto& [schemeShardId, journal] : SchemeShardIdToJournal) {
-        if (journal.ResyncStart && journal.ResyncStart->Request->Recipient == pipeServer) {
-            CancelResyncStart(schemeShardId);
+        if (journal.Resync && journal.Resync->Request && journal.Resync->Request->Recipient == pipeServer) {
+            CancelResync(schemeShardId);
         }
     }
     EraseNodesIf(DelayedDdls, [&](const auto& item) {

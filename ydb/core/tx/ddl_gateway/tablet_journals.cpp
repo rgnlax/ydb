@@ -196,8 +196,7 @@ void TDdlGateway::CloseJournal(ui64 schemeShardId, const TActorContext& ctx) {
         {"database", journal.Database.GetPath()});
     StopRecording(schemeShardId, EJournalState::Closing);
     journal.WaitingRead = {};
-    journal.Resync.reset();
-    CancelResyncStart(schemeShardId);
+    CancelResync(schemeShardId);
     ExecuteCloseJournal(schemeShardId, CancelDdls(schemeShardId), ctx);
 }
 

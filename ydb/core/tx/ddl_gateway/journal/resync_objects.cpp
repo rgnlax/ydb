@@ -93,7 +93,8 @@ private:
             }
             YDB_LOG_WARN("DdlGateway cannot list objects of a resync",
                 {"schemeShardId", SchemeShardId},
-                {"path", path});
+                {"path", path},
+                {"reason", GetErrorMessage(result)});
             co_await AsyncSleepFor(backoff.Next());
         }
     }
