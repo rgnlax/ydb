@@ -256,6 +256,8 @@ struct TAppData {
     const NMsgBusProxy::IPersQueueGetReadSessionsInfoWorkerFactory* PersQueueGetReadSessionsInfoWorkerFactory = nullptr;
     const NPQ::IPersQueueMirrorReaderFactory* PersQueueMirrorReaderFactory = nullptr;
     std::shared_ptr<NReplication::NService::ITransferWriterFactory> TransferWriterFactory = nullptr;
+    NActors::IActor*(*SchemeEventsSenderFactory)(
+        ui64 journalTabletId, ui64 schemeShardId, const TString& database, const TString& topicPath) = nullptr;
     NYdb::TDriver* YdbDriver = nullptr;
     const NPDisk::IIoContextFactory* IoContextFactory = nullptr;
 

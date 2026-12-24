@@ -2795,6 +2795,35 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 86400,
             DefaultValue: 30 }];
+
+        message TSchemeEventsControls {
+            optional uint64 Enabled = 1 [(ControlOptions) = {
+                Description: "Enables processing of scheme events; when disabled, events stay in the SchemeShard tx event log",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 1 }];
+            optional uint64 ReadBatchSize = 2 [(ControlOptions) = {
+                Description: "Max tx events requested from SchemeShard at once",
+                MinValue: 1,
+                MaxValue: 10000,
+                DefaultValue: 1000 }];
+            optional uint64 PublishTimeoutMs = 3 [(ControlOptions) = {
+                Description: "Time given to one attempt to write a scheme event to the topic",
+                MinValue: 1,
+                MaxValue: 600000,
+                DefaultValue: 30000 }];
+            optional uint64 RetryInitialDelayMs = 4 [(ControlOptions) = {
+                Description: "Delay before the first retry of a failed step",
+                MinValue: 1,
+                MaxValue: 60000,
+                DefaultValue: 100 }];
+            optional uint64 RetryMaxDelayMs = 5 [(ControlOptions) = {
+                Description: "Longest delay between retries while a step keeps failing, plus up to 25% of jitter",
+                MinValue: 1,
+                MaxValue: 600000,
+                DefaultValue: 30000 }];
+        }
+        optional TSchemeEventsControls SchemeEvents = 2;
     }
     optional TReplicationControls ReplicationControls = 25;
 };
