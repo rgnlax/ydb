@@ -879,4 +879,8 @@ enum ETxTypes {
     TXTYPE_UPDATE_STORAGE_SPACE_STATE = 130               [(TxTypeOpts) = {Name: "TxUpdateStorageSpaceState"}];
 
     TXTYPE_REVISIT_SPLIT_MERGE = 131                       [(TxTypeOpts) = {Name: "TxRevisitSplitMerge"}];
+    TXTYPE_READ_TX_EVENTS = 132                          [(TxTypeOpts) = {Name: "TxReadTxEvents"}];
+    TXTYPE_PURGE_TX_EVENTS = 133                         [(TxTypeOpts) = {Name: "TxPurgeTxEvents"}];
+    TXTYPE_START_TX_EVENT_RESYNC = 134                   [(TxTypeOpts) = {Name: "TxStartTxEventResync"}];
+    TXTYPE_READ_RESYNC_TX_EVENTS = 135                   [(TxTypeOpts) = {Name: "TxReadResyncTxEvents"}];
 }

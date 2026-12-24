@@ -2827,6 +2827,15 @@ struct Schema : NIceDb::Schema {
         >;
     };
 
+    struct TxEventRequests : Table<144> {
+        struct TxId : Column<1, NScheme::NTypeIds::Uint64> { using Type = TTxId; };
+        struct RequestIndex : Column<2, NScheme::NTypeIds::Uint32> {};
+        struct Request : Column<3, NScheme::NTypeIds::String> {};
+
+        using TKey = TableKey<TxId, RequestIndex>;
+        using TColumns = TableColumns<TxId, RequestIndex, Request>;
+    };
+
     using TTables = SchemaTables<
         Paths,
         TxInFlight,
@@ -2967,7 +2976,8 @@ struct Schema : NIceDb::Schema {
         SetColumnConstraint,
         SetColumnConstraintShardStatus,
         TestShardSet,
-        TxEventLog
+        TxEventLog,
+        TxEventRequests
     >;
 
     static constexpr ui64 SysParam_NextPathId = 1;
