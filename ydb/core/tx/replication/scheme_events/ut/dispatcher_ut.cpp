@@ -1,20 +1,10 @@
 #include "mocks.h"
 
-#include <ydb/core/tx/replication/scheme_events/dispatcher.h>
-
 namespace NKikimr::NReplication::NSchemeEvents {
 
 using namespace NTesting;
 
 namespace {
-
-THandledTxEvent HandleSuccessfully(const NKikimrScheme::TTxEvent& txEvent) {
-    auto result = HandleTxEvent(txEvent);
-    if (const auto* error = std::get_if<TError>(&result)) {
-        UNIT_FAIL(error->Message);
-    }
-    return std::get<THandledTxEvent>(std::move(result));
-}
 
 void AssertUnsupported(const NKikimrScheme::TTxEvent& txEvent) {
     const auto result = HandleTxEvent(txEvent);
@@ -181,7 +171,7 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         UNIT_ASSERT(handled.Events.empty());
     }
 
-    Y_UNIT_TEST(ShouldReportDirectoryWhenItIsCreatedWithTable) {
+    Y_UNIT_TEST(ShouldPublishDirectoryWhenItIsCreatedWithTable) {
         // given
         auto txEvent = MakeCreateIndexedTableTxEvent(7);
         AddObject(txEvent, 41, "/Root/dir", NKikimrSchemeOp::EPathTypeDir, NSchemeShard::TxMkDir);
@@ -190,8 +180,9 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(handled.NotSupportedChanges.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 3u);
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events[2].GetDirectoryCreated().GetName(), "dir");
     }
 
     Y_UNIT_TEST(ShouldPublishOneEventWhenIndexedTableIsDropped) {
@@ -299,9 +290,9 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         UNIT_ASSERT(handled.NotSupportedChanges.empty());
     }
 
-    Y_UNIT_TEST(ShouldReportNotSupportedWhenViewIsCreated) {
+    Y_UNIT_TEST(ShouldReportNotSupportedWhenColumnTableIsCreated) {
         // given
-        const auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView);
+        const auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateColumnTable);
 
         // when
         const auto handled = HandleSuccessfully(txEvent);
@@ -313,7 +304,7 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
 
     Y_UNIT_TEST(ShouldFailWhenOperationTypeIsUnknown) {
         // given
-        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView);
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateColumnTable);
 
         // when
         txEvent.SetOperationType(100500);
@@ -324,7 +315,7 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
 
     Y_UNIT_TEST(ShouldFailWhenOperationTypeIsAbsent) {
         // given
-        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView);
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateColumnTable);
 
         // when
         txEvent.ClearOperationType();
