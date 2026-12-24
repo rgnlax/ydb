@@ -356,6 +356,37 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         }
     }
 
+    Y_UNIT_TEST(ShouldMarkServiceTableWhenReadOnlyReplicaIsCreatedAndDropped) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+
+        // when
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replica"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+            ReplicationConfig {
+                Mode: REPLICATION_MODE_READ_ONLY
+                ConsistencyLevel: CONSISTENCY_LEVEL_ROW
+            }
+        )");
+        const ui64 createTxId = txId;
+        env.TestWaitNotification(runtime, createTxId);
+        TestDropTable(runtime, ++txId, "/MyRoot", "Replica");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto batch = ReadRecordedEvents(runtime);
+        for (const auto& event : {GetSingleEvent(batch, createTxId), GetSingleEvent(batch, txId)}) {
+            const auto& replica = GetEventObject(event, "/MyRoot/Replica");
+            UNIT_ASSERT(replica.GetIsServiceTable());
+            UNIT_ASSERT(!replica.HasDescription());
+        }
+    }
+
     Y_UNIT_TEST(ShouldNotMarkServiceTableWhenUserTableIsDropped) {
         // given
         TTestBasicRuntime runtime;
