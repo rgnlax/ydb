@@ -301,6 +301,48 @@ Y_UNIT_TEST_SUITE_F(TReplicationSourceTest, TReplicationSourceFixture) {
         UNIT_ASSERT(SchemeShard->ResyncCompletedFlags[1]);
     }
 
+    Y_UNIT_TEST(ShouldPublishAllObjectsWithGreaterSeqNosWhenLogIsBehindTopic) {
+        // given
+        TopicWriter->LastSeqNo = MakeEventSeqNo(56, 3, NKikimrReplicationSchemeEvents::TABLE_DROPPED);
+        auto stale = MakeBatch({MakeDropPoolTxEvent(7)});
+        stale.SetEndSeqNo(8);
+        SchemeShard->Batches.Push(stale);
+        SchemeShard->StartedResyncs.Push(MakeResyncStarted(57));
+        auto batch = MakeResyncBatch({MakeCreatePoolTxEvent(0)}, 1);
+        batch.SetFinished(true);
+        SchemeShard->ResyncBatches.Push(batch);
+        PushSuccessfulWrites(3);
+
+        // when
+        StartReplicationSource();
+        WaitForReads(2);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->MinSeqNos.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->MinSeqNos[0], 57u);
+        UNIT_ASSERT_VALUES_EQUAL(TopicWriter->Writes.size(), 3u);
+        UNIT_ASSERT(TopicWriter->Writes[0].Event.HasResyncStarted());
+        UNIT_ASSERT_GT(TopicWriter->Writes[0].SeqNo, TopicWriter->LastSeqNo);
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[1], 57u);
+    }
+
+    Y_UNIT_TEST(ShouldContinueWhenTopicHasEventsOfUnconfirmedRecords) {
+        // given
+        TopicWriter->LastSeqNo = MakeEventSeqNo(7, 0, NKikimrReplicationSchemeEvents::RESOURCE_POOL_DROPPED);
+        auto batch = MakeBatch({MakeDropPoolTxEvent(7)});
+        batch.SetEndSeqNo(8);
+        SchemeShard->Batches.Push(batch);
+        PushSuccessfulWrites(1);
+
+        // when
+        StartReplicationSource();
+        WaitForReads(2);
+
+        // then
+        UNIT_ASSERT(SchemeShard->MinSeqNos.empty());
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[1], 7u);
+    }
+
     Y_UNIT_TEST(ShouldPublishTableBeforeItsDefaultsWhenResyncIsRequired) {
         // given
         SchemeShard->Batches.Push(MakeResyncRequired());

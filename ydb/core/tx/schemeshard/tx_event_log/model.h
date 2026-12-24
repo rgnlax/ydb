@@ -59,7 +59,7 @@ public:
     void ReopenAfterOverflow();
     void Activate();
     bool SkipTxEvent();
-    ui64 StartResync(ui64 maxObjectCount);
+    ui64 StartResync(ui64 maxObjectCount, ui64 minSeqNo);
     void RequireResync();
     void ReportResyncPosition();
     void CompleteResync();

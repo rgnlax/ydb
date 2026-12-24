@@ -19,7 +19,7 @@ public:
         ui64 confirmedSeqNo,
         ui64 maxBatchSize,
         bool resyncCompleted) const = 0;
-    virtual NActors::async<TStartResyncResult> StartResync() const = 0;
+    virtual NActors::async<TStartResyncResult> StartResync(ui64 minSeqNo) const = 0;
     virtual NActors::async<TReadResyncTxEventsResult> ReadResyncTxEvents(ui64 resyncSeqNo, ui64 fromIndex) const = 0;
 };
 
@@ -31,7 +31,7 @@ public:
         ui64 confirmedSeqNo,
         ui64 maxBatchSize,
         bool resyncCompleted) const override;
-    NActors::async<TStartResyncResult> StartResync() const override;
+    NActors::async<TStartResyncResult> StartResync(ui64 minSeqNo) const override;
     NActors::async<TReadResyncTxEventsResult> ReadResyncTxEvents(ui64 resyncSeqNo, ui64 fromIndex) const override;
 
 private:

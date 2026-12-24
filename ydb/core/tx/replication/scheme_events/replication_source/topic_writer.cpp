@@ -27,6 +27,8 @@ struct TEvTopicWriter {
     enum EEv {
         EvWrite = EventSpaceBegin(TKikimrEvents::ES_PRIVATE),
         EvWriteResult,
+        EvFindLastSeqNo,
+        EvLastSeqNo,
     };
 
     struct TEvWrite : public NActors::TEventLocal<TEvWrite, EvWrite> {
@@ -49,6 +51,24 @@ struct TEvTopicWriter {
         }
 
         ITopicWriter::TWriteResult Result;
+    };
+
+    struct TEvFindLastSeqNo : public NActors::TEventLocal<TEvFindLastSeqNo, EvFindLastSeqNo> {
+        explicit TEvFindLastSeqNo(TDuration timeout)
+            : Timeout(timeout)
+        {
+        }
+
+        const TDuration Timeout;
+    };
+
+    struct TEvLastSeqNo : public NActors::TEventLocal<TEvLastSeqNo, EvLastSeqNo> {
+        explicit TEvLastSeqNo(ITopicWriter::TLastSeqNoResult result)
+            : Result(std::move(result))
+        {
+        }
+
+        ITopicWriter::TLastSeqNoResult Result;
     };
 };
 
@@ -74,6 +94,7 @@ private:
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvTopicWriter::TEvWrite, Handle);
+            hFunc(TEvTopicWriter::TEvFindLastSeqNo, Handle);
             hFunc(TEvPartitionWriter::TEvDisconnected, Handle);
             sFunc(NActors::TEvents::TEvPoison, PassAway);
         }
@@ -85,6 +106,14 @@ private:
             ClosePartitionWriter();
         }
         Send(ev->Sender, new TEvTopicWriter::TEvWriteResult(result), 0, ev->Cookie);
+    }
+
+    void Handle(TEvTopicWriter::TEvFindLastSeqNo::TPtr ev) {
+        const auto result = co_await FindLastSeqNo(ev->Get()->Timeout);
+        if (!std::holds_alternative<ui64>(result)) {
+            ClosePartitionWriter();
+        }
+        Send(ev->Sender, new TEvTopicWriter::TEvLastSeqNo(result), 0, ev->Cookie);
     }
 
     void Handle(TEvPartitionWriter::TEvDisconnected::TPtr& ev) {
@@ -101,12 +130,28 @@ private:
         co_return std::move(*result);
     }
 
+    NActors::async<ITopicWriter::TLastSeqNoResult> FindLastSeqNo(TDuration timeout) {
+        const auto opened = co_await NActors::WithTimeout(timeout, EnsurePartitionWriter());
+        if (!opened) {
+            co_return TTimeout{TStringBuilder() << "The topic has not been opened in " << timeout};
+        }
+        if (const auto* error = std::get_if<TError>(&*opened)) {
+            co_return *error;
+        }
+        co_return LastWrittenSeqNo;
+    }
+
+    NActors::async<TWriteResult> EnsurePartitionWriter() {
+        if (PartitionWriter) {
+            co_return TOk{};
+        }
+        co_return co_await OpenPartitionWriter();
+    }
+
     NActors::async<TWriteResult> WriteMessage(ui64 seqNo, TString data) {
-        if (!PartitionWriter) {
-            auto opened = co_await OpenPartitionWriter();
-            if (!std::holds_alternative<TOk>(opened)) {
-                co_return opened;
-            }
+        auto opened = co_await EnsurePartitionWriter();
+        if (!std::holds_alternative<TOk>(opened)) {
+            co_return opened;
         }
         if (seqNo <= LastWrittenSeqNo) {
             co_return TOk{};
@@ -260,6 +305,13 @@ NActors::async<ITopicWriter::TWriteResult> TTopicWriterClient::Write(ui64 seqNo,
     auto reply = co_await NActors::ActorRequest<TEvTopicWriter::TEvWriteResult>(
         WriterActor,
         new TEvTopicWriter::TEvWrite(seqNo, std::move(data), timeout));
+    co_return std::move(reply->Get()->Result);
+}
+
+NActors::async<ITopicWriter::TLastSeqNoResult> TTopicWriterClient::FindLastSeqNo(TDuration timeout) const {
+    auto reply = co_await NActors::ActorRequest<TEvTopicWriter::TEvLastSeqNo>(
+        WriterActor,
+        new TEvTopicWriter::TEvFindLastSeqNo(timeout));
     co_return std::move(reply->Get()->Result);
 }
 
