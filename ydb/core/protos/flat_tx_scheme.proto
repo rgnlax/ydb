@@ -474,3 +474,55 @@ message TEvShredInfoResponse {
 
 message TEvShredManualStartupRequest {
 }
+
+message TTxEventPath {
+    optional NKikimrProto.TPathID PathId = 1;
+    optional string Path = 2;
+}
+
+message TTxEventObject {
+    optional NKikimrProto.TPathID PathId = 1;
+    optional string Path = 2;
+    optional NKikimrSchemeOp.EPathType PathType = 3;
+    optional NKikimrSchemeOp.EPathType ParentPathType = 4;
+    optional uint32 TxType = 5;
+    optional uint64 Version = 6;
+    optional NKikimrProto.TPathID SourcePathId = 7;
+    optional string SourcePath = 8;
+    optional NKikimrSchemeOp.TPathDescription Description = 9;
+    optional bool IsServiceTable = 10;
+}
+
+message TTxEvent {
+    optional uint64 SeqNo = 1;
+    optional uint64 TxId = 2;
+    optional uint64 PlanStep = 3;
+    optional uint64 CreatedAtUs = 4;
+    optional TTxEventPath Database = 5;
+    optional uint32 OperationType = 6;
+    optional NKikimrSchemeOp.TModifyScheme ModifyScheme = 7;
+    repeated string ClearedFields = 8;
+    repeated TTxEventObject Objects = 9;
+    optional bool Aborted = 10;
+}
+
+message TEvReadTxEvents {
+    optional uint64 FromSeqNo = 1;
+    optional uint64 ConfirmedSeqNo = 2;
+    optional uint64 MaxBatchSize = 3;
+    optional bool ResyncCompleted = 4;
+}
+
+message TEvTxEventsBatch {
+    enum EStatus {
+        STATUS_OK = 0;
+        STATUS_RESYNC_REQUIRED = 1;
+        STATUS_OVERLOADED = 2;
+    }
+
+    optional EStatus Status = 1;
+    repeated TTxEvent Items = 2;
+    optional uint64 StartSeqNo = 3;
+    optional uint64 EndSeqNo = 4;
+    optional uint64 RetryAfterMs = 5;
+}

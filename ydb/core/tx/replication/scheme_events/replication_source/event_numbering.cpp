@@ -1,0 +1,68 @@
+#include "event_numbering.h"
+
+#include <ydb/core/tx/replication/scheme_events/tx_event_objects.h>
+
+#include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
+#include <util/string/builder.h>
+
+namespace NKikimr::NReplication::NSchemeEvents {
+
+namespace {
+
+using NKikimrReplicationSchemeEvents::TEvent;
+using NKikimrScheme::TTxEvent;
+
+constexpr ui64 MaxEventTypes = 1ull << 10;
+constexpr ui64 MaxObjects = 1ull << 18;
+
+static_assert(static_cast<ui64>(NKikimrReplicationSchemeEvents::EEventType_MAX) < MaxEventTypes);
+
+THashMap<TString, size_t> IndexObjects(const TTxEvent& txEvent) {
+    THashMap<TString, size_t> objectIndexes;
+    for (size_t index = 0; index < txEvent.ObjectsSize(); ++index) {
+        objectIndexes.emplace(MakeEntityId(txEvent.GetObjects(index).GetPathId()), index);
+    }
+    return objectIndexes;
+}
+
+TError MakeNumberingError(const TTxEvent& txEvent, const TEvent& event, TStringBuf reason) {
+    return {
+        Ydb::StatusIds::INTERNAL_ERROR,
+        TStringBuilder() << "Tx event " << txEvent.GetSeqNo() << " " << reason << " "
+                         << NKikimrReplicationSchemeEvents::EEventType_Name(event.GetEventType())
+                         << " of " << event.GetEntity().GetPath(),
+    };
+}
+
+}
+
+ui64 MakeEventSeqNo(
+    ui64 txEventSeqNo,
+    size_t objectIndex,
+    NKikimrReplicationSchemeEvents::EEventType eventType)
+{
+    return (txEventSeqNo * MaxObjects + objectIndex) * MaxEventTypes + static_cast<ui64>(eventType);
+}
+
+TNumberEventsResult NumberEvents(const TTxEvent& txEvent, TVector<TEvent> events) {
+    const auto objectIndexes = IndexObjects(txEvent);
+    TVector<TNumberedEvent> numbered;
+    for (auto& event : events) {
+        const auto* objectIndex = objectIndexes.FindPtr(event.GetEntity().GetId());
+        if (!objectIndex || *objectIndex >= MaxObjects) {
+            return MakeNumberingError(txEvent, event, "has no object for");
+        }
+        const ui64 seqNo = MakeEventSeqNo(txEvent.GetSeqNo(), *objectIndex, event.GetEventType());
+        numbered.push_back({seqNo, std::move(event)});
+    }
+
+    SortBy(numbered, [](const TNumberedEvent& event) { return event.SeqNo; });
+    const auto repeated = AdjacentFindBy(numbered, [](const TNumberedEvent& event) { return event.SeqNo; });
+    if (repeated != numbered.end()) {
+        return MakeNumberingError(txEvent, repeated->Event, "has more than one");
+    }
+    return numbered;
+}
+
+}
