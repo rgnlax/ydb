@@ -493,6 +493,38 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
         UNIT_ASSERT_VALUES_EQUAL(f.Trackers, 0);
     }
 
+    Y_UNIT_TEST_TWIN(ShouldTrackOnlyAppliedOperationWhenDdlGatewayIsLost, Applied) {
+        // given
+        TFixture f;
+        f.Runtime.GetAppData().FeatureFlags.SetEnableDdlGateway(true);
+        f.Start();
+        f.ResolveAccess();
+        f.Connect();
+        f.Allocate();
+        const auto gatewayClient = f.Pipe(1);
+
+        // when
+        f.Runtime.Send(new IEventHandle(
+            f.Actor, gatewayClient, new TEvTabletPipe::TEvClientDestroyed(TFixture::SchemeShard, gatewayClient, {})));
+
+        // then
+        const auto notify = f.Runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletion>(f.Tablet);
+        UNIT_ASSERT_VALUES_EQUAL(notify->Get()->Record.GetTxId(), TFixture::TxId);
+        f.Complete();
+        if constexpr (Applied) {
+            f.ResolveQuery();
+            f.ResolveDatabase();
+            f.Response(TStatus::ExecComplete, NKikimrScheme::StatusSuccess);
+        } else {
+            auto nav = f.Navigation();
+            f.FillQuery(nav->Get()->Request->ResultSet.front(), f.Metadata);
+            f.ReplyNavigation(std::move(nav));
+            f.Response(TStatus::ProxyShardNotAvailable, NKikimrScheme::StatusNotAvailable);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(f.Trackers, Applied ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Proposals, 0);
+    }
+
     Y_UNIT_TEST(ForwardsToSchemeShardNodeAndRelaysResponse) {
         TFixture f;
         auto request = f.Request();
