@@ -1638,6 +1638,7 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 std::move(loadResult.Log),
                 Self->TxEventLogRepository,
                 Self->TxEventLogControls);
+            Self->TxEventLogService->StartGeneration(db);
         }
 
         // Read SubDomains

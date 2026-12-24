@@ -47,6 +47,7 @@ public:
         const TTxEventLogRepository& repository,
         const TTxEventLogControls& controls);
 
+    void StartGeneration(NIceDb::TNiceDb& db);
     bool LoadRequests(NIceDb::TNiceDb& db);
 
     void SaveRequests(
