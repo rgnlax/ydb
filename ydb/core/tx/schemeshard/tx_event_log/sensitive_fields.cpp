@@ -1,6 +1,7 @@
 #include "sensitive_fields.h"
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/library/protobuf_printer/security_printer.h>
 
 #include <util/generic/set.h>

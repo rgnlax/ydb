@@ -1,4 +1,5 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/schemeshard/tx_event_log/sensitive_fields.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -70,6 +71,23 @@ Y_UNIT_TEST_SUITE(TTxEventSecretsTest) {
         UNIT_ASSERT_VALUES_EQUAL(clearedFields.size(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(
             clearedFields[0], "Replication.Config.SrcConnectionParams.IamCredentials.InitialToken.Token");
+        UNIT_ASSERT(!credentials.GetInitialToken().HasToken());
+        UNIT_ASSERT_VALUES_EQUAL(credentials.GetInitialToken().GetTokenSecretName(), "token-secret");
+    }
+
+    Y_UNIT_TEST(ShouldKeepSecretNameAndClearValueOfIamInitialTokenInDescription) {
+        // given
+        NKikimrSchemeOp::TPathDescription description;
+        auto& credentials = *description.MutableReplicationDescription()->MutableConfig()
+            ->MutableSrcConnectionParams()->MutableIamCredentials();
+        credentials.MutableInitialToken()->SetToken("token");
+        credentials.MutableInitialToken()->SetTokenSecretName("token-secret");
+
+        // when
+        const auto clearedFields = ClearTxEventSecrets(description);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(clearedFields.size(), 1u);
         UNIT_ASSERT(!credentials.GetInitialToken().HasToken());
         UNIT_ASSERT_VALUES_EQUAL(credentials.GetInitialToken().GetTokenSecretName(), "token-secret");
     }

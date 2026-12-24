@@ -89,6 +89,22 @@ Y_UNIT_TEST_SUITE(TTxEventLogTest) {
         UNIT_ASSERT(log.IsResyncRequired());
     }
 
+    Y_UNIT_TEST(ShouldAcceptEventLargerThanByteLimitWhenLogIsEmpty) {
+        // given
+        TTxEventLogSettings settings;
+        settings.MaxBytes = 1;
+        TTxEventLog log;
+
+        // when
+        const auto first = log.RegisterTxEvent(MakeSampleTxEvent(101), settings);
+        const auto second = log.RegisterTxEvent(MakeSampleTxEvent(102), settings);
+
+        // then
+        UNIT_ASSERT(first.has_value());
+        UNIT_ASSERT(!second.has_value());
+        UNIT_ASSERT(log.IsOverflowed());
+    }
+
     Y_UNIT_TEST(ShouldHaveSpaceAgainWhenEventsAreConfirmed) {
         // given
         TTxEventLogSettings settings;
