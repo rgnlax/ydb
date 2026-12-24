@@ -132,6 +132,18 @@ bool TTxEventLog::SkipTxEvent() {
     return true;
 }
 
+ui64 TTxEventLog::StartResync(ui64 maxObjectCount) {
+    const ui64 resyncSeqNo = Header.EndSeqNo;
+    Header.EndSeqNo += maxObjectCount / MaxObjectsPerSeqNo + 1;
+    ForgetUnconfirmedEvents();
+    Header.Overflowed = false;
+    Header.ResyncRequired = true;
+    ResyncPositionReported = true;
+    Activated = true;
+    HeaderDirty = true;
+    return resyncSeqNo;
+}
+
 void TTxEventLog::ReportResyncPosition() {
     ResyncPositionReported = true;
 }

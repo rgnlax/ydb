@@ -1,11 +1,14 @@
 #include "event_numbering.h"
 #include "replication_source.h"
+#include "upserted_events.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/protos/base.pb.h>
 #include <ydb/core/tx/replication/scheme_events/controls.h>
 #include <ydb/core/tx/replication/scheme_events/dispatcher.h>
+#include <ydb/core/tx/replication/scheme_events/tx_event_objects.h>
+#include <ydb/core/tx/schemeshard/tx_event_log/model.h>
 #include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/async/sleep.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -27,6 +30,8 @@ namespace NKikimr::NReplication::NSchemeEvents {
 namespace {
 
 using NKikimrReplicationSchemeEvents::TEvent;
+using NKikimrScheme::TEvResyncTxEventsBatch;
+using NKikimrScheme::TEvTxEventResyncStarted;
 using NKikimrScheme::TEvTxEventsBatch;
 using NKikimrScheme::TTxEvent;
 
@@ -40,6 +45,41 @@ TError GetError(const TResult& result) {
     return std::get<TError>(result);
 }
 
+TTxEvent MakeResyncTxEvent(const TEvTxEventResyncStarted& started) {
+    TTxEvent txEvent;
+    txEvent.SetSeqNo(started.GetResyncSeqNo());
+    txEvent.SetCreatedAtUs(NActors::TActivationContext::Now().MicroSeconds());
+    *txEvent.MutableDatabase() = started.GetDatabase();
+    return txEvent;
+}
+
+TEvent MakeResyncStarted(const TTxEvent& txEvent) {
+    TEvent event;
+    event.SetEventType(NKikimrReplicationSchemeEvents::RESYNC_STARTED);
+    *event.MutableEntity() = MakeDatabaseRef(txEvent);
+    event.MutableResyncStarted()->SetResyncId(txEvent.GetSeqNo());
+    return event;
+}
+
+TEvent MakeResyncFinished(
+    const TTxEvent& txEvent,
+    ui64 upsertedCount,
+    const TVector<NKikimrScheme::TTxEventPath>& vanished)
+{
+    TEvent event;
+    event.SetEventType(NKikimrReplicationSchemeEvents::RESYNC_FINISHED);
+    *event.MutableEntity() = MakeDatabaseRef(txEvent);
+    auto& finished = *event.MutableResyncFinished();
+    finished.SetResyncId(txEvent.GetSeqNo());
+    finished.SetUpsertedCount(upsertedCount);
+    for (const auto& path : vanished) {
+        auto& entity = *finished.AddVanished();
+        entity.SetId(MakeEntityId(path.GetPathId()));
+        entity.SetPath(path.GetPath());
+    }
+    return event;
+}
+
 void FillEventHeader(TEvent& event, const TTxEvent& txEvent, ui64 schemeShardId, ui64 eventSeqNo) {
     event.MutableEventId()->SetProducerId(schemeShardId);
     event.MutableEventId()->SetSeqNo(eventSeqNo);
@@ -48,7 +88,9 @@ void FillEventHeader(TEvent& event, const TTxEvent& txEvent, ui64 schemeShardId,
     event.MutableCreatedTs()->set_seconds(createdAt.Seconds());
     event.MutableCreatedTs()->set_nanos(createdAt.NanoSecondsOfSecond());
 
-    event.MutableCreatedVersion()->SetTxId(txEvent.GetTxId());
+    if (txEvent.HasTxId()) {
+        event.MutableCreatedVersion()->SetTxId(txEvent.GetTxId());
+    }
     if (txEvent.HasPlanStep()) {
         event.MutableCreatedVersion()->SetStep(txEvent.GetPlanStep());
     }
@@ -75,6 +117,15 @@ public:
     }
 
 private:
+    struct TResyncProgress {
+        ui64 NextPathIndex = 0;
+        ui64 NextObjectIndex = 1;
+        ui64 ObjectIndexLimit = 0;
+        ui64 UpsertedCount = 0;
+        TVector<NKikimrScheme::TTxEventPath> Vanished;
+        bool IsFinished = false;
+    };
+
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
             sFunc(NActors::TEvents::TEvPoison, PassAway);
@@ -129,7 +180,8 @@ private:
     }
 
     NActors::async<void> ReadTxEvents() {
-        auto result = co_await Clients.SchemeShard->ReadTxEvents(ConfirmedSeqNo, Controls.GetSettings().ReadBatchSize);
+        auto result = co_await Clients.SchemeShard->ReadTxEvents(
+            ConfirmedSeqNo, Controls.GetSettings().ReadBatchSize, IsResyncCompleted);
         auto* batch = std::get_if<TEvTxEventsBatch>(&result);
         if (!batch) {
             const auto error = GetError(result);
@@ -144,6 +196,7 @@ private:
         switch (batch->GetStatus()) {
             case TEvTxEventsBatch::STATUS_OK:
                 ResetFailures();
+                IsResyncCompleted = false;
                 for (auto& txEvent : *batch->MutableItems()) {
                     UnconfirmedTxEvents.push_back(std::move(txEvent));
                 }
@@ -153,13 +206,120 @@ private:
                     TDuration::MilliSeconds(batch->GetRetryAfterMs()) + Controls.GetSettings().RetryInitialDelay);
                 break;
             case TEvTxEventsBatch::STATUS_RESYNC_REQUIRED:
-                YDB_LOG_ERROR("Scheme events were lost, replication of scheme changes is stopped until a full resync",
+                YDB_LOG_WARN("Scheme events were lost, all objects are published again",
                     {"confirmedSeqNo", ConfirmedSeqNo},
                     {"startSeqNo", batch->GetStartSeqNo()},
                     {"endSeqNo", batch->GetEndSeqNo()});
-                co_await PauseAfterFailure();
+                if (!co_await Resync()) {
+                    co_await PauseAfterFailure();
+                }
                 break;
         }
+    }
+
+    NActors::async<bool> Resync() {
+        IsResyncCompleted = false;
+        auto result = co_await Clients.SchemeShard->StartResync();
+        const auto* started = std::get_if<TEvTxEventResyncStarted>(&result);
+        if (!started) {
+            LogResyncFailure("Cannot start a resync", GetError(result));
+            co_return false;
+        }
+        if (started->GetStatus() != TEvTxEventsBatch::STATUS_OK) {
+            co_return false;
+        }
+
+        const auto resync = MakeResyncTxEvent(*started);
+        co_await PublishResyncEvent(
+            resync, MakeEventSeqNo(resync.GetSeqNo(), 0, NKikimrReplicationSchemeEvents::RESYNC_STARTED),
+            MakeResyncStarted(resync));
+
+        TResyncProgress progress;
+        progress.ObjectIndexLimit =
+            (started->GetNextSeqNo() - started->GetResyncSeqNo()) * NSchemeShard::MaxObjectsPerSeqNo;
+        while (!progress.IsFinished) {
+            if (!co_await PublishResyncBatch(resync, progress)) {
+                co_return false;
+            }
+        }
+
+        co_await PublishResyncEvent(
+            resync,
+            MakeEventSeqNo(
+                resync.GetSeqNo(), progress.NextObjectIndex, NKikimrReplicationSchemeEvents::RESYNC_FINISHED),
+            MakeResyncFinished(resync, progress.UpsertedCount, progress.Vanished));
+        ResetFailures();
+        ConfirmedSeqNo = started->GetNextSeqNo() - 1;
+        IsResyncCompleted = true;
+        co_return true;
+    }
+
+    NActors::async<bool> PublishResyncBatch(const TTxEvent& resync, TResyncProgress& progress) {
+        auto result = co_await Clients.SchemeShard->ReadResyncTxEvents(resync.GetSeqNo(), progress.NextPathIndex);
+        auto* batch = std::get_if<TEvResyncTxEventsBatch>(&result);
+        if (!batch) {
+            LogResyncFailure("Cannot read objects of a resync", GetError(result));
+            co_return false;
+        }
+        if (batch->GetStatus() != TEvTxEventsBatch::STATUS_OK) {
+            co_return false;
+        }
+
+        for (auto& txEvent : *batch->MutableItems()) {
+            txEvent.SetSeqNo(resync.GetSeqNo());
+            txEvent.SetIsResync(true);
+            if (!co_await PublishUpsertedObject(txEvent, progress)) {
+                co_return false;
+            }
+        }
+        progress.Vanished.insert(progress.Vanished.end(), batch->GetVanished().begin(), batch->GetVanished().end());
+        progress.NextPathIndex = batch->GetNextIndex();
+        progress.IsFinished = batch->GetFinished();
+        co_return true;
+    }
+
+    NActors::async<bool> PublishUpsertedObject(const TTxEvent& txEvent, TResyncProgress& progress) {
+        auto result = HandleTxEventOfDatabase(txEvent);
+        if (const auto* error = std::get_if<TError>(&result)) {
+            LogTxEventFailure("Cannot handle an object of a resync", txEvent, *error);
+            co_return false;
+        }
+
+        auto& handled = std::get<THandledTxEvent>(result);
+        ReportNotSupportedChanges(txEvent, handled.NotSupportedChanges);
+        if (handled.Events.empty()) {
+            co_return true;
+        }
+        if (progress.NextObjectIndex + txEvent.ObjectsSize() >= progress.ObjectIndexLimit) {
+            LogTxEventFailure("A resync has more objects than expected", txEvent, TError{
+                Ydb::StatusIds::INTERNAL_ERROR,
+                TStringBuilder() << "The limit is " << progress.ObjectIndexLimit,
+            });
+            co_return false;
+        }
+        auto numbered = NumberEvents(txEvent, std::move(handled.Events), progress.NextObjectIndex);
+        if (const auto* error = std::get_if<TError>(&numbered)) {
+            LogTxEventFailure("Cannot number events of a resync", txEvent, *error);
+            co_return false;
+        }
+        for (auto& [eventSeqNo, event] : std::get<TVector<TNumberedEvent>>(numbered)) {
+            progress.UpsertedCount += ConvertCreatedToUpserted(event);
+            co_await PublishResyncEvent(txEvent, eventSeqNo, std::move(event));
+        }
+        progress.NextObjectIndex += txEvent.ObjectsSize();
+        co_return true;
+    }
+
+    NActors::async<void> PublishResyncEvent(const TTxEvent& txEvent, ui64 eventSeqNo, TEvent event) {
+        FillEventHeader(event, txEvent, SchemeShardId, eventSeqNo);
+        co_await WriteToTopic(txEvent, eventSeqNo, event.SerializeAsString());
+    }
+
+    void LogResyncFailure(TStringBuf message, const TError& error) const {
+        YDB_LOG_ERROR(message,
+            {"confirmedSeqNo", ConfirmedSeqNo},
+            {"code", Ydb::StatusIds::StatusCode_Name(error.Code)},
+            {"message", error.Message});
     }
 
     void ReportNotSupportedChanges(const TTxEvent& txEvent, const TVector<TString>& changes) const {
@@ -224,6 +384,7 @@ private:
     ::NMonitoring::TDynamicCounters::TCounterPtr NotSupportedChanges;
     TDeque<TTxEvent> UnconfirmedTxEvents;
     ui64 ConfirmedSeqNo = 0;
+    bool IsResyncCompleted = false;
     std::optional<TBackoff> FailureBackoff;
 };
 

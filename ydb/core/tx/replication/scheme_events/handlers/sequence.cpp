@@ -85,7 +85,11 @@ THandleResult HandleSequence(const TTxEvent& txEvent) {
             if (request.HasSetVal()) {
                 SetNextValue(*created.MutableDefinition(), request.GetSetVal());
             }
-            return THandledTxEvent{.Events = {std::move(event)}};
+            THandledTxEvent handled{.Events = {std::move(event)}};
+            if (txEvent.GetIsResync()) {
+                handled.NotSupportedChanges.push_back("sequence_upserted does not carry the next value yet");
+            }
+            return handled;
         }
         case NSchemeShard::TxAlterSequence: {
             auto event = MakeSequenceEvent(*sequence, NKikimrReplicationSchemeEvents::SEQUENCE_ALTERED);

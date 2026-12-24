@@ -10,6 +10,8 @@
 
 namespace NKikimr::NSchemeShard {
 
+inline constexpr ui64 MaxObjectsPerSeqNo = 1ull << 18;
+
 struct TTxEventLogSettings {
     ui64 MaxEntries = 100000;
     ui64 MaxBytes = 512ull << 20;
@@ -57,6 +59,7 @@ public:
     void ReopenAfterOverflow();
     void Activate();
     bool SkipTxEvent();
+    ui64 StartResync(ui64 maxObjectCount);
     void RequireResync();
     void ReportResyncPosition();
     void CompleteResync();
