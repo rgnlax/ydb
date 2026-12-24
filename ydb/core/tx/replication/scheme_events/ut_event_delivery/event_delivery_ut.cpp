@@ -1,9 +1,11 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/protos/base.pb.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/replication/scheme_events/replication_source/replication_source.h>
 #include <ydb/core/tx/replication/scheme_events/replication_source/scheme_events_sender.h>
 #include <ydb/core/tx/replication/scheme_events/proto/scheme_events.pb.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/public/api/protos/ydb_value.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
@@ -114,7 +116,7 @@ public:
             topicWriter = std::make_shared<TRefusingTopicWriter>(topicWriter, *refusedType);
         }
         ReplicationSourceActor = runtime.Register(CreateReplicationSource(SchemeShardId, Database, {
-            .SchemeShard = std::make_shared<TSchemeShardClient>(SchemeShardId),
+            .SchemeShard = std::make_shared<TSchemeShardClient>(SchemeShardId, Database),
             .TopicWriter = topicWriter,
         }));
     }
@@ -312,6 +314,76 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         const auto events = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::TABLE_DROPPED);
         UNIT_ASSERT_VALUES_EQUAL(events.size(), 3u);
         UNIT_ASSERT_VALUES_EQUAL(events[2].GetTableDropped().GetName(), "orders");
+    }
+
+    Y_UNIT_TEST(ShouldDeliverChangefeedAndIndexEventsWhenTableIsAltered) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+        stand.ExecuteSchemeQuery(CreateIndexedTableQuery);
+
+        // when
+        stand.ExecuteSchemeQuery("ALTER TABLE orders ADD CHANGEFEED changes WITH (MODE = 'UPDATES', FORMAT = 'JSON')");
+        stand.ExecuteSchemeQuery("ALTER TABLE orders DROP CHANGEFEED changes");
+        stand.ExecuteSchemeQuery("ALTER TABLE orders DROP INDEX by_name");
+
+        // then
+        const auto events = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 5u);
+        UNIT_ASSERT_VALUES_EQUAL(events[2].GetChangefeedCreated().GetName(), "changes");
+        UNIT_ASSERT(events[2].GetChangefeedCreated().GetDefinition().GetEnabled());
+        UNIT_ASSERT_VALUES_EQUAL(events[2].GetChangefeedCreated().GetTable().GetId(), events[0].GetEntity().GetId());
+        UNIT_ASSERT_VALUES_EQUAL(events[3].GetChangefeedDropped().GetName(), "changes");
+        UNIT_ASSERT_VALUES_EQUAL(events[4].GetIndexDropped().GetName(), "by_name");
+        UNIT_ASSERT(events[4].GetIndexDropped().GetIndexType() == NKikimrSchemeOp::EIndexTypeGlobal);
+    }
+
+    Y_UNIT_TEST(ShouldDeliverEveryChangeWhenTableIsAlteredTruncatedAndRenamed) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+        stand.ExecuteSchemeQuery(CreateIndexedTableQuery);
+
+        // when
+        stand.ExecuteSchemeQuery("ALTER TABLE orders ADD COLUMN amount Int32");
+        stand.ExecuteSchemeQuery("ALTER TABLE orders ADD COLUMN price Int32 DEFAULT 5");
+        stand.ExecuteSchemeQuery("TRUNCATE TABLE orders");
+        stand.ExecuteSchemeQuery("ALTER TABLE orders RENAME TO archive");
+
+        // then
+        const auto moved = stand.WaitForEvents("archive", NKikimrReplicationSchemeEvents::TABLE_MOVED);
+        const auto events = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::TABLE_TRUNCATED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 5u);
+        UNIT_ASSERT_VALUES_EQUAL(events[2].GetTableAltered().GetChanges().GetAddedColumns(0).GetName(), "amount");
+        const auto& constraints = events[3].GetColumnConstraintsChanged().GetChanges();
+        UNIT_ASSERT(constraints.GetBackfill());
+        UNIT_ASSERT_VALUES_EQUAL(constraints.GetColumns(0).GetName(), "price");
+        UNIT_ASSERT_VALUES_EQUAL(constraints.GetColumns(0).GetDefaultFromLiteral().value().int32_value(), 5);
+        UNIT_ASSERT(events[4].HasTableTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(moved.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(moved[0].GetTableMoved().GetPreviousTable().GetId(), events[0].GetEntity().GetId());
+    }
+
+    Y_UNIT_TEST(ShouldDeliverViewAndTopicEvents) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+
+        // when
+        stand.ExecuteSchemeQuery("CREATE VIEW report WITH (security_invoker = TRUE) AS SELECT 1");
+        stand.ExecuteSchemeQuery("DROP VIEW report");
+        stand.ExecuteSchemeQuery("CREATE TOPIC inbox (CONSUMER reader)");
+        stand.ExecuteSchemeQuery("ALTER TOPIC inbox SET (retention_period = Interval('PT1H'))");
+        stand.ExecuteSchemeQuery("DROP TOPIC inbox");
+
+        // then
+        const auto views = stand.WaitForEvents("report", NKikimrReplicationSchemeEvents::VIEW_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(views.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(views[0].GetViewCreated().GetDefinition().GetQueryText(), "SELECT 1");
+        const auto topics = stand.WaitForEvents("inbox", NKikimrReplicationSchemeEvents::TOPIC_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(topics.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(topics[0].GetTopicCreated().GetDefinition().ConsumersSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(topics[1].GetTopicAltered().GetChanges().GetLifetimeSeconds(), 3600);
     }
 
     Y_UNIT_TEST(ShouldDeliverEventsWhenSchemeShardStartsSender) {

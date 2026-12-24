@@ -1,20 +1,10 @@
 #include "mocks.h"
 
-#include <ydb/core/tx/replication/scheme_events/dispatcher.h>
-
 namespace NKikimr::NReplication::NSchemeEvents {
 
 using namespace NTesting;
 
 namespace {
-
-THandledTxEvent HandleSuccessfully(const NKikimrScheme::TTxEvent& txEvent) {
-    auto result = HandleTxEvent(txEvent);
-    if (const auto* error = std::get_if<TError>(&result)) {
-        UNIT_FAIL(error->Message);
-    }
-    return std::get<THandledTxEvent>(std::move(result));
-}
 
 void AssertUnsupported(const NKikimrScheme::TTxEvent& txEvent) {
     const auto result = HandleTxEvent(txEvent);
@@ -48,6 +38,19 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         UNIT_ASSERT_VALUES_EQUAL(created.GetDatabase().GetPath(), "/Root");
         UNIT_ASSERT_VALUES_EQUAL(created.GetDefinition().GetProperties().size(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(created.GetDefinition().GetProperties().at("concurrent_query_limit"), "5");
+    }
+
+    Y_UNIT_TEST(ShouldPublishNothingWhenDefaultResourcePoolIsCreated) {
+        // given
+        auto txEvent = MakeCreatePoolTxEvent(7);
+        txEvent.MutableObjects(0)->SetPath("/Root/.metadata/workload_manager/pools/default");
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
     }
 
     Y_UNIT_TEST(ShouldPublishOnlyRequestedPropertiesWhenResourcePoolIsAltered) {
@@ -124,8 +127,9 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(handled.NotSupportedChanges.size(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events[1].GetColumnConstraintsChanged().GetChanges().ColumnsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(handled.NotSupportedChanges.size(), 3u);
     }
 
     Y_UNIT_TEST(ShouldReportNothingWhenOnlyServiceTablesAreCopied) {
@@ -143,16 +147,49 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         UNIT_ASSERT(handled.NotSupportedChanges.empty());
     }
 
-    Y_UNIT_TEST(ShouldReportNotSupportedWhenUserTableIsCopied) {
+    Y_UNIT_TEST(ShouldPublishNeitherReplicaNorItsDirectories) {
         // given
-        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables);
-        AddObject(txEvent, 42, TablePath, NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxCopyTable);
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateTable);
+        AddObject(txEvent, 41, "/Root/dir", NKikimrSchemeOp::EPathTypeDir, NSchemeShard::TxMkDir);
+        AddObject(txEvent, 42, "/Root/dir/replica", NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxCreateTable)
+            .SetIsServiceTable(true);
 
         // when
         const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(handled.NotSupportedChanges.size(), 1u);
+        UNIT_ASSERT(handled.Events.empty());
+    }
+
+    Y_UNIT_TEST(ShouldPublishNothingWhenServiceTableOfDatabaseIsCreated) {
+        // given
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateTable);
+        AddObject(txEvent, 41, "/Root/.metadata", NKikimrSchemeOp::EPathTypeDir, NSchemeShard::TxMkDir);
+        AddObject(
+            txEvent, 42, "/Root/.metadata/statistics", NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxCreateTable);
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
+    }
+
+    Y_UNIT_TEST(ShouldPublishTableWhenUserTableIsCopied) {
+        // given
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables);
+        DescribeIndexedTable(AddObject(
+            txEvent, 42, TablePath, NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxCopyTable));
+        AddIndexObjects(txEvent, NSchemeShard::TxCreateTableIndex, NSchemeShard::TxCopyTable);
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 2u);
+        UNIT_ASSERT(handled.Events[0].HasTableCreated());
+        UNIT_ASSERT(handled.Events[1].HasIndexCreated());
     }
 
     Y_UNIT_TEST(ShouldPublishNothingWhenBackupTableIsDropped) {
@@ -181,7 +218,7 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         UNIT_ASSERT(handled.Events.empty());
     }
 
-    Y_UNIT_TEST(ShouldReportDirectoryWhenItIsCreatedWithTable) {
+    Y_UNIT_TEST(ShouldPublishDirectoryWhenItIsCreatedWithTable) {
         // given
         auto txEvent = MakeCreateIndexedTableTxEvent(7);
         AddObject(txEvent, 41, "/Root/dir", NKikimrSchemeOp::EPathTypeDir, NSchemeShard::TxMkDir);
@@ -190,8 +227,9 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(handled.NotSupportedChanges.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 3u);
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events[2].GetDirectoryCreated().GetName(), "dir");
     }
 
     Y_UNIT_TEST(ShouldPublishOneEventWhenIndexedTableIsDropped) {
@@ -239,9 +277,11 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         UNIT_ASSERT(handled.NotSupportedChanges.empty());
     }
 
-    Y_UNIT_TEST(ShouldReportNotSupportedWhenColumnBuildIsApplied) {
+    Y_UNIT_TEST(ShouldReportNotSupportedWhenAppliedBuildDoesNotNameColumn) {
         // given
-        const auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
+        DescribeIndexedTable(AddObject(
+            txEvent, 42, TablePath, NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxFinalizeBuildIndex));
 
         // when
         const auto handled = HandleSuccessfully(txEvent);
@@ -249,28 +289,6 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         // then
         UNIT_ASSERT(handled.Events.empty());
         UNIT_ASSERT_VALUES_EQUAL(handled.NotSupportedChanges.size(), 1u);
-    }
-
-    Y_UNIT_TEST(ShouldReportDifferentReasonsWhenTableIsMovedAndCreatedFromQuery) {
-        // given
-        auto moved = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpMoveTable);
-        AddObject(moved, 45, TablePath, NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxMoveTable)
-            .SetSourcePath("/Root/old_orders");
-        auto createdFromQuery = MakeTxEvent(8, NKikimrSchemeOp::ESchemeOpMoveTable);
-        AddObject(createdFromQuery, 45, TablePath, NKikimrSchemeOp::EPathTypeTable, NSchemeShard::TxMoveTable)
-            .SetSourcePath("/Root/.tmp/sessions/session/Root/orders");
-
-        // when
-        const auto handledMoved = HandleSuccessfully(moved);
-        const auto handledCreatedFromQuery = HandleSuccessfully(createdFromQuery);
-
-        // then
-        UNIT_ASSERT(handledMoved.Events.empty());
-        UNIT_ASSERT(handledCreatedFromQuery.Events.empty());
-        UNIT_ASSERT_VALUES_EQUAL(handledMoved.NotSupportedChanges.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(handledCreatedFromQuery.NotSupportedChanges.size(), 1u);
-        UNIT_ASSERT_VALUES_UNEQUAL(
-            handledMoved.NotSupportedChanges[0], handledCreatedFromQuery.NotSupportedChanges[0]);
     }
 
     Y_UNIT_TEST(ShouldPublishNothingWhenOperationIsAborted) {
@@ -299,9 +317,9 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         UNIT_ASSERT(handled.NotSupportedChanges.empty());
     }
 
-    Y_UNIT_TEST(ShouldReportNotSupportedWhenViewIsCreated) {
+    Y_UNIT_TEST(ShouldReportNotSupportedWhenColumnTableIsCreated) {
         // given
-        const auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView);
+        const auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateColumnTable);
 
         // when
         const auto handled = HandleSuccessfully(txEvent);
@@ -313,7 +331,7 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
 
     Y_UNIT_TEST(ShouldFailWhenOperationTypeIsUnknown) {
         // given
-        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView);
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateColumnTable);
 
         // when
         txEvent.SetOperationType(100500);
@@ -324,7 +342,7 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
 
     Y_UNIT_TEST(ShouldFailWhenOperationTypeIsAbsent) {
         // given
-        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView);
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateColumnTable);
 
         // when
         txEvent.ClearOperationType();

@@ -32,7 +32,7 @@ public:
             .ProducerId = TStringBuilder() << "schemeshard-" << SchemeShardId,
         }));
         ReplicationSourceActor = Register(CreateReplicationSource(SchemeShardId, Database, {
-            .SchemeShard = std::make_shared<TSchemeShardClient>(JournalTabletId),
+            .SchemeShard = std::make_shared<TSchemeShardClient>(JournalTabletId, Database),
             .TopicWriter = std::make_shared<TTopicWriterClient>(TopicWriterActor),
         }));
         Become(&TThis::StateWork);

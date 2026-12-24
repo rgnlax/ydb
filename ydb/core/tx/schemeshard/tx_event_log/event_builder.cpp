@@ -3,12 +3,14 @@
 #include "sensitive_fields.h"
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_describer.h>
 #include <ydb/core/tx/schemeshard/schemeshard_tx_infly.h>
 
+#include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 
 #include <optional>
@@ -17,6 +19,8 @@
 namespace NKikimr::NSchemeShard {
 
 namespace {
+
+constexpr TStringBuf ContinuousBackupStreamSuffix = "_continuousBackupImpl";
 
 bool IsDirectoryLike(const TPathElement& path) {
     return path.IsDirectory() || path.IsDomainRoot();
@@ -39,6 +43,25 @@ bool IsOperationAborted(const TOperation& operation, TSchemeShard& schemeShard) 
 
 bool IsServiceTable(TPathId pathId, const TSchemeShard& schemeShard) {
     return schemeShard.IsBackupTable(pathId) || schemeShard.PathsById.at(pathId)->IsAsyncReplica;
+}
+
+bool IsReplicaObject(TPathId pathId, const TSchemeShard& schemeShard) {
+    if (const auto* topic = schemeShard.Topics.FindPtr(pathId)) {
+        const auto config = (*topic)->GetTabletConfig();
+        return config.GetPartitionConfig().HasMirrorFrom() || !config.GetReplicationSourceConsumer().empty();
+    }
+    const auto* secret = schemeShard.Secrets.FindPtr(pathId);
+    return secret && (*secret)->GetMode() == NKikimrSchemeOp::TSecretDescription::READ_ONLY;
+}
+
+bool IsServiceStream(const TPathElement& path) {
+    return path.IsCdcStream()
+        && (path.AsyncReplication.IsDefined() || path.Name.EndsWith(ContinuousBackupStreamSuffix));
+}
+
+std::optional<NKikimrSchemeOp::EIndexType> FindIndexType(TPathId pathId, const TSchemeShard& schemeShard) {
+    const auto* index = schemeShard.Indexes.FindPtr(pathId);
+    return index ? std::make_optional((*index)->Type) : std::nullopt;
 }
 
 bool IsInsideAnyOf(TPathId pathId, const THashSet<TPathId>& containers, const TSchemeShard& schemeShard) {
@@ -160,8 +183,18 @@ NKikimrScheme::TTxEventRequest BuildTxEventRequest(
     for (const auto partId : partIds) {
         request.AddPartIds(partId);
         const auto* txState = schemeShard.FindTx(TOperationId(txId, partId));
-        if (txState && txState->TxType == TxDropTable && IsServiceTable(txState->TargetPathId, schemeShard)) {
-            request.AddDroppedServiceTablePartIds(partId);
+        if (txState && IsDrop(txState->TxType)
+            && (IsServiceTable(txState->TargetPathId, schemeShard)
+                || IsReplicaObject(txState->TargetPathId, schemeShard)))
+        {
+            request.AddDroppedServicePartIds(partId);
+        }
+        if (txState && txState->TxType == TxDropTableIndex) {
+            if (const auto type = FindIndexType(txState->TargetPathId, schemeShard)) {
+                auto& index = *request.AddDroppedIndexes();
+                index.SetPartId(partId);
+                index.SetType(*type);
+            }
         }
     }
     return request;
@@ -175,8 +208,12 @@ std::optional<NKikimrScheme::TTxEvent> BuildTxEvent(
     const TActorContext& ctx)
 {
     const auto txId = operation.TxId;
-    const THashSet<TSubTxId> droppedServiceTablePartIds(
-        request.GetDroppedServiceTablePartIds().begin(), request.GetDroppedServiceTablePartIds().end());
+    const THashSet<TSubTxId> droppedServicePartIds(
+        request.GetDroppedServicePartIds().begin(), request.GetDroppedServicePartIds().end());
+    THashMap<TSubTxId, NKikimrSchemeOp::EIndexType> droppedIndexTypes;
+    for (const auto& index : request.GetDroppedIndexes()) {
+        droppedIndexTypes.emplace(index.GetPartId(), index.GetType());
+    }
 
     NKikimrScheme::TTxEvent event;
     event.SetTxId(ui64(txId));
@@ -199,8 +236,19 @@ std::optional<NKikimrScheme::TTxEvent> BuildTxEvent(
         }
         auto& object = *event.AddObjects();
         object = BuildObject(*txState, schemeShard);
-        if (droppedServiceTablePartIds.contains(partId) || IsServiceTable(txState->TargetPathId, schemeShard)) {
+        const bool isDroppedService = droppedServicePartIds.contains(partId);
+        if (IsServiceTable(txState->TargetPathId, schemeShard) || (isDroppedService && (*path)->IsTable())) {
             object.SetIsServiceTable(true);
+        } else if (IsReplicaObject(txState->TargetPathId, schemeShard) || isDroppedService) {
+            object.SetIsServiceObject(true);
+        }
+        if (IsServiceStream(**path)) {
+            object.SetIsServiceStream(true);
+        }
+        if (const auto* droppedType = droppedIndexTypes.FindPtr(partId)) {
+            object.SetIndexType(*droppedType);
+        } else if (const auto type = FindIndexType(txState->TargetPathId, schemeShard)) {
+            object.SetIndexType(*type);
         }
     }
 

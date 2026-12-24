@@ -1,7 +1,5 @@
 #include "mocks.h"
 
-#include <ydb/core/tx/replication/scheme_events/dispatcher.h>
-
 namespace NKikimr::NReplication::NSchemeEvents {
 
 using namespace NTesting;
@@ -9,9 +7,7 @@ using namespace NTesting;
 namespace {
 
 TVector<NKikimrReplicationSchemeEvents::TEvent> MakeEvents(const NKikimrScheme::TTxEvent& txEvent) {
-    auto result = HandleTxEvent(txEvent);
-    UNIT_ASSERT(std::holds_alternative<THandledTxEvent>(result));
-    return std::get<THandledTxEvent>(std::move(result)).Events;
+    return HandleSuccessfully(txEvent).Events;
 }
 
 TVector<ui64> GetSeqNos(const TNumberEventsResult& result) {

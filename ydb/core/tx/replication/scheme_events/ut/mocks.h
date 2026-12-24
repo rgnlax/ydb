@@ -4,6 +4,7 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme/protos/pathid.pb.h>
 #include <ydb/core/tx/replication/scheme_events/clients/schemeshard.h>
+#include <ydb/core/tx/replication/scheme_events/dispatcher.h>
 #include <ydb/core/tx/replication/scheme_events/proto/scheme_events.pb.h>
 #include <ydb/core/tx/replication/scheme_events/replication_source/event_numbering.h>
 #include <ydb/core/tx/replication/scheme_events/replication_source/topic_writer.h>
@@ -172,6 +173,14 @@ inline NKikimrScheme::TTxEvent MakeCreateIndexedTableTxEvent(ui64 seqNo) {
     DescribeIndexedTable(table);
     AddIndexObjects(txEvent, NSchemeShard::TxCreateTableIndex, NSchemeShard::TxCreateTable);
     return txEvent;
+}
+
+inline THandledTxEvent HandleSuccessfully(const NKikimrScheme::TTxEvent& txEvent) {
+    auto result = HandleTxEvent(txEvent);
+    if (const auto* error = std::get_if<TError>(&result)) {
+        UNIT_FAIL(error->Message);
+    }
+    return std::get<THandledTxEvent>(std::move(result));
 }
 
 inline TError MakeUnavailable() {

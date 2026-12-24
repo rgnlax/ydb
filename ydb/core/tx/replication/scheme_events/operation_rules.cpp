@@ -1,7 +1,20 @@
 #include "operation_rules.h"
 
+#include <ydb/core/tx/replication/scheme_events/handlers/changefeed.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/coordination_node.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/directory.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/external_data_source.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/external_table.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/index.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/replication.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/resource_pool.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/secret.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/sequence.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/streaming_query.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/table.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/table_alter.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/topic.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/view.h>
 #include <ydb/core/tx/schemeshard/generated/operation_registry.h>
 
 #include <util/generic/algorithm.h>
@@ -27,30 +40,54 @@ constexpr TOperationRule Skip(NKikimrSchemeOp::EOperationType type, const char* 
 constexpr TOperationRule OperationRules[] = {
     Publish(NKikimrSchemeOp::ESchemeOpCreateTable, &HandleCreateTable),
     Publish(NKikimrSchemeOp::ESchemeOpCreateIndexedTable, &HandleCreateTable),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterTable, &HandleAlterTable),
+    Publish(NKikimrSchemeOp::ESchemeOpTruncateTable, &HandleTruncateTable),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables, &HandleCreateTable),
     Publish(NKikimrSchemeOp::ESchemeOpDropTable, &HandleDropTable),
     Publish(NKikimrSchemeOp::ESchemeOpMoveTable, &HandleMoveTable),
     Publish(NKikimrSchemeOp::ESchemeOpApplyIndexBuild, &HandleApplyIndexBuild),
+    Publish(NKikimrSchemeOp::ESchemeOpMoveIndex, &HandleMoveIndex),
+    Publish(NKikimrSchemeOp::ESchemeOpDropIndex, &HandleDropIndex),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateCdcStream, &HandleCreateChangefeed),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterCdcStream, &HandleAlterChangefeed),
+    Publish(NKikimrSchemeOp::ESchemeOpDropCdcStream, &HandleDropChangefeed),
+    Publish(NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup, &HandleTopic),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup, &HandleTopic),
+    Publish(NKikimrSchemeOp::ESchemeOpDropPersQueueGroup, &HandleTopic),
     Publish(NKikimrSchemeOp::ESchemeOpCreateResourcePool, &HandleCreateResourcePool),
     Publish(NKikimrSchemeOp::ESchemeOpAlterResourcePool, &HandleAlterResourcePool),
     Publish(NKikimrSchemeOp::ESchemeOpDropResourcePool, &HandleDropResourcePool),
+    Publish(NKikimrSchemeOp::ESchemeOpMkDir, &HandleOnlyDirectories),
+    Publish(NKikimrSchemeOp::ESchemeOpRmDir, &HandleRemoveDirectory),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateSequence, &HandleSequence),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterSequence, &HandleSequence),
+    Publish(NKikimrSchemeOp::ESchemeOpDropSequence, &HandleSequence),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateKesus, &HandleCoordinationNode),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterKesus, &HandleCoordinationNode),
+    Publish(NKikimrSchemeOp::ESchemeOpDropKesus, &HandleCoordinationNode),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateReplication, &HandleCreateReplication),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterReplication, &HandleAlterReplication),
+    Publish(NKikimrSchemeOp::ESchemeOpDropReplication, &HandleDropReplication),
+    Publish(NKikimrSchemeOp::ESchemeOpDropReplicationCascade, &HandleDropReplication),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateTransfer, &HandleCreateTransfer),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterTransfer, &HandleAlterTransfer),
+    Publish(NKikimrSchemeOp::ESchemeOpDropTransfer, &HandleDropTransfer),
+    Publish(NKikimrSchemeOp::ESchemeOpDropTransferCascade, &HandleDropTransfer),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateExternalTable, &HandleExternalTable),
+    Publish(NKikimrSchemeOp::ESchemeOpDropExternalTable, &HandleExternalTable),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateExternalDataSource, &HandleExternalDataSource),
+    Publish(NKikimrSchemeOp::ESchemeOpDropExternalDataSource, &HandleExternalDataSource),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateView, &HandleView),
+    Publish(NKikimrSchemeOp::ESchemeOpDropView, &HandleView),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateSecret, &HandleSecret),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterSecret, &HandleSecret),
+    Publish(NKikimrSchemeOp::ESchemeOpDropSecret, &HandleSecret),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateStreamingQuery, &HandleStreamingQuery),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterStreamingQuery, &HandleStreamingQuery),
+    Publish(NKikimrSchemeOp::ESchemeOpDropStreamingQuery, &HandleStreamingQuery),
 
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterTable,
-        "table_altered, column_constraints_changed, index_altered are not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpTruncateTable, "table_truncated is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables,
-        "table_created is not published yet for copies"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpRestoreBackupCollection,
         "table_created is not published yet for restored tables"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropIndex, "index_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpMoveIndex, "index_renamed, index_dropped are not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateCdcStream, "changefeed_created is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterCdcStream, "changefeed_altered is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropCdcStream, "changefeed_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup, "topic_created is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup, "topic_altered is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropPersQueueGroup, "topic_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpMkDir, "directory_created is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpRmDir, "directory_dropped is not published yet"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpModifyACL, "grants_altered, owner_altered are not published yet"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterLogin, "events of users and groups are not published yet"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterUserAttributes, "user_attributes_altered is not published yet"),
@@ -68,37 +105,6 @@ constexpr TOperationRule OperationRules[] = {
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateColumnTable, "column_table_created is not published yet"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterColumnTable, "column_table_altered is not published yet"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropColumnTable, "column_table_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateSequence, "sequence_created is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterSequence, "sequence_altered is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropSequence, "sequence_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateKesus, "coordination_node_created is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterKesus, "coordination_node_altered is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropKesus, "coordination_node_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateReplication, "async_replication_created is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterReplication, "async_replication_altered is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropReplication, "async_replication_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropReplicationCascade,
-        "async_replication_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateTransfer, "transfer_created is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterTransfer, "transfer_altered is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropTransfer, "transfer_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropTransferCascade, "transfer_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateExternalTable,
-        "external_table_created, external_table_altered are not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropExternalTable, "external_table_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateExternalDataSource,
-        "external_data_source_created, external_data_source_altered are not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropExternalDataSource,
-        "external_data_source_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateView, "view_created is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropView, "view_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateSecret, "secret_created, secret_altered are not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterSecret, "secret_altered is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropSecret, "secret_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateStreamingQuery,
-        "streaming_query_created, streaming_query_altered are not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterStreamingQuery, "streaming_query_altered is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropStreamingQuery, "streaming_query_dropped is not published yet"),
 
     Skip(NKikimrSchemeOp::ESchemeOpCreateTableIndex, "a part of another operation"),
     Skip(NKikimrSchemeOp::ESchemeOpDropTableIndex, "a part of another operation"),

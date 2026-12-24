@@ -299,6 +299,41 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
             GetEventObject(event, "/MyRoot/NewTable").GetDescription().GetTable().GetName(), "NewTable");
     }
 
+    Y_UNIT_TEST(ShouldRecordDifferentObjectsWhenTableIsMovedOverAnother) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        CreateTable(runtime, ++txId, "/MyRoot", "Old");
+        env.TestWaitNotification(runtime, txId);
+        CreateTable(runtime, ++txId, "/MyRoot", "New");
+        env.TestWaitNotification(runtime, txId);
+        const ui64 oldPathId = DescribePath(runtime, "/MyRoot/Old").GetPathDescription().GetSelf().GetPathId();
+
+        // when
+        ++txId;
+        AsyncSend(runtime, TTestTxConfig::SchemeShard, CombineSchemeTransactions({
+            DropTableRequest(txId, "/MyRoot", "Old"),
+            MoveTableRequest(txId, "/MyRoot/New", "/MyRoot/Old"),
+        }));
+        TestModificationResult(runtime, txId);
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto events = FindEvents(ReadRecordedEvents(runtime), txId);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2u);
+        const auto& dropped = GetEventObject(events[0], "/MyRoot/Old");
+        const auto& moved = GetEventObject(events[1], "/MyRoot/Old");
+        UNIT_ASSERT_VALUES_EQUAL(dropped.GetTxType(), static_cast<ui32>(ETxType::TxDropTable));
+        UNIT_ASSERT_VALUES_EQUAL(dropped.GetPathId().GetLocalId(), oldPathId);
+        UNIT_ASSERT_VALUES_EQUAL(moved.GetTxType(), static_cast<ui32>(ETxType::TxMoveTable));
+        UNIT_ASSERT_VALUES_UNEQUAL(moved.GetPathId().GetLocalId(), oldPathId);
+        UNIT_ASSERT_VALUES_EQUAL(moved.GetSourcePath(), "/MyRoot/New");
+        UNIT_ASSERT(!events[0].GetAborted());
+        UNIT_ASSERT(!events[1].GetAborted());
+    }
+
     Y_UNIT_TEST(ShouldRecordPathWithoutDescriptionWhenTableIsDropped) {
         // given
         TTestBasicRuntime runtime;
@@ -403,6 +438,98 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         // then
         const auto dropped = GetSingleEvent(ReadRecordedEvents(runtime), txId);
         UNIT_ASSERT(!GetEventObject(dropped, "/MyRoot/Table").GetIsServiceTable());
+    }
+
+    Y_UNIT_TEST(ShouldMarkServiceObjectWhenReplicatedTopicIsCreatedAndDropped) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+
+        // when
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replica"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {
+                PartitionConfig { LifetimeSeconds: 10 }
+                ReplicationSourceConsumer: "replication"
+            }
+        )");
+        const ui64 createTxId = txId;
+        env.TestWaitNotification(runtime, createTxId);
+        TestDropPQGroup(runtime, ++txId, "/MyRoot", "Replica");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto batch = ReadRecordedEvents(runtime);
+        UNIT_ASSERT(GetEventObject(GetSingleEvent(batch, createTxId), "/MyRoot/Replica").GetIsServiceObject());
+        UNIT_ASSERT(GetEventObject(GetSingleEvent(batch, txId), "/MyRoot/Replica").GetIsServiceObject());
+    }
+
+    Y_UNIT_TEST(ShouldRecordTypeOfIndexWhenIndexIsDropped) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        CreateIndexedTable(runtime, ++txId, "Table");
+        const ui64 createTxId = txId;
+        env.TestWaitNotification(runtime, createTxId);
+
+        // when
+        TestDropTableIndex(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            IndexName: "Idx"
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto batch = ReadRecordedEvents(runtime);
+        const auto created = GetSingleEvent(batch, createTxId);
+        const auto dropped = GetSingleEvent(batch, txId);
+        UNIT_ASSERT(GetEventObject(created, "/MyRoot/Table/Idx").GetIndexType() == NKikimrSchemeOp::EIndexTypeGlobal);
+        UNIT_ASSERT(GetEventObject(dropped, "/MyRoot/Table/Idx").HasIndexType());
+        UNIT_ASSERT(GetEventObject(dropped, "/MyRoot/Table/Idx").GetIndexType() == NKikimrSchemeOp::EIndexTypeGlobal);
+    }
+
+    Y_UNIT_TEST(ShouldMarkServiceStreamWhenItBelongsToReplication) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        CreateTable(runtime, ++txId, "/MyRoot", "Table");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+              Name: "Service"
+              Mode: ECdcStreamModeUpdate
+              Format: ECdcStreamFormatJson
+              UserAttributes { Key: "__async_replication" Value: "{\"id\":\"id\", \"path\":\"path\"}" }
+            }
+        )");
+        const ui64 serviceTxId = txId;
+        env.TestWaitNotification(runtime, serviceTxId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription { Name: "User" Mode: ECdcStreamModeUpdate Format: ECdcStreamFormatJson }
+        )");
+        const ui64 userTxId = txId;
+        env.TestWaitNotification(runtime, userTxId);
+
+        // then
+        const auto batch = ReadRecordedEvents(runtime);
+        const auto service = GetSingleEvent(batch, serviceTxId);
+        const auto user = GetSingleEvent(batch, userTxId);
+        UNIT_ASSERT(GetEventObject(service, "/MyRoot/Table/Service").GetIsServiceStream());
+        UNIT_ASSERT(!GetEventObject(user, "/MyRoot/Table/User").GetIsServiceStream());
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetEventObject(user, "/MyRoot/Table").GetDescription().GetTable().CdcStreamsSize(), 2u);
     }
 
     Y_UNIT_TEST(ShouldKeepOnlyNewValuesInRequestWhenResourcePoolIsAltered) {

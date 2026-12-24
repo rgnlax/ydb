@@ -1,15 +1,13 @@
+#include "column_constraints.h"
+#include "index.h"
 #include "table.h"
+#include "table_settings.h"
 
-#include <ydb/core/base/table_index.h>
-#include <ydb/core/protos/compaction.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
-#include <ydb/core/protos/follower_group.pb.h>
-#include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/core/scheme/protos/pathid.pb.h>
 #include <ydb/core/tx/replication/scheme_events/tx_event_objects.h>
 
 #include <util/generic/algorithm.h>
-#include <util/string/builder.h>
 
 namespace NKikimr::NReplication::NSchemeEvents {
 
@@ -18,15 +16,6 @@ namespace {
 using NKikimrReplicationSchemeEvents::TEvent;
 using NKikimrScheme::TTxEvent;
 using NKikimrScheme::TTxEventObject;
-
-constexpr TStringBuf RebuiltIndexPrefix = "__ydb_rebuild_";
-
-bool IsMainTable(const TTxEvent& txEvent, const TTxEventObject& object) {
-    return object.GetPathType() == NKikimrSchemeOp::EPathTypeTable
-        && object.GetParentPathType() != NKikimrSchemeOp::EPathTypeTableIndex
-        && !object.GetIsServiceTable()
-        && !IsTemporaryPath(txEvent, object.GetPath());
-}
 
 bool IsCreatedTable(const TTxEventObject& object) {
     return HasTxType(object, NSchemeShard::TxCreateTable) || HasTxType(object, NSchemeShard::TxCopyTable);
@@ -44,9 +33,6 @@ TVector<TString> FindNotSupportedParts(const NKikimrSchemeOp::TTableDescription&
     };
 
     TVector<TString> parts;
-    if (hasColumnWith(NKikimrSchemeOp::TColumnDescription::kDefaultFromLiteral)) {
-        parts.push_back("table_created does not carry DEFAULT of columns yet");
-    }
     if (hasColumnWith(NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence)) {
         parts.push_back("table_created does not carry sequences of columns yet");
     }
@@ -65,65 +51,8 @@ TVector<TString> FindNotSupportedParts(const NKikimrSchemeOp::TTableDescription&
     return parts;
 }
 
-NKikimrSchemeOp::TTableDescription MakeIndexImplTableDescription(const NKikimrSchemeOp::TTableDescription& source) {
-    auto description = source;
-    for (auto& family : *description.MutablePartitionConfig()->MutableColumnFamilies()) {
-        family.ClearRoom();
-        family.ClearIsNamedTier();
-    }
-    return description;
-}
-
-TError MakeNoDescriptionError(const TTxEvent& txEvent, const TTxEventObject& table) {
-    return {
-        Ydb::StatusIds::INTERNAL_ERROR,
-        TStringBuilder() << "Tx event " << txEvent.GetSeqNo() << " does not describe table " << table.GetPath(),
-    };
-}
-
-NKikimrReplicationSchemeEvents::TTableSettings MakeTableSettings(const NKikimrSchemeOp::TTableDescription& table) {
-    NKikimrReplicationSchemeEvents::TTableSettings settings;
-    const auto& config = table.GetPartitionConfig();
-    if (config.HasPartitioningPolicy()) {
-        *settings.MutablePartitioningPolicy() = config.GetPartitioningPolicy();
-    }
-    if (config.HasEnableFilterByKey()) {
-        settings.SetEnableFilterByKey(config.GetEnableFilterByKey());
-    }
-    if (config.HasFollowerCount()) {
-        settings.SetFollowerCount(config.GetFollowerCount());
-    }
-    if (config.HasCrossDataCenterFollowerCount()) {
-        settings.SetCrossDataCenterFollowerCount(config.GetCrossDataCenterFollowerCount());
-    }
-    *settings.MutableFollowerGroups() = config.GetFollowerGroups();
-    for (const auto& family : config.GetColumnFamilies()) {
-        auto& columnFamily = *settings.AddColumnFamilies();
-        columnFamily = family;
-        columnFamily.ClearRoom();
-        columnFamily.ClearIsNamedTier();
-    }
-    if (config.HasCompactionPolicy()) {
-        *settings.MutableCompactionPolicy() = config.GetCompactionPolicy();
-    }
-    if (table.HasTTLSettings()) {
-        *settings.MutableTTLSettings() = table.GetTTLSettings();
-    }
-    if (table.HasDetailedMetricsSettings()) {
-        *settings.MutableDetailedMetricsSettings() = table.GetDetailedMetricsSettings();
-    }
-    return settings;
-}
-
-TEvent MakeTableCreated(const TTxEventObject& object) {
-    TEvent event;
-    event.SetEventType(NKikimrReplicationSchemeEvents::TABLE_CREATED);
-    *event.MutableEntity() = MakeEntityRef(object, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
-
-    const auto& table = object.GetDescription().GetTable();
-    auto& created = *event.MutableTableCreated();
-    created.SetName(GetObjectName(object));
-    auto& definition = *created.MutableDefinition();
+NKikimrReplicationSchemeEvents::TTableDefinition MakeDefinition(const NKikimrSchemeOp::TTableDescription& table) {
+    NKikimrReplicationSchemeEvents::TTableDefinition definition;
     for (const auto& description : table.GetColumns()) {
         auto& column = *definition.AddColumns();
         column.SetId(description.GetId());
@@ -134,89 +63,53 @@ TEvent MakeTableCreated(const TTxEventObject& object) {
     }
     *definition.MutablePrimaryKey() = table.GetKeyColumnNames();
     *definition.MutableSettings() = MakeTableSettings(table);
+    return definition;
+}
+
+TEvent MakeTableCreated(const TTxEventObject& object) {
+    auto event = MakeEvent(
+        object, NKikimrReplicationSchemeEvents::TABLE_CREATED, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
+    auto& created = *event.MutableTableCreated();
+    created.SetName(GetObjectName(object));
+    *created.MutableDefinition() = MakeDefinition(object.GetDescription().GetTable());
+    return event;
+}
+
+TEvent MakeTableMoved(const TTxEventObject& object) {
+    auto event = MakeEvent(
+        object, NKikimrReplicationSchemeEvents::TABLE_MOVED, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
+    auto& moved = *event.MutableTableMoved();
+    moved.SetName(GetObjectName(object));
+    *moved.MutableDefinition() = MakeDefinition(object.GetDescription().GetTable());
+    auto& previous = *moved.MutablePreviousTable();
+    previous.SetId(MakeEntityId(object.GetSourcePathId()));
+    previous.SetType(NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
+    previous.SetPath(object.GetSourcePath());
+    previous.SetPathType(object.GetPathType());
     return event;
 }
 
 TEvent MakeTableDropped(const TTxEventObject& object) {
-    TEvent event;
-    event.SetEventType(NKikimrReplicationSchemeEvents::TABLE_DROPPED);
-    *event.MutableEntity() = MakeEntityRef(object, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
+    auto event = MakeEvent(
+        object, NKikimrReplicationSchemeEvents::TABLE_DROPPED, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
     event.MutableTableDropped()->SetName(GetObjectName(object));
     return event;
 }
 
-TTxEventObject MakeIndexObject(
-    const TTxEvent& txEvent,
-    const TTxEventObject& table,
-    const NKikimrSchemeOp::TIndexDescription& index)
-{
-    for (const auto& object : txEvent.GetObjects()) {
-        if (object.GetPathId().GetOwnerId() == index.GetPathOwnerId()
-            && object.GetPathId().GetLocalId() == index.GetLocalPathId())
-        {
-            return object;
+void AddCreatedTable(const TTxEvent& txEvent, const TTxEventObject& object, THandledTxEvent& handled) {
+    const auto& table = object.GetDescription().GetTable();
+    for (auto& part : FindNotSupportedParts(table)) {
+        handled.NotSupportedChanges.push_back(std::move(part));
+    }
+    handled.Events.push_back(MakeTableCreated(object));
+    if (auto defaults = MakeLiteralDefaults(object)) {
+        handled.Events.push_back(std::move(*defaults));
+    }
+    for (const auto& index : table.GetTableIndexes()) {
+        if (!IsServiceIndex(index.GetName())) {
+            handled.Events.push_back(MakeIndexCreated(txEvent, object, index));
         }
     }
-
-    TTxEventObject object;
-    object.MutablePathId()->SetOwnerId(index.GetPathOwnerId());
-    object.MutablePathId()->SetLocalId(index.GetLocalPathId());
-    object.SetPath(TStringBuilder() << table.GetPath() << "/" << index.GetName());
-    object.SetPathType(NKikimrSchemeOp::EPathTypeTableIndex);
-    return object;
-}
-
-NKikimrReplicationSchemeEvents::TIndexDefinition MakeIndexDefinition(const NKikimrSchemeOp::TIndexDescription& index) {
-    NKikimrReplicationSchemeEvents::TIndexDefinition definition;
-    *definition.MutableKeyColumnNames() = index.GetKeyColumnNames();
-    *definition.MutableDataColumnNames() = index.GetDataColumnNames();
-    for (const auto& description : index.GetIndexImplTableDescriptions()) {
-        *definition.AddIndexImplTableDescriptions() = MakeIndexImplTableDescription(description);
-    }
-    definition.SetState(index.GetState());
-
-    switch (index.GetSpecializedIndexDescriptionCase()) {
-        case NKikimrSchemeOp::TIndexDescription::kVectorIndexKmeansTreeDescription:
-            *definition.MutableVectorIndexKmeansTreeDescription() = index.GetVectorIndexKmeansTreeDescription();
-            break;
-        case NKikimrSchemeOp::TIndexDescription::kFulltextIndexDescription:
-            *definition.MutableFulltextIndexDescription() = index.GetFulltextIndexDescription();
-            break;
-        case NKikimrSchemeOp::TIndexDescription::kBloomFilterDescription:
-            *definition.MutableBloomFilterDescription() = index.GetBloomFilterDescription();
-            break;
-        case NKikimrSchemeOp::TIndexDescription::kBloomNGrammFilterDescription:
-            *definition.MutableBloomNGrammFilterDescription() = index.GetBloomNGrammFilterDescription();
-            break;
-        case NKikimrSchemeOp::TIndexDescription::kHnswIndexDescription:
-            *definition.MutableHnswIndexDescription() = index.GetHnswIndexDescription();
-            break;
-        case NKikimrSchemeOp::TIndexDescription::SPECIALIZEDINDEXDESCRIPTION_NOT_SET:
-            break;
-    }
-    return definition;
-}
-
-TEvent MakeIndexCreated(
-    const TTxEvent& txEvent,
-    const TTxEventObject& table,
-    const NKikimrSchemeOp::TIndexDescription& index)
-{
-    TEvent event;
-    event.SetEventType(NKikimrReplicationSchemeEvents::INDEX_CREATED);
-    *event.MutableEntity() = MakeEntityRef(
-        MakeIndexObject(txEvent, table, index), NKikimrReplicationSchemeEvents::ENTITY_TYPE_INDEX);
-
-    auto& created = *event.MutableIndexCreated();
-    created.SetName(index.GetName());
-    *created.MutableTable() = MakeEntityRef(table, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
-    created.SetIndexType(index.GetType());
-    *created.MutableDefinition() = MakeIndexDefinition(index);
-    return event;
-}
-
-THandledTxEvent MakeNotSupported(const TString& change) {
-    return {.NotSupportedChanges = {change}};
 }
 
 }
@@ -224,20 +117,16 @@ THandledTxEvent MakeNotSupported(const TString& change) {
 THandleResult HandleCreateTable(const TTxEvent& txEvent) {
     THandledTxEvent handled;
     for (const auto& object : txEvent.GetObjects()) {
+        if (object.GetPathType() == NKikimrSchemeOp::EPathTypeColumnTable) {
+            handled.NotSupportedChanges.push_back("column_table_created is not published yet");
+        }
         if (!IsCreatedTable(object) || !IsMainTable(txEvent, object)) {
             continue;
         }
         if (!object.GetDescription().HasTable()) {
             return MakeNoDescriptionError(txEvent, object);
         }
-        const auto& table = object.GetDescription().GetTable();
-        for (auto& part : FindNotSupportedParts(table)) {
-            handled.NotSupportedChanges.push_back(std::move(part));
-        }
-        handled.Events.push_back(MakeTableCreated(object));
-        for (const auto& index : table.GetTableIndexes()) {
-            handled.Events.push_back(MakeIndexCreated(txEvent, object, index));
-        }
+        AddCreatedTable(txEvent, object, handled);
     }
     return handled;
 }
@@ -255,44 +144,40 @@ THandleResult HandleDropTable(const TTxEvent& txEvent) {
 }
 
 THandleResult HandleMoveTable(const TTxEvent& txEvent) {
-    const bool isCreatedFromQuery = AnyOf(txEvent.GetObjects(), [&](const auto& object) {
-        return IsTemporaryPath(txEvent, object.GetSourcePath());
-    });
-    return isCreatedFromQuery
-        ? MakeNotSupported("table_created is not published yet for CREATE TABLE AS")
-        : MakeNotSupported("table_moved is not published yet");
-}
-
-THandleResult HandleApplyIndexBuild(const TTxEvent& txEvent) {
-    const TString& indexName = txEvent.GetModifyScheme().GetApplyIndexBuild().GetIndexName();
-    if (indexName.empty()) {
-        return MakeNotSupported("column_constraints_changed is not published yet for a new column with a default");
-    }
-    if (indexName.StartsWith(RebuiltIndexPrefix) || indexName == NTableIndex::NFulltext::RowIdUniqueIndexName) {
-        return THandledTxEvent{};
-    }
-
+    THandledTxEvent handled;
     for (const auto& object : txEvent.GetObjects()) {
-        if (!IsMainTable(txEvent, object)) {
+        if (object.GetPathType() == NKikimrSchemeOp::EPathTypeColumnTable) {
+            handled.NotSupportedChanges.push_back("events of column tables are not published yet");
+        }
+        if (!HasTxType(object, NSchemeShard::TxMoveTable) || !IsMainTable(txEvent, object)) {
             continue;
         }
         if (!object.GetDescription().HasTable()) {
             return MakeNoDescriptionError(txEvent, object);
         }
-        const auto& indexes = object.GetDescription().GetTable().GetTableIndexes();
-        const auto index = FindIf(indexes, [&](const auto& description) {
-            return description.GetName() == indexName;
-        });
-        if (index == indexes.end()) {
-            return TError{
-                Ydb::StatusIds::INTERNAL_ERROR,
-                TStringBuilder() << "Tx event " << txEvent.GetSeqNo() << " does not describe index " << indexName
-                                 << " of table " << object.GetPath(),
-            };
+        if (IsTemporaryPath(txEvent, object.GetSourcePath())) {
+            AddCreatedTable(txEvent, object, handled);
+        } else {
+            handled.Events.push_back(MakeTableMoved(object));
         }
-        return THandledTxEvent{.Events = {MakeIndexCreated(txEvent, object, *index)}};
     }
-    return THandledTxEvent{};
+    return handled;
+}
+
+THandleResult HandleTruncateTable(const TTxEvent& txEvent) {
+    const auto* table = FindMainTable(txEvent);
+    if (!table) {
+        return THandledTxEvent{.NotSupportedChanges = {"truncation is published only for row tables"}};
+    }
+    if (!table->GetDescription().HasTable()) {
+        return MakeNoDescriptionError(txEvent, *table);
+    }
+    auto event = MakeEvent(
+        *table, NKikimrReplicationSchemeEvents::TABLE_TRUNCATED, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
+    auto& truncated = *event.MutableTableTruncated();
+    truncated.SetName(GetObjectName(*table));
+    truncated.SetSourceSchemaVersion(table->GetDescription().GetTable().GetTableSchemaVersion());
+    return THandledTxEvent{.Events = {std::move(event)}};
 }
 
 }

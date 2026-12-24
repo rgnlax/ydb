@@ -171,7 +171,7 @@ Y_UNIT_TEST_SUITE_F(TReplicationSourceTest, TReplicationSourceFixture) {
 
     Y_UNIT_TEST(ShouldCountAndConfirmWhenOperationIsNotSupported) {
         // given
-        SchemeShard->Batches.Push(MakeBatch({MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView)}));
+        SchemeShard->Batches.Push(MakeBatch({MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateColumnTable)}));
 
         // when
         StartReplicationSource();
@@ -201,7 +201,7 @@ Y_UNIT_TEST_SUITE_F(TReplicationSourceTest, TReplicationSourceFixture) {
 
     Y_UNIT_TEST(ShouldStopWhenOperationTypeIsUnknown) {
         // given
-        auto unknown = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView);
+        auto unknown = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateColumnTable);
         unknown.SetOperationType(100500);
         SchemeShard->Batches.Push(MakeBatch({unknown, MakeDropPoolTxEvent(8)}));
 

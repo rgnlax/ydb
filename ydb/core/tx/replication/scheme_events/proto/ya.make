@@ -9,6 +9,7 @@ SRCS(
 
 PEERDIR(
     ydb/core/protos
+    ydb/public/api/protos
 )
 
 EXCLUDE_TAGS(GO_PROTO JAVA_PROTO)

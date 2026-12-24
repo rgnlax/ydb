@@ -5,8 +5,23 @@ SRCS(
     clients/tablet_call.cpp
     controls.cpp
     dispatcher.cpp
+    handlers/changefeed.cpp
+    handlers/column_constraints.cpp
+    handlers/coordination_node.cpp
+    handlers/directory.cpp
+    handlers/external_data_source.cpp
+    handlers/external_table.cpp
+    handlers/index.cpp
+    handlers/replication.cpp
     handlers/resource_pool.cpp
+    handlers/secret.cpp
+    handlers/sequence.cpp
+    handlers/streaming_query.cpp
     handlers/table.cpp
+    handlers/table_alter.cpp
+    handlers/table_settings.cpp
+    handlers/topic.cpp
+    handlers/view.cpp
     operation_rules.cpp
     replication_source/event_numbering.cpp
     replication_source/replication_source.cpp
@@ -19,8 +34,10 @@ PEERDIR(
     ydb/core/base
     ydb/core/control/lib
     ydb/core/kqp/common/simple
+    ydb/core/kqp/gateway/behaviour/streaming_query/common
     ydb/core/persqueue/writer
     ydb/core/protos
+    ydb/core/resource_pools
     ydb/core/scheme/protos
     ydb/core/tablet
     ydb/core/tx/replication/scheme_events/proto
