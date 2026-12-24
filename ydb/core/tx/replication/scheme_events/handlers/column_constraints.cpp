@@ -97,7 +97,7 @@ std::optional<TEvent> MakeLiteralDefaults(const TTxEventObject& object) {
     const auto& table = object.GetDescription().GetTable();
     TColumnConstraintChanges changes;
     for (const auto& column : table.GetColumns()) {
-        if (column.GetDefaultValueCase() == TColumnDescription::kDefaultFromLiteral) {
+        if (column.GetDefaultValueCase() == TColumnDescription::kDefaultFromLiteral && !column.GetIsBuildInProgress()) {
             *changes.AddColumns() = MakeConstraint(column, column, table);
         }
     }

@@ -1,3 +1,4 @@
+#include "create_operation.h"
 #include "event_builder.h"
 #include "object_description.h"
 #include "sensitive_fields.h"
@@ -12,7 +13,9 @@
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/ylimits.h>
 
+#include <algorithm>
 #include <optional>
 #include <utility>
 
@@ -76,12 +79,17 @@ bool IsInsideAnyOf(TPathId pathId, const THashSet<TPathId>& containers, const TS
     return false;
 }
 
-NKikimrScheme::TTxEventObject BuildObject(const TTxState& txState, TSchemeShard& schemeShard) {
+NKikimrScheme::TTxEventObject BuildObject(
+    ETxType txType,
+    TPathId pathId,
+    TPathId sourcePathId,
+    TSchemeShard& schemeShard)
+{
     NKikimrScheme::TTxEventObject object;
-    object.SetTxType(static_cast<ui32>(txState.TxType));
+    object.SetTxType(static_cast<ui32>(txType));
 
-    const auto path = TPath::Init(txState.TargetPathId, &schemeShard);
-    txState.TargetPathId.ToProto(object.MutablePathId());
+    const auto path = TPath::Init(pathId, &schemeShard);
+    pathId.ToProto(object.MutablePathId());
     object.SetPath(path.PathString());
     object.SetPathType(path.Base()->PathType);
     if (path.Base()->DropTxId == InvalidTxId) {
@@ -91,13 +99,105 @@ NKikimrScheme::TTxEventObject BuildObject(const TTxState& txState, TSchemeShard&
         object.SetParentPathType((*parent)->PathType);
     }
 
-    if (txState.SourcePathId != InvalidPathId) {
-        txState.SourcePathId.ToProto(object.MutableSourcePathId());
-        if (schemeShard.PathsById.contains(txState.SourcePathId)) {
-            object.SetSourcePath(TPath::Init(txState.SourcePathId, &schemeShard).PathString());
+    if (sourcePathId != InvalidPathId) {
+        sourcePathId.ToProto(object.MutableSourcePathId());
+        if (schemeShard.PathsById.contains(sourcePathId)) {
+            object.SetSourcePath(TPath::Init(sourcePathId, &schemeShard).PathString());
         }
     }
+
+    if (IsServiceTable(pathId, schemeShard)) {
+        object.SetIsServiceTable(true);
+    }
+    if (IsReplicaObject(pathId, schemeShard)) {
+        object.SetIsServiceObject(true);
+    }
+    if (IsServiceStream(*path.Base())) {
+        object.SetIsServiceStream(true);
+    }
+    if (const auto indexType = FindIndexType(pathId, schemeShard)) {
+        object.SetIndexType(*indexType);
+    }
     return object;
+}
+
+bool DependsOnOtherObjects(NKikimrSchemeOp::EPathType pathType) {
+    switch (pathType) {
+        case NKikimrSchemeOp::EPathTypeExternalTable:
+        case NKikimrSchemeOp::EPathTypeStreamingQuery:
+        case NKikimrSchemeOp::EPathTypeTransfer:
+        case NKikimrSchemeOp::EPathTypeView:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool HasListedChildren(const TPathElement& path) {
+    return path.IsDirectory() || path.IsTable() || path.IsOlapStore();
+}
+
+TVector<TPathId> ListCreatedPaths(const TSchemeShard& schemeShard) {
+    const auto rootPathId = schemeShard.GetCurrentSubDomainPathId();
+    TVector<TPathId> listed;
+    TVector<TPathId> pending = {rootPathId};
+    while (!pending.empty()) {
+        const auto pathId = pending.back();
+        pending.pop_back();
+
+        const auto& path = schemeShard.PathsById.at(pathId);
+        const bool isRoot = pathId == rootPathId;
+        if (!isRoot && (path->IsDomainRoot() || path->Dropped() || !path->IsCreateFinished())) {
+            continue;
+        }
+        if (!isRoot && FindCreateOperation(path->PathType) && !schemeShard.Operations.contains(path->CreateTxId)) {
+            listed.push_back(pathId);
+        }
+        if (!isRoot && !HasListedChildren(*path)) {
+            continue;
+        }
+        for (const auto& [_, childPathId] : path->GetChildren()) {
+            const auto* child = schemeShard.PathsById.FindPtr(childPathId);
+            if (child && (!path->IsTable() || (*child)->IsCdcStream())) {
+                pending.push_back(childPathId);
+            }
+        }
+    }
+    return listed;
+}
+
+bool IsDroppedByRunningOperation(TPathId pathId, const TSchemeShard& schemeShard) {
+    const auto* path = schemeShard.PathsById.FindPtr(pathId);
+    return path
+        && (*path)->Dropped()
+        && FindCreateOperation((*path)->PathType)
+        && schemeShard.GetDomainKey(pathId) == schemeShard.GetDomainKey(schemeShard.GetCurrentSubDomainPathId());
+}
+
+void AddPathsDroppedByRunningOperations(const TSchemeShard& schemeShard, TVector<TPathId>& listed) {
+    THashSet<TPathId> added;
+    for (const auto& [txId, operation] : schemeShard.Operations) {
+        for (TSubTxId partId = 0; partId < operation->Parts.size(); ++partId) {
+            const auto* txState = schemeShard.TxInFlight.FindPtr(TOperationId(txId, partId));
+            if (!txState) {
+                continue;
+            }
+            for (const auto pathId : {txState->TargetPathId, txState->SourcePathId}) {
+                if (IsDroppedByRunningOperation(pathId, schemeShard) && added.insert(pathId).second) {
+                    listed.push_back(pathId);
+                }
+            }
+        }
+    }
+}
+
+TPathId FindResyncSource(TPathId pathId, TSchemeShard& schemeShard) {
+    const auto* table = schemeShard.ExternalTables.FindPtr(pathId);
+    if (!table) {
+        return InvalidPathId;
+    }
+    const auto source = TPath::Resolve((*table)->DataSourcePath, &schemeShard);
+    return source.IsResolved() ? source.Base()->PathId : InvalidPathId;
 }
 
 NKikimrScheme::TTxEventPath BuildDatabase(TPathId objectPathId, TSchemeShard& schemeShard) {
@@ -235,20 +335,16 @@ std::optional<NKikimrScheme::TTxEvent> BuildTxEvent(
             event.SetPlanStep(ui64(txState->PlanStep));
         }
         auto& object = *event.AddObjects();
-        object = BuildObject(*txState, schemeShard);
-        const bool isDroppedService = droppedServicePartIds.contains(partId);
-        if (IsServiceTable(txState->TargetPathId, schemeShard) || (isDroppedService && (*path)->IsTable())) {
-            object.SetIsServiceTable(true);
-        } else if (IsReplicaObject(txState->TargetPathId, schemeShard) || isDroppedService) {
-            object.SetIsServiceObject(true);
-        }
-        if (IsServiceStream(**path)) {
-            object.SetIsServiceStream(true);
+        object = BuildObject(txState->TxType, txState->TargetPathId, txState->SourcePathId, schemeShard);
+        if (droppedServicePartIds.contains(partId)) {
+            if ((*path)->IsTable()) {
+                object.SetIsServiceTable(true);
+            } else {
+                object.SetIsServiceObject(true);
+            }
         }
         if (const auto* droppedType = droppedIndexTypes.FindPtr(partId)) {
             object.SetIndexType(*droppedType);
-        } else if (const auto type = FindIndexType(txState->TargetPathId, schemeShard)) {
-            object.SetIndexType(*type);
         }
     }
 
@@ -263,6 +359,51 @@ std::optional<NKikimrScheme::TTxEvent> BuildTxEvent(
     if (!AddDescriptions(event, schemeShard, maxEventBytes, ctx)) {
         return std::nullopt;
     }
+    return event;
+}
+
+TVector<TPathId> ListResyncPaths(const TSchemeShard& schemeShard) {
+    auto listed = ListCreatedPaths(schemeShard);
+    AddPathsDroppedByRunningOperations(schemeShard, listed);
+    std::stable_partition(listed.begin(), listed.end(), [&](TPathId pathId) {
+        return !DependsOnOtherObjects(schemeShard.PathsById.at(pathId)->PathType);
+    });
+    return listed;
+}
+
+std::optional<NKikimrScheme::TTxEvent> BuildResyncTxEvent(
+    TPathId pathId,
+    TSchemeShard& schemeShard,
+    const TActorContext& ctx)
+{
+    const auto* path = schemeShard.PathsById.FindPtr(pathId);
+    if (!path || (*path)->DropTxId != InvalidTxId) {
+        return std::nullopt;
+    }
+
+    const auto operation = FindCreateOperation((*path)->PathType);
+    Y_ENSURE(operation, "Path " << pathId << " cannot be a part of a resync");
+
+    NKikimrScheme::TTxEvent event;
+    event.SetCreatedAtUs(ctx.Now().MicroSeconds());
+    event.SetOperationType(static_cast<ui32>(operation->OperationType));
+    event.MutableModifyScheme()->SetOperationType(operation->OperationType);
+    *event.MutableDatabase() = BuildDatabase(pathId, schemeShard);
+    *event.AddObjects() = BuildObject(
+        operation->TxType, pathId, FindResyncSource(pathId, schemeShard), schemeShard);
+    if ((*path)->IsCdcStream()) {
+        *event.AddObjects() = BuildObject(
+            TxCreateCdcStreamAtTable, (*path)->ParentPathId, InvalidPathId, schemeShard);
+    }
+    if ((*path)->IsTable()) {
+        for (const auto& [_, childPathId] : (*path)->GetChildren()) {
+            const auto* child = schemeShard.PathsById.FindPtr(childPathId);
+            if (child && (*child)->IsTableIndex() && !(*child)->Dropped() && (*child)->IsCreateFinished()) {
+                *event.AddObjects() = BuildObject(TxCreateTableIndex, childPathId, InvalidPathId, schemeShard);
+            }
+        }
+    }
+    AddDescriptions(event, schemeShard, Max<ui64>(), ctx);
     return event;
 }
 

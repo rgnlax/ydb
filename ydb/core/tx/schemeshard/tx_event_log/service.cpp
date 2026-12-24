@@ -7,6 +7,7 @@
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
+#include <ydb/core/tx/schemeshard/schemeshard_path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_tx_infly.h>
 
 #include <ydb/library/actors/core/log.h>
@@ -22,6 +23,8 @@
 namespace NKikimr::NSchemeShard {
 
 namespace {
+
+constexpr ui64 MaxResyncBatchSize = 100;
 
 NActors::TActorId ExtractPipeServerId(const NActors::TActorId& recipient, const NActors::TActorId& selfId) {
     return recipient != selfId ? recipient : NActors::TActorId();
@@ -161,6 +164,7 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
         } else {
             if (!NeedsResync) {
                 Service.Log.CompleteResync();
+                Service.Resync.reset();
             } else if (fromSeqNo > Service.Log.GetEndSeqNo()) {
                 Service.Log.RequireResync();
             }
@@ -216,6 +220,117 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
         }
 
         Service.StartStaleEventsCleanup(ctx);
+    }
+};
+
+struct TTxEventLogService::TTxStartResync : public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {
+    TTxEventLogService& Service;
+    TEvSchemeShard::TEvStartTxEventResync::TPtr Event;
+    THolder<TEvSchemeShard::TEvTxEventResyncStarted> Response;
+
+    TTxStartResync(
+        TSchemeShard* self,
+        TTxEventLogService& service,
+        TEvSchemeShard::TEvStartTxEventResync::TPtr ev)
+        : TBase(self)
+        , Service(service)
+        , Event(std::move(ev))
+    {
+    }
+
+    TTxType GetTxType() const override {
+        return TXTYPE_START_TX_EVENT_RESYNC;
+    }
+
+    bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
+        NIceDb::TNiceDb db(txc.DB);
+        auto pathIds = ListResyncPaths(*Self);
+        const ui64 maxObjectCount = pathIds.size() * 2 + Self->Indexes.size() + 2;
+        const ui64 resyncSeqNo = Service.Log.StartResync(maxObjectCount);
+        Service.Resync = TResync{resyncSeqNo, Service.Log.GetEndSeqNo(), std::move(pathIds)};
+        Service.Repository.SaveLogChanges(db, Service.Log);
+
+        const auto databasePathId = Self->GetCurrentSubDomainPathId();
+        Response = MakeHolder<TEvSchemeShard::TEvTxEventResyncStarted>();
+        Response->Record.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
+        Response->Record.SetResyncSeqNo(Service.Resync->SeqNo);
+        Response->Record.SetNextSeqNo(Service.Resync->NextSeqNo);
+        Response->Record.SetObjectCount(Service.Resync->PathIds.size());
+        Self->GetDomainKey(databasePathId).ToProto(Response->Record.MutableDatabase()->MutablePathId());
+        Response->Record.MutableDatabase()->SetPath(TPath::Init(databasePathId, Self).PathString());
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        YDB_LOG_NOTICE_CTX(ctx, "Resync of tx events is started",
+            {"tabletId", Self->TabletID()},
+            {"resyncSeqNo", Response->Record.GetResyncSeqNo()},
+            {"objectCount", Response->Record.GetObjectCount()});
+        ctx.Send(Event->Sender, Response.Release(), 0, Event->Cookie);
+        Service.StartStaleEventsCleanup(ctx);
+    }
+};
+
+struct TTxEventLogService::TTxReadResyncTxEvents : public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {
+    TTxEventLogService& Service;
+    TEvSchemeShard::TEvReadResyncTxEvents::TPtr Event;
+    THolder<TEvSchemeShard::TEvResyncTxEventsBatch> Response;
+
+    TTxReadResyncTxEvents(
+        TSchemeShard* self,
+        TTxEventLogService& service,
+        TEvSchemeShard::TEvReadResyncTxEvents::TPtr ev)
+        : TBase(self)
+        , Service(service)
+        , Event(std::move(ev))
+    {
+    }
+
+    TTxType GetTxType() const override {
+        return TXTYPE_READ_RESYNC_TX_EVENTS;
+    }
+
+    bool Execute(NTabletFlatExecutor::TTransactionContext&, const TActorContext& ctx) override {
+        Response = MakeHolder<TEvSchemeShard::TEvResyncTxEventsBatch>();
+        auto& record = Response->Record;
+        const auto& request = Event->Get()->Record;
+        if (!Service.Resync
+            || Service.Resync->SeqNo != request.GetResyncSeqNo()
+            || Service.Resync->NextSeqNo != Service.Log.GetStartSeqNo())
+        {
+            record.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+            return true;
+        }
+
+        const auto& pathIds = Service.Resync->PathIds;
+        const ui64 maxBatchBytes = Service.Controls.Snapshot().MaxBatchBytes;
+        const ui64 endIndex = std::min<ui64>(pathIds.size(), request.GetFromIndex() + MaxResyncBatchSize);
+        ui64 index = request.GetFromIndex();
+        for (ui64 batchBytes = 0; index < endIndex && batchBytes < maxBatchBytes; ++index) {
+            if (auto event = BuildResyncTxEvent(pathIds[index], *Self, ctx)) {
+                batchBytes += event->ByteSizeLong();
+                *record.AddItems() = std::move(*event);
+            } else {
+                AddVanished(pathIds[index]);
+            }
+        }
+        record.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OK);
+        record.SetNextIndex(index);
+        record.SetFinished(index >= pathIds.size());
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        ctx.Send(Event->Sender, Response.Release(), 0, Event->Cookie);
+    }
+
+private:
+    void AddVanished(TPathId pathId) {
+        auto& vanished = *Response->Record.AddVanished();
+        pathId.ToProto(vanished.MutablePathId());
+        if (Self->PathsById.contains(pathId)) {
+            vanished.SetPath(TPath::Init(pathId, Self).PathString());
+        }
     }
 };
 
@@ -454,6 +569,32 @@ void TTxEventLogService::ReadEventBatch(
     InFlightReadPipeServerId = ExtractPipeServerId(ev->Recipient, Self.SelfId());
     InFlightReadDisconnected = false;
     Self.Execute(new TTxReadEventBatch(&Self, *this, std::move(ev), batchSize), ctx);
+}
+
+void TTxEventLogService::StartResync(
+    TEvSchemeShard::TEvStartTxEventResync::TPtr& ev,
+    const NActors::TActorContext& ctx)
+{
+    if (!Controls.Snapshot().ReadEnabled) {
+        auto response = MakeHolder<TEvSchemeShard::TEvTxEventResyncStarted>();
+        response->Record.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OVERLOADED);
+        ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+        return;
+    }
+    Self.Execute(new TTxStartResync(&Self, *this, std::move(ev)), ctx);
+}
+
+void TTxEventLogService::ReadResyncTxEvents(
+    TEvSchemeShard::TEvReadResyncTxEvents::TPtr& ev,
+    const NActors::TActorContext& ctx)
+{
+    if (!Controls.Snapshot().ReadEnabled) {
+        auto response = MakeHolder<TEvSchemeShard::TEvResyncTxEventsBatch>();
+        response->Record.SetStatus(NKikimrScheme::TEvTxEventsBatch::STATUS_OVERLOADED);
+        ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);
+        return;
+    }
+    Self.Execute(new TTxReadResyncTxEvents(&Self, *this, std::move(ev)), ctx);
 }
 
 void TTxEventLogService::StartStaleEventsCleanup(const NActors::TActorContext& ctx) {
