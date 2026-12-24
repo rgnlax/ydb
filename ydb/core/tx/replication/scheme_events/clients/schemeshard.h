@@ -18,12 +18,13 @@ public:
 
 class TSchemeShardClient final : public ISchemeShardClient {
 public:
-    explicit TSchemeShardClient(ui64 tabletId);
+    TSchemeShardClient(ui64 tabletId, const TString& database);
 
     NActors::async<TReadTxEventsResult> ReadTxEvents(ui64 confirmedSeqNo, ui64 maxBatchSize) const override;
 
 private:
     const ui64 TabletId;
+    const TString Database;
 };
 
 }

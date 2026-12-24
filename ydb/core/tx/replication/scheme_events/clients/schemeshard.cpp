@@ -17,8 +17,9 @@ ui64 GetNextSeqNo(ui64 confirmedSeqNo) {
 
 }
 
-TSchemeShardClient::TSchemeShardClient(ui64 tabletId)
+TSchemeShardClient::TSchemeShardClient(ui64 tabletId, const TString& database)
     : TabletId(tabletId)
+    , Database(database)
 {
 }
 
@@ -26,9 +27,10 @@ NActors::async<ISchemeShardClient::TReadTxEventsResult> TSchemeShardClient::Read
     ui64 confirmedSeqNo,
     ui64 maxBatchSize) const
 {
-    auto result = co_await CallTablet<TEvSchemeShard::TEvTxEventsBatch>(
-        TabletId,
-        MakeHolder<TEvSchemeShard::TEvReadTxEvents>(GetNextSeqNo(confirmedSeqNo), confirmedSeqNo, maxBatchSize));
+    auto request = MakeHolder<TEvSchemeShard::TEvReadTxEvents>(
+        GetNextSeqNo(confirmedSeqNo), confirmedSeqNo, maxBatchSize);
+    request->Record.SetDatabase(Database);
+    auto result = co_await CallTablet<TEvSchemeShard::TEvTxEventsBatch>(TabletId, std::move(request));
     if (const auto* timeout = std::get_if<TTimeout>(&result)) {
         co_return *timeout;
     }

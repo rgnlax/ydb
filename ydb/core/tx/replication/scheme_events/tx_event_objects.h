@@ -13,6 +13,7 @@ namespace NKikimr::NReplication::NSchemeEvents {
 
 TString MakeEntityId(const NKikimrProto::TPathID& pathId);
 bool HasTxType(const NKikimrScheme::TTxEventObject& object, NSchemeShard::ETxType txType);
+bool IsMainTable(const NKikimrScheme::TTxEvent& txEvent, const NKikimrScheme::TTxEventObject& object);
 bool IsTemporaryPath(const NKikimrScheme::TTxEvent& txEvent, const TString& path);
 const NKikimrScheme::TTxEventObject* FindObject(
     const NKikimrScheme::TTxEvent& txEvent,
@@ -25,6 +26,10 @@ TString GetObjectName(const NKikimrScheme::TTxEventObject& object);
 NKikimrReplicationSchemeEvents::TEntityRef MakeEntityRef(
     const NKikimrScheme::TTxEventObject& object,
     NKikimrReplicationSchemeEvents::EEntityType type);
+
+NKikimrReplicationSchemeEvents::TEntityRef MakeTableRefOf(
+    const NKikimrScheme::TTxEvent& txEvent,
+    const NKikimrScheme::TTxEventObject& child);
 
 NKikimrReplicationSchemeEvents::TEvent MakeEvent(
     const NKikimrScheme::TTxEventObject& object,

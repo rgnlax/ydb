@@ -5,16 +5,19 @@ SRCS(
     clients/tablet_call.cpp
     controls.cpp
     dispatcher.cpp
+    handlers/changefeed.cpp
     handlers/coordination_node.cpp
     handlers/directory.cpp
     handlers/external_data_source.cpp
     handlers/external_table.cpp
+    handlers/index.cpp
     handlers/replication.cpp
     handlers/resource_pool.cpp
     handlers/secret.cpp
     handlers/sequence.cpp
     handlers/streaming_query.cpp
     handlers/table.cpp
+    handlers/topic.cpp
     handlers/view.cpp
     operation_rules.cpp
     replication_source/event_numbering.cpp

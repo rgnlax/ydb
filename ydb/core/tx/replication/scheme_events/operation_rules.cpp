@@ -1,15 +1,18 @@
 #include "operation_rules.h"
 
+#include <ydb/core/tx/replication/scheme_events/handlers/changefeed.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/coordination_node.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/directory.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/external_data_source.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/external_table.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/index.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/replication.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/resource_pool.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/secret.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/sequence.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/streaming_query.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/table.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/topic.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/view.h>
 #include <ydb/core/tx/schemeshard/generated/operation_registry.h>
 
@@ -39,6 +42,14 @@ constexpr TOperationRule OperationRules[] = {
     Publish(NKikimrSchemeOp::ESchemeOpDropTable, &HandleDropTable),
     Publish(NKikimrSchemeOp::ESchemeOpMoveTable, &HandleMoveTable),
     Publish(NKikimrSchemeOp::ESchemeOpApplyIndexBuild, &HandleApplyIndexBuild),
+    Publish(NKikimrSchemeOp::ESchemeOpMoveIndex, &HandleMoveIndex),
+    Publish(NKikimrSchemeOp::ESchemeOpDropIndex, &HandleDropIndex),
+    Publish(NKikimrSchemeOp::ESchemeOpCreateCdcStream, &HandleCreateChangefeed),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterCdcStream, &HandleAlterChangefeed),
+    Publish(NKikimrSchemeOp::ESchemeOpDropCdcStream, &HandleDropChangefeed),
+    Publish(NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup, &HandleTopic),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup, &HandleTopic),
+    Publish(NKikimrSchemeOp::ESchemeOpDropPersQueueGroup, &HandleTopic),
     Publish(NKikimrSchemeOp::ESchemeOpCreateResourcePool, &HandleCreateResourcePool),
     Publish(NKikimrSchemeOp::ESchemeOpAlterResourcePool, &HandleAlterResourcePool),
     Publish(NKikimrSchemeOp::ESchemeOpDropResourcePool, &HandleDropResourcePool),
@@ -78,14 +89,6 @@ constexpr TOperationRule OperationRules[] = {
         "table_created is not published yet for copies"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpRestoreBackupCollection,
         "table_created is not published yet for restored tables"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropIndex, "index_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpMoveIndex, "index_renamed, index_dropped are not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateCdcStream, "changefeed_created is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterCdcStream, "changefeed_altered is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropCdcStream, "changefeed_dropped is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup, "topic_created is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup, "topic_altered is not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpDropPersQueueGroup, "topic_dropped is not published yet"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpModifyACL, "grants_altered, owner_altered are not published yet"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterLogin, "events of users and groups are not published yet"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterUserAttributes, "user_attributes_altered is not published yet"),
