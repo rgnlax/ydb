@@ -10972,6 +10972,11 @@
                 "ColumnId": 9,
                 "ColumnName": "EndBytes",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 10,
+                "ColumnName": "Generation",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -10986,7 +10991,8 @@
                     6,
                     7,
                     8,
-                    9
+                    9,
+                    10
                 ],
                 "RoomID": 0,
                 "Codec": 0,

@@ -31,7 +31,7 @@ public:
             .TopicPath = TopicPath,
             .ProducerId = TStringBuilder() << "schemeshard-" << SchemeShardId,
         }));
-        ReplicationSourceActor = Register(CreateReplicationSource(SchemeShardId, {
+        ReplicationSourceActor = Register(CreateReplicationSource(SchemeShardId, Database, {
             .SchemeShard = std::make_shared<TSchemeShardClient>(JournalTabletId),
             .TopicWriter = std::make_shared<TTopicWriterClient>(TopicWriterActor),
         }));
