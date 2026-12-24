@@ -1,9 +1,11 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/protos/base.pb.h>
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/replication/scheme_events/replication_source/replication_source.h>
 #include <ydb/core/tx/replication/scheme_events/replication_source/scheme_events_sender.h>
 #include <ydb/core/tx/replication/scheme_events/proto/scheme_events.pb.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/public/api/protos/ydb_value.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
@@ -334,6 +336,32 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         UNIT_ASSERT_VALUES_EQUAL(events[3].GetChangefeedDropped().GetName(), "changes");
         UNIT_ASSERT_VALUES_EQUAL(events[4].GetIndexDropped().GetName(), "by_name");
         UNIT_ASSERT(events[4].GetIndexDropped().GetIndexType() == NKikimrSchemeOp::EIndexTypeGlobal);
+    }
+
+    Y_UNIT_TEST(ShouldDeliverEveryChangeWhenTableIsAlteredTruncatedAndRenamed) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+        stand.ExecuteSchemeQuery(CreateIndexedTableQuery);
+
+        // when
+        stand.ExecuteSchemeQuery("ALTER TABLE orders ADD COLUMN amount Int32");
+        stand.ExecuteSchemeQuery("ALTER TABLE orders ADD COLUMN price Int32 DEFAULT 5");
+        stand.ExecuteSchemeQuery("TRUNCATE TABLE orders");
+        stand.ExecuteSchemeQuery("ALTER TABLE orders RENAME TO archive");
+
+        // then
+        const auto moved = stand.WaitForEvents("archive", NKikimrReplicationSchemeEvents::TABLE_MOVED);
+        const auto events = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::TABLE_TRUNCATED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 5u);
+        UNIT_ASSERT_VALUES_EQUAL(events[2].GetTableAltered().GetChanges().GetAddedColumns(0).GetName(), "amount");
+        const auto& constraints = events[3].GetColumnConstraintsChanged().GetChanges();
+        UNIT_ASSERT(constraints.GetBackfill());
+        UNIT_ASSERT_VALUES_EQUAL(constraints.GetColumns(0).GetName(), "price");
+        UNIT_ASSERT_VALUES_EQUAL(constraints.GetColumns(0).GetDefaultFromLiteral().value().int32_value(), 5);
+        UNIT_ASSERT(events[4].HasTableTruncated());
+        UNIT_ASSERT_VALUES_EQUAL(moved.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(moved[0].GetTableMoved().GetPreviousTable().GetId(), events[0].GetEntity().GetId());
     }
 
     Y_UNIT_TEST(ShouldDeliverViewAndTopicEvents) {
