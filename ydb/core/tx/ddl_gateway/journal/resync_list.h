@@ -8,11 +8,16 @@
 
 namespace NKikimr::NDdlGateway {
 
+struct TListedObject {
+    NKikimrScheme::TTxEventObject Object;
+    ui64 ParentLocalPathId = 0;
+};
+
 using TResyncList = TVector<NKikimrScheme::TTxEventPath>;
 
 TResyncList MakeResyncList(
     const TString& database,
-    const TVector<NKikimrScheme::TTxEventObject>& listedObjects,
+    const TVector<TListedObject>& listedObjects,
     const TVector<NKikimrDdlGateway::TDdlIntent>& overlappingDdls);
 
 }

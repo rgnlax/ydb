@@ -127,6 +127,7 @@ TDdlObject ParseDdlObject(const NKikimrScheme::TEvDescribeSchemeResult& result) 
     if (description.HasDomainDescription()) {
         described.DatabasePathId = TPathId::FromDomainKey(description.GetDomainDescription().GetDomainKey());
     }
+    described.ParentLocalPathId = self.GetParentPathId();
     described.CreateTxId = self.GetCreateTxId();
     described.CreateStep = self.GetCreateStep();
     described.Description = description;

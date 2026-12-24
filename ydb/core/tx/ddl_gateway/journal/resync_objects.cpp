@@ -35,12 +35,13 @@ bool HasListedChildren(NKikimrSchemeOp::EPathType pathType) {
     return pathType == NKikimrSchemeOp::EPathTypeDir || pathType == NKikimrSchemeOp::EPathTypeColumnStore;
 }
 
-NKikimrScheme::TTxEventObject MakeListedObject(const TString& parentPath, const NKikimrSchemeOp::TDirEntry& child) {
-    NKikimrScheme::TTxEventObject object;
-    object.SetPath(parentPath + "/" + child.GetName());
-    object.SetPathType(child.GetPathType());
-    TPathId(child.GetSchemeshardId(), child.GetPathId()).ToProto(object.MutablePathId());
-    return object;
+TListedObject MakeListedObject(const TString& parentPath, const NKikimrSchemeOp::TDirEntry& child) {
+    TListedObject listed;
+    listed.Object.SetPath(parentPath + "/" + child.GetName());
+    listed.Object.SetPathType(child.GetPathType());
+    TPathId(child.GetSchemeshardId(), child.GetPathId()).ToProto(listed.Object.MutablePathId());
+    listed.ParentLocalPathId = child.GetParentPathId();
+    return listed;
 }
 
 class TResyncLister final : public TActorBootstrapped<TResyncLister> {
@@ -105,7 +106,7 @@ private:
         }
         Objects.push_back(MakeListedObject(parentPath, child));
         if (HasListedChildren(child.GetPathType())) {
-            PendingPaths.push_back(Objects.back().GetPath());
+            PendingPaths.push_back(Objects.back().Object.GetPath());
         }
     }
 
@@ -113,7 +114,7 @@ private:
     const ui64 SchemeShardId;
     const TString Database;
     TDeque<TString> PendingPaths;
-    TVector<NKikimrScheme::TTxEventObject> Objects;
+    TVector<TListedObject> Objects;
 };
 
 class TResyncReader final : public TActorBootstrapped<TResyncReader> {

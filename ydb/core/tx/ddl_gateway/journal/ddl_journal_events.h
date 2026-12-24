@@ -1,5 +1,7 @@
 #pragma once
 
+#include "resync_list.h"
+
 #include <ydb/core/base/events.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 #include <ydb/core/tx/ddl_gateway/protos/ddl_journal.pb.h>
@@ -66,14 +68,14 @@ struct TEvDdlJournal {
     };
 
     struct TEvResyncListed : public NActors::TEventLocal<TEvResyncListed, EvResyncListed> {
-        TEvResyncListed(ui64 schemeShardId, TVector<NKikimrScheme::TTxEventObject> objects)
+        TEvResyncListed(ui64 schemeShardId, TVector<TListedObject> objects)
             : SchemeShardId(schemeShardId)
             , Objects(std::move(objects))
         {
         }
 
         const ui64 SchemeShardId;
-        const TVector<NKikimrScheme::TTxEventObject> Objects;
+        const TVector<TListedObject> Objects;
     };
 
     struct TEvDdlFinished : public NActors::TEventLocal<TEvDdlFinished, EvDdlFinished> {

@@ -45,7 +45,7 @@ NKikimrSchemeOp::TDescribePath MakeTargetDescribeRequest(const NKikimrDdlGateway
         : MakeTxEventDescribeRequest(TPathId::FromProto(target.GetPathId()));
 }
 
-bool MayDdlBeApplied(IEventHandle& reply) {
+bool MayDdlBeApplied(IEventHandle& reply, ui64 txId) {
     switch (reply.GetTypeRewrite()) {
         case TEvSchemeShard::TEvModifySchemeTransactionResult::EventType: {
             const auto status = reply.Get<TEvSchemeShard::TEvModifySchemeTransactionResult>()->Record.GetStatus();
@@ -59,8 +59,8 @@ bool MayDdlBeApplied(IEventHandle& reply) {
         case TEvSetColumnConstraint::TEvCreateResponse::EventType:
             return reply.Get<TEvSetColumnConstraint::TEvCreateResponse>()->Record.GetStatus() == Ydb::StatusIds::SUCCESS;
         case TEvImport::TEvCreateImportResponse::EventType: {
-            const auto& response = reply.Get<TEvImport::TEvCreateImportResponse>()->Record.GetResponse();
-            return response.GetEntry().GetStatus() == Ydb::StatusIds::SUCCESS;
+            const auto& import = reply.Get<TEvImport::TEvCreateImportResponse>()->Record.GetResponse().GetEntry();
+            return import.GetStatus() == Ydb::StatusIds::SUCCESS && import.GetId() == txId;
         }
         default:
             return true;
@@ -172,7 +172,7 @@ private:
         Forwarder = {};
 
         IsReplied = true;
-        const bool mayBeApplied = MayDdlBeApplied(*Reply);
+        const bool mayBeApplied = MayDdlBeApplied(*Reply, TxId);
         Forward(Reply, sender);
         if (Intent.GetIsLongOperation()) {
             Send(Gateway, new TEvDdlJournal::TEvDdlAccepted(TxId));
@@ -196,6 +196,7 @@ private:
                         co_return false;
                     }
                     *target.MutableObjectBefore() = std::move((*object)->Object);
+                    target.SetParentLocalPathIdBefore((*object)->ParentLocalPathId);
                     for (auto& child : (*object)->Children) {
                         *target.AddChildrenBefore() = std::move(child);
                     }

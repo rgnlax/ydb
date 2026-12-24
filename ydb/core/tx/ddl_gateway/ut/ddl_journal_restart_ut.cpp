@@ -1,6 +1,7 @@
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/config.pb.h>
+#include <ydb/core/protos/import.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/ddl_gateway/journal/ddl_journal_events.h>
@@ -90,6 +91,23 @@ public:
             Owner,
             ESchemeShardConnection::Pipe,
             MakeHolder<TEvDdlGateway::TEvForwardDdl>(schemeShardId, std::move(ddl))));
+    }
+
+    void SendImport(ui64 txId) {
+        NKikimrImport::TEvCreateImportRequest ddl;
+        ddl.SetTxId(txId);
+        ddl.SetDatabaseName("/MyRoot");
+        auto& settings = *ddl.MutableRequest()->MutableImportFromS3Settings();
+        settings.set_endpoint("localhost:1");
+        settings.set_scheme(Ydb::Import::ImportFromS3Settings::HTTP);
+        settings.set_bucket("bucket");
+        auto& item = *settings.add_items();
+        item.set_source_prefix("source");
+        item.set_destination_path("/MyRoot/imported");
+        Runtime.Register(CreateDdlGatewayClient(
+            Owner,
+            ESchemeShardConnection::Pipe,
+            MakeHolder<TEvDdlGateway::TEvForwardDdl>(TTestTxConfig::SchemeShard, std::move(ddl))));
     }
 
     void WaitMkDirReply() {
@@ -425,7 +443,7 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         UNIT_ASSERT_VALUES_EQUAL(paths, expected);
     }
 
-    Y_UNIT_TEST(ShouldKeepRenameWhenItFinishesDuringListing) {
+    Y_UNIT_TEST_TWIN(ShouldKeepRenameWhenItFinishesDuringListing, RenamedBeforeListing) {
         // given
         TDdlJournalStand stand;
         TestCreateTable(stand.Runtime, 1000, "/MyRoot", R"(
@@ -436,14 +454,18 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         stand.Env.TestWaitNotification(stand.Runtime, 1000);
         stand.SetJournalDatabases({"/MyRoot"});
         stand.WaitForReadStatus("/MyRoot", NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED, 100);
+        TBlockEvents<TEvSchemeShard::TEvDescribeScheme> requests(stand.Runtime, [](const auto& ev) {
+            return RenamedBeforeListing && ev->Get()->Record.GetOptions().GetReturnChildren();
+        });
         TBlockEvents<TEvDdlJournal::TEvResyncListed> listings(stand.Runtime);
         const auto source = stand.StartResync();
-        stand.Runtime.WaitFor("a listing", [&] { return !listings.empty(); });
+        stand.Runtime.WaitFor("a listing", [&] { return !requests.empty() || !listings.empty(); });
 
         // when
         TestMoveTable(stand.Runtime, 1001, "/MyRoot/orders", "/MyRoot/archive");
         stand.Env.TestWaitNotification(stand.Runtime, 1001);
         stand.Env.SimulateSleep(stand.Runtime, TDuration::Seconds(1));
+        requests.Stop().Unblock();
         listings.Stop().Unblock();
 
         // then
@@ -500,6 +522,29 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         // then
         UNIT_ASSERT(stand.WaitResyncStarted(source).GetStatus()
             == NKikimrScheme::TEvTxEventsBatch::STATUS_OVERLOADED);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldRequireResyncWhenImportIsFinished, GatewayIsRestarted) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "first");
+        stand.WaitMkDirReply();
+        stand.ReadTxEvents(1);
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> completions(stand.Runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == 1001;
+        });
+        stand.SendImport(1001);
+        stand.Runtime.WaitFor("the end of the import", [&] { return !completions.empty(); });
+
+        // when
+        if (GatewayIsRestarted) {
+            stand.RebootGateway();
+        }
+        completions.Stop().Unblock();
+
+        // then
+        stand.WaitForReadStatus("/MyRoot", NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED, 2);
     }
 
     Y_UNIT_TEST(ShouldNumberResyncAfterTopicWhenJournalIsBehindIt) {

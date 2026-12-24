@@ -33,6 +33,9 @@ public:
     }
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
+        if (Self->GetJournalState(SchemeShardId) != EJournalState::Open) {
+            return true;
+        }
         Self->CancelResync(SchemeShardId);
         auto& journal = Self->SchemeShardIdToJournal.at(SchemeShardId);
         SeqNo = journal.TxEventLog.StartResync(MaxObjectsPerResync, Request->Get()->Record.GetMinSeqNo());
@@ -51,6 +54,10 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
+        if (Request) {
+            ctx.Send(Request->Sender, MakeResyncOverloaded().Release(), 0, Request->Cookie);
+            return;
+        }
         auto& journal = Self->SchemeShardIdToJournal.at(SchemeShardId);
         if (journal.State == EJournalState::Open && journal.Resync && journal.Resync->SeqNo == SeqNo) {
             journal.Resync->Lister = Self->Register(

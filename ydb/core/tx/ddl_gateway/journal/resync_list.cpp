@@ -7,6 +7,7 @@
 #include <ydb/core/tx/schemeshard/tx_event_log/create_operation.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/map.h>
 
 namespace NKikimr::NDdlGateway {
@@ -35,18 +36,18 @@ bool DependsOnOtherObjects(const TTxEventObject& object) {
 }
 
 auto IsObject(const NKikimrProto::TPathID& pathId) {
-    return [pathId = TPathId::FromProto(pathId)](const TTxEventObject& object) {
-        return TPathId::FromProto(object.GetPathId()) == pathId;
+    return [pathId = TPathId::FromProto(pathId)](const TListedObject& listed) {
+        return TPathId::FromProto(listed.Object.GetPathId()) == pathId;
     };
 }
 
 class TListedTree {
 public:
-    TListedTree(const TString& database, const TVector<TTxEventObject>& listedObjects)
+    TListedTree(const TString& database, const TVector<TListedObject>& listedObjects)
         : Database(database)
     {
-        for (const auto& object : listedObjects) {
-            PathToObjects[object.GetPath()].push_back(object);
+        for (const auto& listed : listedObjects) {
+            PathToObjects[listed.Object.GetPath()].push_back(listed);
         }
     }
 
@@ -64,8 +65,23 @@ public:
 
     TResyncList MakeList() const {
         TResyncList list;
-        AddObjects(false, list);
-        AddObjects(true, list);
+        TResyncList dependentObjects;
+        THashSet<std::pair<TString, ui64>> containers;
+        for (const auto& [path, objects] : PathToObjects) {
+            const TString parentPath(ExtractParent(path));
+            for (const auto& [object, parentLocalPathId] : objects) {
+                if (parentPath != Database && !containers.contains(std::make_pair(parentPath, parentLocalPathId))) {
+                    continue;
+                }
+                if (HasListedChildren(object)) {
+                    containers.emplace(path, object.GetPathId().GetLocalId());
+                }
+                auto& item = (DependsOnOtherObjects(object) ? dependentObjects : list).emplace_back();
+                item.SetPath(path);
+                *item.MutablePathId() = object.GetPathId();
+            }
+        }
+        list.insert(list.end(), dependentObjects.begin(), dependentObjects.end());
         return list;
     }
 
@@ -74,53 +90,35 @@ private:
         const auto objects = PathToObjects.find(target.GetPath());
         if (objects != PathToObjects.end()) {
             const auto isOld = IsObject(target.GetObjectBefore().GetPathId());
-            EraseIf(objects->second, [&](const auto& object) {
-                return !target.HasObjectBefore() || !isOld(object);
+            EraseIf(objects->second, [&](const auto& listed) {
+                return !target.HasObjectBefore() || !isOld(listed);
             });
         }
     }
 
     void RestoreOldObject(const TDdlTarget& target) {
         const auto& object = target.GetObjectBefore();
-        const bool isListed = target.HasObjectBefore()
-            && !target.HasDatabaseBefore()
-            && NSchemeShard::FindCreateOperation(object.GetPathType())
-            && IsContainer(TString(ExtractParent(object.GetPath())));
-        if (!isListed) {
+        if (!target.HasObjectBefore() || !NSchemeShard::FindCreateOperation(object.GetPathType())) {
             return;
         }
         auto& objects = PathToObjects[object.GetPath()];
-        if (!AnyOf(objects, IsObject(object.GetPathId()))) {
-            objects.push_back(object);
+        if (target.HasPath()) {
+            objects.clear();
         }
-    }
-
-    bool IsContainer(const TString& path) const {
-        const auto objects = PathToObjects.find(path);
-        return path == Database || (objects != PathToObjects.end() && AnyOf(objects->second, HasListedChildren));
-    }
-
-    void AddObjects(bool dependent, TResyncList& list) const {
-        for (const auto& [_, objects] : PathToObjects) {
-            for (const auto& object : objects) {
-                if (DependsOnOtherObjects(object) == dependent) {
-                    auto& path = list.emplace_back();
-                    path.SetPath(object.GetPath());
-                    *path.MutablePathId() = object.GetPathId();
-                }
-            }
+        if (!AnyOf(objects, IsObject(object.GetPathId()))) {
+            objects.push_back({object, target.GetParentLocalPathIdBefore()});
         }
     }
 
     const TString Database;
-    TMap<TString, TVector<TTxEventObject>> PathToObjects;
+    TMap<TString, TVector<TListedObject>> PathToObjects;
 };
 
 }
 
 TResyncList MakeResyncList(
     const TString& database,
-    const TVector<TTxEventObject>& listedObjects,
+    const TVector<TListedObject>& listedObjects,
     const TVector<NKikimrDdlGateway::TDdlIntent>& overlappingDdls)
 {
     TListedTree tree(database, listedObjects);

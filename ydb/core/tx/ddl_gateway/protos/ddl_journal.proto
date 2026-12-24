@@ -9,6 +9,7 @@ message TDdlTarget {
     optional NKikimrScheme.TTxEventObject ObjectBefore = 3;
     repeated NKikimrScheme.TTxEventObject ChildrenBefore = 4;
     optional NKikimrScheme.TTxEventPath DatabaseBefore = 5;
+    optional uint64 ParentLocalPathIdBefore = 6;
 }
 
 message TDdlChange {
