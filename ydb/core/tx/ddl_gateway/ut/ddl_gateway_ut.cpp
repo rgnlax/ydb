@@ -89,12 +89,12 @@ TVector<TDdlCase> MakeDdlCases() {
         },
         {"create view", "", "CREATE VIEW `/Root/view_created` WITH (security_invoker = true) AS SELECT 1;"},
         {"create secret", "", "CREATE SECRET `/Root/secret_created` WITH (value = 'value');"},
-        {"create user", "", "CREATE USER user_created PASSWORD 'password';"},
-        {"create group", "", "CREATE GROUP group_created;"},
+        {"create user", "", "CREATE USER usercreated PASSWORD 'password';"},
+        {"create group", "", "CREATE GROUP groupcreated;"},
         {
             "grant",
-            "CREATE USER user_granted PASSWORD 'password';",
-            "GRANT 'ydb.generic.read' ON `/Root` TO user_granted;",
+            "CREATE USER usergranted PASSWORD 'password';",
+            "GRANT 'ydb.generic.read' ON `/Root` TO usergranted;",
         },
     };
 }

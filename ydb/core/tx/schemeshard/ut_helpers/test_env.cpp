@@ -633,10 +633,11 @@ void SetupKqpProxy(TTestActorRuntime& runtime, ui32 nodeIdx) {
 }
 
 static void BootDdlGateway(TTestActorRuntime& runtime) {
-    CreateTestBootstrapper(
+    const auto bootstrapper = CreateTestBootstrapper(
         runtime,
         CreateTestTabletInfo(MakeDdlGatewayID(), TTabletTypes::DdlGateway),
         &NDdlGateway::CreateDdlGateway);
+    runtime.EnableScheduleForActor(bootstrapper);
 
     const auto client = runtime.AllocateEdgeActor();
     NTabletPipe::TClientConfig config;
