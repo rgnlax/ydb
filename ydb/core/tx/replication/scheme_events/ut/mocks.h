@@ -83,11 +83,12 @@ public:
         co_return co_await Results.WaitForNext();
     }
 
-    NActors::async<TLastSeqNoResult> FindLastSeqNo(TDuration) const override {
-        co_return LastSeqNo;
+    NActors::async<TLastEventResult> FindLastEvent(TDuration) const override {
+        co_return TLastTopicEvent{LastSeqNo, LastWrittenAt};
     }
 
     ui64 LastSeqNo = 0;
+    TInstant LastWrittenAt = TInstant::Seconds(60);
     mutable TVector<TWrite> Writes;
     mutable TResultQueue<TWriteResult> Results;
 };
