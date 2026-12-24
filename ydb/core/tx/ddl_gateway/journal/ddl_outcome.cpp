@@ -4,7 +4,6 @@
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
-#include <ydb/core/tx/schemeshard/tx_event_log/object_description.h>
 
 #include <util/generic/algorithm.h>
 
@@ -92,13 +91,8 @@ void AddDescribedObject(TTxEvent& txEvent, TDdlObject described, EObjectChange c
     if (change == EObjectChange::Created && described.CreateStep) {
         txEvent.SetPlanStep(described.CreateStep);
     }
-    if (!described.Object.GetIsServiceTable()) {
-        for (const auto& field : NSchemeShard::ClearTxEventDescription(described.Description)) {
-            txEvent.AddClearedFields(field);
-        }
-        *described.Object.MutableDescription() = std::move(described.Description);
-    }
-    AddObject(txEvent, std::move(described.Object), change);
+    const auto txType = FindTxType(GetOperationType(txEvent), described.Object.GetPathType(), change);
+    AddObjectWithDescription(txEvent, std::move(described), txType);
 }
 
 template <typename TObjects, typename TOtherObjects>

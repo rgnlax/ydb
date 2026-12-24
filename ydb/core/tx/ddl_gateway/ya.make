@@ -11,8 +11,12 @@ SRCS(
     journal/journal_controls.cpp
     journal/journal_repository.cpp
     journal/object_change.cpp
+    journal/resync_objects.cpp
+    journal/resync_tx_event.cpp
+    journal/scheme_reader.cpp
     tablet.cpp
     tablet_journals.cpp
+    tablet_resync.cpp
     tx_init.cpp
     tx_open_journal.cpp
     tx_read_tx_events.cpp

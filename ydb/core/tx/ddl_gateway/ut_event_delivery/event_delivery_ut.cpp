@@ -1,5 +1,6 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/tabletid.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/ddl_gateway/tablet.h>
@@ -72,6 +73,15 @@ public:
         NYdb::NQuery::TQueryClient client(Env.GetDriver());
         const auto status = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(status.IsSuccess(), query << ": " << status.GetIssues().ToString());
+    }
+
+    void LimitJournal(ui64 maxEntries) {
+        TControlBoard::SetValue(maxEntries, Env.GetRuntime().GetAppData().Icb->DdlGatewayControls.JournalMaxEntries);
+    }
+
+    void EnableReading(bool isEnabled) {
+        TControlBoard::SetValue(
+            isEnabled, Env.GetRuntime().GetAppData().Icb->ReplicationControls.SchemeEvents.Enabled);
     }
 
     void ReplaceTable(const std::string& source, const std::string& destination) {
@@ -187,6 +197,27 @@ Y_UNIT_TEST_SUITE(TDdlGatewayEventDeliveryTest) {
         const auto events = stand.WaitForEvents("/orders", NKikimrReplicationSchemeEvents::INDEX_CREATED);
         UNIT_ASSERT_VALUES_EQUAL(events.size(), 2u);
         UNIT_ASSERT_VALUES_EQUAL(events[1].GetEntity().GetPath(), "/Root/orders/by_name");
+    }
+
+    Y_UNIT_TEST(ShouldPublishEveryObjectAgainWhenEventsAreLost) {
+        // given
+        TEventDeliveryStand stand;
+        stand.ExecuteDdl(CreateIndexedTableQuery);
+        stand.WaitForEvents("/orders", NKikimrReplicationSchemeEvents::INDEX_CREATED);
+        stand.LimitJournal(1);
+        stand.EnableReading(false);
+
+        // when
+        stand.ExecuteDdl("CREATE VIEW report WITH (security_invoker = TRUE) AS SELECT 1");
+        stand.ExecuteDdl("CREATE VIEW summary WITH (security_invoker = TRUE) AS SELECT 2");
+        stand.ExecuteDdl("DROP VIEW report");
+        stand.EnableReading(true);
+
+        // then
+        const auto resync = stand.WaitForEvents(Database, NKikimrReplicationSchemeEvents::RESYNC_FINISHED);
+        UNIT_ASSERT_VALUES_EQUAL(CountIf(resync, [](const TEvent& event) { return event.HasTableUpserted(); }), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountIf(resync, [](const TEvent& event) { return event.HasIndexUpserted(); }), 1);
+        UNIT_ASSERT_VALUES_EQUAL(CountIf(resync, [](const TEvent& event) { return event.HasViewUpserted(); }), 1);
     }
 
     Y_UNIT_TEST(ShouldDeliverEveryEventOnceWhenGatewayIsRestarted) {

@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/events.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/tx/ddl_gateway/journal/resync_objects.h>
 #include <ydb/core/tx/ddl_gateway/protos/ddl_journal.pb.h>
 #include <ydb/library/actors/core/event_local.h>
 
@@ -18,6 +19,8 @@ struct TEvDdlJournal {
         EvDdlFinished,
         EvWaitingDdlExpired,
         EvDelayedDdlExpired,
+        EvResyncListed,
+        EvResyncStartExpired,
     };
 
     struct TEvFindDatabases : public NActors::TEventLocal<TEvFindDatabases, EvFindDatabases> {
@@ -62,6 +65,28 @@ struct TEvDdlJournal {
         }
 
         const ui64 DelayedDdlId;
+    };
+
+    struct TEvResyncListed : public NActors::TEventLocal<TEvResyncListed, EvResyncListed> {
+        TEvResyncListed(ui64 schemeShardId, TResyncObjectsPtr objects)
+            : SchemeShardId(schemeShardId)
+            , Objects(std::move(objects))
+        {
+        }
+
+        const ui64 SchemeShardId;
+        const TResyncObjectsPtr Objects;
+    };
+
+    struct TEvResyncStartExpired : public NActors::TEventLocal<TEvResyncStartExpired, EvResyncStartExpired> {
+        TEvResyncStartExpired(ui64 schemeShardId, ui64 startId)
+            : SchemeShardId(schemeShardId)
+            , StartId(startId)
+        {
+        }
+
+        const ui64 SchemeShardId;
+        const ui64 StartId;
     };
 
     struct TEvDdlFinished : public NActors::TEventLocal<TEvDdlFinished, EvDdlFinished> {

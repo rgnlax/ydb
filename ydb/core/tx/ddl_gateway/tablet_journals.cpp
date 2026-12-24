@@ -5,6 +5,7 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 
 #include <utility>
@@ -40,6 +41,13 @@ bool IsRunningDatabase(const TNavigate::TEntry& entry) {
 TDdlGateway::EJournalState TDdlGateway::GetJournalState(ui64 schemeShardId) const {
     const auto* journal = SchemeShardIdToJournal.FindPtr(schemeShardId);
     return journal ? journal->State : EJournalState::Closed;
+}
+
+std::optional<ui64> TDdlGateway::FindOpenJournal(const TString& database) const {
+    const auto journal = FindIf(SchemeShardIdToJournal, [&](const auto& item) {
+        return item.second.State == EJournalState::Open && item.second.Database.GetPath() == database;
+    });
+    return journal != SchemeShardIdToJournal.end() ? std::make_optional(journal->first) : std::nullopt;
 }
 
 void TDdlGateway::HandleFindDatabases() {
@@ -188,6 +196,8 @@ void TDdlGateway::CloseJournal(ui64 schemeShardId, const TActorContext& ctx) {
         {"database", journal.Database.GetPath()});
     StopRecording(schemeShardId, EJournalState::Closing);
     journal.WaitingRead = {};
+    journal.Resync.reset();
+    CancelResyncStart(schemeShardId);
     ExecuteCloseJournal(schemeShardId, CancelDdls(schemeShardId), ctx);
 }
 

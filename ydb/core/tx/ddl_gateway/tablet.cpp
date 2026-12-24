@@ -51,6 +51,10 @@ STFUNC(TDdlGateway::StateWork) {
         hFunc(TEvDdlJournal::TEvWaitingDdlExpired, Handle);
         hFunc(TEvDdlJournal::TEvDelayedDdlExpired, Handle);
         HFunc(TEvReadTxEvents, Handle);
+        hFunc(TEvStartTxEventResync, Handle);
+        hFunc(TEvReadResyncTxEvents, Handle);
+        HFunc(TEvDdlJournal::TEvResyncListed, Handle);
+        hFunc(TEvDdlJournal::TEvResyncStartExpired, Handle);
         IgnoreFunc(TEvTabletPipe::TEvServerConnected);
         hFunc(TEvTabletPipe::TEvServerDisconnected, Handle);
         default:
@@ -123,8 +127,12 @@ void TDdlGateway::Handle(TEvDdlGateway::TEvForwardDdl::TPtr& ev) {
 }
 
 bool TDdlGateway::TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 searchNumber) {
-    switch (GetJournalState(ev->Get()->Record.GetSchemeShardId())) {
+    const ui64 schemeShardId = ev->Get()->Record.GetSchemeShardId();
+    switch (GetJournalState(schemeShardId)) {
         case EJournalState::Open:
+            if (IsResyncStarting(schemeShardId)) {
+                return false;
+            }
             RecordDdl(std::move(ev));
             return true;
         case EJournalState::Opening:
@@ -183,9 +191,13 @@ void TDdlGateway::RecordDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev) {
 
 void TDdlGateway::StartRecorder(ui64 txId) {
     const auto waiting = TxIdToWaitingDdl.find(txId);
+    const ui64 schemeShardId = waiting->second.Intent.GetSchemeShardId();
+    if (IsResyncStarting(schemeShardId)) {
+        SchemeShardIdToJournal.at(schemeShardId).ResyncStart->HeldTxIds.push_back(txId);
+        return;
+    }
     auto ddl = std::move(waiting->second);
     TxIdToWaitingDdl.erase(waiting);
-    const ui64 schemeShardId = ddl.Intent.GetSchemeShardId();
     TxIdToRecorder.emplace(txId, TRecorder{
         .SchemeShardId = schemeShardId,
         .ActorId = Register(CreateDdlRecorder(SelfId(), txId, std::move(ddl.Intent), std::move(ddl.Request))),
@@ -235,7 +247,12 @@ void TDdlGateway::Handle(TEvDdlJournal::TEvWaitingDdlExpired::TPtr& ev) {
 }
 
 void TDdlGateway::Handle(TEvDdlJournal::TEvDdlAccepted::TPtr& ev) {
+    const auto* recorder = TxIdToRecorder.FindPtr(ev->Get()->TxId);
+    if (!recorder) {
+        return;
+    }
     ReleaseDdlQueue(ev->Get()->TxId);
+    ListResyncObjects(recorder->SchemeShardId);
 }
 
 void TDdlGateway::Handle(TEvents::TEvGone::TPtr& ev) {

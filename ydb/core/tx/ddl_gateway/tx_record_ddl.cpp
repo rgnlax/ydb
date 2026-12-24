@@ -65,6 +65,7 @@ public:
     void Complete(const TActorContext& ctx) override {
         Self->TxIdToRecorder.erase(Event->Get()->TxId);
         Self->ReleaseDdlQueue(Event->Get()->TxId);
+        Self->ListResyncObjects(SchemeShardId);
         Self->ResumeWaitingRead(SchemeShardId, ctx);
         Self->StartStaleTxEventsCleanup(SchemeShardId, ctx);
     }
