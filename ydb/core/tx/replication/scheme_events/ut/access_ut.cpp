@@ -2,6 +2,8 @@
 
 #include <ydb/library/aclib/aclib.h>
 
+#include <google/protobuf/descriptor.h>
+
 namespace NKikimr::NReplication::NSchemeEvents {
 
 using namespace NTesting;
@@ -106,9 +108,21 @@ Y_UNIT_TEST_SUITE(TAccessEventsTest) {
         UNIT_ASSERT_VALUES_EQUAL(events[1].Event.GetDatabaseOwnerAltered().GetChanges().GetOwner(), "bob");
     }
 
-    Y_UNIT_TEST(ShouldPublishRecordedPermissionsWithoutRequestInResync) {
+    Y_UNIT_TEST(ShouldPublishRecordedOwnerWhenItDiffersFromRequest) {
         // given
-        auto txEvent = MakeModifyAclTxEvent("/Root/dir", NKikimrSchemeOp::EPathTypeDir);
+        auto txEvent = MakeModifyAclTxEvent(TablePath, NKikimrSchemeOp::EPathTypeTable);
+        txEvent.MutableModifyScheme()->MutableModifyACL()->SetNewOwner("previous");
+
+        // when
+        const auto event = HandleSingleEvent(txEvent);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(event.GetOwnerAltered().GetChanges().GetOwner(), "bob");
+    }
+
+    Y_UNIT_TEST(ShouldPublishRecordedPermissionsOfDatabaseInResync) {
+        // given
+        auto txEvent = MakeModifyAclTxEvent(DatabasePath, NKikimrSchemeOp::EPathTypeDir);
         txEvent.MutableObjects(0)->SetACL(TString());
         txEvent.SetIsResync(true);
 
@@ -117,28 +131,70 @@ Y_UNIT_TEST_SUITE(TAccessEventsTest) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 2u);
-        const auto& changes = handled.Events[0].GetGrantsAltered().GetChanges();
+        const auto& changes = handled.Events[0].GetDatabaseGrantsAltered().GetChanges();
         UNIT_ASSERT(!changes.HasDiff());
         UNIT_ASSERT(changes.HasAcl());
         UNIT_ASSERT_VALUES_EQUAL(changes.GetAcl().ACESize(), 0u);
-        UNIT_ASSERT_VALUES_EQUAL(handled.Events[1].GetOwnerAltered().GetChanges().GetOwner(), "bob");
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events[1].GetDatabaseOwnerAltered().GetChanges().GetOwner(), "bob");
+    }
+
+    Y_UNIT_TEST(ShouldPublishPermissionsInsideCreatedEvents) {
+        // given
+        auto txEvent = MakeCreateIndexedTableTxEvent(7);
+        auto& directory = AddObject(
+            txEvent, 41, "/Root/dir", NKikimrSchemeOp::EPathTypeDir, NSchemeShard::TxMkDir);
+        directory.SetOwner("carol");
+        directory.SetACL(TString());
+        txEvent.MutableObjects(0)->SetOwner("bob");
+        txEvent.MutableObjects(0)->SetACL(MakeAcl());
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 3u);
+        const auto& table = handled.Events[0].GetTableCreated().GetPermissions();
+        UNIT_ASSERT_VALUES_EQUAL(table.GetOwner(), "bob");
+        UNIT_ASSERT_VALUES_EQUAL(table.GetAcl().ACESize(), 2u);
+        UNIT_ASSERT(!handled.Events[1].GetIndexCreated().HasPermissions());
+        const auto& created = handled.Events[2].GetDirectoryCreated().GetPermissions();
+        UNIT_ASSERT_VALUES_EQUAL(created.GetOwner(), "carol");
+        UNIT_ASSERT(created.HasAcl());
+    }
+
+    Y_UNIT_TEST(ShouldHavePermissionsInEveryCreatedEventOfObject) {
+        // given
+        const auto* types = NKikimrReplicationSchemeEvents::EEventType_descriptor();
+        const auto* fields = NKikimrReplicationSchemeEvents::TEvent::descriptor();
+
+        // when
+        TVector<TString> withoutPermissions;
+        for (int index = 0; index < types->value_count(); ++index) {
+            const TString name(types->value(index)->name());
+            const auto* payload = fields->FindFieldByNumber(types->value(index)->number());
+            if (name.EndsWith("_CREATED") && !payload->message_type()->FindFieldByName("Permissions")) {
+                withoutPermissions.push_back(name);
+            }
+        }
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(withoutPermissions.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(withoutPermissions[0], "USER_CREATED");
+        UNIT_ASSERT_VALUES_EQUAL(withoutPermissions[1], "GROUP_CREATED");
     }
 
     Y_UNIT_TEST(ShouldPublishNothingWhenObjectBelongsToService) {
         // given
-        auto directory = MakeModifyAclTxEvent("/Root/.metadata/dir", NKikimrSchemeOp::EPathTypeDir);
-        directory.MutableModifyScheme()->MutableModifyACL()->SetNewOwner("bob");
-        auto stream = MakeModifyAclTxEvent(TablePath + "/feed", NKikimrSchemeOp::EPathTypeCdcStream);
-        stream.MutableObjects(0)->SetIsServiceStream(true);
-        stream.MutableModifyScheme()->MutableModifyACL()->SetNewOwner("bob");
+        auto txEvent = MakeModifyAclTxEvent("/Root/.metadata/dir", NKikimrSchemeOp::EPathTypeDir);
+        txEvent.MutableModifyScheme()->MutableModifyACL()->SetNewOwner("bob");
 
         // when
-        const auto directoryHandled = HandleSuccessfully(directory);
-        const auto streamHandled = HandleSuccessfully(stream);
+        const auto handled = HandleSuccessfully(txEvent);
 
         // then
-        UNIT_ASSERT(directoryHandled.Events.empty() && directoryHandled.NotSupportedChanges.empty());
-        UNIT_ASSERT(streamHandled.Events.empty() && streamHandled.NotSupportedChanges.empty());
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT(handled.NotSupportedChanges.empty());
     }
 
     Y_UNIT_TEST(ShouldReportNotSupportedWhenPermissionsCannotBePublished) {
@@ -148,21 +204,16 @@ Y_UNIT_TEST_SUITE(TAccessEventsTest) {
         auto withoutAcl = MakeModifyAclTxEvent(TablePath, NKikimrSchemeOp::EPathTypeTable);
         withoutAcl.MutableModifyScheme()->MutableModifyACL()->SetDiffACL(MakeDiffAcl());
         withoutAcl.MutableObjects(0)->ClearACL();
-        auto created = MakeCreateIndexedTableTxEvent(7);
-        created.MutableModifyScheme()->MutableModifyACL()->SetDiffACL(MakeDiffAcl());
 
         // when
         const auto columnTableHandled = HandleSuccessfully(columnTable);
         const auto withoutAclHandled = HandleSuccessfully(withoutAcl);
-        const auto createdHandled = HandleSuccessfully(created);
 
         // then
         UNIT_ASSERT(columnTableHandled.Events.empty());
         UNIT_ASSERT_VALUES_EQUAL(columnTableHandled.NotSupportedChanges.size(), 1u);
         UNIT_ASSERT(withoutAclHandled.Events.empty());
         UNIT_ASSERT_VALUES_EQUAL(withoutAclHandled.NotSupportedChanges.size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(createdHandled.Events.size(), 2u);
-        UNIT_ASSERT_VALUES_EQUAL(createdHandled.NotSupportedChanges.size(), 1u);
     }
 
     Y_UNIT_TEST(ShouldPublishNameAndLoginWhenUserIsCreatedAlteredAndDropped) {

@@ -266,9 +266,15 @@ message TResourcePoolSettings {
     map<string, string> Properties = 2;
 }
 
+message TPermissions {
+    optional string Owner = 1;
+    optional NACLibProto.TACL Acl = 2;
+}
+
 message TTableCreated {
     optional string Name = 1;
     optional TTableDefinition Definition = 2;
+    optional TPermissions Permissions = 20;
 }
 
 message TTableDropped {
@@ -282,12 +288,14 @@ message TIndexCreated {
     optional NKikimrSchemeOp.EIndexType IndexType = 2;
     reserved 3;
     optional TIndexDefinition Definition = 4;
+    optional TPermissions Permissions = 20;
 }
 
 message TResourcePoolCreated {
     optional string Name = 1;
     optional TEntityRef Database = 10;
     optional TResourcePoolSettings Definition = 2;
+    optional TPermissions Permissions = 20;
 }
 
 message TResourcePoolAltered {
@@ -370,6 +378,7 @@ message TGroupDropped {
 
 message TDirectoryCreated {
     optional string Name = 1;
+    optional TPermissions Permissions = 20;
 }
 
 message TDirectoryDropped {
@@ -388,6 +397,7 @@ message TViewDefinition {
 message TViewCreated {
     optional string Name = 1;
     optional TViewDefinition Definition = 2;
+    optional TPermissions Permissions = 20;
 }
 
 message TViewDropped {
@@ -409,6 +419,7 @@ message TSequenceSettings {
 message TSequenceCreated {
     optional string Name = 1;
     optional TSequenceSettings Definition = 2;
+    optional TPermissions Permissions = 20;
 }
 
 message TSequenceAltered {
@@ -423,6 +434,7 @@ message TSequenceDropped {
 message TCoordinationNodeCreated {
     optional string Name = 1;
     optional Ydb.Coordination.Config Definition = 2;
+    optional TPermissions Permissions = 20;
 }
 
 message TCoordinationNodeAltered {
@@ -441,6 +453,7 @@ message TExternalDataSourceSettings {
 message TExternalDataSourceCreated {
     optional string Name = 1;
     optional TExternalDataSourceSettings Definition = 2;
+    optional TPermissions Permissions = 20;
 }
 
 message TExternalDataSourceAltered {
@@ -462,6 +475,7 @@ message TExternalTableCreated {
     optional string Name = 1;
     optional TEntityRef DataSource = 10;
     optional TExternalTableSettings Definition = 2;
+    optional TPermissions Permissions = 20;
 }
 
 message TExternalTableAltered {
@@ -477,6 +491,7 @@ message TExternalTableDropped {
 
 message TSecretCreated {
     optional string Name = 1;
+    optional TPermissions Permissions = 20;
 }
 
 message TSecretAltered {
@@ -494,6 +509,7 @@ message TStreamingQuerySettings {
 message TStreamingQueryCreated {
     optional string Name = 1;
     optional TStreamingQuerySettings Definition = 2;
+    optional TPermissions Permissions = 20;
 }
 
 message TStreamingQueryAltered {
@@ -524,6 +540,7 @@ message TTransferDefinition {
 message TTransferCreated {
     optional string Name = 1;
     optional TTransferDefinition Definition = 2;
+    optional TPermissions Permissions = 20;
 }
 
 message TTransferAltered {
@@ -545,6 +562,7 @@ message TAsyncReplicationDefinition {
 message TAsyncReplicationCreated {
     optional string Name = 1;
     optional TAsyncReplicationDefinition Definition = 2;
+    optional TPermissions Permissions = 20;
 }
 
 message TAsyncReplicationAltered {
@@ -591,6 +609,7 @@ message TChangefeedCreated {
     optional string Name = 1;
     optional TEntityRef Table = 10;
     optional TChangefeedDefinition Definition = 3;
+    optional TPermissions Permissions = 20;
 }
 
 message TChangefeedAltered {
@@ -634,6 +653,7 @@ message TTopicSettings {
 message TTopicCreated {
     optional string Name = 1;
     optional TTopicSettings Definition = 2;
+    optional TPermissions Permissions = 20;
 }
 
 message TTopicAltered {
