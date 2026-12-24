@@ -13,6 +13,7 @@ PEERDIR(
     ydb/core/tx
     ydb/core/tx/schemeshard/ut_helpers
     ydb/public/api/protos
+    ydb/public/lib/value
     yql/essentials/public/udf/service/exception_policy
 )
 
