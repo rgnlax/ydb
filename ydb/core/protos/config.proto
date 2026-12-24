@@ -2861,6 +2861,35 @@ message TImmediateControlsConfig {
         optional TSchemeEventsControls SchemeEvents = 2;
     }
     optional TReplicationControls ReplicationControls = 25;
+
+    message TDdlGatewayControls {
+        optional uint64 JournalMaxEntries = 1 [(ControlOptions) = {
+            Description: "Max unconfirmed tx events of one database kept in the DDL Gateway before overflow",
+            MinValue: 1,
+            MaxValue: 1000000,
+            DefaultValue: 100000 }];
+        optional uint64 JournalMaxBytes = 2 [(ControlOptions) = {
+            Description: "Max bytes of unconfirmed tx events of one database kept in the DDL Gateway before overflow",
+            MinValue: 1,
+            MaxValue: 1099511627776,
+            DefaultValue: 536870912 }];
+        optional uint64 JournalMaxBatchSize = 3 [(ControlOptions) = {
+            Description: "Max tx events read or deleted per transaction of the DDL Gateway",
+            MinValue: 1,
+            MaxValue: 10000,
+            DefaultValue: 1000 }];
+        optional uint64 JournalMaxBatchBytes = 4 [(ControlOptions) = {
+            Description: "Max bytes of tx events returned by one read; at least one event is always returned",
+            MinValue: 1,
+            MaxValue: 134217728,
+            DefaultValue: 16777216 }];
+        optional uint64 JournalMaxEventBytes = 5 [(ControlOptions) = {
+            Description: "Max bytes of one tx event; a larger event is not stored and the reader is told to resync",
+            MinValue: 1,
+            MaxValue: 134217728,
+            DefaultValue: 33554432 }];
+    }
+    optional TDdlGatewayControls DdlGatewayControls = 26;
 };
 
 message TMeteringConfig {
@@ -3944,7 +3973,7 @@ message TPathRewriteConfig {
 }
 
 message TDdlGatewayConfig {
-    optional string JournalDatabase = 1;
+    repeated string JournalDatabases = 1;
 }
 
 message TAppConfig {

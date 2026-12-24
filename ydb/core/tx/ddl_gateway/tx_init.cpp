@@ -1,6 +1,7 @@
 #include "tablet_impl.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/path.h>
 #include <ydb/core/protos/config.pb.h>
 
 namespace NKikimr::NDdlGateway {
@@ -32,15 +33,19 @@ public:
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
         auto intents = Self->IntentRepository.LoadDdlIntents(db);
-        auto header = Self->TxEventLogRepository.LoadEventLogHeader(db);
-        if (!intents.Ready || !header.Ready) {
+        auto journals = Self->JournalRepository.LoadJournals(db);
+        if (!intents.Ready || !journals.Ready) {
             return false;
         }
         InterruptedIntents = std::move(intents.TxIdToIntent);
-        Self->TxEventLog = std::move(header.Log);
-        if (!Self->JournalDatabase) {
-            Self->TxEventLog.SkipTxEvent();
-            Self->TxEventLogRepository.SaveLogChanges(db, Self->TxEventLog);
+        for (auto& [schemeShardId, stored] : journals.SchemeShardIdToJournal) {
+            auto& journal = Self->SchemeShardIdToJournal[schemeShardId];
+            journal.Database.SetPath(stored.Database);
+            journal.TxEventLog = std::move(stored.TxEventLog);
+            if (!Self->DatabaseToSearch.contains(stored.Database)) {
+                journal.TxEventLog.SkipTxEvent();
+                Self->JournalRepository.SaveLogChanges(db, schemeShardId, journal.TxEventLog);
+            }
         }
         return true;
     }
@@ -58,8 +63,11 @@ void TDdlGateway::TTxInitSchema::Complete(const TActorContext& ctx) {
 }
 
 void TDdlGateway::OnActivateExecutor(const TActorContext& ctx) {
+    JournalControls.Register(*AppData(ctx)->Icb);
     if (AppData(ctx)->FeatureFlags.GetEnableDdlGateway()) {
-        JournalDatabase = AppData(ctx)->DdlGatewayConfig.GetJournalDatabase();
+        for (const auto& database : AppData(ctx)->DdlGatewayConfig.GetJournalDatabases()) {
+            DatabaseToSearch.emplace(CanonizePath(database), TDatabaseSearch());
+        }
     }
     Execute(new TTxInitSchema(this), ctx);
 }

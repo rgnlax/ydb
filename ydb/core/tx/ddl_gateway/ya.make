@@ -4,17 +4,24 @@ SRCS(
     ddl_forwarder.cpp
     journal/ddl_intent.cpp
     journal/ddl_intent_repository.cpp
+    journal/ddl_object.cpp
     journal/ddl_outcome.cpp
     journal/ddl_queue.cpp
     journal/ddl_recorder.cpp
+    journal/journal_controls.cpp
+    journal/journal_repository.cpp
+    journal/object_change.cpp
     tablet.cpp
+    tablet_journals.cpp
     tx_init.cpp
+    tx_open_journal.cpp
     tx_read_tx_events.cpp
     tx_record_ddl.cpp
 )
 
 PEERDIR(
     ydb/core/base
+    ydb/core/control/lib
     ydb/core/engine/minikql
     ydb/core/protos
     ydb/core/scheme

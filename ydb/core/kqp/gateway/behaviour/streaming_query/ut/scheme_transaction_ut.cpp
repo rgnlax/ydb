@@ -504,8 +504,8 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
         const auto gatewayClient = f.Pipe(1);
 
         // when
-        f.Runtime.Send(new IEventHandle(
-            f.Actor, gatewayClient, new TEvTabletPipe::TEvClientDestroyed(TFixture::SchemeShard, gatewayClient, {})));
+        f.Runtime.Send(
+            new IEventHandle(f.Actor, gatewayClient, new TEvTabletPipe::TEvClientDestroyed(TFixture::SchemeShard, gatewayClient, {})));
 
         // then
         const auto notify = f.Runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletion>(f.Tablet);

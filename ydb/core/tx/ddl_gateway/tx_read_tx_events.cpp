@@ -1,5 +1,7 @@
 #include "tablet_impl.h"
 
+#include <util/generic/algorithm.h>
+
 #include <algorithm>
 
 namespace NKikimr::NDdlGateway {
@@ -24,15 +26,16 @@ THolder<NSchemeShard::TEvSchemeShard::TEvTxEventsBatch> MakeTxEventsBatch(
 
 class TDdlGateway::TTxReadTxEvents final : public NTabletFlatExecutor::TTransactionBase<TDdlGateway> {
 public:
-    TTxReadTxEvents(TDdlGateway* self, TEvReadTxEvents::TPtr ev)
+    TTxReadTxEvents(TDdlGateway* self, ui64 schemeShardId, TEvReadTxEvents::TPtr ev)
         : TTransactionBase(self)
+        , SchemeShardId(schemeShardId)
         , Event(std::move(ev))
     {
     }
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
-        auto& txEventLog = Self->TxEventLog;
-        const auto& settings = Self->TxEventLogSettings;
+        auto& txEventLog = Self->SchemeShardIdToJournal.at(SchemeShardId).TxEventLog;
+        const auto settings = Self->JournalControls.GetSettings();
         const auto& request = Event->Get()->Record;
         const ui64 confirmedSeqNo = request.GetConfirmedSeqNo();
         const ui64 fromSeqNo = request.GetFromSeqNo() > 0
@@ -47,10 +50,14 @@ public:
         const bool shouldWait = !needsResync && fromSeqNo == txEventLog.GetEndSeqNo();
 
         NIceDb::TNiceDb db(txc.DB);
-        const auto confirmed = Self->TxEventLogRepository.LoadConfirmedBytes(db, confirmedSeqNo);
+        const auto confirmed = Self->JournalRepository.LoadConfirmedBytes(db, SchemeShardId, confirmedSeqNo);
         NSchemeShard::TReadEventBatchResult batch{.Ready = true, .Events = {}};
         if (!needsResync && !shouldWait) {
-            batch = Self->TxEventLogRepository.ReadEventBatch(db, fromSeqNo, GetBatchSize(), settings.MaxBatchBytes);
+            const ui64 batchSize = request.GetMaxBatchSize() > 0
+                ? std::min(request.GetMaxBatchSize(), settings.MaxBatchSize)
+                : settings.MaxBatchSize;
+            batch = Self->JournalRepository.ReadEventBatch(
+                db, SchemeShardId, fromSeqNo, batchSize, settings.MaxBatchBytes);
         }
         if (!confirmed.Ready || !batch.Ready) {
             return false;
@@ -67,7 +74,7 @@ public:
             }
             txEventLog.ConfirmSentUpTo(confirmedSeqNo, confirmed.ConfirmedBytes, settings);
         }
-        Self->TxEventLogRepository.SaveLogChanges(db, txEventLog);
+        Self->JournalRepository.SaveLogChanges(db, SchemeShardId, txEventLog);
         if (needsResync) {
             txEventLog.ReportResyncPosition();
         }
@@ -87,69 +94,85 @@ public:
         if (Batch) {
             ctx.Send(Event->Sender, Batch.Release(), 0, Event->Cookie);
         } else {
-            Self->WaitForTxEvents(std::move(Event));
+            Self->WaitForTxEvents(SchemeShardId, std::move(Event));
         }
-        Self->StartStaleTxEventsCleanup(ctx);
+        Self->StartStaleTxEventsCleanup(SchemeShardId, ctx);
     }
 
 private:
-    ui64 GetBatchSize() const {
-        const ui64 requested = Event->Get()->Record.GetMaxBatchSize();
-        const ui64 limit = Self->TxEventLogSettings.MaxBatchSize;
-        return requested > 0 ? std::min(requested, limit) : limit;
-    }
-
+    const ui64 SchemeShardId;
     TEvReadTxEvents::TPtr Event;
     THolder<NSchemeShard::TEvSchemeShard::TEvTxEventsBatch> Batch;
 };
 
 class TDdlGateway::TTxDeleteStaleTxEvents final : public NTabletFlatExecutor::TTransactionBase<TDdlGateway> {
 public:
-    explicit TTxDeleteStaleTxEvents(TDdlGateway* self)
+    TTxDeleteStaleTxEvents(TDdlGateway* self, ui64 schemeShardId)
         : TTransactionBase(self)
+        , SchemeShardId(schemeShardId)
     {
     }
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
-        Self->TxEventLog.DeleteStaleEvents(Self->TxEventLogSettings.MaxBatchSize);
-        Self->TxEventLogRepository.SaveLogChanges(db, Self->TxEventLog);
+        auto& journal = Self->SchemeShardIdToJournal.at(SchemeShardId);
+        journal.TxEventLog.DeleteStaleEvents(Self->JournalControls.GetSettings().MaxBatchSize);
+        Self->JournalRepository.SaveLogChanges(db, SchemeShardId, journal.TxEventLog);
+        Self->DeleteCleanJournal(db, SchemeShardId);
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
-        Self->CleanupInFlight = false;
-        Self->StartStaleTxEventsCleanup(ctx);
+        Self->SchemeShardIdToJournal.at(SchemeShardId).CleanupInFlight = false;
+        Self->StartStaleTxEventsCleanup(SchemeShardId, ctx);
     }
+
+private:
+    const ui64 SchemeShardId;
 };
 
 void TDdlGateway::Handle(TEvReadTxEvents::TPtr& ev, const TActorContext& ctx) {
-    Execute(new TTxReadTxEvents(this, std::move(ev)), ctx);
-}
-
-void TDdlGateway::WaitForTxEvents(TEvReadTxEvents::TPtr ev) {
-    if (WaitingRead) {
-        Send(
-            WaitingRead->Sender,
-            MakeTxEventsBatch(TEvTxEventsBatch::STATUS_OVERLOADED, TxEventLog).Release(),
+    const auto& database = ev->Get()->Record.GetDatabase();
+    const auto journal = FindIf(SchemeShardIdToJournal, [&](const auto& item) {
+        return item.second.State == EJournalState::Open && item.second.Database.GetPath() == database;
+    });
+    if (journal == SchemeShardIdToJournal.end()) {
+        ctx.Send(
+            ev->Sender,
+            MakeTxEventsBatch(TEvTxEventsBatch::STATUS_OVERLOADED, NSchemeShard::TTxEventLog()).Release(),
             0,
-            WaitingRead->Cookie);
-    }
-    WaitingRead = std::move(ev);
-}
-
-void TDdlGateway::ResumeWaitingRead(const TActorContext& ctx) {
-    if (WaitingRead) {
-        Execute(new TTxReadTxEvents(this, std::move(WaitingRead)), ctx);
-    }
-}
-
-void TDdlGateway::StartStaleTxEventsCleanup(const TActorContext& ctx) {
-    if (CleanupInFlight || !TxEventLog.HasStaleEvents()) {
+            ev->Cookie);
         return;
     }
-    CleanupInFlight = true;
-    Execute(new TTxDeleteStaleTxEvents(this), ctx);
+    Execute(new TTxReadTxEvents(this, journal->first, std::move(ev)), ctx);
+}
+
+void TDdlGateway::WaitForTxEvents(ui64 schemeShardId, TEvReadTxEvents::TPtr ev) {
+    auto& journal = SchemeShardIdToJournal.at(schemeShardId);
+    if (journal.WaitingRead) {
+        Send(
+            journal.WaitingRead->Sender,
+            MakeTxEventsBatch(TEvTxEventsBatch::STATUS_OVERLOADED, journal.TxEventLog).Release(),
+            0,
+            journal.WaitingRead->Cookie);
+    }
+    journal.WaitingRead = std::move(ev);
+}
+
+void TDdlGateway::ResumeWaitingRead(ui64 schemeShardId, const TActorContext& ctx) {
+    auto& journal = SchemeShardIdToJournal.at(schemeShardId);
+    if (journal.WaitingRead) {
+        Execute(new TTxReadTxEvents(this, schemeShardId, std::move(journal.WaitingRead)), ctx);
+    }
+}
+
+void TDdlGateway::StartStaleTxEventsCleanup(ui64 schemeShardId, const TActorContext& ctx) {
+    auto& journal = SchemeShardIdToJournal.at(schemeShardId);
+    if (journal.CleanupInFlight || !journal.TxEventLog.HasStaleEvents()) {
+        return;
+    }
+    journal.CleanupInFlight = true;
+    Execute(new TTxDeleteStaleTxEvents(this, schemeShardId), ctx);
 }
 
 }

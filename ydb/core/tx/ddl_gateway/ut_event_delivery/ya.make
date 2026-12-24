@@ -15,6 +15,7 @@ PEERDIR(
     ydb/core/tx/replication/scheme_events
     ydb/core/tx/replication/ut_helpers
     ydb/public/sdk/cpp/src/client/query
+    ydb/public/sdk/cpp/src/client/table
     ydb/public/sdk/cpp/src/client/topic
 )
 

@@ -128,8 +128,19 @@ namespace NSchemeShardUT_Private {
         ui32 nodeIndex = 0)
     {
         if (runtime.GetAppData(nodeIndex).FeatureFlags.GetEnableDdlGateway()) {
+            const ui32 ddlType = request->Type();
             if (auto* forwardDdl = TryMakeForwardDdl(schemeShardId, request)) {
-                return ForwardToTablet(runtime, MakeDdlGatewayID(), sender, forwardDdl, nodeIndex);
+                bool isDelivered = false;
+                const auto observer = runtime.AddObserver([&](IEventHandle::TPtr& event) {
+                    isDelivered = isDelivered || event->GetTypeRewrite() == ddlType;
+                });
+                ForwardToTablet(runtime, MakeDdlGatewayID(), sender, forwardDdl, nodeIndex);
+                TDispatchOptions options;
+                options.CustomFinalCondition = [&] { return isDelivered; };
+                options.FinalEvents.emplace_back([](IEventHandle&) { return false; });
+                runtime.DispatchEvents(options, TDuration::Seconds(10));
+                UNIT_ASSERT_C(isDelivered, "The DDL has not reached SchemeShard " << schemeShardId);
+                return;
             }
         }
         ForwardToTablet(runtime, schemeShardId, sender, request, nodeIndex);
