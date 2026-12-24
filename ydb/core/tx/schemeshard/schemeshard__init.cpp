@@ -1628,22 +1628,6 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
             }
         }
 
-        // Read SubDomains
-        {
-            Self->DatabaseFreezeStates.clear();
-            auto rows = db.Table<Schema::DatabaseFreezes>().Range().Select();
-            if (!rows.IsReady()) {
-                return false;
-            }
-            while (!rows.EndOfSet()) {
-                const TPathId pathId(selfId, rows.GetValue<Schema::DatabaseFreezes::PathId>());
-                auto& state = Self->DatabaseFreezeStates[pathId];
-                Y_ENSURE(state.ParseFromString(rows.GetValue<Schema::DatabaseFreezes::State>()));
-                if (!rows.Next()) {
-                    return false;
-                }
-            }
-        }
         {
             auto loadResult = Self->TxEventLogRepository.LoadEventLogHeader(db);
             if (!loadResult.Ready) {
@@ -1655,6 +1639,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 Self->TxEventLogRepository,
                 Self->TxEventLogControls);
         }
+
+        // Read SubDomains
         {
             TSchemeLimits rootLimits = TSchemeShard::DefaultLimits;
 
@@ -1679,7 +1665,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 if (row.IsValid()) {
                     // storage space state is reported by BS_CONTROLLER and must survive restarts, the root domain too
                     rootDomainInfo->SetDomainStateVersion(row.GetValueOrDefault<Schema::SubDomains::StateVersion>(0));
-                    rootDomainInfo->SetStorageSpaceExhausted(row.GetValueOrDefault<Schema::SubDomains::StorageSpaceExhausted>(false));
+                    rootDomainInfo->SetStorageSpaceState(
+                        row.GetValueOrDefault<Schema::SubDomains::StorageSpaceExhausted>(false),
+                        row.GetValueOrDefault<Schema::SubDomains::SeparateStorageSpaceErrors>(false));
                     if (rootDomainInfo->GetStorageSpaceExhausted()) {
                         Self->ChangeSimpleCounter(COUNTER_STORAGE_SPACE_EXHAUSTED, +1);
                     }
@@ -1745,7 +1733,9 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     if (domainInfo->GetSmallBlobsQuotaExceeded()) {
                         Self->ChangeSimpleCounter(COUNTER_SMALL_BLOBS_QUOTA_EXCEEDED, +1);
                     }
-                    domainInfo->SetStorageSpaceExhausted(rowset.GetValueOrDefault<Schema::SubDomains::StorageSpaceExhausted>(false));
+                    domainInfo->SetStorageSpaceState(
+                        rowset.GetValueOrDefault<Schema::SubDomains::StorageSpaceExhausted>(false),
+                        rowset.GetValueOrDefault<Schema::SubDomains::SeparateStorageSpaceErrors>(false));
                     if (domainInfo->GetStorageSpaceExhausted()) {
                         Self->ChangeSimpleCounter(COUNTER_STORAGE_SPACE_EXHAUSTED, +1);
                     }
