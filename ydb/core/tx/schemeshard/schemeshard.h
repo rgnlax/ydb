@@ -114,10 +114,31 @@ namespace TEvSchemeShard {
         EvShredInfoResponse,
         EvShredManualStartupRequest,
 
+        EvReadTxEvents,
+        EvTxEventsBatch,
+
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_FLAT_TX_SCHEMESHARD), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_FLAT_TX_SCHEMESHARD)");
+
+    struct TEvReadTxEvents : public TEventPB<TEvReadTxEvents,
+        NKikimrScheme::TEvReadTxEvents, EvReadTxEvents> {
+        TEvReadTxEvents() = default;
+
+        explicit TEvReadTxEvents(ui64 fromSeqNo, ui64 confirmedSeqNo = 0, ui64 maxBatchSize = 0) {
+            Record.SetFromSeqNo(fromSeqNo);
+            if (confirmedSeqNo > 0) {
+                Record.SetConfirmedSeqNo(confirmedSeqNo);
+            }
+            if (maxBatchSize > 0) {
+                Record.SetMaxBatchSize(maxBatchSize);
+            }
+        }
+    };
+
+    struct TEvTxEventsBatch : public TEventPB<TEvTxEventsBatch,
+        NKikimrScheme::TEvTxEventsBatch, EvTxEventsBatch> {};
 
     struct TEvProcessingResponse: public TEventPB<TEvProcessingResponse,
         NKikimrScheme::TEvProcessingResponse, EvProcessingResponse> {
