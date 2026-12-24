@@ -1,3 +1,4 @@
+#include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/protos/config.pb.h>
@@ -113,6 +114,10 @@ public:
     void WaitMkDirReply() {
         UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvSchemeShard::TEvModifySchemeTransactionResult>(
             Owner, TDuration::Seconds(60)));
+    }
+
+    void WaitMkDirRejected() {
+        UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvTabletPipe::TEvClientDestroyed>(Owner, TDuration::Seconds(60)));
     }
 
     NKikimrScheme::TEvTxEventsBatch ReadTxEvents(ui64 fromSeqNo, const TString& database = "/MyRoot") {
@@ -261,6 +266,65 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         const auto batch = stand.ReadTxEvents(1);
         UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
+    }
+
+    Y_UNIT_TEST(ShouldRejectDdlWhenGatewayRestartsBeforeSavingIntent) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        TBlockEvents<TEvDdlJournal::TEvSaveIntent> intents(stand.Runtime);
+        stand.SendMkDir(1000, "rejected");
+        stand.Runtime.WaitFor("an intent", [&] { return !intents.empty(); });
+
+        // when
+        stand.RebootGateway();
+        intents.Stop().Unblock();
+
+        // then
+        stand.WaitMkDirRejected();
+        TestDescribeResult(DescribePath(stand.Runtime, "/MyRoot/rejected"), {NLs::PathNotExist});
+        stand.SendMkDir(1001, "applied");
+        const auto batch = stand.ReadTxEvents(1);
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
+    }
+
+    Y_UNIT_TEST(ShouldRecordDdlOnceWhenGatewayRestartsBeforeEventIsSaved) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        TBlockEvents<TEvDdlJournal::TEvDdlFinished> outcomes(stand.Runtime);
+        stand.SendMkDir(1000, "applied");
+        stand.WaitMkDirReply();
+        stand.Runtime.WaitFor("an outcome", [&] { return !outcomes.empty(); });
+
+        // when
+        stand.RebootGateway();
+        outcomes.Stop().Unblock();
+
+        // then
+        const auto batch = stand.ReadTxEvents(1);
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1000u);
+    }
+
+    Y_UNIT_TEST(ShouldNotRecordDdlAgainWhenGatewayRestartsAfterEventIsSaved) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "applied");
+        stand.WaitMkDirReply();
+        stand.ReadTxEvents(1);
+
+        // when
+        stand.RebootGateway();
+        stand.SendMkDir(1001, "applied");
+        stand.WaitMkDirReply();
+
+        // then
+        const auto batch = stand.ReadTxEvents(1);
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1000u);
     }
 
     Y_UNIT_TEST(ShouldNotRecordDdlWhenSchemeShardRejectsIt) {
