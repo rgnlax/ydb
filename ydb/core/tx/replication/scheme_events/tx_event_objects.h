@@ -27,6 +27,10 @@ NKikimrReplicationSchemeEvents::TEntityRef MakeEntityRef(
     const NKikimrScheme::TTxEventObject& object,
     NKikimrReplicationSchemeEvents::EEntityType type);
 
+const NKikimrScheme::TTxEventObject* FindParent(
+    const NKikimrScheme::TTxEvent& txEvent,
+    const NKikimrScheme::TTxEventObject& child);
+
 NKikimrReplicationSchemeEvents::TEntityRef MakeTableRefOf(
     const NKikimrScheme::TTxEvent& txEvent,
     const NKikimrScheme::TTxEventObject& child);
