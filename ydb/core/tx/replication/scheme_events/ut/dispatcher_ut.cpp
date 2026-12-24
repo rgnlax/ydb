@@ -40,17 +40,21 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         UNIT_ASSERT_VALUES_EQUAL(created.GetDefinition().GetProperties().at("concurrent_query_limit"), "5");
     }
 
-    Y_UNIT_TEST(ShouldPublishNothingWhenDefaultResourcePoolIsCreated) {
+    Y_UNIT_TEST(ShouldPublishDefaultResourcePoolOnlyInResync) {
         // given
         auto txEvent = MakeCreatePoolTxEvent(7);
         txEvent.MutableObjects(0)->SetPath("/Root/.metadata/workload_manager/pools/default");
+        auto resync = txEvent;
+        resync.SetIsResync(true);
 
         // when
         const auto handled = HandleSuccessfully(txEvent);
+        const auto resyncHandled = HandleSuccessfully(resync);
 
         // then
         UNIT_ASSERT(handled.Events.empty());
         UNIT_ASSERT(handled.NotSupportedChanges.empty());
+        UNIT_ASSERT_VALUES_EQUAL(resyncHandled.Events.size(), 1u);
     }
 
     Y_UNIT_TEST(ShouldPublishOnlyRequestedPropertiesWhenResourcePoolIsAltered) {
@@ -145,6 +149,21 @@ Y_UNIT_TEST_SUITE(TSchemeEventDispatcherTest) {
         // then
         UNIT_ASSERT(handled.Events.empty());
         UNIT_ASSERT(handled.NotSupportedChanges.empty());
+    }
+
+    Y_UNIT_TEST(ShouldNotPublishColumnsAndIndexesWhichAreStillBuilt) {
+        // given
+        auto txEvent = MakeCreateIndexedTableTxEvent(7);
+        auto& table = *txEvent.MutableObjects(0)->MutableDescription()->MutableTable();
+        table.MutableColumns(1)->SetIsBuildInProgress(true);
+        table.MutableTableIndexes(0)->SetState(NKikimrSchemeOp::EIndexStateWriteOnly);
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(handled.Events[0].GetTableCreated().GetDefinition().ColumnsSize(), 1u);
     }
 
     Y_UNIT_TEST(ShouldPublishNeitherReplicaNorItsDirectories) {

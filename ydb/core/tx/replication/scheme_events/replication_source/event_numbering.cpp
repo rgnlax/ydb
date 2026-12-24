@@ -1,6 +1,7 @@
 #include "event_numbering.h"
 
 #include <ydb/core/tx/replication/scheme_events/tx_event_objects.h>
+#include <ydb/core/tx/schemeshard/tx_event_log/model.h>
 
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
@@ -14,7 +15,6 @@ using NKikimrReplicationSchemeEvents::TEvent;
 using NKikimrScheme::TTxEvent;
 
 constexpr ui64 MaxEventTypes = 1ull << 10;
-constexpr ui64 MaxObjects = 1ull << 18;
 
 static_assert(static_cast<ui64>(NKikimrReplicationSchemeEvents::EEventType_MAX) < MaxEventTypes);
 
@@ -42,7 +42,7 @@ ui64 MakeEventSeqNo(
     size_t objectIndex,
     NKikimrReplicationSchemeEvents::EEventType eventType)
 {
-    return (txEventSeqNo * MaxObjects + objectIndex) * MaxEventTypes + static_cast<ui64>(eventType);
+    return (txEventSeqNo * NSchemeShard::MaxObjectsPerSeqNo + objectIndex) * MaxEventTypes + static_cast<ui64>(eventType);
 }
 
 TNumberEventsResult NumberEvents(
@@ -54,7 +54,7 @@ TNumberEventsResult NumberEvents(
     TVector<TNumberedEvent> numbered;
     for (auto& event : events) {
         const auto* objectIndex = objectIndexes.FindPtr(event.GetEntity().GetId());
-        if (!objectIndex || firstObjectIndex + *objectIndex >= MaxObjects) {
+        if (!objectIndex || *objectIndex >= NSchemeShard::MaxObjectsPerSeqNo) {
             return MakeNumberingError(txEvent, event, "has no object for");
         }
         const ui64 seqNo = MakeEventSeqNo(

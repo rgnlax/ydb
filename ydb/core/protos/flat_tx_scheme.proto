@@ -507,6 +507,7 @@ message TTxEvent {
     repeated string ClearedFields = 8;
     repeated TTxEventObject Objects = 9;
     optional bool Aborted = 10;
+    optional bool IsResync = 11;
 }
 
 message TEvReadTxEvents {
@@ -540,11 +541,13 @@ message TEvTxEventResyncStarted {
     optional uint64 ResyncSeqNo = 2;
     optional TTxEventPath Database = 3;
     optional uint64 ObjectCount = 4;
+    optional uint64 NextSeqNo = 5;
 }
 
 message TEvReadResyncTxEvents {
     optional uint64 ResyncSeqNo = 1;
     optional uint64 FromIndex = 2;
+    optional string Database = 3;
 }
 
 message TEvResyncTxEventsBatch {

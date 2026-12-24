@@ -8,6 +8,7 @@
 #include <ydb/core/tx/replication/scheme_events/controls.h>
 #include <ydb/core/tx/replication/scheme_events/dispatcher.h>
 #include <ydb/core/tx/replication/scheme_events/tx_event_objects.h>
+#include <ydb/core/tx/schemeshard/tx_event_log/model.h>
 #include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/async/sleep.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -119,6 +120,7 @@ private:
     struct TResyncProgress {
         ui64 NextPathIndex = 0;
         ui64 NextObjectIndex = 1;
+        ui64 ObjectIndexLimit = 0;
         ui64 UpsertedCount = 0;
         TVector<NKikimrScheme::TTxEventPath> Vanished;
         bool IsFinished = false;
@@ -233,6 +235,8 @@ private:
             MakeResyncStarted(resync));
 
         TResyncProgress progress;
+        progress.ObjectIndexLimit =
+            (started->GetNextSeqNo() - started->GetResyncSeqNo()) * NSchemeShard::MaxObjectsPerSeqNo;
         while (!progress.IsFinished) {
             if (!co_await PublishResyncBatch(resync, progress)) {
                 co_return false;
@@ -245,7 +249,7 @@ private:
                 resync.GetSeqNo(), progress.NextObjectIndex, NKikimrReplicationSchemeEvents::RESYNC_FINISHED),
             MakeResyncFinished(resync, progress.UpsertedCount, progress.Vanished));
         ResetFailures();
-        ConfirmedSeqNo = resync.GetSeqNo();
+        ConfirmedSeqNo = started->GetNextSeqNo() - 1;
         IsResyncCompleted = true;
         co_return true;
     }
@@ -263,6 +267,7 @@ private:
 
         for (auto& txEvent : *batch->MutableItems()) {
             txEvent.SetSeqNo(resync.GetSeqNo());
+            txEvent.SetIsResync(true);
             if (!co_await PublishUpsertedObject(txEvent, progress)) {
                 co_return false;
             }
@@ -282,8 +287,15 @@ private:
 
         auto& handled = std::get<THandledTxEvent>(result);
         ReportNotSupportedChanges(txEvent, handled.NotSupportedChanges);
-        for (auto& event : handled.Events) {
-            progress.UpsertedCount += ConvertCreatedToUpserted(event);
+        if (handled.Events.empty()) {
+            co_return true;
+        }
+        if (progress.NextObjectIndex + txEvent.ObjectsSize() >= progress.ObjectIndexLimit) {
+            LogTxEventFailure("A resync has more objects than expected", txEvent, TError{
+                Ydb::StatusIds::INTERNAL_ERROR,
+                TStringBuilder() << "The limit is " << progress.ObjectIndexLimit,
+            });
+            co_return false;
         }
         auto numbered = NumberEvents(txEvent, std::move(handled.Events), progress.NextObjectIndex);
         if (const auto* error = std::get_if<TError>(&numbered)) {
@@ -291,6 +303,7 @@ private:
             co_return false;
         }
         for (auto& [eventSeqNo, event] : std::get<TVector<TNumberedEvent>>(numbered)) {
+            progress.UpsertedCount += ConvertCreatedToUpserted(event);
             co_await PublishResyncEvent(txEvent, eventSeqNo, std::move(event));
         }
         progress.NextObjectIndex += txEvent.ObjectsSize();
