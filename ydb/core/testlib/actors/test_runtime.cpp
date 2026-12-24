@@ -224,6 +224,7 @@ namespace NActors {
             nodeAppData->SystemViewScanFactory = app0->SystemViewScanFactory;
             nodeAppData->SqlBackupProvider = app0->SqlBackupProvider;
             nodeAppData->WorkloadManagerConfig = app0->WorkloadManagerConfig;
+            nodeAppData->DdlGatewayConfig = app0->DdlGatewayConfig;
             nodeAppData->QueryServiceConfig = app0->QueryServiceConfig;
             nodeAppData->TransferWriterFactory = std::make_shared<NKikimr::Tests::MockTransferWriterFactory>();
             if (nodeIndex < egg.Icb.size()) {
