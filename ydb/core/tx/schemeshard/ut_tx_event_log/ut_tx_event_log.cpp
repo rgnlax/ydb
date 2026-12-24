@@ -70,9 +70,11 @@ NKikimrScheme::TEvTxEventsBatch CompleteResync(
     return runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvTxEventsBatch>(sender)->Get()->Record;
 }
 
-NKikimrScheme::TEvTxEventResyncStarted StartResync(TTestActorRuntime& runtime) {
+NKikimrScheme::TEvTxEventResyncStarted StartResync(TTestActorRuntime& runtime, ui64 minSeqNo = 0) {
+    auto request = MakeHolder<TEvSchemeShard::TEvStartTxEventResync>();
+    request->Record.SetMinSeqNo(minSeqNo);
     const auto sender = runtime.AllocateEdgeActor();
-    ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, new TEvSchemeShard::TEvStartTxEventResync());
+    ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, request.Release());
     return runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvTxEventResyncStarted>(sender)->Get()->Record;
 }
 
@@ -1395,6 +1397,25 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(batch.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+    }
+
+    Y_UNIT_TEST(ShouldContinueLogAfterMinSeqNoWhenItIsBehindTopic) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+
+        // when
+        const auto started = StartResync(runtime, 57);
+        TestMkDir(runtime, ++txId, "/MyRoot", "Later");
+        env.TestWaitNotification(runtime, txId);
+        const auto log = CompleteResync(runtime, runtime.AllocateEdgeActor(), started.GetNextSeqNo());
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(started.GetResyncSeqNo(), 57u);
+        UNIT_ASSERT_VALUES_EQUAL(started.GetNextSeqNo(), 58u);
+        UNIT_ASSERT_VALUES_EQUAL(GetSingleEvent(log, txId).GetSeqNo(), 58u);
     }
 
     Y_UNIT_TEST(ShouldRequireNewResyncWhenSchemeShardRestartsDuringIt) {

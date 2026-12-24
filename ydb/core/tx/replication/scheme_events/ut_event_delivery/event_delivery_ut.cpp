@@ -78,6 +78,10 @@ public:
         co_return co_await Writer->Write(seqNo, std::move(data), timeout);
     }
 
+    NActors::async<TLastSeqNoResult> FindLastSeqNo(TDuration timeout) const override {
+        co_return co_await Writer->FindLastSeqNo(timeout);
+    }
+
 private:
     const std::shared_ptr<const ITopicWriter> Writer;
     const EEventType RefusedType;

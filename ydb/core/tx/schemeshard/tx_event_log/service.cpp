@@ -246,7 +246,7 @@ struct TTxEventLogService::TTxStartResync : public NTabletFlatExecutor::TTransac
         NIceDb::TNiceDb db(txc.DB);
         auto pathIds = ListResyncPaths(*Self);
         const ui64 maxObjectCount = pathIds.size() * 2 + Self->Indexes.size() + 2;
-        const ui64 resyncSeqNo = Service.Log.StartResync(maxObjectCount);
+        const ui64 resyncSeqNo = Service.Log.StartResync(maxObjectCount, Event->Get()->Record.GetMinSeqNo());
         Service.Resync = TResync{resyncSeqNo, Service.Log.GetEndSeqNo(), std::move(pathIds)};
         Service.Repository.SaveLogChanges(db, Service.Log);
 
