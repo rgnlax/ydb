@@ -1,6 +1,7 @@
 #include "resource_pool.h"
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/resource_pools/resource_pool_settings.h>
 #include <ydb/core/tx/replication/scheme_events/tx_event_objects.h>
 
 namespace NKikimr::NReplication::NSchemeEvents {
@@ -26,6 +27,9 @@ THandleResult HandleCreateResourcePool(const NKikimrScheme::TTxEvent& txEvent) {
     const auto* pool = FindResourcePool(txEvent);
     if (!pool) {
         return MakeNoObjectError(txEvent, "resource pool");
+    }
+    if (GetObjectName(*pool) == NResourcePool::DEFAULT_POOL_ID) {
+        return THandledTxEvent{};
     }
     if (!pool->GetDescription().HasResourcePoolDescription()) {
         return MakeNoDescriptionError(txEvent, *pool);
