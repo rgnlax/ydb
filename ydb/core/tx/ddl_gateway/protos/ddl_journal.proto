@@ -1,0 +1,21 @@
+import "ydb/core/protos/flat_tx_scheme.proto";
+import "ydb/core/scheme/protos/pathid.proto";
+
+package NKikimrDdlGateway;
+
+message TDdlTarget {
+    optional string Path = 1;
+    optional NKikimrProto.TPathID PathId = 2;
+    optional NKikimrScheme.TTxEventObject ObjectBefore = 3;
+}
+
+message TDdlChange {
+    optional NKikimrScheme.TTxEvent TxEvent = 1;
+    repeated TDdlTarget Targets = 2;
+}
+
+message TDdlIntent {
+    optional uint64 SchemeShardId = 1;
+    repeated TDdlChange Changes = 2;
+    optional bool IsLongOperation = 3;
+}
