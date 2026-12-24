@@ -1,0 +1,348 @@
+#include <ydb/core/base/tablet_pipe.h>
+#include <ydb/core/protos/base.pb.h>
+#include <ydb/core/tx/replication/scheme_events/replication_source/replication_source.h>
+#include <ydb/core/tx/replication/scheme_events/replication_source/scheme_events_sender.h>
+#include <ydb/core/tx/replication/scheme_events/proto/scheme_events.pb.h>
+#include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
+
+#include <library/cpp/testing/unittest/registar.h>
+
+#include <util/generic/algorithm.h>
+#include <util/string/builder.h>
+
+#include <iterator>
+#include <optional>
+
+namespace NKikimr::NReplication::NSchemeEvents {
+
+namespace {
+
+using NKikimrReplicationSchemeEvents::EEventType;
+using NKikimrReplicationSchemeEvents::TEvent;
+
+const TString Database = "/Root";
+const TString TopicPath = "/Root/scheme_events_outbox";
+constexpr TStringBuf PoolName = "/pool27";
+constexpr TStringBuf TableName = "/orders";
+
+const TString CreateIndexedTableQuery = R"(
+    CREATE TABLE orders (
+        id Uint64,
+        name Utf8,
+        INDEX by_name GLOBAL ON (name),
+        PRIMARY KEY (id)
+    )
+)";
+
+template <typename TPredicate>
+void WaitFor(TPredicate&& predicate, TStringBuf description) {
+    const auto deadline = TInstant::Now() + TDuration::Seconds(60);
+    while (!predicate()) {
+        UNIT_ASSERT_C(TInstant::Now() < deadline, "Timed out waiting for " << description);
+        Sleep(TDuration::MilliSeconds(100));
+    }
+}
+
+NTestHelpers::TFeatureFlags MakeFeatureFlags() {
+    NTestHelpers::TFeatureFlags flags;
+    flags.FeatureFlags.SetEnableResourcePools(true);
+    flags.FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+    return flags;
+}
+
+auto HasType(EEventType type) {
+    return [type](const TEvent& event) {
+        return event.GetEventType() == type;
+    };
+}
+
+class TRefusingTopicWriter final : public ITopicWriter {
+public:
+    TRefusingTopicWriter(std::shared_ptr<const ITopicWriter> writer, EEventType refusedType)
+        : Writer(std::move(writer))
+        , RefusedType(refusedType)
+    {
+    }
+
+    NActors::async<TWriteResult> Write(ui64 seqNo, TString data, TDuration timeout) const override {
+        TEvent event;
+        UNIT_ASSERT(event.ParseFromString(data));
+        if (event.GetEventType() == RefusedType) {
+            co_return TError{Ydb::StatusIds::UNAVAILABLE, "refused"};
+        }
+        co_return co_await Writer->Write(seqNo, std::move(data), timeout);
+    }
+
+private:
+    const std::shared_ptr<const ITopicWriter> Writer;
+    const EEventType RefusedType;
+};
+
+class TSchemeEventsStand {
+public:
+    TSchemeEventsStand()
+        : Env(MakeFeatureFlags())
+        , SchemeShardId(Env.GetSchemeshardId(Database))
+        , TopicClient(Env.GetDriver())
+    {
+        const auto created = TopicClient.CreateTopic(
+            TopicPath,
+            NYdb::NTopic::TCreateTopicSettings().PartitioningSettings(1, 1)).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        ReadSession = TopicClient.CreateReadSession(NYdb::NTopic::TReadSessionSettings()
+            .WithoutConsumer()
+            .AppendTopics(NYdb::NTopic::TTopicReadSettings(TopicPath).AppendPartitionIds(0)));
+    }
+
+    ~TSchemeEventsStand() {
+        StopReplicationSource();
+        ReadSession->Close(TDuration::Seconds(10));
+    }
+
+    void StartReplicationSource(std::optional<EEventType> refusedType = std::nullopt) {
+        auto& runtime = Env.GetRuntime();
+        TopicWriterActor = runtime.Register(CreateTopicWriterActor({
+            .Database = Database,
+            .TopicPath = TopicPath,
+            .ProducerId = TStringBuilder() << "schemeshard-" << SchemeShardId,
+        }));
+        std::shared_ptr<const ITopicWriter> topicWriter = std::make_shared<TTopicWriterClient>(TopicWriterActor);
+        if (refusedType) {
+            topicWriter = std::make_shared<TRefusingTopicWriter>(topicWriter, *refusedType);
+        }
+        ReplicationSourceActor = runtime.Register(CreateReplicationSource(SchemeShardId, {
+            .SchemeShard = std::make_shared<TSchemeShardClient>(SchemeShardId),
+            .TopicWriter = topicWriter,
+        }));
+    }
+
+    void StopReplicationSource() {
+        for (auto* actor : {&ReplicationSourceActor, &TopicWriterActor}) {
+            if (*actor) {
+                Env.SendAsync(*actor, new NActors::TEvents::TEvPoison());
+                *actor = {};
+            }
+        }
+    }
+
+    void LetSchemeShardStartSender() {
+        Env.GetRuntime().GetAppData().SchemeEventsSenderFactory = CreateSchemeEventsSender;
+        RestartSchemeShard();
+    }
+
+    void RestartSchemeShard() {
+        const ui64 generation = GetSchemeShardGeneration();
+        Env.SendAsync(SchemeShardId, new NActors::TEvents::TEvPoison());
+        WaitFor([&] {
+            return GetSchemeShardGeneration() > generation;
+        }, "a new SchemeShard generation");
+    }
+
+    void ExecuteSchemeQuery(const TString& query) {
+        NYdb::NTable::TTableClient client(Env.GetDriver());
+        const auto status = client.RetryOperationSync([&](NYdb::NTable::TSession session) {
+            return session.ExecuteSchemeQuery(query).GetValueSync();
+        });
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
+    }
+
+    TVector<TEvent> WaitForEvents(TStringBuf objectName, EEventType lastType, size_t lastTypeCount = 1) {
+        TVector<TEvent> events;
+        WaitFor([&] {
+            ReadNewEvents();
+            events = GetEvents(objectName);
+            return static_cast<size_t>(CountIf(events, HasType(lastType))) >= lastTypeCount;
+        }, NKikimrReplicationSchemeEvents::EEventType_Name(lastType));
+        return events;
+    }
+
+private:
+    ui64 GetSchemeShardGeneration() {
+        auto& runtime = Env.GetRuntime();
+        const auto client = runtime.AllocateEdgeActor();
+        NTabletPipe::TClientConfig config;
+        config.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
+        runtime.Register(NTabletPipe::CreateClient(client, SchemeShardId, config));
+        return runtime.GrabEdgeEvent<TEvTabletPipe::TEvClientConnected>(client)->Get()->Generation;
+    }
+
+    void ReadNewEvents() {
+        while (auto event = ReadSession->GetEvent()) {
+            if (auto* start = std::get_if<NYdb::NTopic::TReadSessionEvent::TStartPartitionSessionEvent>(&*event)) {
+                start->Confirm(0);
+            } else if (auto* data = std::get_if<NYdb::NTopic::TReadSessionEvent::TDataReceivedEvent>(&*event)) {
+                for (const auto& message : data->GetMessages()) {
+                    CollectEvent(TString(message.GetData()));
+                }
+            } else if (auto* closed = std::get_if<NYdb::NTopic::TSessionClosedEvent>(&*event)) {
+                UNIT_FAIL(closed->DebugString());
+            }
+        }
+    }
+
+    void CollectEvent(const TString& message) {
+        UNIT_ASSERT(Events.emplace_back().ParseFromString(message));
+    }
+
+    TVector<TEvent> GetEvents(TStringBuf objectName) const {
+        TVector<TEvent> found;
+        CopyIf(Events.begin(), Events.end(), std::back_inserter(found), [&](const TEvent& event) {
+            return TStringBuf(event.GetEntity().GetPath()).Contains(objectName);
+        });
+        return found;
+    }
+
+    NTestHelpers::TEnv<> Env;
+    const ui64 SchemeShardId;
+    NYdb::NTopic::TTopicClient TopicClient;
+    std::shared_ptr<NYdb::NTopic::IReadSession> ReadSession;
+    NActors::TActorId TopicWriterActor;
+    NActors::TActorId ReplicationSourceActor;
+    TVector<TEvent> Events;
+};
+
+}
+
+Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
+    Y_UNIT_TEST(ShouldDeliverDefinitionWhenResourcePoolIsCreated) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+
+        // when
+        stand.ExecuteSchemeQuery("CREATE RESOURCE POOL pool27 WITH (CONCURRENT_QUERY_LIMIT = 5)");
+
+        // then
+        const auto events = stand.WaitForEvents(PoolName, NKikimrReplicationSchemeEvents::RESOURCE_POOL_CREATED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1u);
+        UNIT_ASSERT_GT(events[0].GetCreatedVersion().GetStep(), 0u);
+        const auto& created = events[0].GetResourcePoolCreated();
+        UNIT_ASSERT_VALUES_EQUAL(created.GetName(), "pool27");
+        UNIT_ASSERT_VALUES_EQUAL(created.GetDatabase().GetPath(), Database);
+        UNIT_ASSERT_VALUES_EQUAL(created.GetDefinition().GetProperties().at("concurrent_query_limit"), "5");
+    }
+
+    Y_UNIT_TEST(ShouldDeliverEveryLimitWhenResourcePoolIsAlteredTwiceWhileSourceIsDown) {
+        // given
+        TSchemeEventsStand stand;
+        stand.ExecuteSchemeQuery(
+            "CREATE RESOURCE POOL pool27 WITH (CONCURRENT_QUERY_LIMIT = 5, QUEUE_SIZE = 100)");
+        stand.ExecuteSchemeQuery("ALTER RESOURCE POOL pool27 SET (CONCURRENT_QUERY_LIMIT = 3)");
+        stand.ExecuteSchemeQuery("ALTER RESOURCE POOL pool27 SET (CONCURRENT_QUERY_LIMIT = 2)");
+
+        // when
+        stand.StartReplicationSource();
+
+        // then
+        const auto events = stand.WaitForEvents(PoolName, NKikimrReplicationSchemeEvents::RESOURCE_POOL_ALTERED, 2);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 3u);
+        UNIT_ASSERT(events[0].HasResourcePoolCreated());
+        for (const auto& [index, limit] : {std::pair{1, "3"}, std::pair{2, "2"}}) {
+            const auto& changes = events[index].GetResourcePoolAltered().GetChanges().GetProperties();
+            UNIT_ASSERT_VALUES_EQUAL(changes.size(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(changes.at("concurrent_query_limit"), limit);
+        }
+    }
+
+    Y_UNIT_TEST(ShouldDeliverDroppedWhenResourcePoolIsDropped) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+        stand.ExecuteSchemeQuery("CREATE RESOURCE POOL pool27 WITH (CONCURRENT_QUERY_LIMIT = 5)");
+
+        // when
+        stand.ExecuteSchemeQuery("DROP RESOURCE POOL pool27");
+
+        // then
+        const auto events = stand.WaitForEvents(PoolName, NKikimrReplicationSchemeEvents::RESOURCE_POOL_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(events[0].GetEntity().GetId(), events[1].GetEntity().GetId());
+        UNIT_ASSERT_VALUES_EQUAL(events[1].GetResourcePoolDropped().GetName(), "pool27");
+    }
+
+    Y_UNIT_TEST(ShouldDeliverTableAndIndexWhenIndexedTableIsCreated) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+
+        // when
+        stand.ExecuteSchemeQuery(CreateIndexedTableQuery);
+
+        // then
+        const auto events = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_CREATED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(events[0].GetTableCreated().GetName(), "orders");
+        UNIT_ASSERT_VALUES_EQUAL(events[0].GetTableCreated().GetDefinition().ColumnsSize(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(events[1].GetIndexCreated().GetName(), "by_name");
+        UNIT_ASSERT_VALUES_EQUAL(events[1].GetIndexCreated().GetTable().GetId(), events[0].GetEntity().GetId());
+        UNIT_ASSERT_LT(events[0].GetEventId().GetSeqNo(), events[1].GetEventId().GetSeqNo());
+    }
+
+    Y_UNIT_TEST(ShouldDeliverEveryEventOnceWhenSourceIsRestartedBetweenTableAndIndex) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource(NKikimrReplicationSchemeEvents::INDEX_CREATED);
+        stand.ExecuteSchemeQuery(CreateIndexedTableQuery);
+        stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::TABLE_CREATED);
+        stand.StopReplicationSource();
+
+        // when
+        stand.StartReplicationSource();
+
+        // then
+        const auto events = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_CREATED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2u);
+        UNIT_ASSERT(events[0].HasTableCreated());
+        UNIT_ASSERT(events[1].HasIndexCreated());
+    }
+
+    Y_UNIT_TEST(ShouldDeliverOneEventWhenIndexedTableIsDropped) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+        stand.ExecuteSchemeQuery(CreateIndexedTableQuery);
+
+        // when
+        stand.ExecuteSchemeQuery("DROP TABLE orders");
+
+        // then
+        const auto events = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::TABLE_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(events[2].GetTableDropped().GetName(), "orders");
+    }
+
+    Y_UNIT_TEST(ShouldDeliverEventsWhenSchemeShardStartsSender) {
+        // given
+        TSchemeEventsStand stand;
+        stand.LetSchemeShardStartSender();
+
+        // when
+        stand.ExecuteSchemeQuery("CREATE RESOURCE POOL pool27 WITH (CONCURRENT_QUERY_LIMIT = 5)");
+
+        // then
+        const auto events = stand.WaitForEvents(PoolName, NKikimrReplicationSchemeEvents::RESOURCE_POOL_CREATED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1u);
+    }
+
+    Y_UNIT_TEST(ShouldDeliverChangeWhenSchemeShardIsRestarted) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+        stand.ExecuteSchemeQuery("CREATE RESOURCE POOL pool27 WITH (CONCURRENT_QUERY_LIMIT = 5)");
+        stand.WaitForEvents(PoolName, NKikimrReplicationSchemeEvents::RESOURCE_POOL_CREATED);
+
+        // when
+        stand.RestartSchemeShard();
+        stand.ExecuteSchemeQuery("ALTER RESOURCE POOL pool27 SET (CONCURRENT_QUERY_LIMIT = 2)");
+
+        // then
+        const auto events = stand.WaitForEvents(PoolName, NKikimrReplicationSchemeEvents::RESOURCE_POOL_ALTERED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 2u);
+        UNIT_ASSERT_LT(events[0].GetEventId().GetSeqNo(), events[1].GetEventId().GetSeqNo());
+    }
+}
+
+}

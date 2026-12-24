@@ -2387,6 +2387,9 @@ public:
     TTxEventLogControls TxEventLogControls;
     TTxEventLogRepository TxEventLogRepository;
     std::optional<TTxEventLogService> TxEventLogService;
+    TActorId SchemeEventsSender;
+
+    void StartSchemeEventsSender(const TActorContext& ctx);
 
     THolder<TRootShredManager> RootShredManager = nullptr;
     THolder<TTenantShredManager> TenantShredManager = nullptr;

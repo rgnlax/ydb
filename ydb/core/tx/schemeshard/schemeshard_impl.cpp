@@ -366,6 +366,20 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
     LocalIndexMigratorId = ctx.RegisterWithSameMailbox(CreateLocalIndexMigrator(static_cast<TTabletId>(TabletID()), SelfId(), this, std::move(items)).Release());
 }
 
+void TSchemeShard::StartSchemeEventsSender(const TActorContext& ctx) {
+    const auto* appData = AppData(ctx);
+    if (SchemeEventsSender
+        || !appData->SchemeEventsSenderFactory
+        || !appData->FeatureFlags.GetEnableSchemeShardTxEventLog())
+    {
+        return;
+    }
+
+    const TString database = TPath::Init(GetCurrentSubDomainPathId(), this).PathString();
+    SchemeEventsSender = ctx.Register(appData->SchemeEventsSenderFactory(
+        TabletID(), TabletID(), database, database + "/scheme_events_outbox"));
+}
+
 void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActivationOpts&& opts) {
     TPathId subDomainPathId = GetCurrentSubDomainPathId();
     TSubDomainInfo::TPtr domainPtr = ResolveDomainInfo(subDomainPathId);
@@ -380,6 +394,7 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
     if (!TxEventLogService) {
         TxEventLogService.emplace(*this, TTxEventLog(), TxEventLogRepository, TxEventLogControls);
     }
+    StartSchemeEventsSender(ctx);
 
     Execute(CreateTxInitPopulator(std::move(opts.DelayPublications)), ctx);
 
@@ -5943,6 +5958,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
 
     ctx.Send(StatsParserActorId, new TEvents::TEvPoisonPill());
 
+    if (SchemeEventsSender) {
+        ctx.Send(SchemeEventsSender, new TEvents::TEvPoisonPill());
+    }
     if (TabletMigrator) {
         ctx.Send(TabletMigrator, new TEvents::TEvPoisonPill());
     }
