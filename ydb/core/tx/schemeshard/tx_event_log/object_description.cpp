@@ -2,6 +2,7 @@
 #include "sensitive_fields.h"
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/pqconfig.pb.h>
 
 namespace NKikimr::NSchemeShard {
 
@@ -29,6 +30,14 @@ TVector<TString> ClearTxEventDescription(NKikimrSchemeOp::TPathDescription& desc
     description.ClearLastBackupResult();
     description.ClearDomainDescription();
     description.ClearAbandonedTenantsSchemeShards();
+    if (description.HasPersQueueGroup()) {
+        auto& topic = *description.MutablePersQueueGroup();
+        topic.ClearPartitions();
+        topic.ClearBalancerTabletID();
+        topic.ClearAllocate();
+        topic.MutablePQTabletConfig()->ClearPartitions();
+        topic.MutablePQTabletConfig()->ClearAllPartitions();
+    }
     if (description.HasColumnStoreDescription()) {
         description.MutableColumnStoreDescription()->ClearColumnShards();
     }

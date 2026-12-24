@@ -8,6 +8,7 @@ import "ydb/core/protos/base.proto";
 import "ydb/core/protos/compaction.proto";
 import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/protos/follower_group.proto";
+import "ydb/core/protos/pqconfig.proto";
 import "ydb/core/protos/table_metrics_settings.proto";
 import "ydb/public/api/protos/ydb_coordination.proto";
 
@@ -20,6 +21,8 @@ enum EEntityType {
     ENTITY_TYPE_UNSPECIFIED = 0;
     ENTITY_TYPE_TABLE = 1;
     ENTITY_TYPE_INDEX = 2;
+    ENTITY_TYPE_CHANGEFEED = 4;
+    ENTITY_TYPE_TOPIC = 5;
     ENTITY_TYPE_DIRECTORY = 8;
     ENTITY_TYPE_VIEW = 9;
     ENTITY_TYPE_SEQUENCE = 10;
@@ -66,6 +69,12 @@ enum EEventType {
     EXTERNAL_TABLE_DROPPED = 131;
     TABLE_CREATED = 132;
     TABLE_DROPPED = 134;
+    CHANGEFEED_CREATED = 137;
+    CHANGEFEED_ALTERED = 138;
+    CHANGEFEED_DROPPED = 139;
+    TOPIC_CREATED = 140;
+    TOPIC_ALTERED = 141;
+    TOPIC_DROPPED = 142;
     SECRET_CREATED = 143;
     SECRET_ALTERED = 144;
     SECRET_DROPPED = 145;
@@ -79,6 +88,8 @@ enum EEventType {
     ASYNC_REPLICATION_ALTERED = 156;
     ASYNC_REPLICATION_DROPPED = 157;
     INDEX_CREATED = 161;
+    INDEX_DROPPED = 162;
+    INDEX_RENAMED = 163;
 }
 
 message TEvent {
@@ -110,6 +121,12 @@ message TEvent {
         TExternalTableDropped ExternalTableDropped = 131;
         TTableCreated TableCreated = 132;
         TTableDropped TableDropped = 134;
+        TChangefeedCreated ChangefeedCreated = 137;
+        TChangefeedAltered ChangefeedAltered = 138;
+        TChangefeedDropped ChangefeedDropped = 139;
+        TTopicCreated TopicCreated = 140;
+        TTopicAltered TopicAltered = 141;
+        TTopicDropped TopicDropped = 142;
         TSecretCreated SecretCreated = 143;
         TSecretAltered SecretAltered = 144;
         TSecretDropped SecretDropped = 145;
@@ -123,6 +140,8 @@ message TEvent {
         TAsyncReplicationAltered AsyncReplicationAltered = 156;
         TAsyncReplicationDropped AsyncReplicationDropped = 157;
         TIndexCreated IndexCreated = 161;
+        TIndexDropped IndexDropped = 162;
+        TIndexRenamed IndexRenamed = 163;
     }
 }
 
@@ -391,5 +410,94 @@ message TAsyncReplicationAltered {
 }
 
 message TAsyncReplicationDropped {
+    optional string Name = 1;
+}
+
+message TIndexRenamed {
+    optional string Name = 1;
+    optional TEntityRef Table = 10;
+    optional NKikimrSchemeOp.EIndexType IndexType = 2;
+    optional string NewName = 3;
+}
+
+message TIndexDropped {
+    optional string Name = 1;
+    optional TEntityRef Table = 10;
+    optional NKikimrSchemeOp.EIndexType IndexType = 2;
+}
+
+message TChangefeedDefinition {
+    optional NKikimrSchemeOp.ECdcStreamMode Mode = 2;
+    optional NKikimrSchemeOp.ECdcStreamFormat Format = 3;
+    optional bool VirtualTimestamps = 4;
+    optional uint64 ResolvedTimestampsIntervalMs = 5;
+    optional bool SchemaChanges = 6;
+    optional bool UserSIDs = 7;
+    optional bool TraceIds = 8;
+    optional NKikimrSchemeOp.ECdcStreamPartitioningMode PartitioningMode = 9;
+    optional bool InitialScan = 10;
+    optional bool Enabled = 13;
+}
+
+message TChangefeedChanges {
+    optional bool Enabled = 1;
+}
+
+message TChangefeedCreated {
+    reserved 2;
+    optional string Name = 1;
+    optional TEntityRef Table = 10;
+    optional TChangefeedDefinition Definition = 3;
+}
+
+message TChangefeedAltered {
+    reserved 2;
+    optional string Name = 1;
+    optional TEntityRef Table = 10;
+    optional TChangefeedChanges Changes = 3;
+}
+
+message TChangefeedDropped {
+    reserved 2;
+    optional string Name = 1;
+    optional TEntityRef Table = 10;
+}
+
+message TTopicSettings {
+    optional uint32 Partitions = 1;
+    optional uint32 PartitionsPerTablet = 2;
+    optional NKikimrPQ.TPQTabletConfig.TPartitionStrategy Strategy = 3;
+    optional NKikimrPQ.TPQTabletConfig.TCodecs Codecs = 4;
+    repeated NKikimrPQ.TPQTabletConfig.TConsumer Consumers = 5;
+    optional int32 MaxCountInPartition = 6;
+    optional int64 MaxSizeInPartition = 7;
+    optional int32 LifetimeSeconds = 8;
+    optional uint64 StorageLimitBytes = 9;
+    optional uint32 SourceIdLifetimeSeconds = 10;
+    optional uint64 SourceIdMaxCounts = 11;
+    optional uint64 WriteSpeedInBytesPerSecond = 12;
+    optional uint64 BurstSize = 13;
+    optional uint64 WriteSpeedInMessagesPerSecond = 14;
+    optional uint64 BurstSizeInMessages = 15;
+    optional bool RequireAuthRead = 16;
+    optional bool RequireAuthWrite = 17;
+    optional uint64 FormatVersion = 18;
+    optional NKikimrPQ.TPQTabletConfig.EMeteringMode MeteringMode = 19;
+    optional bool ContentBasedDeduplication = 20;
+    optional uint32 MetricsLevel = 21;
+    optional bool LocalDC = 22;
+}
+
+message TTopicCreated {
+    optional string Name = 1;
+    optional TTopicSettings Definition = 2;
+}
+
+message TTopicAltered {
+    optional string Name = 1;
+    optional TTopicSettings Changes = 2;
+}
+
+message TTopicDropped {
     optional string Name = 1;
 }

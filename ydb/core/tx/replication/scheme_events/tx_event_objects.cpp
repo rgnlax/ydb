@@ -18,6 +18,13 @@ bool HasTxType(const NKikimrScheme::TTxEventObject& object, NSchemeShard::ETxTyp
     return object.GetTxType() == static_cast<ui32>(txType);
 }
 
+bool IsMainTable(const NKikimrScheme::TTxEvent& txEvent, const NKikimrScheme::TTxEventObject& object) {
+    return object.GetPathType() == NKikimrSchemeOp::EPathTypeTable
+        && object.GetParentPathType() != NKikimrSchemeOp::EPathTypeTableIndex
+        && !object.GetIsServiceTable()
+        && !IsTemporaryPath(txEvent, object.GetPath());
+}
+
 bool IsTemporaryPath(const NKikimrScheme::TTxEvent& txEvent, const TString& path) {
     return path.StartsWith(NKqp::GetSessionDirsBasePath(txEvent.GetDatabase().GetPath()) + "/");
 }
@@ -70,6 +77,24 @@ NKikimrReplicationSchemeEvents::TEntityRef MakeEntityRef(
         entity.SetVersion(object.GetVersion());
     }
     return entity;
+}
+
+NKikimrReplicationSchemeEvents::TEntityRef MakeTableRefOf(
+    const NKikimrScheme::TTxEvent& txEvent,
+    const NKikimrScheme::TTxEventObject& child)
+{
+    const TString tablePath(TStringBuf(child.GetPath()).RBefore('/'));
+    const auto* table = FindIfPtr(txEvent.GetObjects(), [&](const auto& object) {
+        return object.GetPath() == tablePath;
+    });
+    if (table) {
+        return MakeEntityRef(*table, NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
+    }
+
+    NKikimrReplicationSchemeEvents::TEntityRef reference;
+    reference.SetType(NKikimrReplicationSchemeEvents::ENTITY_TYPE_TABLE);
+    reference.SetPath(tablePath);
+    return reference;
 }
 
 NKikimrReplicationSchemeEvents::TEvent MakeEvent(
