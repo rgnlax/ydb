@@ -11,7 +11,9 @@ ENDIF()
 
 PEERDIR(
     ydb/core/testlib/default
+    ydb/core/tx
     ydb/core/tx/schemeshard/ut_helpers
+    ydb/public/lib/value
 )
 
 YQL_LAST_ABI_VERSION()
