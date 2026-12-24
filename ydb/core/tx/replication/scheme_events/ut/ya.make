@@ -11,6 +11,7 @@ PEERDIR(
 SRCS(
     dispatcher_ut.cpp
     event_numbering_ut.cpp
+    metadata_ut.cpp
     replication_source_ut.cpp
 )
 
