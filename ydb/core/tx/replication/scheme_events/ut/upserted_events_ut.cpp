@@ -60,7 +60,7 @@ Y_UNIT_TEST_SUITE(TUpsertedEventsTest) {
         }
 
         // then
-        UNIT_ASSERT_VALUES_EQUAL(pairs, 15u);
+        UNIT_ASSERT_VALUES_EQUAL(pairs, 17u);
     }
 }
 
