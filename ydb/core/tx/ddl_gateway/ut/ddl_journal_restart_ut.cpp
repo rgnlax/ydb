@@ -90,6 +90,11 @@ public:
             MakeHolder<TEvDdlGateway::TEvForwardDdl>(schemeShardId, std::move(ddl))));
     }
 
+    void WaitMkDirReply() {
+        UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvSchemeShard::TEvModifySchemeTransactionResult>(
+            Owner, TDuration::Seconds(60)));
+    }
+
     NKikimrScheme::TEvTxEventsBatch ReadTxEvents(ui64 fromSeqNo, const TString& database = "/MyRoot") {
         for (size_t attempt = 0; attempt < MaxAttempts; ++attempt) {
             const auto batch = TryReadTxEvents(fromSeqNo, database);
@@ -302,6 +307,7 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         const ui64 schemeShardId = stand.CreateDatabase(100, "USER_0");
         stand.SetJournalDatabases({"/MyRoot", "/MyRoot/USER_0"});
         stand.SendMkDir(1000, "directory", "/MyRoot/USER_0", schemeShardId);
+        stand.WaitMkDirReply();
         stand.ReadTxEvents(1, "/MyRoot/USER_0");
 
         // when
@@ -368,6 +374,7 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         stand.CreateLegacyDatabase(100);
         stand.SetJournalDatabases({"/MyRoot/legacy"});
         stand.SendMkDir(1000, "directory", "/MyRoot/legacy");
+        stand.WaitMkDirReply();
         stand.ReadTxEvents(1, "/MyRoot/legacy");
 
         // when
