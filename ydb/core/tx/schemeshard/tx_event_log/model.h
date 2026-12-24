@@ -57,6 +57,7 @@ public:
     void ReopenAfterOverflow();
     void Activate();
     bool SkipTxEvent();
+    ui64 StartResync();
     void RequireResync();
     void ReportResyncPosition();
     void CompleteResync();

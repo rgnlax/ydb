@@ -15,6 +15,7 @@ SRCS(
     replication_source_ut.cpp
     table_changes_ut.cpp
     table_objects_ut.cpp
+    upserted_events_ut.cpp
 )
 
 YQL_LAST_ABI_VERSION()
