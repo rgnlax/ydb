@@ -1,0 +1,49 @@
+#pragma once
+
+#include <ydb/core/base/events.h>
+#include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/tx/ddl_gateway/protos/ddl_journal.pb.h>
+#include <ydb/library/actors/core/event_local.h>
+
+#include <util/generic/vector.h>
+
+namespace NKikimr::NDdlGateway {
+
+struct TEvDdlJournal {
+    enum EEv {
+        EvResolveDatabase = EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 256,
+        EvSaveIntent,
+        EvIntentSaved,
+        EvDdlFinished,
+    };
+
+    struct TEvResolveDatabase : public NActors::TEventLocal<TEvResolveDatabase, EvResolveDatabase> {
+    };
+
+    struct TEvSaveIntent : public NActors::TEventLocal<TEvSaveIntent, EvSaveIntent> {
+        TEvSaveIntent(ui64 txId, NKikimrDdlGateway::TDdlIntent intent)
+            : TxId(txId)
+            , Intent(std::move(intent))
+        {
+        }
+
+        const ui64 TxId;
+        const NKikimrDdlGateway::TDdlIntent Intent;
+    };
+
+    struct TEvIntentSaved : public NActors::TEventLocal<TEvIntentSaved, EvIntentSaved> {
+    };
+
+    struct TEvDdlFinished : public NActors::TEventLocal<TEvDdlFinished, EvDdlFinished> {
+        TEvDdlFinished(ui64 txId, TVector<NKikimrScheme::TTxEvent> txEvents)
+            : TxId(txId)
+            , TxEvents(std::move(txEvents))
+        {
+        }
+
+        const ui64 TxId;
+        const TVector<NKikimrScheme::TTxEvent> TxEvents;
+    };
+};
+
+}

@@ -2,7 +2,15 @@ LIBRARY()
 
 SRCS(
     ddl_forwarder.cpp
+    journal/ddl_intent.cpp
+    journal/ddl_intent_repository.cpp
+    journal/ddl_outcome.cpp
+    journal/ddl_queue.cpp
+    journal/ddl_recorder.cpp
     tablet.cpp
+    tx_init.cpp
+    tx_read_tx_events.cpp
+    tx_record_ddl.cpp
 )
 
 PEERDIR(
@@ -14,6 +22,11 @@ PEERDIR(
     ydb/core/tx
     ydb/core/tx/ddl_gateway/protos
     ydb/core/tx/ddl_gateway/public
+    ydb/core/tx/replication/scheme_events
+    ydb/core/tx/scheme_cache
+    ydb/core/tx/schemeshard
+    ydb/core/util
+    ydb/library/actors/async
     ydb/library/actors/core
     ydb/library/services
     ydb/library/ydb_issue
@@ -27,5 +40,7 @@ RECURSE(
 )
 
 RECURSE_FOR_TESTS(
+    journal/ut
     ut
+    ut_event_delivery
 )

@@ -1819,6 +1819,10 @@ void TKikimrRunner::InitializeAppData(const TKikimrRunConfig& runConfig)
         AppData->WorkloadManagerConfig = runConfig.AppConfig.GetWorkloadManagerConfig();
     }
 
+    if (runConfig.AppConfig.HasDdlGatewayConfig()) {
+        AppData->DdlGatewayConfig = runConfig.AppConfig.GetDdlGatewayConfig();
+    }
+
     if (runConfig.AppConfig.HasQueryServiceConfig()) {
         AppData->QueryServiceConfig = runConfig.AppConfig.GetQueryServiceConfig();
     }

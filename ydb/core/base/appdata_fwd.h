@@ -91,6 +91,7 @@ namespace NKikimrConfig {
     class TFeatureFlags;
     class THealthCheckConfig;
     class TWorkloadManagerConfig;
+    class TDdlGatewayConfig;
     class TQueryServiceConfig;
     class TBridgeConfig;
     class TStatisticsConfig;
@@ -321,6 +322,7 @@ struct TAppData {
     NKikimrConfig::TDataErasureConfig& ShredConfig;
     NKikimrConfig::THealthCheckConfig& HealthCheckConfig;
     NKikimrConfig::TWorkloadManagerConfig& WorkloadManagerConfig;
+    NKikimrConfig::TDdlGatewayConfig& DdlGatewayConfig;
     NWorkloadManager::IGatewayPtr WorkloadManagerGateway;
     NKikimrConfig::TQueryServiceConfig& QueryServiceConfig;
     NKikimrConfig::TBridgeConfig& BridgeConfig;
