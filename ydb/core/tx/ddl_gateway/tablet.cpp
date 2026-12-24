@@ -5,12 +5,14 @@
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
+#include <ydb/core/protos/config.pb.h>
 #include <ydb/core/tx/ddl_gateway/journal/ddl_intent.h>
 #include <ydb/core/tx/ddl_gateway/journal/ddl_recorder.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 
 #include <utility>
@@ -25,7 +27,17 @@ using TNavigate = NSchemeCache::TSchemeCacheNavigate;
 namespace {
 
 constexpr TDuration ResolveDatabaseInterval = TDuration::Seconds(1);
+constexpr TDuration WaitingDdlTimeout = TDuration::Seconds(30);
 constexpr TStringBuf TopicName = "/scheme_events_gateway";
+
+bool IsRunningDatabase(const TNavigate::TEntry& entry) {
+    if (entry.Status != TNavigate::EStatus::Ok || !entry.DomainInfo) {
+        return false;
+    }
+    const bool isRoot = entry.TableId.PathId == entry.DomainInfo->DomainKey;
+    const bool hasOwnTablets = entry.Kind != TNavigate::KindExtSubdomain || entry.DomainInfo->Params.HasSchemeShard();
+    return isRoot && hasOwnTablets;
+}
 
 }
 
@@ -46,7 +58,10 @@ STFUNC(TDdlGateway::StateWork) {
         hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
         sFunc(TEvDdlJournal::TEvResolveDatabase, ResolveJournalDatabase);
         HFunc(TEvDdlJournal::TEvSaveIntent, Handle);
+        hFunc(TEvDdlJournal::TEvDdlAccepted, Handle);
         HFunc(TEvDdlJournal::TEvDdlFinished, Handle);
+        hFunc(TEvDdlJournal::TEvWaitingDdlExpired, Handle);
+        sFunc(TEvDdlJournal::TEvDelayedDdlsExpired, RejectDelayedDdls);
         HFunc(TEvReadTxEvents, Handle);
         IgnoreFunc(TEvTabletPipe::TEvServerConnected);
         hFunc(TEvTabletPipe::TEvServerDisconnected, Handle);
@@ -73,10 +88,11 @@ void TDdlGateway::StartWork(
     const TActorContext& ctx)
 {
     Become(&TThis::StateWork);
-    JournalDatabase = AppData(ctx)->DdlGatewayConfig.GetJournalDatabase();
 
     for (auto& [txId, intent] : interruptedIntents) {
-        DdlQueue.Enqueue(txId, GetExclusivePaths(intent));
+        if (!intent.GetIsLongOperation()) {
+            DdlQueue.Enqueue(txId, GetExclusivePaths(intent));
+        }
         TxIdToRecorder.emplace(txId, Register(CreateInterruptedDdlRecorder(SelfId(), txId, std::move(intent))));
     }
 
@@ -120,14 +136,18 @@ void TDdlGateway::ResolveJournalDatabase() {
 
 void TDdlGateway::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
     const auto& entry = ev->Get()->Request->ResultSet.at(0);
-    const bool isFound = entry.Status == TNavigate::EStatus::Ok && entry.DomainInfo;
-    const bool isMissing = entry.Status == TNavigate::EStatus::PathErrorUnknown
-        || entry.Status == TNavigate::EStatus::RootUnknown;
-    if (!isFound) {
+    const bool isFound = IsRunningDatabase(entry);
+    const bool isMissing = !isFound && (entry.Status == TNavigate::EStatus::Ok
+        || entry.Status == TNavigate::EStatus::PathErrorUnknown
+        || entry.Status == TNavigate::EStatus::RootUnknown);
+    if (!isFound && !ResolveFailureLogged) {
+        ResolveFailureLogged = true;
         YDB_LOG_WARN("DdlGateway cannot resolve the journal database",
             {"tabletId", TabletID()},
             {"database", JournalDatabase},
             {"status", TStringBuilder() << entry.Status});
+    }
+    if (!isFound) {
         Schedule(ResolveDatabaseInterval, new TEvDdlJournal::TEvResolveDatabase());
     }
     if (!isFound && !isMissing) {
@@ -156,14 +176,19 @@ void TDdlGateway::ExecuteDelayedDdls() {
 
 void TDdlGateway::Handle(TEvDdlGateway::TEvForwardDdl::TPtr& ev) {
     if (!IsJournalDatabaseResolved()) {
+        if (DelayedDdls.empty()) {
+            Schedule(WaitingDdlTimeout, new TEvDdlJournal::TEvDelayedDdlsExpired());
+        }
         DelayedDdls.push_back(std::move(ev));
         return;
     }
 
     const auto& request = ev->Get()->Record;
+    const ui64 txId = GetDdlTxId(request);
     const bool isRecorded = JournalSource
         && request.GetSchemeShardId() == JournalSource->SchemeShardId
-        && !DdlQueue.Contains(GetDdlTxId(request));
+        && !TxIdToWaitingDdl.contains(txId)
+        && !TxIdToRecorder.contains(txId);
     if (isRecorded) {
         RecordDdl(std::move(ev));
     } else {
@@ -194,6 +219,8 @@ void TDdlGateway::RecordDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev) {
     TxIdToWaitingDdl.emplace(txId, TWaitingDdl{std::move(intent), std::move(ev)});
     if (isReady) {
         StartRecorder(txId);
+    } else {
+        Schedule(WaitingDdlTimeout, new TEvDdlJournal::TEvWaitingDdlExpired(txId));
     }
 }
 
@@ -205,11 +232,51 @@ void TDdlGateway::StartRecorder(ui64 txId) {
         SelfId(), txId, std::move(ddl.Intent), std::move(ddl.Request))));
 }
 
-void TDdlGateway::ReleaseDdl(ui64 txId) {
-    TxIdToRecorder.erase(txId);
+void TDdlGateway::ReleaseDdlQueue(ui64 txId) {
+    if (!DdlQueue.Contains(txId)) {
+        return;
+    }
     for (const ui64 nextTxId : DdlQueue.Release(txId)) {
         StartRecorder(nextTxId);
     }
+}
+
+void TDdlGateway::CancelWaitingDdl(ui64 txId) {
+    TxIdToWaitingDdl.erase(txId);
+    for (const ui64 nextTxId : DdlQueue.Cancel(txId)) {
+        StartRecorder(nextTxId);
+    }
+}
+
+void TDdlGateway::RejectDdl(const TEvDdlGateway::TEvForwardDdl::TPtr& ev) {
+    Send(
+        ev->Sender,
+        new TEvDdlGateway::TEvSchemeShardUnavailable(ev->Get()->Record.GetSchemeShardId()),
+        0,
+        ev->Cookie);
+}
+
+void TDdlGateway::RejectDelayedDdls() {
+    if (IsJournalDatabaseResolved()) {
+        return;
+    }
+    for (const auto& ev : std::exchange(DelayedDdls, {})) {
+        RejectDdl(ev);
+    }
+}
+
+void TDdlGateway::Handle(TEvDdlJournal::TEvWaitingDdlExpired::TPtr& ev) {
+    const ui64 txId = ev->Get()->TxId;
+    const auto waiting = TxIdToWaitingDdl.find(txId);
+    if (waiting == TxIdToWaitingDdl.end()) {
+        return;
+    }
+    RejectDdl(waiting->second.Request);
+    CancelWaitingDdl(txId);
+}
+
+void TDdlGateway::Handle(TEvDdlJournal::TEvDdlAccepted::TPtr& ev) {
+    ReleaseDdlQueue(ev->Get()->TxId);
 }
 
 void TDdlGateway::Handle(TEvents::TEvGone::TPtr& ev) {
@@ -227,7 +294,26 @@ void TDdlGateway::Handle(TEvents::TEvGone::TPtr& ev) {
 }
 
 void TDdlGateway::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev) {
-    const auto forwarders = PipeServerToForwarders.find(ev->Get()->ServerId);
+    const TActorId pipeServer = ev->Get()->ServerId;
+    if (WaitingRead && WaitingRead->Recipient == pipeServer) {
+        WaitingRead = {};
+    }
+    EraseIf(DelayedDdls, [&](const auto& ddl) {
+        return ddl->Recipient == pipeServer;
+    });
+    TVector<ui64> abandonedTxIds;
+    for (const auto& [txId, ddl] : TxIdToWaitingDdl) {
+        if (ddl.Request->Recipient == pipeServer) {
+            abandonedTxIds.push_back(txId);
+        }
+    }
+    for (const ui64 txId : abandonedTxIds) {
+        if (TxIdToWaitingDdl.contains(txId)) {
+            CancelWaitingDdl(txId);
+        }
+    }
+
+    const auto forwarders = PipeServerToForwarders.find(pipeServer);
     if (forwarders == PipeServerToForwarders.end()) {
         return;
     }

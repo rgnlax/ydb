@@ -16,21 +16,27 @@ bool TDdlQueue::Enqueue(ui64 txId, TVector<TString> paths) {
 }
 
 TVector<ui64> TDdlQueue::Release(ui64 txId) {
-    const auto released = TxIdToPaths.find(txId);
-    Y_ENSURE(released != TxIdToPaths.end(), "DDL " << txId << " is not queued");
+    Y_ENSURE(Contains(txId), "DDL " << txId << " is not queued");
     Y_ENSURE(IsReady(txId), "DDL " << txId << " is still waiting");
+    return Cancel(txId);
+}
+
+TVector<ui64> TDdlQueue::Cancel(ui64 txId) {
+    const auto cancelled = TxIdToPaths.find(txId);
+    Y_ENSURE(cancelled != TxIdToPaths.end(), "DDL " << txId << " is not queued");
 
     TVector<ui64> nextTxIds;
-    for (const auto& path : released->second) {
+    for (const auto& path : cancelled->second) {
         const auto queue = PathToTxIds.find(path);
-        queue->second.pop_front();
+        const bool wasFirst = queue->second.front() == txId;
+        queue->second.erase(Find(queue->second.begin(), queue->second.end(), txId));
         if (queue->second.empty()) {
             PathToTxIds.erase(queue);
-        } else {
+        } else if (wasFirst) {
             nextTxIds.push_back(queue->second.front());
         }
     }
-    TxIdToPaths.erase(released);
+    TxIdToPaths.erase(cancelled);
 
     SortUnique(nextTxIds);
     EraseIf(nextTxIds, [this](ui64 nextTxId) {

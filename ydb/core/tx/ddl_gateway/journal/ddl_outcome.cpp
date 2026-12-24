@@ -75,10 +75,26 @@ ETxType FindTxType(const TTxEvent& txEvent, const TTxEventObject& object, EObjec
         static_cast<NKikimrSchemeOp::EOperationType>(txEvent.GetOperationType()));
 }
 
-bool HasAppliedIndex(const TTxEvent& txEvent, const TDdlObject& table) {
+void KeepNewIndexes(const NKikimrDdlGateway::TDdlTarget& target, TVector<TTxEventObject>& indexes) {
+    EraseIf(indexes, [&](const TTxEventObject& index) {
+        const auto pathId = TPathId::FromProto(index.GetPathId());
+        return AnyOf(target.GetIndexPathIdsBefore(), [&](const auto& before) {
+            return TPathId::FromProto(before) == pathId;
+        });
+    });
+}
+
+bool IsIndexBuild(const TTxEvent& txEvent) {
+    return txEvent.GetOperationType() == static_cast<ui32>(NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
+}
+
+bool IsIndexBuildApplied(const TTxEvent& txEvent, EObjectChange change, const std::optional<TDdlObject>& table) {
+    if (change != EObjectChange::Altered) {
+        return false;
+    }
     const auto& indexName = txEvent.GetModifyScheme().GetApplyIndexBuild().GetIndexName();
-    return indexName.empty() || AnyOf(table.Description.GetTable().GetTableIndexes(), [&](const auto& index) {
-        return index.GetName() == indexName;
+    return indexName.empty() || AnyOf(table->Indexes, [&](const TTxEventObject& index) {
+        return index.GetPath() == table->Object.GetPath() + "/" + indexName;
     });
 }
 
@@ -147,15 +163,19 @@ std::optional<TTxEvent> CompleteTxEvent(
     for (size_t index = 0; index < change.TargetsSize(); ++index) {
         auto& target = *change.MutableTargets(index);
         auto& after = objectsAfter.at(index);
+        if (after) {
+            KeepNewIndexes(target, after->Indexes);
+        }
         const auto objectChange = FindObjectChange(txEvent.GetTxId(), target, after);
+        if (IsIndexBuild(txEvent) && !IsIndexBuildApplied(txEvent, objectChange, after)) {
+            continue;
+        }
         switch (objectChange) {
             case EObjectChange::None:
                 break;
             case EObjectChange::Created:
             case EObjectChange::Altered:
-                if (HasAppliedIndex(txEvent, *after)) {
-                    AddDescribedObject(txEvent, std::move(*after), objectChange);
-                }
+                AddDescribedObject(txEvent, std::move(*after), objectChange);
                 break;
             case EObjectChange::Dropped:
                 target.MutableObjectBefore()->ClearVersion();

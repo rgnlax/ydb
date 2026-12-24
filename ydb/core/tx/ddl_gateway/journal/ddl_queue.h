@@ -12,6 +12,7 @@ class TDdlQueue {
 public:
     bool Enqueue(ui64 txId, TVector<TString> paths);
     TVector<ui64> Release(ui64 txId);
+    TVector<ui64> Cancel(ui64 txId);
     bool Contains(ui64 txId) const;
 
 private:

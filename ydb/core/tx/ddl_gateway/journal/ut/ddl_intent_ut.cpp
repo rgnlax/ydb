@@ -1,5 +1,7 @@
+#include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/ddl_gateway/journal/ddl_intent.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -106,7 +108,7 @@ Y_UNIT_TEST_SUITE(TDdlIntentTest) {
         UNIT_ASSERT_VALUES_EQUAL(intent.ChangesSize(), 0u);
     }
 
-    Y_UNIT_TEST(ShouldNotLockTableWhenIndexIsBuilt) {
+    Y_UNIT_TEST(ShouldNameIndexToApplyWhenIndexIsBuilt) {
         // given
         NKikimrDdlGateway::TEvForwardDdl request;
         request.SetSchemeShardId(SchemeShardId);
@@ -123,7 +125,38 @@ Y_UNIT_TEST_SUITE(TDdlIntentTest) {
         UNIT_ASSERT(modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
         UNIT_ASSERT_VALUES_EQUAL(modifyScheme.GetApplyIndexBuild().GetIndexName(), "by_name");
         UNIT_ASSERT_VALUES_EQUAL(intent.GetChanges(0).GetTargets(0).GetPath(), "/Root/orders");
-        UNIT_ASSERT(GetExclusivePaths(intent).empty());
+        UNIT_ASSERT(intent.GetIsLongOperation());
+    }
+
+    Y_UNIT_TEST(ShouldNotNameLiveIndexWhenItIsRebuilt) {
+        // given
+        NKikimrDdlGateway::TEvForwardDdl request;
+        auto& createIndexBuild = *request.MutableCreateIndexBuild();
+        createIndexBuild.SetTxId(TxId);
+        createIndexBuild.MutableSettings()->set_source_path("/Root/orders");
+        createIndexBuild.MutableSettings()->set_is_rebuild(true);
+        createIndexBuild.MutableSettings()->mutable_index()->set_name("by_name");
+
+        // when
+        const auto intent = MakeDdlIntent(request, MakeDatabase());
+
+        // then
+        const auto& applyIndexBuild = intent.GetChanges(0).GetTxEvent().GetModifyScheme().GetApplyIndexBuild();
+        UNIT_ASSERT_VALUES_EQUAL(applyIndexBuild.GetIndexName(), "__ydb_rebuild_560");
+    }
+
+    Y_UNIT_TEST(ShouldAddWorkingDirWhenPoolIsAltered) {
+        // given
+        auto modifyScheme = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpAlterResourcePool);
+        modifyScheme.SetWorkingDir("/Root/.metadata/workload_manager/pools");
+        modifyScheme.MutableCreateResourcePool()->SetName("pool27");
+
+        // when
+        const auto intent = MakeDdlIntent(MakeRequest({modifyScheme}), MakeDatabase());
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(
+            intent.GetChanges(0).GetTargets(0).GetPath(), "/Root/.metadata/workload_manager/pools/pool27");
     }
 }
 

@@ -1,5 +1,10 @@
 #include "tablet_impl.h"
 
+#include <ydb/library/actors/core/log.h>
+#include <ydb/library/services/services.pb.h>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
+
 namespace NKikimr::NDdlGateway {
 
 using namespace NActors;
@@ -39,6 +44,10 @@ public:
         Self->IntentRepository.DeleteDdlIntent(db, Event->Get()->TxId);
         for (const auto& txEvent : Event->Get()->TxEvents) {
             if (static_cast<ui64>(txEvent.ByteSizeLong()) > Self->TxEventLogSettings.MaxEventBytes) {
+                YDB_LOG_WARN("DdlGateway does not store a too large tx event",
+                    {"tabletId", Self->TabletID()},
+                    {"txId", Event->Get()->TxId},
+                    {"eventBytes", txEvent.ByteSizeLong()});
                 Self->TxEventLog.Activate();
                 Self->TxEventLog.SkipTxEvent();
             } else {
@@ -50,7 +59,8 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        Self->ReleaseDdl(Event->Get()->TxId);
+        Self->TxIdToRecorder.erase(Event->Get()->TxId);
+        Self->ReleaseDdlQueue(Event->Get()->TxId);
         Self->ResumeWaitingRead(ctx);
         Self->StartStaleTxEventsCleanup(ctx);
     }
@@ -68,3 +78,5 @@ void TDdlGateway::Handle(TEvDdlJournal::TEvDdlFinished::TPtr& ev, const TActorCo
 }
 
 }
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

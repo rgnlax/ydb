@@ -14,7 +14,10 @@ struct TEvDdlJournal {
         EvResolveDatabase = EventSpaceBegin(TKikimrEvents::ES_PRIVATE) + 256,
         EvSaveIntent,
         EvIntentSaved,
+        EvDdlAccepted,
         EvDdlFinished,
+        EvWaitingDdlExpired,
+        EvDelayedDdlsExpired,
     };
 
     struct TEvResolveDatabase : public NActors::TEventLocal<TEvResolveDatabase, EvResolveDatabase> {
@@ -32,6 +35,27 @@ struct TEvDdlJournal {
     };
 
     struct TEvIntentSaved : public NActors::TEventLocal<TEvIntentSaved, EvIntentSaved> {
+    };
+
+    struct TEvDdlAccepted : public NActors::TEventLocal<TEvDdlAccepted, EvDdlAccepted> {
+        explicit TEvDdlAccepted(ui64 txId)
+            : TxId(txId)
+        {
+        }
+
+        const ui64 TxId;
+    };
+
+    struct TEvWaitingDdlExpired : public NActors::TEventLocal<TEvWaitingDdlExpired, EvWaitingDdlExpired> {
+        explicit TEvWaitingDdlExpired(ui64 txId)
+            : TxId(txId)
+        {
+        }
+
+        const ui64 TxId;
+    };
+
+    struct TEvDelayedDdlsExpired : public NActors::TEventLocal<TEvDelayedDdlsExpired, EvDelayedDdlsExpired> {
     };
 
     struct TEvDdlFinished : public NActors::TEventLocal<TEvDdlFinished, EvDdlFinished> {

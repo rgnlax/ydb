@@ -35,6 +35,7 @@ using TReadObjectResult = TCallResult<std::optional<TDdlObject>>;
 
 constexpr TDuration RetryInitialDelay = TDuration::MilliSeconds(50);
 constexpr TDuration RetryMaxDelay = TDuration::Seconds(5);
+constexpr size_t ReadBeforeAttempts = 5;
 
 NKikimrSchemeOp::TDescribePath MakeDescribeRequest(const NKikimrDdlGateway::TDdlTarget& target) {
     if (!target.HasPath()) {
@@ -129,20 +130,24 @@ private:
         co_await ActorRequest<TEvDdlJournal::TEvIntentSaved>(Gateway, new TEvDdlJournal::TEvSaveIntent(TxId, Intent));
 
         const TActorId sender = Request->Sender;
-        Register(CreateDdlForwarder(SelfId(), TEvDdlGateway::TEvForwardDdl::TPtr(
+        Forwarder = Register(CreateDdlForwarder(SelfId(), TEvDdlGateway::TEvForwardDdl::TPtr(
             static_cast<TEventHandle<TEvDdlGateway::TEvForwardDdl>*>(
                 new IEventHandle(Gateway, SelfId(), Request->Release().Release(), 0, Request->Cookie)))));
         co_await ReplyReceived.Wait();
+        Forwarder = {};
 
         const bool mayBeApplied = MayDdlBeApplied(*Reply);
         Forward(Reply, sender);
+        if (Intent.GetIsLongOperation()) {
+            Send(Gateway, new TEvDdlJournal::TEvDdlAccepted(TxId));
+        }
         co_return mayBeApplied;
     }
 
     async<bool> ReadObjectsBefore() {
         for (auto& change : *Intent.MutableChanges()) {
             for (auto& target : *change.MutableTargets()) {
-                auto result = co_await ReadObject(MakeDescribeRequest(target));
+                auto result = co_await ReadObjectBefore(MakeDescribeRequest(target));
                 auto* object = std::get_if<std::optional<TDdlObject>>(&result);
                 if (!object) {
                     LogReadFailure(result);
@@ -150,10 +155,25 @@ private:
                 }
                 if (*object) {
                     *target.MutableObjectBefore() = std::move((*object)->Object);
+                    for (const auto& index : (*object)->Indexes) {
+                        *target.AddIndexPathIdsBefore() = index.GetPathId();
+                    }
                 }
             }
         }
         co_return true;
+    }
+
+    async<TReadObjectResult> ReadObjectBefore(NKikimrSchemeOp::TDescribePath request) {
+        TBackoff backoff(RetryInitialDelay, RetryMaxDelay);
+        for (size_t attempt = 1;; ++attempt) {
+            auto result = co_await ReadObject(request);
+            if (std::holds_alternative<std::optional<TDdlObject>>(result) || attempt == ReadBeforeAttempts) {
+                co_return result;
+            }
+            LogReadFailure(result);
+            co_await AsyncSleepFor(backoff.Next());
+        }
     }
 
     async<void> WaitCompletion() {
@@ -243,10 +263,18 @@ private:
             {"reason", error ? error->Message : TString()});
     }
 
+    void PassAway() override {
+        if (Forwarder) {
+            Send(Forwarder, new TEvents::TEvPoison());
+        }
+        TActorBootstrapped::PassAway();
+    }
+
     const TActorId Gateway;
     const ui64 TxId;
     NKikimrDdlGateway::TDdlIntent Intent;
     const TEvDdlGateway::TEvForwardDdl::TPtr Request;
+    TActorId Forwarder;
     TAutoPtr<IEventHandle> Reply;
     TAsyncEvent ReplyReceived;
 };

@@ -6,6 +6,9 @@
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/schemeshard/schemeshard_audit_log_fragment.h>
 #include <ydb/core/tx/schemeshard/tx_event_log/sensitive_fields.h>
+#include <ydb/public/api/protos/ydb_table.pb.h>
+
+#include <util/string/builder.h>
 
 namespace NKikimr::NDdlGateway {
 
@@ -21,6 +24,21 @@ bool IsInternalOperation(const TModifyScheme& modifyScheme) {
         case NKikimrSchemeOp::ESchemeOpSplitMergeTablePartitions:
         case NKikimrSchemeOp::ESchemeOpCreateLock:
         case NKikimrSchemeOp::ESchemeOpDropLock:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool HasRelativeAuditPath(NKikimrSchemeOp::EOperationType operationType) {
+    switch (operationType) {
+        case NKikimrSchemeOp::ESchemeOpCreateResourcePool:
+        case NKikimrSchemeOp::ESchemeOpAlterResourcePool:
+        case NKikimrSchemeOp::ESchemeOpDropResourcePool:
+        case NKikimrSchemeOp::ESchemeOpCreateStreamingQuery:
+        case NKikimrSchemeOp::ESchemeOpAlterStreamingQuery:
+        case NKikimrSchemeOp::ESchemeOpDropStreamingQuery:
+        case NKikimrSchemeOp::ESchemeOpTruncateTable:
             return true;
         default:
             return false;
@@ -43,7 +61,7 @@ TVector<TDdlTarget> FindTargets(ui64 schemeShardId, const TModifyScheme& modifyS
     if (modifyScheme.HasDrop() && modifyScheme.GetDrop().GetName().empty() && modifyScheme.GetDrop().HasId()) {
         return {MakePathIdTarget(TPathId(schemeShardId, modifyScheme.GetDrop().GetId()))};
     }
-    if (modifyScheme.HasAlterTable() && modifyScheme.GetAlterTable().HasPathId()) {
+    if (modifyScheme.GetAlterTable().GetName().empty() && modifyScheme.GetAlterTable().HasPathId()) {
         return {MakePathIdTarget(TPathId::FromProto(modifyScheme.GetAlterTable().GetPathId()))};
     }
     if (modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateColumnTable) {
@@ -55,9 +73,12 @@ TVector<TDdlTarget> FindTargets(ui64 schemeShardId, const TModifyScheme& modifyS
 
     TVector<TDdlTarget> targets;
     for (const auto& path : NSchemeShard::MakeAuditLogFragment(modifyScheme).Paths) {
-        if (!path.empty()) {
-            targets.push_back(MakePathTarget(path));
+        if (path.empty()) {
+            continue;
         }
+        targets.push_back(MakePathTarget(HasRelativeAuditPath(modifyScheme.GetOperationType())
+            ? JoinPath({modifyScheme.GetWorkingDir(), path})
+            : path));
     }
     return targets;
 }
@@ -69,7 +90,9 @@ TModifyScheme MakeApplyIndexBuild(const NKikimrIndexBuilder::TEvCreateRequest& r
     auto& applyIndexBuild = *modifyScheme.MutableApplyIndexBuild();
     applyIndexBuild.SetTablePath(settings.source_path());
     applyIndexBuild.SetBuildIndexId(request.GetTxId());
-    if (settings.has_index()) {
+    if (settings.is_rebuild()) {
+        applyIndexBuild.SetIndexName(TStringBuilder() << "__ydb_rebuild_" << request.GetTxId());
+    } else if (settings.has_index()) {
         applyIndexBuild.SetIndexName(settings.index().name());
     }
     return modifyScheme;
@@ -149,10 +172,6 @@ TDdlIntent MakeDdlIntent(const TEvForwardDdl& request, const NKikimrScheme::TTxE
 }
 
 TVector<TString> GetExclusivePaths(const TDdlIntent& intent) {
-    if (intent.GetIsLongOperation()) {
-        return {};
-    }
-
     TVector<TString> paths;
     for (const auto& change : intent.GetChanges()) {
         for (const auto& target : change.GetTargets()) {

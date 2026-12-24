@@ -1,5 +1,8 @@
 #include "tablet_impl.h"
 
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/protos/config.pb.h>
+
 namespace NKikimr::NDdlGateway {
 
 using namespace NActors;
@@ -35,6 +38,10 @@ public:
         }
         InterruptedIntents = std::move(intents.TxIdToIntent);
         Self->TxEventLog = std::move(header.Log);
+        if (Self->JournalDatabase) {
+            Self->TxEventLog.StartGeneration(Self->Executor()->Generation());
+            Self->TxEventLogRepository.SaveLogChanges(db, Self->TxEventLog);
+        }
         return true;
     }
 
@@ -51,6 +58,7 @@ void TDdlGateway::TTxInitSchema::Complete(const TActorContext& ctx) {
 }
 
 void TDdlGateway::OnActivateExecutor(const TActorContext& ctx) {
+    JournalDatabase = AppData(ctx)->DdlGatewayConfig.GetJournalDatabase();
     Execute(new TTxInitSchema(this), ctx);
 }
 

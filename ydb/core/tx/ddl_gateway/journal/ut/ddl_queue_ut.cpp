@@ -50,6 +50,22 @@ Y_UNIT_TEST_SUITE(TDdlQueueTest) {
         UNIT_ASSERT_VALUES_EQUAL(afterSecond, TVector<ui64>{562});
     }
 
+    Y_UNIT_TEST(ShouldStartNextDdlWhenWaitingDdlIsCancelled) {
+        // given
+        TDdlQueue queue;
+        queue.Enqueue(560, {"/Root/pool27"});
+        queue.Enqueue(561, {"/Root/pool27", "/Root/pool28"});
+        UNIT_ASSERT(!queue.Enqueue(562, {"/Root/pool28"}));
+
+        // when
+        const auto started = queue.Cancel(561);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(started, TVector<ui64>{562});
+        UNIT_ASSERT(!queue.Contains(561));
+        UNIT_ASSERT(queue.Contains(560));
+    }
+
     Y_UNIT_TEST(ShouldStartDdlWithoutObjectsAtOnce) {
         // given
         TDdlQueue queue;

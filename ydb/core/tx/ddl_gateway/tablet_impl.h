@@ -61,7 +61,10 @@ private:
     void Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev);
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev);
     void Handle(TEvDdlJournal::TEvSaveIntent::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvDdlJournal::TEvDdlAccepted::TPtr& ev);
     void Handle(TEvDdlJournal::TEvDdlFinished::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvDdlJournal::TEvWaitingDdlExpired::TPtr& ev);
+    void RejectDelayedDdls();
     void Handle(TEvReadTxEvents::TPtr& ev, const NActors::TActorContext& ctx);
 
     void StartWork(THashMap<ui64, NKikimrDdlGateway::TDdlIntent> interruptedIntents, const NActors::TActorContext& ctx);
@@ -74,7 +77,9 @@ private:
     void ForwardDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev);
     void RecordDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev);
     void StartRecorder(ui64 txId);
-    void ReleaseDdl(ui64 txId);
+    void ReleaseDdlQueue(ui64 txId);
+    void CancelWaitingDdl(ui64 txId);
+    void RejectDdl(const TEvDdlGateway::TEvForwardDdl::TPtr& ev);
 
     void WaitForTxEvents(TEvReadTxEvents::TPtr ev);
     void ResumeWaitingRead(const NActors::TActorContext& ctx);
@@ -89,6 +94,7 @@ private:
 
     TString JournalDatabase;
     bool JournalDatabaseChecked = false;
+    bool ResolveFailureLogged = false;
     std::optional<TJournalSource> JournalSource;
     NActors::TActorId SchemeEventsSender;
     TVector<TEvDdlGateway::TEvForwardDdl::TPtr> DelayedDdls;

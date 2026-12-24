@@ -48,7 +48,11 @@ NKikimrDdlGateway::TDdlChange MakeChange(
     auto& target = *change.AddTargets();
     target.SetPath("/Root/orders");
     if (before) {
-        *target.MutableObjectBefore() = ParseDdlObject(*before).Object;
+        const auto object = ParseDdlObject(*before);
+        *target.MutableObjectBefore() = object.Object;
+        for (const auto& index : object.Indexes) {
+            *target.AddIndexPathIdsBefore() = index.GetPathId();
+        }
     }
     return change;
 }
@@ -148,6 +152,30 @@ Y_UNIT_TEST_SUITE(TDdlOutcomeTest) {
         UNIT_ASSERT(applied);
         UNIT_ASSERT_VALUES_EQUAL(applied->GetObjects(1).GetPath(), "/Root/orders/by_name");
         UNIT_ASSERT(!failed);
+    }
+
+    Y_UNIT_TEST(ShouldNotRecordIndexBuildWhenTableIsDroppedAfterIt) {
+        // given
+        auto change = MakeChange(NKikimrSchemeOp::ESchemeOpApplyIndexBuild, MakeTable(42, 5, AnotherTxId));
+        change.MutableTxEvent()->MutableModifyScheme()->MutableApplyIndexBuild()->SetIndexName("by_name");
+
+        // when
+        const auto txEvent = Complete(std::move(change), std::nullopt);
+
+        // then
+        UNIT_ASSERT(!txEvent);
+    }
+
+    Y_UNIT_TEST(ShouldNotRecordIndexWhenItExistedBeforeBuild) {
+        // given
+        auto change = MakeChange(NKikimrSchemeOp::ESchemeOpApplyIndexBuild, MakeIndexedTable(42, 5, AnotherTxId));
+        change.MutableTxEvent()->MutableModifyScheme()->MutableApplyIndexBuild()->SetIndexName("by_name");
+
+        // when
+        const auto txEvent = Complete(std::move(change), MakeIndexedTable(42, 6, AnotherTxId));
+
+        // then
+        UNIT_ASSERT(!txEvent);
     }
 }
 
