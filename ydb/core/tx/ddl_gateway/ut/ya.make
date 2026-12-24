@@ -23,6 +23,7 @@ PEERDIR(
 SRCS(
     ddl_gateway_ut.cpp
     ddl_in_flight_ut.cpp
+    ddl_journal_restart_ut.cpp
 )
 
 YQL_LAST_ABI_VERSION()

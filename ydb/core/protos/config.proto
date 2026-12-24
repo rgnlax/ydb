@@ -3943,6 +3943,10 @@ message TPathRewriteConfig {
     repeated TRule Rules = 1;
 }
 
+message TDdlGatewayConfig {
+    optional string JournalDatabase = 1;
+}
+
 message TAppConfig {
     option (NMarkers.Root) = true;
     optional TActorSystemConfig ActorSystemConfig = 1;
@@ -4067,6 +4071,7 @@ message TAppConfig {
     optional TLongTxServiceConfig LongTxServiceConfig = 121;
     optional TSmallBlobsQuotaConfig SmallBlobsQuotaConfig = 122;
     optional TPathRewriteConfig ResourcePathPrefixMapping = 124;
+    optional TDdlGatewayConfig DdlGatewayConfig = 130;
 }
 
 message TYdbVersion {

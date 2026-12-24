@@ -586,5 +586,5 @@ message TFeatureFlags {
     optional bool EnableCdcReplication = 445 [default = false];
     optional bool EnableFederationDiscoveryReturnEmptySelfLocation = 446 [default = false];
     optional bool EnableSchemeShardTxEventLog = 447 [default = false, (RequireRestart) = true];
-    optional bool EnableDdlGateway = 448 [default = false];
+    optional bool EnableDdlGateway = 448 [default = false, (RequireRestart) = true];
 }
