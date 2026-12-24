@@ -907,6 +907,12 @@ struct TSchemeShard::TTxOperationPlanStep: public NTabletFlatExecutor::TTransact
                     continue;
                 }
 
+                if (auto* txState = Self->FindTx(opId); txState && txState->PlanStep == InvalidStepId) {
+                    txState->PlanStep = step;
+                    NIceDb::TNiceDb db(txc.DB);
+                    Self->PersistTxPlanStep(db, opId, step);
+                }
+
                 TOperationContext context{Self, txc, ctx, OnComplete, DbChanges};
                 THolder<TEvPrivate::TEvOperationPlan> msg = MakeHolder<TEvPrivate::TEvOperationPlan>(ui64(step), ui64(txId));
                 TEvPrivate::TEvOperationPlan::TPtr personalEv = (TEventHandle<TEvPrivate::TEvOperationPlan>*) new IEventHandle(
