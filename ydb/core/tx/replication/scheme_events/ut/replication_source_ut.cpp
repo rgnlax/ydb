@@ -326,6 +326,40 @@ Y_UNIT_TEST_SUITE_F(TReplicationSourceTest, TReplicationSourceFixture) {
         UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[1], 57u);
     }
 
+    Y_UNIT_TEST(ShouldPublishAllObjectsWhenNewRecordsReuseSeqNosOfTopic) {
+        // given
+        TopicWriter->LastSeqNo = MakeEventSeqNo(100, 0, NKikimrReplicationSchemeEvents::RESOURCE_POOL_DROPPED);
+        auto repeated = MakeBatch({MakeDropPoolTxEvent(89)});
+        repeated.SetEndSeqNo(102);
+        auto reused = MakeDropPoolTxEvent(100);
+        reused.SetCreatedAtUs((TopicWriter->LastWrittenAt + TDuration::Minutes(5)).MicroSeconds());
+        auto next = MakeDropPoolTxEvent(101);
+        next.SetCreatedAtUs(reused.GetCreatedAtUs());
+        auto changed = MakeBatch({reused, next});
+        changed.SetEndSeqNo(102);
+        SchemeShard->Batches.Push(repeated);
+        SchemeShard->Batches.Push(changed);
+        SchemeShard->StartedResyncs.Push(MakeResyncStarted(102));
+        auto objects = MakeResyncBatch({MakeCreatePoolTxEvent(0)}, 1);
+        objects.SetFinished(true);
+        SchemeShard->ResyncBatches.Push(objects);
+        PushSuccessfulWrites(4);
+
+        // when
+        StartReplicationSource();
+        WaitForReads(3);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->MinSeqNos.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->MinSeqNos[0], 101u);
+        UNIT_ASSERT_VALUES_EQUAL(TopicWriter->Writes.size(), 4u);
+        UNIT_ASSERT(TopicWriter->Writes[0].Event.HasResourcePoolDropped());
+        UNIT_ASSERT(TopicWriter->Writes[1].Event.HasResyncStarted());
+        UNIT_ASSERT(TopicWriter->Writes[2].Event.HasResourcePoolUpserted());
+        UNIT_ASSERT(TopicWriter->Writes[3].Event.HasResyncFinished());
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[2], 102u);
+    }
+
     Y_UNIT_TEST(ShouldContinueWhenTopicHasEventsOfUnconfirmedRecords) {
         // given
         TopicWriter->LastSeqNo = MakeEventSeqNo(7, 0, NKikimrReplicationSchemeEvents::RESOURCE_POOL_DROPPED);

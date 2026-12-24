@@ -18,6 +18,7 @@
 
 #include <google/protobuf/timestamp.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/deque.h>
 #include <util/string/builder.h>
 
@@ -36,6 +37,7 @@ using NKikimrScheme::TEvTxEventsBatch;
 using NKikimrScheme::TTxEvent;
 
 constexpr TDuration DisabledCheckInterval = TDuration::Seconds(1);
+constexpr TDuration MaxClockSkew = TDuration::Seconds(1);
 
 template <typename TResult>
 TError GetError(const TResult& result) {
@@ -43,6 +45,17 @@ TError GetError(const TResult& result) {
         return {Ydb::StatusIds::TIMEOUT, timeout->Message};
     }
     return std::get<TError>(result);
+}
+
+bool IsLogBehindTopic(const TEvTxEventsBatch& batch, const TLastTopicEvent& lastEvent) {
+    const ui64 lastPublishedSeqNo = GetTxEventSeqNo(lastEvent.SeqNo);
+    if (lastPublishedSeqNo == 0) {
+        return false;
+    }
+    return lastPublishedSeqNo >= batch.GetEndSeqNo() || AnyOf(batch.GetItems(), [&](const TTxEvent& txEvent) {
+        return txEvent.GetSeqNo() <= lastPublishedSeqNo
+            && TInstant::MicroSeconds(txEvent.GetCreatedAtUs()) > lastEvent.WrittenAt + MaxClockSkew;
+    });
 }
 
 TTxEvent MakeResyncTxEvent(const TEvTxEventResyncStarted& started) {
@@ -195,7 +208,7 @@ private:
 
         switch (batch->GetStatus()) {
             case TEvTxEventsBatch::STATUS_OK:
-                if (!IsLogPositionChecked && !co_await CheckLogPosition(batch->GetEndSeqNo())) {
+                if (!IsLogPositionChecked && !co_await CheckLogPosition(*batch)) {
                     co_await PauseAfterFailure();
                     break;
                 }
@@ -221,38 +234,41 @@ private:
         }
     }
 
-    NActors::async<std::optional<ui64>> FindLastPublishedTxEvent() {
-        const auto lastSeqNo = co_await Clients.TopicWriter->FindLastSeqNo(Controls.GetSettings().PublishTimeout);
-        if (!std::holds_alternative<ui64>(lastSeqNo)) {
-            LogResyncFailure("Cannot find the last event in the topic", GetError(lastSeqNo));
+    NActors::async<std::optional<TLastTopicEvent>> FindLastEvent() {
+        const auto lastEvent = co_await Clients.TopicWriter->FindLastEvent(Controls.GetSettings().PublishTimeout);
+        if (!std::holds_alternative<TLastTopicEvent>(lastEvent)) {
+            LogResyncFailure("Cannot find the last event in the topic", GetError(lastEvent));
             co_return std::nullopt;
         }
-        co_return GetTxEventSeqNo(std::get<ui64>(lastSeqNo));
+        co_return std::get<TLastTopicEvent>(lastEvent);
     }
 
-    NActors::async<bool> CheckLogPosition(ui64 endSeqNo) {
-        const auto lastPublished = co_await FindLastPublishedTxEvent();
-        if (!lastPublished) {
+    NActors::async<bool> CheckLogPosition(const TEvTxEventsBatch& batch) {
+        const auto lastEvent = co_await FindLastEvent();
+        if (!lastEvent) {
             co_return false;
         }
-        if (*lastPublished > 0 && *lastPublished >= endSeqNo) {
+        const ui64 lastPublishedSeqNo = GetTxEventSeqNo(lastEvent->SeqNo);
+        if (IsLogBehindTopic(batch, *lastEvent)) {
             YDB_LOG_WARN("The log is behind the topic, all objects are published again",
-                {"endSeqNo", endSeqNo},
-                {"lastPublishedSeqNo", *lastPublished});
+                {"endSeqNo", batch.GetEndSeqNo()},
+                {"lastPublishedSeqNo", lastPublishedSeqNo});
             co_await Resync();
             co_return false;
         }
-        IsLogPositionChecked = true;
+        IsLogPositionChecked = AnyOf(batch.GetItems(), [&](const TTxEvent& txEvent) {
+            return txEvent.GetSeqNo() >= lastPublishedSeqNo;
+        });
         co_return true;
     }
 
     NActors::async<bool> Resync() {
         IsResyncCompleted = false;
-        const auto lastPublished = co_await FindLastPublishedTxEvent();
-        if (!lastPublished) {
+        const auto lastEvent = co_await FindLastEvent();
+        if (!lastEvent) {
             co_return false;
         }
-        auto result = co_await Clients.SchemeShard->StartResync(*lastPublished + 1);
+        auto result = co_await Clients.SchemeShard->StartResync(GetTxEventSeqNo(lastEvent->SeqNo) + 1);
         const auto* started = std::get_if<TEvTxEventResyncStarted>(&result);
         if (!started) {
             LogResyncFailure("Cannot start a resync", GetError(result));

@@ -93,8 +93,8 @@ public:
         co_return co_await Writer->Write(seqNo, std::move(data), timeout);
     }
 
-    NActors::async<TLastSeqNoResult> FindLastSeqNo(TDuration timeout) const override {
-        co_return co_await Writer->FindLastSeqNo(timeout);
+    NActors::async<TLastEventResult> FindLastEvent(TDuration timeout) const override {
+        co_return co_await Writer->FindLastEvent(timeout);
     }
 
 private:
