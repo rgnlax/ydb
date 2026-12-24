@@ -1,6 +1,7 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/protos/base.pb.h>
 #include <ydb/core/tx/replication/scheme_events/replication_source/replication_source.h>
+#include <ydb/core/tx/replication/scheme_events/replication_source/scheme_events_sender.h>
 #include <ydb/core/tx/replication/scheme_events/proto/scheme_events.pb.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
@@ -22,7 +23,7 @@ using NKikimrReplicationSchemeEvents::EEventType;
 using NKikimrReplicationSchemeEvents::TEvent;
 
 const TString Database = "/Root";
-const TString TopicPath = "/Root/scheme_events";
+const TString TopicPath = "/Root/scheme_events_outbox";
 constexpr TStringBuf PoolName = "/pool27";
 constexpr TStringBuf TableName = "/orders";
 
@@ -125,6 +126,11 @@ public:
                 *actor = {};
             }
         }
+    }
+
+    void LetSchemeShardStartSender() {
+        Env.GetRuntime().GetAppData().SchemeEventsSenderFactory = CreateSchemeEventsSender;
+        RestartSchemeShard();
     }
 
     void RestartSchemeShard() {
@@ -306,6 +312,19 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         const auto events = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::TABLE_DROPPED);
         UNIT_ASSERT_VALUES_EQUAL(events.size(), 3u);
         UNIT_ASSERT_VALUES_EQUAL(events[2].GetTableDropped().GetName(), "orders");
+    }
+
+    Y_UNIT_TEST(ShouldDeliverEventsWhenSchemeShardStartsSender) {
+        // given
+        TSchemeEventsStand stand;
+        stand.LetSchemeShardStartSender();
+
+        // when
+        stand.ExecuteSchemeQuery("CREATE RESOURCE POOL pool27 WITH (CONCURRENT_QUERY_LIMIT = 5)");
+
+        // then
+        const auto events = stand.WaitForEvents(PoolName, NKikimrReplicationSchemeEvents::RESOURCE_POOL_CREATED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 1u);
     }
 
     Y_UNIT_TEST(ShouldDeliverChangeWhenSchemeShardIsRestarted) {
