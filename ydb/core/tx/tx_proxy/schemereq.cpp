@@ -13,6 +13,7 @@
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/security/sasl/events.h>
 #include <ydb/core/security/sasl/hasher.h>
+#include <ydb/core/tx/ddl_gateway/public/client.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_operation_registry.h>
 
@@ -114,6 +115,14 @@ struct TBaseSchemeReq: public TActorBootstrapped<TDerived> {
 
         if (UserToken) {
             req->Record.SetUserToken(UserToken->SerializeAsString());
+        }
+
+        if (NDdlGateway::IsDdlGatewayEnabled()) {
+            PipeClient = ctx.RegisterWithSameMailbox(NDdlGateway::CreateDdlGatewayClient(
+                ctx.SelfID,
+                NDdlGateway::ESchemeShardConnection::Pipe,
+                MakeHolder<NDdlGateway::TEvDdlGateway::TEvForwardDdl>(shardToRequest, std::move(req->Record))));
+            return;
         }
 
         NTabletPipe::TClientConfig clientConfig;

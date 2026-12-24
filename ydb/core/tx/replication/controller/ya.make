@@ -14,6 +14,7 @@ PEERDIR(
     ydb/core/tablet
     ydb/core/tablet_flat
     ydb/core/tx/replication/checksum
+    ydb/core/tx/ddl_gateway/public
     ydb/core/tx/replication/common
     ydb/core/tx/replication/controller/protos
     ydb/core/tx/replication/ydb_proxy
@@ -37,6 +38,7 @@ PEERDIR(
 SRCS(
     allocated_tx_ids.cpp
     controller.cpp
+    ddl_proposal.cpp
     dst_alterer.cpp
     dst_creator.cpp
     dst_cdc_creation.cpp

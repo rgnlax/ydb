@@ -10,6 +10,7 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/protos/console_config.pb.h>
+#include <ydb/core/tx/ddl_gateway/public/client.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/schemeshard_forced_compaction.h>
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
@@ -359,6 +360,15 @@ private:
         auto ev = createEventFn();
         if (UserToken) {
             ev->Record.SetUserSID(UserToken->GetUserSID());
+        }
+        if constexpr (NDdlGateway::IsDdlRecord<decltype(ev->Record)>) {
+            if (NDdlGateway::IsDdlGatewayEnabled()) {
+                ctx.RegisterWithSameMailbox(NDdlGateway::CreateDdlGatewayClient(
+                    ctx.SelfID,
+                    NDdlGateway::ESchemeShardConnection::Pipe,
+                    MakeHolder<NDdlGateway::TEvDdlGateway::TEvForwardDdl>(schemeShardId, std::move(ev->Record))));
+                return;
+            }
         }
         ForwardToSchemeShard(ctx, std::move(ev));
     }

@@ -1,0 +1,27 @@
+UNITTEST_FOR(ydb/core/tx/ddl_gateway)
+
+FORK_SUBTESTS()
+
+SIZE(MEDIUM)
+
+IF (SANITIZER_TYPE)
+    REQUIREMENTS(cpu:2)
+ENDIF()
+
+PEERDIR(
+    library/cpp/testing/unittest
+    ydb/core/testlib/pg
+    ydb/core/tx/replication/ut_helpers
+    ydb/public/sdk/cpp/src/client/import
+    ydb/public/sdk/cpp/src/client/query
+    ydb/public/sdk/cpp/src/client/scheme
+    ydb/public/sdk/cpp/src/client/table
+)
+
+SRCS(
+    ddl_gateway_ut.cpp
+)
+
+YQL_LAST_ABI_VERSION()
+
+END()

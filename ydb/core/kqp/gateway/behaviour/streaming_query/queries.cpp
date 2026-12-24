@@ -16,6 +16,7 @@
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/resource_pools/resource_pool_settings.h>
+#include <ydb/core/tx/ddl_gateway/public/client.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -783,10 +784,24 @@ private:
             proposal->Record.SetUserToken(UserToken->SerializeAsString());
         }
         *proposal->Record.AddTransaction() = SchemeTx;
+
+        if (NDdlGateway::IsDdlGatewayEnabled()) {
+            DdlGatewayClient = RegisterWithSameMailbox(NDdlGateway::CreateDdlGatewayClient(
+                SelfId(),
+                NDdlGateway::ESchemeShardConnection::Pipe,
+                MakeHolder<NDdlGateway::TEvDdlGateway::TEvForwardDdl>(SchemeShardId, std::move(proposal->Record))));
+            return;
+        }
+
         NTabletPipe::SendData(SelfId(), Pipe, proposal.Release());
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
+        if (DdlGatewayClient && ev->Get()->ClientId == DdlGatewayClient) {
+            Unavailable("SchemeShard disconnected during transaction execution");
+            return;
+        }
+
         if (ev->Get()->ClientId != Pipe) {
             return;
         }
@@ -1072,6 +1087,9 @@ private:
         if (Pipe) {
             NTabletPipe::CloseClient(SelfId(), Pipe);
         }
+        if (DdlGatewayClient) {
+            NTabletPipe::CloseClient(SelfId(), DdlGatewayClient);
+        }
         if (ForwardedNode) {
             Send(TActivationContext::InterconnectProxy(ForwardedNode), new TEvents::TEvUnsubscribe);
         }
@@ -1086,6 +1104,7 @@ private:
     THolder<NMetadata::NProvider::TEvTrackOperationCompletion> Tracking;
     TIntrusivePtr<NSchemeCache::TDomainInfo> DomainInfo;
     TActorId Pipe;
+    TActorId DdlGatewayClient;
     ui64 SchemeShardId = 0;
     ui64 TxId = 0;
     ui64 Generation = 0;

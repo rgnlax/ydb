@@ -1,5 +1,6 @@
 #include "dst_schema_changer.h"
 
+#include "ddl_proposal.h"
 #include "logging.h"
 #include "private_events.h"
 #include "replication.h"
@@ -643,7 +644,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         auto ev = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(TxId, SchemeShardId);
         *ev->Record.AddTransaction() = Alter;
         MayHaveProposedTxId = true;
-        Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
+        ProposeDdl(SelfId(), PipeCache, SchemeShardId, std::move(ev));
         Become(&TThis::StateProposeAlter);
     }
 

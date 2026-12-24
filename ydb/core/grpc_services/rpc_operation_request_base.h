@@ -121,7 +121,7 @@ protected:
         SendRequest(domainInfo->ExtractSchemeShard());
     }
 
-    void SendRequest(ui64 schemeShardId) {
+    virtual void SendRequest(ui64 schemeShardId) {
         YDB_LOG_DEBUG_COMP(NKikimrServices::TX_PROXY, "Send request",
             {"logPrefix", GetLogPrefix()},
             {"selfId", this->SelfId()},
