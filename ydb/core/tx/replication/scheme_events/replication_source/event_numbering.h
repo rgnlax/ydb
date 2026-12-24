@@ -22,6 +22,7 @@ ui64 MakeEventSeqNo(ui64 txEventSeqNo, size_t objectIndex, NKikimrReplicationSch
 
 TNumberEventsResult NumberEvents(
     const NKikimrScheme::TTxEvent& txEvent,
-    TVector<NKikimrReplicationSchemeEvents::TEvent> events);
+    TVector<NKikimrReplicationSchemeEvents::TEvent> events,
+    ui64 firstObjectIndex = 0);
 
 }
