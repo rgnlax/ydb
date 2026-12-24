@@ -476,12 +476,18 @@ message TEvShredManualStartupRequest {
 }
 
 message TTxEventRequest {
+    message TDroppedIndex {
+        optional uint32 PartId = 1;
+        optional NKikimrSchemeOp.EIndexType Type = 2;
+    }
+
     optional uint32 RequestIndex = 1;
     optional NKikimrSchemeOp.TModifyScheme ModifyScheme = 2;
     repeated string ClearedFields = 3;
     repeated uint32 PartIds = 4;
     optional uint32 OperationType = 5;
     repeated uint32 DroppedServiceTablePartIds = 6;
+    repeated TDroppedIndex DroppedIndexes = 7;
 }
 
 message TTxEventPath {

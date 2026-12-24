@@ -114,7 +114,7 @@ public:
             topicWriter = std::make_shared<TRefusingTopicWriter>(topicWriter, *refusedType);
         }
         ReplicationSourceActor = runtime.Register(CreateReplicationSource(SchemeShardId, Database, {
-            .SchemeShard = std::make_shared<TSchemeShardClient>(SchemeShardId),
+            .SchemeShard = std::make_shared<TSchemeShardClient>(SchemeShardId, Database),
             .TopicWriter = topicWriter,
         }));
     }
@@ -312,6 +312,50 @@ Y_UNIT_TEST_SUITE(TSchemeEventDeliveryTest) {
         const auto events = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::TABLE_DROPPED);
         UNIT_ASSERT_VALUES_EQUAL(events.size(), 3u);
         UNIT_ASSERT_VALUES_EQUAL(events[2].GetTableDropped().GetName(), "orders");
+    }
+
+    Y_UNIT_TEST(ShouldDeliverChangefeedAndIndexEventsWhenTableIsAltered) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+        stand.ExecuteSchemeQuery(CreateIndexedTableQuery);
+
+        // when
+        stand.ExecuteSchemeQuery("ALTER TABLE orders ADD CHANGEFEED changes WITH (MODE = 'UPDATES', FORMAT = 'JSON')");
+        stand.ExecuteSchemeQuery("ALTER TABLE orders DROP CHANGEFEED changes");
+        stand.ExecuteSchemeQuery("ALTER TABLE orders DROP INDEX by_name");
+
+        // then
+        const auto events = stand.WaitForEvents(TableName, NKikimrReplicationSchemeEvents::INDEX_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 5u);
+        UNIT_ASSERT_VALUES_EQUAL(events[2].GetChangefeedCreated().GetName(), "changes");
+        UNIT_ASSERT(events[2].GetChangefeedCreated().GetDefinition().GetEnabled());
+        UNIT_ASSERT_VALUES_EQUAL(events[2].GetChangefeedCreated().GetTable().GetId(), events[0].GetEntity().GetId());
+        UNIT_ASSERT_VALUES_EQUAL(events[3].GetChangefeedDropped().GetName(), "changes");
+        UNIT_ASSERT_VALUES_EQUAL(events[4].GetIndexDropped().GetName(), "by_name");
+        UNIT_ASSERT(events[4].GetIndexDropped().GetIndexType() == NKikimrSchemeOp::EIndexTypeGlobal);
+    }
+
+    Y_UNIT_TEST(ShouldDeliverViewAndTopicEvents) {
+        // given
+        TSchemeEventsStand stand;
+        stand.StartReplicationSource();
+
+        // when
+        stand.ExecuteSchemeQuery("CREATE VIEW report WITH (security_invoker = TRUE) AS SELECT 1");
+        stand.ExecuteSchemeQuery("DROP VIEW report");
+        stand.ExecuteSchemeQuery("CREATE TOPIC inbox (CONSUMER reader)");
+        stand.ExecuteSchemeQuery("ALTER TOPIC inbox SET (retention_period = Interval('PT1H'))");
+        stand.ExecuteSchemeQuery("DROP TOPIC inbox");
+
+        // then
+        const auto views = stand.WaitForEvents("report", NKikimrReplicationSchemeEvents::VIEW_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(views.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(views[0].GetViewCreated().GetDefinition().GetQueryText(), "SELECT 1");
+        const auto topics = stand.WaitForEvents("inbox", NKikimrReplicationSchemeEvents::TOPIC_DROPPED);
+        UNIT_ASSERT_VALUES_EQUAL(topics.size(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(topics[0].GetTopicCreated().GetDefinition().ConsumersSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(topics[1].GetTopicAltered().GetChanges().GetLifetimeSeconds(), 3600);
     }
 
     Y_UNIT_TEST(ShouldDeliverEventsWhenSchemeShardStartsSender) {

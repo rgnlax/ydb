@@ -405,6 +405,70 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         UNIT_ASSERT(!GetEventObject(dropped, "/MyRoot/Table").GetIsServiceTable());
     }
 
+    Y_UNIT_TEST(ShouldRecordTypeOfIndexWhenIndexIsDropped) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        CreateIndexedTable(runtime, ++txId, "Table");
+        const ui64 createTxId = txId;
+        env.TestWaitNotification(runtime, createTxId);
+
+        // when
+        TestDropTableIndex(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            IndexName: "Idx"
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto batch = ReadRecordedEvents(runtime);
+        const auto created = GetSingleEvent(batch, createTxId);
+        const auto dropped = GetSingleEvent(batch, txId);
+        UNIT_ASSERT(GetEventObject(created, "/MyRoot/Table/Idx").GetIndexType() == NKikimrSchemeOp::EIndexTypeGlobal);
+        UNIT_ASSERT(GetEventObject(dropped, "/MyRoot/Table/Idx").HasIndexType());
+        UNIT_ASSERT(GetEventObject(dropped, "/MyRoot/Table/Idx").GetIndexType() == NKikimrSchemeOp::EIndexTypeGlobal);
+    }
+
+    Y_UNIT_TEST(ShouldMarkServiceStreamWhenItBelongsToReplication) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableProtoSourceIdInfo(true));
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        CreateTable(runtime, ++txId, "/MyRoot", "Table");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+              Name: "Service"
+              Mode: ECdcStreamModeUpdate
+              Format: ECdcStreamFormatJson
+              UserAttributes { Key: "__async_replication" Value: "{\"id\":\"id\", \"path\":\"path\"}" }
+            }
+        )");
+        const ui64 serviceTxId = txId;
+        env.TestWaitNotification(runtime, serviceTxId);
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription { Name: "User" Mode: ECdcStreamModeUpdate Format: ECdcStreamFormatJson }
+        )");
+        const ui64 userTxId = txId;
+        env.TestWaitNotification(runtime, userTxId);
+
+        // then
+        const auto batch = ReadRecordedEvents(runtime);
+        const auto service = GetSingleEvent(batch, serviceTxId);
+        const auto user = GetSingleEvent(batch, userTxId);
+        UNIT_ASSERT(GetEventObject(service, "/MyRoot/Table/Service").GetIsServiceStream());
+        UNIT_ASSERT(!GetEventObject(user, "/MyRoot/Table/User").GetIsServiceStream());
+        UNIT_ASSERT_VALUES_EQUAL(
+            GetEventObject(user, "/MyRoot/Table").GetDescription().GetTable().CdcStreamsSize(), 2u);
+    }
+
     Y_UNIT_TEST(ShouldKeepOnlyNewValuesInRequestWhenResourcePoolIsAltered) {
         // given
         TTestBasicRuntime runtime;
