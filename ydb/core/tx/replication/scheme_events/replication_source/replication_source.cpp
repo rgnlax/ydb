@@ -195,6 +195,10 @@ private:
 
         switch (batch->GetStatus()) {
             case TEvTxEventsBatch::STATUS_OK:
+                if (!IsLogPositionChecked && !co_await CheckLogPosition(batch->GetEndSeqNo())) {
+                    co_await PauseAfterFailure();
+                    break;
+                }
                 ResetFailures();
                 IsResyncCompleted = false;
                 for (auto& txEvent : *batch->MutableItems()) {
@@ -217,9 +221,38 @@ private:
         }
     }
 
+    NActors::async<std::optional<ui64>> FindLastPublishedTxEvent() {
+        const auto lastSeqNo = co_await Clients.TopicWriter->FindLastSeqNo(Controls.GetSettings().PublishTimeout);
+        if (!std::holds_alternative<ui64>(lastSeqNo)) {
+            LogResyncFailure("Cannot find the last event in the topic", GetError(lastSeqNo));
+            co_return std::nullopt;
+        }
+        co_return GetTxEventSeqNo(std::get<ui64>(lastSeqNo));
+    }
+
+    NActors::async<bool> CheckLogPosition(ui64 endSeqNo) {
+        const auto lastPublished = co_await FindLastPublishedTxEvent();
+        if (!lastPublished) {
+            co_return false;
+        }
+        if (*lastPublished > 0 && *lastPublished >= endSeqNo) {
+            YDB_LOG_WARN("The log is behind the topic, all objects are published again",
+                {"endSeqNo", endSeqNo},
+                {"lastPublishedSeqNo", *lastPublished});
+            co_await Resync();
+            co_return false;
+        }
+        IsLogPositionChecked = true;
+        co_return true;
+    }
+
     NActors::async<bool> Resync() {
         IsResyncCompleted = false;
-        auto result = co_await Clients.SchemeShard->StartResync();
+        const auto lastPublished = co_await FindLastPublishedTxEvent();
+        if (!lastPublished) {
+            co_return false;
+        }
+        auto result = co_await Clients.SchemeShard->StartResync(*lastPublished + 1);
         const auto* started = std::get_if<TEvTxEventResyncStarted>(&result);
         if (!started) {
             LogResyncFailure("Cannot start a resync", GetError(result));
@@ -251,6 +284,7 @@ private:
         ResetFailures();
         ConfirmedSeqNo = started->GetNextSeqNo() - 1;
         IsResyncCompleted = true;
+        IsLogPositionChecked = true;
         co_return true;
     }
 
@@ -385,6 +419,7 @@ private:
     TDeque<TTxEvent> UnconfirmedTxEvents;
     ui64 ConfirmedSeqNo = 0;
     bool IsResyncCompleted = false;
+    bool IsLogPositionChecked = false;
     std::optional<TBackoff> FailureBackoff;
 };
 

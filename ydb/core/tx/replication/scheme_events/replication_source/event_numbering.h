@@ -20,6 +20,8 @@ using TNumberEventsResult = std::variant<TVector<TNumberedEvent>, TError>;
 
 ui64 MakeEventSeqNo(ui64 txEventSeqNo, size_t objectIndex, NKikimrReplicationSchemeEvents::EEventType eventType);
 
+ui64 GetTxEventSeqNo(ui64 eventSeqNo);
+
 TNumberEventsResult NumberEvents(
     const NKikimrScheme::TTxEvent& txEvent,
     TVector<NKikimrReplicationSchemeEvents::TEvent> events,

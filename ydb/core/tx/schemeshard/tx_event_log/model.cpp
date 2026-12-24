@@ -132,9 +132,9 @@ bool TTxEventLog::SkipTxEvent() {
     return true;
 }
 
-ui64 TTxEventLog::StartResync(ui64 maxObjectCount) {
-    const ui64 resyncSeqNo = Header.EndSeqNo;
-    Header.EndSeqNo += maxObjectCount / MaxObjectsPerSeqNo + 1;
+ui64 TTxEventLog::StartResync(ui64 maxObjectCount, ui64 minSeqNo) {
+    const ui64 resyncSeqNo = std::max(Header.EndSeqNo, minSeqNo);
+    Header.EndSeqNo = resyncSeqNo + maxObjectCount / MaxObjectsPerSeqNo + 1;
     ForgetUnconfirmedEvents();
     Header.Overflowed = false;
     Header.ResyncRequired = true;

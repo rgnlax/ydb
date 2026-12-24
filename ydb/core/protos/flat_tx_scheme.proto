@@ -534,6 +534,7 @@ message TEvTxEventsBatch {
 
 message TEvStartTxEventResync {
     optional string Database = 1;
+    optional uint64 MinSeqNo = 2;
 }
 
 message TEvTxEventResyncStarted {
