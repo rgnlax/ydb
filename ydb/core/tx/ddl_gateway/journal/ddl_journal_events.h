@@ -25,12 +25,14 @@ struct TEvDdlJournal {
     };
 
     struct TEvRetrySearch : public NActors::TEventLocal<TEvRetrySearch, EvRetrySearch> {
-        explicit TEvRetrySearch(const TString& database)
+        TEvRetrySearch(const TString& database, ui64 searchNumber)
             : Database(database)
+            , SearchNumber(searchNumber)
         {
         }
 
         const TString Database;
+        const ui64 SearchNumber;
     };
 
     struct TEvSaveIntent : public NActors::TEventLocal<TEvSaveIntent, EvSaveIntent> {

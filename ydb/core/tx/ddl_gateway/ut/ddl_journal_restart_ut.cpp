@@ -385,6 +385,25 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1001u);
     }
 
+    Y_UNIT_TEST(ShouldRecordDdlWhenAnswerToSearchIsLost) {
+        // given
+        TDdlJournalStand stand;
+        TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> searches(stand.Runtime);
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.Runtime.WaitFor("a search", [&] { return !searches.empty(); });
+
+        // when
+        searches.clear();
+        searches.Stop();
+        stand.SendMkDir(1000, "directory");
+
+        // then
+        stand.WaitMkDirReply();
+        const auto batch = stand.ReadTxEvents(1);
+        UNIT_ASSERT_VALUES_EQUAL(batch.ItemsSize(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(batch.GetItems(0).GetTxId(), 1000u);
+    }
+
     Y_UNIT_TEST(ShouldDelayOnlyDdlsOfDatabaseWhoseSearchHangs) {
         // given
         TDdlJournalStand stand;

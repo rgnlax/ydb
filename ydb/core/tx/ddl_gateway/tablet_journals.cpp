@@ -22,6 +22,7 @@ using TNavigate = NSchemeCache::TSchemeCacheNavigate;
 namespace {
 
 constexpr TDuration SearchRetryDelay = TDuration::Seconds(1);
+constexpr TDuration SearchTimeout = TDuration::Seconds(10);
 constexpr TStringBuf TopicName = "/scheme_events_gateway";
 
 bool IsRunningDatabase(const TNavigate::TEntry& entry) {
@@ -53,15 +54,24 @@ std::optional<ui64> TDdlGateway::FindOpenJournal(const TString& database) const 
 }
 
 TVector<TString> TDdlGateway::FindSearchedDatabases(const NKikimrDdlGateway::TEvForwardDdl& ddl) const {
-    const auto directories = GetDdlDirectories(ddl);
+    if (DatabaseToSearch.empty()) {
+        return {};
+    }
+    const auto location = FindDdlLocation(ddl);
+    const bool isUnknown = location.Directories.empty() && location.Objects.empty();
     const bool isRootDdl = ddl.GetSchemeShardId() == AppData()->DomainsInfo->GetDomain()->SchemeRoot;
     const auto mayContainDdl = [&](const TString& database) {
         if (SplitPath(database).size() == 1) {
             return isRootDdl;
         }
-        return directories.empty() || AnyOf(directories, [&](const TString& directory) {
-            return directory == database || directory.StartsWith(database + "/");
-        });
+        const TString prefix = database + "/";
+        return isUnknown
+            || AnyOf(location.Directories, [&](const TString& directory) {
+                return directory == database || directory.StartsWith(prefix);
+            })
+            || AnyOf(location.Objects, [&](const TString& object) {
+                return object.StartsWith(prefix) || (object == database && !isRootDdl);
+            });
     };
 
     TVector<TString> databases;
@@ -74,7 +84,8 @@ TVector<TString> TDdlGateway::FindSearchedDatabases(const NKikimrDdlGateway::TEv
 }
 
 void TDdlGateway::Handle(TEvDdlJournal::TEvRetrySearch::TPtr& ev) {
-    if (DatabaseToSearch.contains(ev->Get()->Database)) {
+    const auto* search = DatabaseToSearch.FindPtr(ev->Get()->Database);
+    if (search && search->IsRunning && search->Number == ev->Get()->SearchNumber) {
         StartSearch(ev->Get()->Database);
     }
 }
@@ -92,6 +103,7 @@ void TDdlGateway::StartSearch(const TString& database) {
     entry.RedirectRequired = false;
     entry.SyncVersion = true;
     Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()));
+    Schedule(SearchTimeout, new TEvDdlJournal::TEvRetrySearch(database, search.Number));
 }
 
 void TDdlGateway::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const TActorContext& ctx) {
@@ -104,7 +116,7 @@ void TDdlGateway::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& e
     }
 
     if (!ApplyDatabaseState(entry, ctx)) {
-        Schedule(SearchRetryDelay, new TEvDdlJournal::TEvRetrySearch(database));
+        Schedule(SearchRetryDelay, new TEvDdlJournal::TEvRetrySearch(database, request.Cookie));
     } else if (auto* search = DatabaseToSearch.FindPtr(database)) {
         search->IsRunning = false;
         search->CompletedNumber = request.Cookie;

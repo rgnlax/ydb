@@ -213,22 +213,22 @@ ui64 GetDdlTxId(const TEvForwardDdl& request) {
     }
 }
 
-TVector<TString> GetDdlDirectories(const TEvForwardDdl& request) {
-    TVector<TString> directories;
+TDdlLocation FindDdlLocation(const TEvForwardDdl& request) {
+    TDdlLocation location;
     if (request.HasCreateImport()) {
-        directories.push_back(CanonizePath(request.GetCreateImport().GetDatabaseName()));
+        location.Directories.push_back(CanonizePath(request.GetCreateImport().GetDatabaseName()));
     }
     for (const auto& modifyScheme : GetModifySchemes(request)) {
         if (!modifyScheme.GetWorkingDir().empty()) {
-            directories.push_back(CanonizePath(modifyScheme.GetWorkingDir()));
+            location.Directories.push_back(CanonizePath(modifyScheme.GetWorkingDir()));
         }
         for (const auto& target : FindTargets(request.GetSchemeShardId(), modifyScheme)) {
             if (target.HasPath()) {
-                directories.push_back(TString(ExtractParent(target.GetPath())));
+                location.Objects.push_back(target.GetPath());
             }
         }
     }
-    return directories;
+    return location;
 }
 
 TDdlIntent MakeDdlIntent(const TEvForwardDdl& request, const NKikimrScheme::TTxEventPath& database) {
