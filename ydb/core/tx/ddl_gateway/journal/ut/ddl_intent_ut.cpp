@@ -1,9 +1,14 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/ddl_gateway/journal/ddl_intent.h>
+#include <ydb/core/tx/replication/scheme_events/operation_rules.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <google/protobuf/descriptor.h>
+
+#include <util/generic/algorithm.h>
 
 namespace NKikimr::NDdlGateway {
 
@@ -32,6 +37,101 @@ NKikimrSchemeOp::TModifyScheme MakeModifyScheme(NKikimrSchemeOp::EOperationType 
     NKikimrSchemeOp::TModifyScheme modifyScheme;
     modifyScheme.SetWorkingDir("/Root");
     modifyScheme.SetOperationType(operationType);
+    return modifyScheme;
+}
+
+NKikimrSchemeOp::TModifyScheme MakePublishedDdl(NKikimrSchemeOp::EOperationType operationType) {
+    auto modifyScheme = MakeModifyScheme(operationType);
+    switch (operationType) {
+        case NKikimrSchemeOp::ESchemeOpMkDir:
+            modifyScheme.MutableMkDir()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateTable:
+            modifyScheme.MutableCreateTable()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateIndexedTable:
+            modifyScheme.MutableCreateIndexedTable()->MutableTableDescription()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables:
+            modifyScheme.MutableCreateConsistentCopyTables()->AddCopyTableDescriptions()->SetDstPath("/Root/orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpAlterTable:
+            modifyScheme.MutableAlterTable()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpTruncateTable:
+            modifyScheme.MutableTruncateTable()->SetTableName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpMoveTable:
+            modifyScheme.MutableMoveTable()->SetSrcPath("/Root/draft");
+            modifyScheme.MutableMoveTable()->SetDstPath("/Root/orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpApplyIndexBuild:
+            modifyScheme.MutableApplyIndexBuild()->SetTablePath("/Root/orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpMoveIndex:
+            modifyScheme.MutableMoveIndex()->SetTablePath("/Root/orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpDropIndex:
+            modifyScheme.MutableDropIndex()->SetTableName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateCdcStream:
+            modifyScheme.MutableCreateCdcStream()->SetTableName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpAlterCdcStream:
+            modifyScheme.MutableAlterCdcStream()->SetTableName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpDropCdcStream:
+            modifyScheme.MutableDropCdcStream()->SetTableName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup:
+            modifyScheme.MutableCreatePersQueueGroup()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup:
+            modifyScheme.MutableAlterPersQueueGroup()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateResourcePool:
+        case NKikimrSchemeOp::ESchemeOpAlterResourcePool:
+            modifyScheme.MutableCreateResourcePool()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateSequence:
+        case NKikimrSchemeOp::ESchemeOpAlterSequence:
+            modifyScheme.MutableSequence()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateKesus:
+        case NKikimrSchemeOp::ESchemeOpAlterKesus:
+            modifyScheme.MutableKesus()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateReplication:
+        case NKikimrSchemeOp::ESchemeOpCreateTransfer:
+            modifyScheme.MutableReplication()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpAlterReplication:
+        case NKikimrSchemeOp::ESchemeOpAlterTransfer:
+            modifyScheme.MutableAlterReplication()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateExternalTable:
+            modifyScheme.MutableCreateExternalTable()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateExternalDataSource:
+            modifyScheme.MutableCreateExternalDataSource()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateView:
+            modifyScheme.MutableCreateView()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateSecret:
+            modifyScheme.MutableCreateSecret()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpAlterSecret:
+            modifyScheme.MutableAlterSecret()->SetName("orders");
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateStreamingQuery:
+        case NKikimrSchemeOp::ESchemeOpAlterStreamingQuery:
+            modifyScheme.MutableCreateStreamingQuery()->SetName("orders");
+            break;
+        default:
+            modifyScheme.MutableDrop()->SetName("orders");
+            break;
+    }
     return modifyScheme;
 }
 
@@ -128,7 +228,7 @@ Y_UNIT_TEST_SUITE(TDdlIntentTest) {
         UNIT_ASSERT(intent.GetIsLongOperation());
     }
 
-    Y_UNIT_TEST(ShouldNotNameLiveIndexWhenItIsRebuilt) {
+    Y_UNIT_TEST(ShouldMoveRebuiltIndexWhenIndexIsRebuilt) {
         // given
         NKikimrDdlGateway::TEvForwardDdl request;
         auto& createIndexBuild = *request.MutableCreateIndexBuild();
@@ -141,8 +241,64 @@ Y_UNIT_TEST_SUITE(TDdlIntentTest) {
         const auto intent = MakeDdlIntent(request, MakeDatabase());
 
         // then
-        const auto& applyIndexBuild = intent.GetChanges(0).GetTxEvent().GetModifyScheme().GetApplyIndexBuild();
-        UNIT_ASSERT_VALUES_EQUAL(applyIndexBuild.GetIndexName(), "__ydb_rebuild_560");
+        const auto& modifyScheme = intent.GetChanges(0).GetTxEvent().GetModifyScheme();
+        UNIT_ASSERT(modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveIndex);
+        UNIT_ASSERT_VALUES_EQUAL(modifyScheme.GetMoveIndex().GetSrcPath(), "__ydb_rebuild_560");
+        UNIT_ASSERT_VALUES_EQUAL(modifyScheme.GetMoveIndex().GetDstPath(), "by_name");
+        UNIT_ASSERT_VALUES_EQUAL(GetExclusivePaths(intent), TVector<TString>{"/Root/orders"});
+    }
+
+    Y_UNIT_TEST(ShouldKeepColumnWhenItIsAddedWithDefault) {
+        // given
+        NKikimrDdlGateway::TEvForwardDdl request;
+        auto& settings = *request.MutableCreateIndexBuild()->MutableSettings();
+        settings.set_source_path("/Root/orders");
+        settings.mutable_column_build_operation()->add_column()->SetColumnName("status");
+
+        // when
+        const auto intent = MakeDdlIntent(request, MakeDatabase());
+
+        // then
+        const auto& modifyScheme = intent.GetChanges(0).GetTxEvent().GetModifyScheme();
+        UNIT_ASSERT(modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpApplyIndexBuild);
+        UNIT_ASSERT(!modifyScheme.GetApplyIndexBuild().HasIndexName());
+        UNIT_ASSERT_VALUES_EQUAL(modifyScheme.GetInitiateColumnBuild().column(0).GetColumnName(), "status");
+    }
+
+    Y_UNIT_TEST(ShouldFindIndexAndItsTableWhenIndexSettingsAreAltered) {
+        // given
+        auto modifyScheme = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpAlterTable);
+        modifyScheme.SetWorkingDir("/Root/orders/by_name");
+        modifyScheme.MutableAlterTable()->SetName("indexImplTable");
+
+        // when
+        const auto intent = MakeDdlIntent(MakeRequest({modifyScheme}), MakeDatabase());
+
+        // then
+        const TVector<TString> expected = {"/Root/orders/by_name", "/Root/orders/by_name/indexImplTable"};
+        UNIT_ASSERT_VALUES_EQUAL(GetExclusivePaths(intent), expected);
+    }
+
+    Y_UNIT_TEST(ShouldFindObjectWhenOperationIsPublished) {
+        const auto& operationTypes = *NKikimrSchemeOp::EOperationType_descriptor();
+        for (int index = 0; index < operationTypes.value_count(); ++index) {
+            // given
+            const auto operationType = static_cast<NKikimrSchemeOp::EOperationType>(
+                operationTypes.value(index)->number());
+            const auto* rule = NReplication::NSchemeEvents::FindOperationRule(static_cast<ui32>(operationType));
+            if (!rule || rule->Rule != NReplication::NSchemeEvents::EOperationRule::Publish) {
+                continue;
+            }
+            const auto request = MakeRequest({MakePublishedDdl(operationType)});
+
+            // when
+            const auto paths = GetExclusivePaths(MakeDdlIntent(request, MakeDatabase()));
+
+            // then
+            UNIT_ASSERT_C(
+                Find(paths, "/Root/orders") != paths.end(),
+                NKikimrSchemeOp::EOperationType_Name(operationType) << " has no object to describe");
+        }
     }
 
     Y_UNIT_TEST(ShouldAddWorkingDirWhenPoolIsAltered) {

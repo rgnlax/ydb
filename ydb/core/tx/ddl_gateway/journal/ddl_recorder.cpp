@@ -2,6 +2,7 @@
 #include "ddl_outcome.h"
 #include "ddl_recorder.h"
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/tx/ddl_gateway/ddl_forwarder.h>
 #include <ydb/core/tx/replication/scheme_events/clients/tablet_call.h>
@@ -9,6 +10,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_import.h>
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
+#include <ydb/core/tx/schemeshard/schemeshard_subop_types.h>
 #include <ydb/core/tx/schemeshard/tx_event_log/object_description.h>
 #include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/async/event.h>
@@ -18,6 +20,9 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
+
+#include <util/generic/algorithm.h>
+#include <util/generic/hash_set.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
 
@@ -37,15 +42,18 @@ constexpr TDuration RetryInitialDelay = TDuration::MilliSeconds(50);
 constexpr TDuration RetryMaxDelay = TDuration::Seconds(5);
 constexpr size_t ReadBeforeAttempts = 5;
 
-NKikimrSchemeOp::TDescribePath MakeDescribeRequest(const NKikimrDdlGateway::TDdlTarget& target) {
-    if (!target.HasPath()) {
-        return MakeTxEventDescribeRequest(TPathId::FromProto(target.GetPathId()));
-    }
+NKikimrSchemeOp::TDescribePath MakeDescribeRequest(const TString& path) {
     auto request = MakeTxEventDescribeRequest(TPathId());
     request.ClearSchemeshardId();
     request.ClearPathId();
-    request.SetPath(target.GetPath());
+    request.SetPath(path);
     return request;
+}
+
+NKikimrSchemeOp::TDescribePath MakeDescribeRequest(const NKikimrDdlGateway::TDdlTarget& target) {
+    return target.HasPath()
+        ? MakeDescribeRequest(target.GetPath())
+        : MakeTxEventDescribeRequest(TPathId::FromProto(target.GetPathId()));
 }
 
 bool MayDdlBeApplied(IEventHandle& reply) {
@@ -155,8 +163,8 @@ private:
                 }
                 if (*object) {
                     *target.MutableObjectBefore() = std::move((*object)->Object);
-                    for (const auto& index : (*object)->Indexes) {
-                        *target.AddIndexPathIdsBefore() = index.GetPathId();
+                    for (auto& child : (*object)->Children) {
+                        *target.AddChildrenBefore() = std::move(child);
                     }
                 }
             }
@@ -196,12 +204,62 @@ private:
             for (const auto& target : change.GetTargets()) {
                 objectsAfter.push_back(co_await ReadObjectAfter(MakeDescribeRequest(target)));
             }
-            auto txEvent = CompleteTxEvent(std::move(change), std::move(objectsAfter), TActivationContext::Now());
+            auto createdDirectories = co_await ReadCreatedDirectories(
+                change.GetTxEvent().GetDatabase().GetPath(), objectsAfter);
+            auto txEvent = CompleteTxEvent(
+                std::move(change),
+                std::move(objectsAfter),
+                std::move(createdDirectories),
+                TActivationContext::Now());
             if (txEvent) {
+                co_await ReadChildVersions(*txEvent);
                 txEvents.push_back(std::move(*txEvent));
             }
         }
         co_return txEvents;
+    }
+
+    async<TVector<TDdlObject>> ReadCreatedDirectories(
+        const TString& database,
+        const TVector<std::optional<TDdlObject>>& objects)
+    {
+        TVector<TDdlObject> directories;
+        for (const auto& object : objects) {
+            bool isCreated = object && object->CreateTxId == TxId;
+            TString path = object ? object->Object.GetPath() : TString();
+            while (isCreated) {
+                path = TString(ExtractParent(path));
+                if (path.size() <= database.size() || !VisitedDirectories.insert(path).second) {
+                    break;
+                }
+                auto directory = co_await ReadObjectAfter(MakeDescribeRequest(path));
+                isCreated = directory
+                    && directory->CreateTxId == TxId
+                    && directory->Object.GetPathType() == NKikimrSchemeOp::EPathTypeDir;
+                if (isCreated) {
+                    directories.push_back(std::move(*directory));
+                }
+            }
+        }
+        SortBy(directories, [](const TDdlObject& directory) { return directory.Object.GetPath(); });
+        co_return directories;
+    }
+
+    async<void> ReadChildVersions(NKikimrScheme::TTxEvent& txEvent) {
+        for (auto& object : *txEvent.MutableObjects()) {
+            if (object.HasVersion() || IsDrop(static_cast<ETxType>(object.GetTxType()))) {
+                continue;
+            }
+            const auto child = co_await ReadObjectAfter(
+                MakeTxEventDescribeRequest(TPathId::FromProto(object.GetPathId())));
+            if (!child) {
+                continue;
+            }
+            object.SetVersion(child->Object.GetVersion());
+            if (child->CreateTxId == TxId && child->CreateStep) {
+                txEvent.SetPlanStep(child->CreateStep);
+            }
+        }
     }
 
     async<std::optional<TDdlObject>> ReadObjectAfter(NKikimrSchemeOp::TDescribePath request) {
@@ -209,33 +267,32 @@ private:
         for (;;) {
             auto result = co_await ReadObject(request);
             if (auto* object = std::get_if<std::optional<TDdlObject>>(&result)) {
-                const bool versionsRead = !*object || co_await ReadIndexVersions(**object);
-                if (versionsRead) {
-                    co_return std::move(*object);
-                }
-            } else {
-                LogReadFailure(result);
+                co_return std::move(*object);
             }
+            LogReadFailure(result);
             co_await AsyncSleepFor(backoff.Next());
         }
     }
 
-    async<bool> ReadIndexVersions(TDdlObject& table) {
-        for (auto& index : table.Indexes) {
-            const auto result = co_await ReadObject(MakeTxEventDescribeRequest(TPathId::FromProto(index.GetPathId())));
-            const auto* object = std::get_if<std::optional<TDdlObject>>(&result);
-            if (!object) {
-                LogReadFailure(result);
-                co_return false;
-            }
-            if (*object) {
-                index.SetVersion((*object)->Object.GetVersion());
-            }
+    async<TReadObjectResult> ReadObject(NKikimrSchemeOp::TDescribePath request) {
+        auto result = co_await DescribeObject(std::move(request));
+        auto* object = std::get_if<std::optional<TDdlObject>>(&result);
+        if (!object || !*object || !(*object)->Object.HasSourcePath()) {
+            co_return result;
         }
-        co_return true;
+
+        auto sourceResult = co_await DescribeObject(MakeDescribeRequest((*object)->Object.GetSourcePath()));
+        const auto* source = std::get_if<std::optional<TDdlObject>>(&sourceResult);
+        if (!source) {
+            co_return sourceResult;
+        }
+        if (*source) {
+            *(*object)->Object.MutableSourcePathId() = (*source)->Object.GetPathId();
+        }
+        co_return result;
     }
 
-    async<TReadObjectResult> ReadObject(NKikimrSchemeOp::TDescribePath request) {
+    async<TReadObjectResult> DescribeObject(NKikimrSchemeOp::TDescribePath request) {
         auto result = co_await CallTablet<TEvSchemeShard::TEvDescribeSchemeResult>(
             Intent.GetSchemeShardId(),
             MakeHolder<TEvSchemeShard::TEvDescribeScheme>(request));
@@ -274,6 +331,7 @@ private:
     const ui64 TxId;
     NKikimrDdlGateway::TDdlIntent Intent;
     const TEvDdlGateway::TEvForwardDdl::TPtr Request;
+    THashSet<TString> VisitedDirectories;
     TActorId Forwarder;
     TAutoPtr<IEventHandle> Reply;
     TAsyncEvent ReplyReceived;

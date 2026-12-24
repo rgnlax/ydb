@@ -4,9 +4,11 @@ SRCS(
     ddl_forwarder.cpp
     journal/ddl_intent.cpp
     journal/ddl_intent_repository.cpp
+    journal/ddl_object.cpp
     journal/ddl_outcome.cpp
     journal/ddl_queue.cpp
     journal/ddl_recorder.cpp
+    journal/object_change.cpp
     tablet.cpp
     tx_init.cpp
     tx_read_tx_events.cpp

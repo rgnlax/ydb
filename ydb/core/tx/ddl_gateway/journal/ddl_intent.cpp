@@ -1,6 +1,7 @@
 #include "ddl_intent.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
@@ -9,6 +10,8 @@
 #include <ydb/public/api/protos/ydb_table.pb.h>
 
 #include <util/string/builder.h>
+
+#include <optional>
 
 namespace NKikimr::NDdlGateway {
 
@@ -57,28 +60,68 @@ TDdlTarget MakePathIdTarget(const TPathId& pathId) {
     return target;
 }
 
-TVector<TDdlTarget> FindTargets(ui64 schemeShardId, const TModifyScheme& modifyScheme) {
+std::optional<TPathId> FindRequestedPathId(ui64 schemeShardId, const TModifyScheme& modifyScheme) {
     if (modifyScheme.HasDrop() && modifyScheme.GetDrop().GetName().empty() && modifyScheme.GetDrop().HasId()) {
-        return {MakePathIdTarget(TPathId(schemeShardId, modifyScheme.GetDrop().GetId()))};
+        return TPathId(schemeShardId, modifyScheme.GetDrop().GetId());
     }
     if (modifyScheme.GetAlterTable().GetName().empty() && modifyScheme.GetAlterTable().HasPathId()) {
-        return {MakePathIdTarget(TPathId::FromProto(modifyScheme.GetAlterTable().GetPathId()))};
+        return TPathId::FromProto(modifyScheme.GetAlterTable().GetPathId());
     }
-    if (modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateColumnTable) {
-        return {MakePathTarget(JoinPath({modifyScheme.GetWorkingDir(), modifyScheme.GetCreateColumnTable().GetName()}))};
+    if (modifyScheme.GetAlterReplication().GetName().empty() && modifyScheme.GetAlterReplication().HasPathId()) {
+        return TPathId::FromProto(modifyScheme.GetAlterReplication().GetPathId());
     }
-    if (modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpApplyIndexBuild) {
-        return {MakePathTarget(modifyScheme.GetApplyIndexBuild().GetTablePath())};
+    return std::nullopt;
+}
+
+TVector<TString> FindPaths(const TModifyScheme& modifyScheme) {
+    const auto& workingDir = modifyScheme.GetWorkingDir();
+    switch (modifyScheme.GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpAlterTable:
+            if (NTableIndex::IsImplTable(modifyScheme.GetAlterTable().GetName())) {
+                return {workingDir, JoinPath({workingDir, modifyScheme.GetAlterTable().GetName()})};
+            }
+            break;
+        case NKikimrSchemeOp::ESchemeOpCreateColumnTable:
+            return {JoinPath({workingDir, modifyScheme.GetCreateColumnTable().GetName()})};
+        case NKikimrSchemeOp::ESchemeOpApplyIndexBuild:
+            return {modifyScheme.GetApplyIndexBuild().GetTablePath()};
+        case NKikimrSchemeOp::ESchemeOpDropIndex:
+            return {JoinPath({workingDir, modifyScheme.GetDropIndex().GetTableName()})};
+        case NKikimrSchemeOp::ESchemeOpMoveIndex:
+            return {modifyScheme.GetMoveIndex().GetTablePath()};
+        case NKikimrSchemeOp::ESchemeOpCreateCdcStream:
+            return {JoinPath({workingDir, modifyScheme.GetCreateCdcStream().GetTableName()})};
+        case NKikimrSchemeOp::ESchemeOpAlterCdcStream:
+            return {JoinPath({workingDir, modifyScheme.GetAlterCdcStream().GetTableName()})};
+        case NKikimrSchemeOp::ESchemeOpDropCdcStream:
+            return {JoinPath({workingDir, modifyScheme.GetDropCdcStream().GetTableName()})};
+        case NKikimrSchemeOp::ESchemeOpAlterSequence:
+            return {JoinPath({workingDir, modifyScheme.GetSequence().GetName()})};
+        case NKikimrSchemeOp::ESchemeOpAlterReplication:
+        case NKikimrSchemeOp::ESchemeOpAlterTransfer:
+            return {JoinPath({workingDir, modifyScheme.GetAlterReplication().GetName()})};
+        default:
+            break;
     }
 
-    TVector<TDdlTarget> targets;
-    for (const auto& path : NSchemeShard::MakeAuditLogFragment(modifyScheme).Paths) {
-        if (path.empty()) {
-            continue;
+    TVector<TString> paths = NSchemeShard::MakeAuditLogFragment(modifyScheme).Paths;
+    if (HasRelativeAuditPath(modifyScheme.GetOperationType())) {
+        for (auto& path : paths) {
+            path = JoinPath({workingDir, path});
         }
-        targets.push_back(MakePathTarget(HasRelativeAuditPath(modifyScheme.GetOperationType())
-            ? JoinPath({modifyScheme.GetWorkingDir(), path})
-            : path));
+    }
+    return paths;
+}
+
+TVector<TDdlTarget> FindTargets(ui64 schemeShardId, const TModifyScheme& modifyScheme) {
+    if (const auto pathId = FindRequestedPathId(schemeShardId, modifyScheme)) {
+        return {MakePathIdTarget(*pathId)};
+    }
+    TVector<TDdlTarget> targets;
+    for (const auto& path : FindPaths(modifyScheme)) {
+        if (!path.empty()) {
+            targets.push_back(MakePathTarget(path));
+        }
     }
     return targets;
 }
@@ -90,11 +133,23 @@ TModifyScheme MakeApplyIndexBuild(const NKikimrIndexBuilder::TEvCreateRequest& r
     auto& applyIndexBuild = *modifyScheme.MutableApplyIndexBuild();
     applyIndexBuild.SetTablePath(settings.source_path());
     applyIndexBuild.SetBuildIndexId(request.GetTxId());
-    if (settings.is_rebuild()) {
-        applyIndexBuild.SetIndexName(TStringBuilder() << "__ydb_rebuild_" << request.GetTxId());
-    } else if (settings.has_index()) {
+    if (settings.has_index()) {
         applyIndexBuild.SetIndexName(settings.index().name());
     }
+    if (settings.has_column_build_operation()) {
+        *modifyScheme.MutableInitiateColumnBuild() = settings.column_build_operation();
+    }
+    return modifyScheme;
+}
+
+TModifyScheme MakeRebuiltIndexMove(const NKikimrIndexBuilder::TEvCreateRequest& request) {
+    TModifyScheme modifyScheme;
+    modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpMoveIndex);
+    auto& moveIndex = *modifyScheme.MutableMoveIndex();
+    moveIndex.SetTablePath(request.GetSettings().source_path());
+    moveIndex.SetSrcPath(TStringBuilder() << "__ydb_rebuild_" << request.GetTxId());
+    moveIndex.SetDstPath(request.GetSettings().index().name());
+    moveIndex.SetAllowOverwrite(true);
     return modifyScheme;
 }
 
@@ -121,7 +176,9 @@ TVector<TModifyScheme> GetModifySchemes(const TEvForwardDdl& request) {
                 request.GetModifyScheme().GetTransaction().end(),
             };
         case TEvForwardDdl::kCreateIndexBuild:
-            return {MakeApplyIndexBuild(request.GetCreateIndexBuild())};
+            return {request.GetCreateIndexBuild().GetSettings().is_rebuild()
+                ? MakeRebuiltIndexMove(request.GetCreateIndexBuild())
+                : MakeApplyIndexBuild(request.GetCreateIndexBuild())};
         case TEvForwardDdl::kSetColumnConstraint:
             return {MakeAlterColumnConstraint(request.GetSetColumnConstraint())};
         case TEvForwardDdl::kCreateImport:
