@@ -10,6 +10,7 @@ import "ydb/core/protos/flat_scheme_op.proto";
 import "ydb/core/protos/follower_group.proto";
 import "ydb/core/protos/pqconfig.proto";
 import "ydb/core/protos/table_metrics_settings.proto";
+import "ydb/library/aclib/protos/acl/acl.proto";
 import "ydb/public/api/protos/ydb_coordination.proto";
 import "ydb/public/api/protos/ydb_value.proto";
 
@@ -28,6 +29,8 @@ enum EEntityType {
     ENTITY_TYPE_VIEW = 9;
     ENTITY_TYPE_SEQUENCE = 10;
     ENTITY_TYPE_DATABASE = 11;
+    ENTITY_TYPE_USER = 12;
+    ENTITY_TYPE_GROUP = 13;
     ENTITY_TYPE_COORDINATION_NODE = 14;
     ENTITY_TYPE_RESOURCE_POOL = 16;
     ENTITY_TYPE_SECRET = 18;
@@ -49,8 +52,16 @@ message TEntityRef {
 
 enum EEventType {
     EVENT_TYPE_UNSPECIFIED = 0;
+    GRANTS_ALTERED = 100;
+    OWNER_ALTERED = 101;
     DIRECTORY_CREATED = 103;
     DIRECTORY_DROPPED = 104;
+    USER_CREATED = 105;
+    USER_ALTERED = 106;
+    USER_DROPPED = 107;
+    GROUP_CREATED = 108;
+    GROUP_ALTERED = 109;
+    GROUP_DROPPED = 110;
     VIEW_CREATED = 111;
     VIEW_DROPPED = 112;
     SEQUENCE_CREATED = 113;
@@ -83,6 +94,7 @@ enum EEventType {
     STREAMING_QUERY_CREATED = 146;
     STREAMING_QUERY_ALTERED = 147;
     STREAMING_QUERY_DROPPED = 148;
+    GROUP_RENAMED = 149;
     INDEX_ALTERED = 150;
     TRANSFER_CREATED = 152;
     TRANSFER_ALTERED = 153;
@@ -94,12 +106,16 @@ enum EEventType {
     INDEX_DROPPED = 162;
     INDEX_RENAMED = 163;
     COLUMN_CONSTRAINTS_CHANGED = 164;
+    DATABASE_GRANTS_ALTERED = 223;
+    DATABASE_OWNER_ALTERED = 224;
     PRIMARY_KEY_EXTENDED = 230;
     TABLE_TRUNCATED = 237;
     TABLE_MOVED = 238;
     RESYNC_STARTED = 240;
     RESYNC_FINISHED = 241;
     DIRECTORY_UPSERTED = 303;
+    USER_UPSERTED = 305;
+    GROUP_UPSERTED = 308;
     VIEW_UPSERTED = 311;
     SEQUENCE_UPSERTED = 313;
     COORDINATION_NODE_UPSERTED = 316;
@@ -124,8 +140,16 @@ message TEvent {
     optional google.protobuf.Timestamp CreatedTs = 7;
     optional NKikimrProto.TRowVersion CreatedVersion = 9;
     oneof Payload {
+        TGrantsAltered GrantsAltered = 100;
+        TOwnerAltered OwnerAltered = 101;
         TDirectoryCreated DirectoryCreated = 103;
         TDirectoryDropped DirectoryDropped = 104;
+        TUserCreated UserCreated = 105;
+        TUserAltered UserAltered = 106;
+        TUserDropped UserDropped = 107;
+        TGroupCreated GroupCreated = 108;
+        TGroupAltered GroupAltered = 109;
+        TGroupDropped GroupDropped = 110;
         TViewCreated ViewCreated = 111;
         TViewDropped ViewDropped = 112;
         TSequenceCreated SequenceCreated = 113;
@@ -158,6 +182,7 @@ message TEvent {
         TStreamingQueryCreated StreamingQueryCreated = 146;
         TStreamingQueryAltered StreamingQueryAltered = 147;
         TStreamingQueryDropped StreamingQueryDropped = 148;
+        TGroupRenamed GroupRenamed = 149;
         TIndexAltered IndexAltered = 150;
         TTransferCreated TransferCreated = 152;
         TTransferAltered TransferAltered = 153;
@@ -169,12 +194,16 @@ message TEvent {
         TIndexDropped IndexDropped = 162;
         TIndexRenamed IndexRenamed = 163;
         TColumnConstraintsChanged ColumnConstraintsChanged = 164;
+        TGrantsAltered DatabaseGrantsAltered = 223;
+        TOwnerAltered DatabaseOwnerAltered = 224;
         TPrimaryKeyExtended PrimaryKeyExtended = 230;
         TTableTruncated TableTruncated = 237;
         TTableMoved TableMoved = 238;
         TResyncStarted ResyncStarted = 240;
         TResyncFinished ResyncFinished = 241;
         TDirectoryCreated DirectoryUpserted = 303;
+        TUserCreated UserUpserted = 305;
+        TGroupCreated GroupUpserted = 308;
         TViewCreated ViewUpserted = 311;
         TSequenceCreated SequenceUpserted = 313;
         TCoordinationNodeCreated CoordinationNodeUpserted = 316;
@@ -268,6 +297,73 @@ message TResourcePoolAltered {
 }
 
 message TResourcePoolDropped {
+    optional string Name = 1;
+    optional TEntityRef Database = 10;
+}
+
+message TGrantsChanges {
+    optional NACLibProto.TDiffACL Diff = 1;
+    optional NACLibProto.TACL Acl = 2;
+}
+
+message TGrantsAltered {
+    optional string Name = 1;
+    optional TGrantsChanges Changes = 2;
+}
+
+message TOwnerChanges {
+    optional string Owner = 1;
+}
+
+message TOwnerAltered {
+    optional string Name = 1;
+    optional TOwnerChanges Changes = 2;
+}
+
+message TUserSettings {
+    optional bool CanLogin = 2;
+}
+
+message TUserCreated {
+    optional string Name = 1;
+    optional TEntityRef Database = 10;
+    optional TUserSettings Definition = 2;
+}
+
+message TUserAltered {
+    optional string Name = 1;
+    optional TEntityRef Database = 10;
+    optional TUserSettings Changes = 2;
+}
+
+message TUserDropped {
+    optional string Name = 1;
+    optional TEntityRef Database = 10;
+}
+
+message TGroupCreated {
+    optional string Name = 1;
+    optional TEntityRef Database = 10;
+}
+
+message TGroupChanges {
+    optional string Member = 2;
+    optional bool Add = 3;
+}
+
+message TGroupAltered {
+    optional string Name = 1;
+    optional TEntityRef Database = 10;
+    optional TGroupChanges Changes = 2;
+}
+
+message TGroupRenamed {
+    optional string Name = 1;
+    optional TEntityRef Database = 10;
+    optional string NewName = 2;
+}
+
+message TGroupDropped {
     optional string Name = 1;
     optional TEntityRef Database = 10;
 }
