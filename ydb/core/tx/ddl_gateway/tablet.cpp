@@ -54,7 +54,6 @@ STFUNC(TDdlGateway::StateWork) {
         hFunc(TEvStartTxEventResync, Handle);
         hFunc(TEvReadResyncTxEvents, Handle);
         HFunc(TEvDdlJournal::TEvResyncListed, Handle);
-        hFunc(TEvDdlJournal::TEvResyncStartExpired, Handle);
         IgnoreFunc(TEvTabletPipe::TEvServerConnected);
         hFunc(TEvTabletPipe::TEvServerDisconnected, Handle);
         default:
@@ -88,7 +87,8 @@ void TDdlGateway::StartWork(
         const ui64 schemeShardId = intent.GetSchemeShardId();
         TxIdToRecorder.emplace(txId, TRecorder{
             .SchemeShardId = schemeShardId,
-            .ActorId = Register(CreateInterruptedDdlRecorder(SelfId(), txId, std::move(intent))),
+            .ActorId = Register(CreateInterruptedDdlRecorder(SelfId(), txId, intent)),
+            .SavedIntent = std::move(intent),
         });
     }
 
@@ -113,6 +113,7 @@ void TDdlGateway::StopWork() {
 
     for (const auto& [schemeShardId, _] : SchemeShardIdToJournal) {
         StopRecording(schemeShardId, EJournalState::Closed);
+        CancelResyncStart(schemeShardId);
     }
 }
 
@@ -127,12 +128,8 @@ void TDdlGateway::Handle(TEvDdlGateway::TEvForwardDdl::TPtr& ev) {
 }
 
 bool TDdlGateway::TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 searchNumber) {
-    const ui64 schemeShardId = ev->Get()->Record.GetSchemeShardId();
-    switch (GetJournalState(schemeShardId)) {
+    switch (GetJournalState(ev->Get()->Record.GetSchemeShardId())) {
         case EJournalState::Open:
-            if (IsResyncStarting(schemeShardId)) {
-                return false;
-            }
             RecordDdl(std::move(ev));
             return true;
         case EJournalState::Opening:
@@ -191,16 +188,13 @@ void TDdlGateway::RecordDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev) {
 
 void TDdlGateway::StartRecorder(ui64 txId) {
     const auto waiting = TxIdToWaitingDdl.find(txId);
-    const ui64 schemeShardId = waiting->second.Intent.GetSchemeShardId();
-    if (IsResyncStarting(schemeShardId)) {
-        SchemeShardIdToJournal.at(schemeShardId).ResyncStart->HeldTxIds.push_back(txId);
-        return;
-    }
     auto ddl = std::move(waiting->second);
     TxIdToWaitingDdl.erase(waiting);
+    const ui64 schemeShardId = ddl.Intent.GetSchemeShardId();
     TxIdToRecorder.emplace(txId, TRecorder{
         .SchemeShardId = schemeShardId,
         .ActorId = Register(CreateDdlRecorder(SelfId(), txId, std::move(ddl.Intent), std::move(ddl.Request))),
+        .SavedIntent = {},
     });
 }
 
@@ -247,12 +241,7 @@ void TDdlGateway::Handle(TEvDdlJournal::TEvWaitingDdlExpired::TPtr& ev) {
 }
 
 void TDdlGateway::Handle(TEvDdlJournal::TEvDdlAccepted::TPtr& ev) {
-    const auto* recorder = TxIdToRecorder.FindPtr(ev->Get()->TxId);
-    if (!recorder) {
-        return;
-    }
     ReleaseDdlQueue(ev->Get()->TxId);
-    ListResyncObjects(recorder->SchemeShardId);
 }
 
 void TDdlGateway::Handle(TEvents::TEvGone::TPtr& ev) {
@@ -274,6 +263,11 @@ void TDdlGateway::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev) {
     for (auto& [_, journal] : SchemeShardIdToJournal) {
         if (journal.WaitingRead && journal.WaitingRead->Recipient == pipeServer) {
             journal.WaitingRead = {};
+        }
+    }
+    for (const auto& [schemeShardId, journal] : SchemeShardIdToJournal) {
+        if (journal.ResyncStart && journal.ResyncStart->Request->Recipient == pipeServer) {
+            CancelResyncStart(schemeShardId);
         }
     }
     EraseNodesIf(DelayedDdls, [&](const auto& item) {

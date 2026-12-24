@@ -9,6 +9,17 @@ namespace NKikimr::NDdlGateway {
 
 using namespace NActors;
 
+namespace {
+
+void AddRecordedChanges(const NKikimrScheme::TTxEvent& txEvent, TVector<NKikimrScheme::TTxEventObject>& changes) {
+    for (const auto& object : txEvent.GetObjects()) {
+        auto& change = changes.emplace_back(object);
+        change.ClearDescription();
+    }
+}
+
+}
+
 class TDdlGateway::TTxSaveIntent final : public NTabletFlatExecutor::TTransactionBase<TDdlGateway> {
 public:
     TTxSaveIntent(TDdlGateway* self, TEvDdlJournal::TEvSaveIntent::TPtr ev)
@@ -44,9 +55,13 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         Self->IntentRepository.DeleteDdlIntent(db, Event->Get()->TxId);
 
-        auto& txEventLog = Self->SchemeShardIdToJournal[SchemeShardId].TxEventLog;
+        auto& journal = Self->SchemeShardIdToJournal[SchemeShardId];
+        auto& txEventLog = journal.TxEventLog;
         const auto settings = Self->JournalControls.GetSettings();
         for (const auto& txEvent : Event->Get()->TxEvents) {
+            if (journal.ResyncStart) {
+                AddRecordedChanges(txEvent, journal.ResyncStart->RecordedChanges);
+            }
             if (static_cast<ui64>(txEvent.ByteSizeLong()) > settings.MaxEventBytes) {
                 YDB_LOG_WARN("DdlGateway does not store a too large tx event",
                     {"tabletId", Self->TabletID()},
@@ -59,13 +74,15 @@ public:
             }
         }
         Self->JournalRepository.SaveLogChanges(db, SchemeShardId, txEventLog);
+        if (auto* recorder = Self->TxIdToRecorder.FindPtr(Event->Get()->TxId)) {
+            recorder->IsRecorded = true;
+        }
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
         Self->TxIdToRecorder.erase(Event->Get()->TxId);
         Self->ReleaseDdlQueue(Event->Get()->TxId);
-        Self->ListResyncObjects(SchemeShardId);
         Self->ResumeWaitingRead(SchemeShardId, ctx);
         Self->StartStaleTxEventsCleanup(SchemeShardId, ctx);
     }
@@ -76,7 +93,8 @@ private:
 };
 
 void TDdlGateway::Handle(TEvDdlJournal::TEvSaveIntent::TPtr& ev, const TActorContext& ctx) {
-    if (TxIdToRecorder.contains(ev->Get()->TxId)) {
+    if (auto* recorder = TxIdToRecorder.FindPtr(ev->Get()->TxId)) {
+        recorder->SavedIntent = ev->Get()->Intent;
         Execute(new TTxSaveIntent(this, std::move(ev)), ctx);
     }
 }

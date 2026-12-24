@@ -7,6 +7,7 @@
 #include <ydb/core/tx/ddl_gateway/journal/ddl_queue.h>
 #include <ydb/core/tx/ddl_gateway/journal/journal_controls.h>
 #include <ydb/core/tx/ddl_gateway/journal/journal_repository.h>
+#include <ydb/core/tx/ddl_gateway/journal/resync_list.h>
 #include <ydb/core/tx/ddl_gateway/journal/schema.h>
 #include <ydb/core/tx/ddl_gateway/public/events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -17,6 +18,7 @@
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
 
+#include <memory>
 #include <optional>
 
 namespace NKikimr::NDdlGateway {
@@ -54,16 +56,15 @@ private:
     };
 
     struct TResyncStart {
-        ui64 Id = 0;
         TEvStartTxEventResync::TPtr Request;
         NActors::TActorId Lister;
-        TVector<ui64> HeldTxIds;
+        TVector<NKikimrScheme::TTxEventObject> RecordedChanges;
     };
 
     struct TResync {
         ui64 SeqNo = 0;
         ui64 NextSeqNo = 0;
-        TResyncObjectsPtr Objects;
+        std::shared_ptr<const TResyncList> List;
     };
 
     struct TJournal {
@@ -89,6 +90,8 @@ private:
     struct TRecorder {
         ui64 SchemeShardId = 0;
         NActors::TActorId ActorId;
+        NKikimrDdlGateway::TDdlIntent SavedIntent;
+        bool IsRecorded = false;
     };
 
     struct TWaitingDdl {
@@ -118,7 +121,6 @@ private:
     void Handle(TEvStartTxEventResync::TPtr& ev);
     void Handle(TEvReadResyncTxEvents::TPtr& ev);
     void Handle(TEvDdlJournal::TEvResyncListed::TPtr& ev, const NActors::TActorContext& ctx);
-    void Handle(TEvDdlJournal::TEvResyncStartExpired::TPtr& ev);
 
     void StartWork(THashMap<ui64, NKikimrDdlGateway::TDdlIntent> interruptedIntents, const NActors::TActorContext& ctx);
     void StopWork();
@@ -149,11 +151,9 @@ private:
     bool TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 searchNumber);
     void ExecuteDelayedDdls();
 
-    bool IsResyncStarting(ui64 schemeShardId) const;
-    bool HasRunningDdl(ui64 schemeShardId) const;
-    void ListResyncObjects(ui64 schemeShardId);
     void CancelResyncStart(ui64 schemeShardId);
-    void ResumeDdls(ui64 schemeShardId);
+    TVector<NKikimrDdlGateway::TDdlIntent> GetRunningDdls(ui64 schemeShardId) const;
+
     void ForwardDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev);
     void RecordDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev);
     void StartRecorder(ui64 txId);
@@ -180,7 +180,6 @@ private:
     bool SearchScheduled = false;
     TMap<ui64, TDelayedDdl> DelayedDdls;
     ui64 LastDelayedDdlId = 0;
-    ui64 LastResyncStartId = 0;
 
     TDdlQueue DdlQueue;
     THashMap<ui64, TWaitingDdl> TxIdToWaitingDdl;

@@ -15,9 +15,6 @@
 
 #include <util/generic/deque.h>
 
-#include <algorithm>
-#include <iterator>
-
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
 
 namespace NKikimr::NDdlGateway {
@@ -30,29 +27,18 @@ using NKikimrScheme::TEvTxEventsBatch;
 using NKikimrScheme::TTxEvent;
 
 constexpr TDuration RetryInitialDelay = TDuration::MilliSeconds(50);
-constexpr TDuration RetryMaxDelay = TDuration::Seconds(1);
-constexpr size_t ReadAttempts = 5;
+constexpr TDuration RetryMaxDelay = TDuration::Seconds(5);
+constexpr size_t ReadAttempts = 12;
 constexpr ui64 MaxBatchSize = 100;
 
 bool HasListedChildren(NKikimrSchemeOp::EPathType pathType) {
     return pathType == NKikimrSchemeOp::EPathTypeDir || pathType == NKikimrSchemeOp::EPathTypeColumnStore;
 }
 
-bool DependsOnOtherObjects(NKikimrSchemeOp::EPathType pathType) {
-    switch (pathType) {
-        case NKikimrSchemeOp::EPathTypeExternalTable:
-        case NKikimrSchemeOp::EPathTypeStreamingQuery:
-        case NKikimrSchemeOp::EPathTypeTransfer:
-        case NKikimrSchemeOp::EPathTypeView:
-            return true;
-        default:
-            return false;
-    }
-}
-
-NKikimrScheme::TTxEventPath MakeResyncObject(const TString& parentPath, const NKikimrSchemeOp::TDirEntry& child) {
-    NKikimrScheme::TTxEventPath object;
+NKikimrScheme::TTxEventObject MakeListedObject(const TString& parentPath, const NKikimrSchemeOp::TDirEntry& child) {
+    NKikimrScheme::TTxEventObject object;
     object.SetPath(parentPath + "/" + child.GetName());
+    object.SetPathType(child.GetPathType());
     TPathId(child.GetSchemeshardId(), child.GetPathId()).ToProto(object.MutablePathId());
     return object;
 }
@@ -64,6 +50,7 @@ public:
     TResyncLister(const TActorId& gateway, ui64 schemeShardId, const TString& database)
         : Gateway(gateway)
         , SchemeShardId(schemeShardId)
+        , Database(database)
         , PendingPaths({database})
     {
     }
@@ -81,49 +68,51 @@ private:
     }
 
     void Run() {
-        const bool isListed = co_await ListObjects();
-        Send(Gateway, new TEvDdlJournal::TEvResyncListed(
-            SchemeShardId, isListed ? std::make_shared<const TResyncObjects>(std::move(Objects)) : nullptr));
-        PassAway();
-    }
-
-    async<bool> ListObjects() {
         while (!PendingPaths.empty()) {
             const TString path = std::move(PendingPaths.front());
             PendingPaths.pop_front();
-            const auto result = co_await ReadChildren(SchemeShardId, path);
-            const auto* children = std::get_if<TVector<NKikimrSchemeOp::TDirEntry>>(&result);
-            if (!children) {
-                YDB_LOG_WARN("DdlGateway cannot list objects of a resync",
-                    {"schemeShardId", SchemeShardId},
-                    {"path", path});
-                co_return false;
-            }
-            for (const auto& child : *children) {
+            const auto children = co_await ReadChildrenUntilSuccess(path);
+            for (const auto& child : children) {
                 AddObject(path, child);
             }
         }
-        std::move(DependentObjects.begin(), DependentObjects.end(), std::back_inserter(Objects));
-        co_return true;
+        Send(Gateway, new TEvDdlJournal::TEvResyncListed(SchemeShardId, std::move(Objects)));
+        PassAway();
+    }
+
+    async<TChildren> ReadChildrenUntilSuccess(TString path) {
+        TBackoff backoff(RetryInitialDelay, RetryMaxDelay);
+        for (;;) {
+            auto result = co_await ReadChildren(SchemeShardId, path);
+            auto* children = std::get_if<std::optional<TChildren>>(&result);
+            if (children && *children) {
+                co_return std::move(**children);
+            }
+            if (children && path != Database) {
+                co_return TChildren();
+            }
+            YDB_LOG_WARN("DdlGateway cannot list objects of a resync",
+                {"schemeShardId", SchemeShardId},
+                {"path", path});
+            co_await AsyncSleepFor(backoff.Next());
+        }
     }
 
     void AddObject(const TString& parentPath, const NKikimrSchemeOp::TDirEntry& child) {
         if (!child.GetCreateFinished() || !FindCreateOperation(child.GetPathType())) {
             return;
         }
-        auto object = MakeResyncObject(parentPath, child);
+        Objects.push_back(MakeListedObject(parentPath, child));
         if (HasListedChildren(child.GetPathType())) {
-            PendingPaths.push_back(object.GetPath());
+            PendingPaths.push_back(Objects.back().GetPath());
         }
-        auto& objects = DependsOnOtherObjects(child.GetPathType()) ? DependentObjects : Objects;
-        objects.push_back(std::move(object));
     }
 
     const TActorId Gateway;
     const ui64 SchemeShardId;
+    const TString Database;
     TDeque<TString> PendingPaths;
-    TResyncObjects Objects;
-    TResyncObjects DependentObjects;
+    TVector<NKikimrScheme::TTxEventObject> Objects;
 };
 
 class TResyncReader final : public TActorBootstrapped<TResyncReader> {
@@ -133,11 +122,11 @@ public:
     TResyncReader(
         ui64 schemeShardId,
         const NKikimrScheme::TTxEventPath& database,
-        TResyncObjectsPtr objects,
+        std::shared_ptr<const TResyncList> list,
         const TResyncBatchRequest& request)
         : SchemeShardId(schemeShardId)
         , Database(database)
-        , Objects(std::move(objects))
+        , List(std::move(list))
         , Request(request)
     {
     }
@@ -168,10 +157,10 @@ private:
     }
 
     async<bool> ReadBatch() {
-        const ui64 endIndex = Min<ui64>(Objects->size(), Request.FromIndex + MaxBatchSize);
+        const ui64 endIndex = Min<ui64>(List->size(), Request.FromIndex + MaxBatchSize);
         ui64 index = Request.FromIndex;
         for (ui64 batchBytes = 0; index < endIndex && batchBytes < Request.MaxBatchBytes; ++index) {
-            const auto& path = Objects->at(index);
+            const auto& path = List->at(index);
             auto result = co_await ReadObject(TPathId::FromProto(path.GetPathId()));
             auto* object = std::get_if<std::optional<TDdlObject>>(&result);
             if (!object) {
@@ -191,7 +180,7 @@ private:
             }
         }
         Batch.SetNextIndex(index);
-        Batch.SetFinished(index >= Objects->size());
+        Batch.SetFinished(index >= List->size());
         co_return true;
     }
 
@@ -229,7 +218,7 @@ private:
 
     const ui64 SchemeShardId;
     const NKikimrScheme::TTxEventPath Database;
-    const TResyncObjectsPtr Objects;
+    const std::shared_ptr<const TResyncList> List;
     const TResyncBatchRequest Request;
     NKikimrScheme::TEvResyncTxEventsBatch Batch;
 };
@@ -243,10 +232,10 @@ IActor* CreateResyncLister(const TActorId& gateway, ui64 schemeShardId, const TS
 IActor* CreateResyncReader(
     ui64 schemeShardId,
     const NKikimrScheme::TTxEventPath& database,
-    TResyncObjectsPtr objects,
+    std::shared_ptr<const TResyncList> list,
     const TResyncBatchRequest& request)
 {
-    return new TResyncReader(schemeShardId, database, std::move(objects), request);
+    return new TResyncReader(schemeShardId, database, std::move(list), request);
 }
 
 }

@@ -83,11 +83,14 @@ async<TReadChildrenResult> ReadChildren(ui64 schemeShardId, TString path) {
     }
 
     const auto& record = reply->Get()->GetRecord();
+    if (record.GetStatus() == NKikimrScheme::StatusPathDoesNotExist) {
+        co_return std::optional<TChildren>();
+    }
     if (record.GetStatus() != NKikimrScheme::StatusSuccess) {
         co_return TError{Ydb::StatusIds::UNAVAILABLE, record.GetReason()};
     }
     const auto& children = record.GetPathDescription().GetChildren();
-    co_return TVector<NKikimrSchemeOp::TDirEntry>(children.begin(), children.end());
+    co_return std::make_optional<TChildren>(children.begin(), children.end());
 }
 
 }

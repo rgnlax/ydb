@@ -39,7 +39,7 @@ constexpr TDuration RetryInitialDelay = TDuration::MilliSeconds(50);
 constexpr TDuration RetryMaxDelay = TDuration::Seconds(5);
 constexpr size_t ReadBeforeAttempts = 5;
 
-NKikimrSchemeOp::TDescribePath MakeDescribeRequest(const NKikimrDdlGateway::TDdlTarget& target) {
+NKikimrSchemeOp::TDescribePath MakeTargetDescribeRequest(const NKikimrDdlGateway::TDdlTarget& target) {
     return target.HasPath()
         ? MakeDescribeRequest(target.GetPath())
         : MakeTxEventDescribeRequest(TPathId::FromProto(target.GetPathId()));
@@ -178,7 +178,7 @@ private:
     async<bool> ReadObjectsBefore() {
         for (auto& change : *Intent.MutableChanges()) {
             for (auto& target : *change.MutableTargets()) {
-                auto result = co_await ReadObjectBefore(MakeDescribeRequest(target));
+                auto result = co_await ReadObjectBefore(MakeTargetDescribeRequest(target));
                 auto* object = std::get_if<std::optional<TDdlObject>>(&result);
                 if (!object) {
                     LogReadFailure(result);
@@ -250,7 +250,7 @@ private:
         for (auto& change : *Intent.MutableChanges()) {
             TVector<std::optional<TDdlObject>> objectsAfter;
             for (const auto& target : change.GetTargets()) {
-                objectsAfter.push_back(co_await ReadObjectAfter(MakeDescribeRequest(target)));
+                objectsAfter.push_back(co_await ReadObjectAfter(MakeTargetDescribeRequest(target)));
             }
             co_await CorrectDatabase(change, objectsAfter);
             auto createdDirectories = co_await ReadCreatedDirectories(

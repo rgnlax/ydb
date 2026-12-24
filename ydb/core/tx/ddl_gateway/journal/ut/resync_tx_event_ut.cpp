@@ -32,6 +32,7 @@ TDdlObject MakeObject(NKikimrSchemeOp::EPathType pathType) {
         index.SetName("by_name");
         index.SetPathOwnerId(41);
         index.SetLocalPathId(43);
+        index.SetState(NKikimrSchemeOp::EIndexStateReady);
         auto& stream = *table.AddCdcStreams();
         stream.SetName("changes");
         stream.MutablePathId()->SetOwnerId(41);
