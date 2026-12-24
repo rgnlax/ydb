@@ -48,6 +48,11 @@ bool HasRelativeAuditPath(NKikimrSchemeOp::EOperationType operationType) {
     }
 }
 
+bool IsIndexTableAlter(const TModifyScheme& modifyScheme) {
+    return modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable
+        && NTableIndex::IsImplTable(modifyScheme.GetAlterTable().GetName());
+}
+
 TDdlTarget MakePathTarget(const TString& path) {
     TDdlTarget target;
     target.SetPath(CanonizePath(path));
@@ -77,7 +82,7 @@ TVector<TString> FindPaths(const TModifyScheme& modifyScheme) {
     const auto& workingDir = modifyScheme.GetWorkingDir();
     switch (modifyScheme.GetOperationType()) {
         case NKikimrSchemeOp::ESchemeOpAlterTable:
-            if (NTableIndex::IsImplTable(modifyScheme.GetAlterTable().GetName())) {
+            if (IsIndexTableAlter(modifyScheme)) {
                 return {workingDir, JoinPath({workingDir, modifyScheme.GetAlterTable().GetName()})};
             }
             break;
@@ -235,6 +240,10 @@ TVector<TString> GetExclusivePaths(const TDdlIntent& intent) {
             paths.push_back(target.HasPath()
                 ? target.GetPath()
                 : TPathId::FromProto(target.GetPathId()).ToString());
+        }
+        const auto& modifyScheme = change.GetTxEvent().GetModifyScheme();
+        if (IsIndexTableAlter(modifyScheme)) {
+            paths.push_back(TString(ExtractParent(CanonizePath(modifyScheme.GetWorkingDir()))));
         }
     }
     return paths;

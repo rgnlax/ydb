@@ -6,7 +6,9 @@
 #include <ydb/core/tx/replication/scheme_events/proto/scheme_events.pb.h>
 #include <ydb/core/tx/replication/scheme_events/replication_source/scheme_events_sender.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/public/api/protos/ydb_value.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -14,6 +16,7 @@
 #include <util/generic/algorithm.h>
 
 #include <iterator>
+#include <string>
 
 namespace NKikimr::NDdlGateway {
 
@@ -69,6 +72,16 @@ public:
         NYdb::NQuery::TQueryClient client(Env.GetDriver());
         const auto status = client.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
         UNIT_ASSERT_C(status.IsSuccess(), query << ": " << status.GetIssues().ToString());
+    }
+
+    void ReplaceTable(const std::string& source, const std::string& destination) {
+        NYdb::NTable::TTableClient client(Env.GetDriver());
+        const auto session = client.CreateSession().GetValueSync();
+        UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
+        const auto status = session.GetSession().RenameTables({
+            NYdb::NTable::TRenameItem(source, destination).SetReplaceDestination(),
+        }).GetValueSync();
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
     }
 
     TVector<TEvent> WaitForEvents(TStringBuf objectName, EEventType lastType, size_t lastTypeCount = 1) {
@@ -277,6 +290,24 @@ Y_UNIT_TEST_SUITE(TDdlGatewayEventDeliveryTest) {
         UNIT_ASSERT_VALUES_EQUAL(directory->GetEntity().GetPath(), "/Root/shop");
         UNIT_ASSERT_VALUES_EQUAL(events.back().GetSequenceAltered().GetName(), "_serial_column_id");
         UNIT_ASSERT_VALUES_EQUAL(events.back().GetSequenceAltered().GetChanges().GetNextValue(), 27);
+    }
+
+    Y_UNIT_TEST(ShouldDeliverDroppedAndMovedTableWhenRenameReplacesDestination) {
+        // given
+        TEventDeliveryStand stand;
+        stand.ExecuteDdl("CREATE TABLE orders (id Uint64, PRIMARY KEY (id))");
+        stand.ExecuteDdl("CREATE TABLE draft (id Uint64, PRIMARY KEY (id))");
+        const auto created = stand.WaitForEvents("/orders", NKikimrReplicationSchemeEvents::TABLE_CREATED);
+
+        // when
+        stand.ReplaceTable("/Root/draft", "/Root/orders");
+
+        // then
+        const auto events = stand.WaitForEvents("/orders", NKikimrReplicationSchemeEvents::TABLE_MOVED);
+        UNIT_ASSERT_VALUES_EQUAL(events.size(), 3u);
+        UNIT_ASSERT(events[1].HasTableDropped());
+        UNIT_ASSERT_VALUES_EQUAL(events[1].GetEntity().GetId(), created[0].GetEntity().GetId());
+        UNIT_ASSERT_VALUES_UNEQUAL(events[2].GetEntity().GetId(), created[0].GetEntity().GetId());
     }
 }
 

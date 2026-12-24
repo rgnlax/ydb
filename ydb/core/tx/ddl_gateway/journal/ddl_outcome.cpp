@@ -17,41 +17,46 @@ using NKikimrSchemeOp::TModifyScheme;
 using NKikimrScheme::TTxEvent;
 using NKikimrScheme::TTxEventObject;
 
-EObjectChange FindObjectChange(ui64 txId, const TDdlTarget& target, const std::optional<TDdlObject>& after) {
-    if (!after) {
-        return target.HasObjectBefore() ? EObjectChange::Dropped : EObjectChange::None;
-    }
-
-    const auto& before = target.GetObjectBefore();
-    const bool isSameObject = target.HasObjectBefore()
-        && TPathId::FromProto(before.GetPathId()) == TPathId::FromProto(after->Object.GetPathId());
-    if (!isSameObject) {
-        return after->CreateTxId == txId ? EObjectChange::Created : EObjectChange::None;
-    }
-    return before.GetVersion() != after->Object.GetVersion() ? EObjectChange::Altered : EObjectChange::None;
+NKikimrSchemeOp::EOperationType GetOperationType(const TTxEvent& txEvent) {
+    return txEvent.GetModifyScheme().GetOperationType();
 }
 
-TVector<TString> GetChildNames(const TModifyScheme& modifyScheme) {
+std::optional<EObjectChange> FindObjectChange(
+    const TTxEvent& txEvent,
+    const TDdlTarget& target,
+    const std::optional<TDdlObject>& after)
+{
+    const auto& before = target.GetObjectBefore();
+    const bool isSameObject = target.HasObjectBefore()
+        && after
+        && TPathId::FromProto(before.GetPathId()) == TPathId::FromProto(after->Object.GetPathId());
+    if (IsDropDdl(GetOperationType(txEvent))) {
+        return target.HasObjectBefore() && !isSameObject
+            ? std::make_optional(EObjectChange::Dropped)
+            : std::nullopt;
+    }
+    if (isSameObject) {
+        return before.GetVersion() != after->Object.GetVersion()
+            ? std::make_optional(EObjectChange::Altered)
+            : std::nullopt;
+    }
+    return after && after->CreateTxId == txEvent.GetTxId()
+        ? std::make_optional(EObjectChange::Created)
+        : std::nullopt;
+}
+
+bool IsTableChildDdl(const TModifyScheme& modifyScheme) {
     switch (modifyScheme.GetOperationType()) {
         case NKikimrSchemeOp::ESchemeOpApplyIndexBuild:
-            return modifyScheme.GetApplyIndexBuild().GetIndexName().empty()
-                ? TVector<TString>()
-                : TVector<TString>{modifyScheme.GetApplyIndexBuild().GetIndexName()};
+            return !modifyScheme.GetApplyIndexBuild().GetIndexName().empty();
         case NKikimrSchemeOp::ESchemeOpDropIndex:
-            return {modifyScheme.GetDropIndex().GetIndexName()};
         case NKikimrSchemeOp::ESchemeOpMoveIndex:
-            return {modifyScheme.GetMoveIndex().GetSrcPath(), modifyScheme.GetMoveIndex().GetDstPath()};
         case NKikimrSchemeOp::ESchemeOpCreateCdcStream:
-            return {modifyScheme.GetCreateCdcStream().GetStreamDescription().GetName()};
         case NKikimrSchemeOp::ESchemeOpAlterCdcStream:
-            return {modifyScheme.GetAlterCdcStream().GetStreamName()};
         case NKikimrSchemeOp::ESchemeOpDropCdcStream:
-            return {
-                modifyScheme.GetDropCdcStream().GetStreamName().begin(),
-                modifyScheme.GetDropCdcStream().GetStreamName().end(),
-            };
+            return true;
         default:
-            return {};
+            return false;
     }
 }
 
@@ -71,8 +76,7 @@ bool AreColumnsApplied(const TModifyScheme& modifyScheme, const NKikimrSchemeOp:
 }
 
 void AddObject(TTxEvent& txEvent, TTxEventObject object, EObjectChange change) {
-    const auto operationType = static_cast<NKikimrSchemeOp::EOperationType>(txEvent.GetOperationType());
-    const auto txType = FindTxType(operationType, object.GetPathType(), change);
+    const auto txType = FindTxType(GetOperationType(txEvent), object.GetPathType(), change);
     if (txType != NSchemeShard::TxInvalid) {
         object.SetTxType(static_cast<ui32>(txType));
     }
@@ -118,60 +122,100 @@ struct TChildChanges {
     TVector<TTxEventObject> Created;
 };
 
-TChildChanges FindChildChanges(const TDdlTarget& target, const TDdlObject& table) {
-    return {
-        .Dropped = FindMissingObjects(target.GetChildrenBefore(), table.Children),
-        .Created = FindMissingObjects(table.Children, target.GetChildrenBefore()),
-    };
+bool IsReady(const TTxEventObject& child, const TDdlObject& table) {
+    return child.GetPathType() != NKikimrSchemeOp::EPathTypeTableIndex
+        || AnyOf(table.Description.GetTable().GetTableIndexes(), [&](const auto& index) {
+            return index.GetLocalPathId() == child.GetPathId().GetLocalId()
+                && index.GetState() == NKikimrSchemeOp::EIndexStateReady;
+        });
 }
 
-void KeepChildren(const TString& tablePath, const TVector<TString>& names, TVector<TTxEventObject>& children) {
+TChildChanges FindChildChanges(const TDdlTarget& target, const TDdlObject& table) {
+    TChildChanges changes{
+        .Dropped = FindMissingObjects(target.GetChildrenBefore(), table.Children),
+        .Altered = {},
+        .Created = FindMissingObjects(table.Children, target.GetChildrenBefore()),
+    };
+    EraseIf(changes.Created, [&](const TTxEventObject& child) {
+        return !IsReady(child, table);
+    });
+    return changes;
+}
+
+TVector<TTxEventObject> SelectChildren(
+    const TString& tablePath,
+    const TVector<TString>& names,
+    TVector<TTxEventObject> children)
+{
     EraseIf(children, [&](const TTxEventObject& child) {
         return !AnyOf(names, [&](const TString& name) {
             return child.GetPath() == tablePath + "/" + name;
         });
     });
+    return children;
 }
 
-TChildChanges LinkMovedIndex(const TString& tablePath, const NKikimrSchemeOp::TMoveIndex& move, TChildChanges changes) {
-    const TString sourcePath = tablePath + "/" + move.GetSrcPath();
-    auto* moved = FindIfPtr(changes.Created, [&](const TTxEventObject& index) {
-        return index.GetPath() != sourcePath;
-    });
-    if (!moved) {
+TChildChanges FindMovedIndex(
+    const TString& tablePath,
+    const NKikimrSchemeOp::TMoveIndex& move,
+    TChildChanges changes)
+{
+    auto created = SelectChildren(tablePath, {move.GetDstPath()}, std::move(changes.Created));
+    if (created.empty()) {
         return {};
     }
 
-    moved->SetSourcePath(sourcePath);
-    if (const auto* source = FindIfPtr(changes.Dropped, [&](const TTxEventObject& index) {
-        return index.GetPath() == sourcePath;
-    })) {
-        *moved->MutableSourcePathId() = source->GetPathId();
+    auto& moved = created.front();
+    moved.SetSourcePath(tablePath + "/" + move.GetSrcPath());
+    const auto source = SelectChildren(tablePath, {move.GetSrcPath()}, changes.Dropped);
+    if (!source.empty()) {
+        *moved.MutableSourcePathId() = source.front().GetPathId();
     }
-    EraseIf(changes.Dropped, [&](const TTxEventObject& index) {
-        return index.GetPath() == sourcePath;
-    });
-    return changes;
+    return {
+        .Dropped = SelectChildren(tablePath, {move.GetDstPath()}, std::move(changes.Dropped)),
+        .Altered = {},
+        .Created = std::move(created),
+    };
 }
 
 TChildChanges FindRequestedChildChanges(const TTxEvent& txEvent, const TDdlTarget& target, const TDdlObject& table) {
     const auto& modifyScheme = txEvent.GetModifyScheme();
     const auto& tablePath = table.Object.GetPath();
-    const auto names = GetChildNames(modifyScheme);
-
     auto changes = FindChildChanges(target, table);
-    KeepChildren(tablePath, names, changes.Dropped);
-    KeepChildren(tablePath, names, changes.Created);
-    if (modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveIndex) {
-        return LinkMovedIndex(tablePath, modifyScheme.GetMoveIndex(), std::move(changes));
+    TChildChanges requested;
+    switch (modifyScheme.GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpApplyIndexBuild:
+            requested.Created = SelectChildren(
+                tablePath, {modifyScheme.GetApplyIndexBuild().GetIndexName()}, std::move(changes.Created));
+            break;
+        case NKikimrSchemeOp::ESchemeOpDropIndex:
+            requested.Dropped = SelectChildren(
+                tablePath, {modifyScheme.GetDropIndex().GetIndexName()}, std::move(changes.Dropped));
+            break;
+        case NKikimrSchemeOp::ESchemeOpMoveIndex:
+            return FindMovedIndex(tablePath, modifyScheme.GetMoveIndex(), std::move(changes));
+        case NKikimrSchemeOp::ESchemeOpCreateCdcStream:
+            requested.Created = SelectChildren(
+                tablePath,
+                {modifyScheme.GetCreateCdcStream().GetStreamDescription().GetName()},
+                std::move(changes.Created));
+            break;
+        case NKikimrSchemeOp::ESchemeOpAlterCdcStream:
+            if (FindObjectChange(txEvent, target, table) == EObjectChange::Altered) {
+                requested.Altered = SelectChildren(
+                    tablePath, {modifyScheme.GetAlterCdcStream().GetStreamName()}, table.Children);
+            }
+            break;
+        case NKikimrSchemeOp::ESchemeOpDropCdcStream: {
+            const auto& names = modifyScheme.GetDropCdcStream().GetStreamName();
+            requested.Dropped = SelectChildren(
+                tablePath, TVector<TString>(names.begin(), names.end()), std::move(changes.Dropped));
+            break;
+        }
+        default:
+            break;
     }
-    if (modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterCdcStream
-        && FindObjectChange(txEvent.GetTxId(), target, table) == EObjectChange::Altered)
-    {
-        changes.Altered = table.Children;
-        KeepChildren(tablePath, names, changes.Altered);
-    }
-    return changes;
+    return requested;
 }
 
 void AddChildren(TTxEvent& txEvent, TChildChanges changes) {
@@ -211,18 +255,20 @@ void AddTableWithChildren(TTxEvent& txEvent, const TDdlTarget& target, TDdlObjec
 }
 
 void AddTarget(TTxEvent& txEvent, const TDdlTarget& target, std::optional<TDdlObject> after) {
-    const auto change = FindObjectChange(txEvent.GetTxId(), target, after);
-    if (change == EObjectChange::None) {
+    const auto change = FindObjectChange(txEvent, target, after);
+    if (!change) {
         return;
     }
-    if (change == EObjectChange::Dropped) {
+    if (*change == EObjectChange::Dropped) {
         return AddDroppedObject(txEvent, target.GetObjectBefore());
     }
     if (after->Description.HasTable() && !AreColumnsApplied(txEvent.GetModifyScheme(), after->Description.GetTable())) {
         return;
     }
-    auto children = FindChildChanges(target, *after);
-    AddDescribedObject(txEvent, std::move(*after), change);
+    auto children = *change == EObjectChange::Created
+        ? TChildChanges{.Dropped = {}, .Altered = {}, .Created = after->Children}
+        : FindChildChanges(target, *after);
+    AddDescribedObject(txEvent, std::move(*after), *change);
     AddChildren(txEvent, std::move(children));
 }
 
@@ -254,8 +300,8 @@ std::optional<TTxEvent> CompleteTxEvent(
         *txEvent.AddObjects() = std::move(directory.Object);
     }
 
-    const bool isMove = txEvent.GetModifyScheme().GetOperationType() == NKikimrSchemeOp::ESchemeOpMoveTable;
-    const bool isChildDdl = !GetChildNames(txEvent.GetModifyScheme()).empty();
+    const bool isMove = GetOperationType(txEvent) == NKikimrSchemeOp::ESchemeOpMoveTable;
+    const bool isChildDdl = IsTableChildDdl(txEvent.GetModifyScheme());
     if (isMove && change.TargetsSize() == 2) {
         AddMovedTable(txEvent, change.GetTargets(0), change.GetTargets(1), std::move(objectsAfter.at(1)));
     } else {

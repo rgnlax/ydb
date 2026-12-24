@@ -295,7 +295,8 @@ private:
 
     async<void> ReadChildVersions(NKikimrScheme::TTxEvent& txEvent) {
         for (auto& object : *txEvent.MutableObjects()) {
-            if (object.HasVersion() || IsDrop(static_cast<ETxType>(object.GetTxType()))) {
+            const bool isDropped = object.HasTxType() && IsDrop(static_cast<ETxType>(object.GetTxType()));
+            if (object.HasVersion() || isDropped) {
                 continue;
             }
             const auto child = co_await ReadObjectAfter(

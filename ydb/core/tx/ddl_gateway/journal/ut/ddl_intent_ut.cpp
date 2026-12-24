@@ -265,7 +265,7 @@ Y_UNIT_TEST_SUITE(TDdlIntentTest) {
         UNIT_ASSERT_VALUES_EQUAL(modifyScheme.GetInitiateColumnBuild().column(0).GetColumnName(), "status");
     }
 
-    Y_UNIT_TEST(ShouldFindIndexAndItsTableWhenIndexSettingsAreAltered) {
+    Y_UNIT_TEST(ShouldLockTableWhenSettingsOfItsIndexAreAltered) {
         // given
         auto modifyScheme = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpAlterTable);
         modifyScheme.SetWorkingDir("/Root/orders/by_name");
@@ -275,7 +275,12 @@ Y_UNIT_TEST_SUITE(TDdlIntentTest) {
         const auto intent = MakeDdlIntent(MakeRequest({modifyScheme}), MakeDatabase());
 
         // then
-        const TVector<TString> expected = {"/Root/orders/by_name", "/Root/orders/by_name/indexImplTable"};
+        UNIT_ASSERT_VALUES_EQUAL(intent.GetChanges(0).TargetsSize(), 2u);
+        const TVector<TString> expected = {
+            "/Root/orders/by_name",
+            "/Root/orders/by_name/indexImplTable",
+            "/Root/orders",
+        };
         UNIT_ASSERT_VALUES_EQUAL(GetExclusivePaths(intent), expected);
     }
 

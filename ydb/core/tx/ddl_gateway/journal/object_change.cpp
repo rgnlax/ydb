@@ -12,14 +12,13 @@ ETxType FindIndexTxType(NKikimrSchemeOp::EOperationType operationType, EObjectCh
     switch (change) {
         case EObjectChange::Created:
             return operationType == NKikimrSchemeOp::ESchemeOpMoveIndex
+                || operationType == NKikimrSchemeOp::ESchemeOpMoveTable
                 ? NSchemeShard::TxMoveTableIndex
                 : NSchemeShard::TxCreateTableIndex;
         case EObjectChange::Altered:
             return NSchemeShard::TxAlterTableIndex;
         case EObjectChange::Dropped:
             return NSchemeShard::TxDropTableIndex;
-        case EObjectChange::None:
-            return NSchemeShard::TxInvalid;
     }
 }
 
@@ -31,8 +30,6 @@ ETxType FindStreamTxType(EObjectChange change) {
             return NSchemeShard::TxAlterCdcStream;
         case EObjectChange::Dropped:
             return NSchemeShard::TxDropCdcStream;
-        case EObjectChange::None:
-            return NSchemeShard::TxInvalid;
     }
 }
 
@@ -68,7 +65,7 @@ ETxType FindColumnTableTxType(NKikimrSchemeOp::EOperationType operationType) {
     }
 }
 
-ETxType FindReplaceTxType(NKikimrSchemeOp::EOperationType operationType) {
+ETxType FindAlterTxType(NKikimrSchemeOp::EOperationType operationType) {
     switch (operationType) {
         case NKikimrSchemeOp::ESchemeOpCreateExternalTable:
             return NSchemeShard::TxAlterExternalTable;
@@ -83,6 +80,11 @@ ETxType FindReplaceTxType(NKikimrSchemeOp::EOperationType operationType) {
     }
 }
 
+}
+
+bool IsDropDdl(NKikimrSchemeOp::EOperationType operationType) {
+    const auto txType = NSchemeShard::ConvertToTxType(operationType);
+    return txType != NSchemeShard::TxInvalid && NSchemeShard::IsDrop(txType);
 }
 
 ETxType FindTxType(
@@ -101,7 +103,7 @@ ETxType FindTxType(
             return FindColumnTableTxType(operationType);
         default:
             return change == EObjectChange::Altered
-                ? FindReplaceTxType(operationType)
+                ? FindAlterTxType(operationType)
                 : NSchemeShard::ConvertToTxType(operationType);
     }
 }

@@ -6,11 +6,12 @@
 namespace NKikimr::NDdlGateway {
 
 enum class EObjectChange {
-    None,
     Created,
     Altered,
     Dropped,
 };
+
+bool IsDropDdl(NKikimrSchemeOp::EOperationType operationType);
 
 NSchemeShard::ETxType FindTxType(
     NKikimrSchemeOp::EOperationType operationType,

@@ -36,6 +36,7 @@ NKikimrScheme::TEvDescribeSchemeResult MakeIndexedTable(ui64 localPathId, ui64 v
     index.SetPathOwnerId(41);
     index.SetLocalPathId(localPathId + 1);
     index.SetType(NKikimrSchemeOp::EIndexTypeGlobalAsync);
+    index.SetState(NKikimrSchemeOp::EIndexStateReady);
     return result;
 }
 
@@ -417,6 +418,62 @@ Y_UNIT_TEST_SUITE(TDdlOutcomeTest) {
 
         // when
         const auto txEvent = Complete(std::move(change), after);
+
+        // then
+        UNIT_ASSERT(!txEvent);
+    }
+
+    Y_UNIT_TEST(ShouldNotRecordColumnBuildWhenTableIsDroppedAfterIt) {
+        // given
+        auto change = MakeChange(NKikimrSchemeOp::ESchemeOpApplyIndexBuild, MakeTable(42, 5, AnotherTxId));
+        change.MutableTxEvent()->MutableModifyScheme()->MutableInitiateColumnBuild()->add_column()
+            ->SetColumnName("status");
+
+        // when
+        const auto txEvent = Complete(std::move(change), std::nullopt);
+
+        // then
+        UNIT_ASSERT(!txEvent);
+    }
+
+    Y_UNIT_TEST(ShouldNotRecordIndexWhenItsBuildIsRejected) {
+        // given
+        auto change = MakeChange(NKikimrSchemeOp::ESchemeOpApplyIndexBuild, MakeTable(42, 5, AnotherTxId));
+        change.MutableTxEvent()->MutableModifyScheme()->MutableApplyIndexBuild()->SetIndexName("by_name");
+        auto after = MakeIndexedTable(42, 6, AnotherTxId);
+        after.MutablePathDescription()->MutableTable()->MutableTableIndexes(0)
+            ->SetState(NKikimrSchemeOp::EIndexStateWriteOnly);
+
+        // when
+        const auto txEvent = Complete(std::move(change), after);
+
+        // then
+        UNIT_ASSERT(!txEvent);
+    }
+
+    Y_UNIT_TEST(ShouldRecordOldTableWhenAnotherOneReplacesIt) {
+        // given
+        auto change = MakeChange(NKikimrSchemeOp::ESchemeOpDropTable, MakeTable(42, 5, AnotherTxId));
+
+        // when
+        const auto txEvent = Complete(std::move(change), MakeTable(60, 1, TxId));
+
+        // then
+        UNIT_ASSERT(txEvent);
+        UNIT_ASSERT_VALUES_EQUAL(txEvent->ObjectsSize(), 1u);
+        CheckObject(txEvent->GetObjects(0), "/Root/orders", 42, NSchemeShard::TxDropTable);
+        UNIT_ASSERT(!txEvent->GetObjects(0).HasVersion());
+    }
+
+    Y_UNIT_TEST(ShouldNotRecordStreamWhenItIsDroppedAfterCreation) {
+        // given
+        const auto before = MakeTableWithStream(5, NKikimrSchemeOp::ECdcStreamStateReady);
+        auto change = MakeChange(NKikimrSchemeOp::ESchemeOpCreateCdcStream, before);
+        change.MutableTxEvent()->MutableModifyScheme()->MutableCreateCdcStream()
+            ->MutableStreamDescription()->SetName("changes");
+
+        // when
+        const auto txEvent = Complete(std::move(change), MakeTable(42, 6, AnotherTxId));
 
         // then
         UNIT_ASSERT(!txEvent);
