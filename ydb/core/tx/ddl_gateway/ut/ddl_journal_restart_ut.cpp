@@ -692,6 +692,21 @@ Y_UNIT_TEST_SUITE(TDdlGatewayJournalRestartTest) {
         UNIT_ASSERT(batch.GetStatus() == NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
     }
 
+    Y_UNIT_TEST(ShouldRequireResyncWhenEventIsLargerThanLimit) {
+        // given
+        TDdlJournalStand stand;
+        stand.SetJournalDatabases({"/MyRoot"});
+        stand.SendMkDir(1000, "first");
+        stand.ReadTxEvents(1);
+        TControlBoard::SetValue(1, stand.Runtime.GetAppData().Icb->DdlGatewayControls.JournalMaxEventBytes);
+
+        // when
+        stand.SendMkDir(1001, "second");
+
+        // then
+        stand.WaitForReadStatus("/MyRoot", NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+    }
+
     Y_UNIT_TEST(ShouldRequireResyncWhenJournalLimitIsLoweredAndExceeded) {
         // given
         TDdlJournalStand stand;
