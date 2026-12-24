@@ -17,17 +17,16 @@ TLoadEventLogResult TTxEventLogRepository::LoadEventLogHeader(NIceDb::TNiceDb& d
     if (!row.IsValid()) {
         return {true, TTxEventLog()};
     }
-    return {
-        true,
-        TTxEventLog(
-            row.GetValueOrDefault<Schema::TxEventLog::FirstStoredSeqNo>(1),
-            row.GetValueOrDefault<Schema::TxEventLog::StartSeqNo>(1),
-            row.GetValueOrDefault<Schema::TxEventLog::EndSeqNo>(1),
-            row.GetValueOrDefault<Schema::TxEventLog::StartBytes>(0),
-            row.GetValueOrDefault<Schema::TxEventLog::EndBytes>(0),
-            row.GetValueOrDefault<Schema::TxEventLog::Overflowed>(false),
-            row.GetValueOrDefault<Schema::TxEventLog::ResyncRequired>(false)),
-    };
+    TTxEventLogHeader header;
+    header.FirstStoredSeqNo = row.GetValueOrDefault<Schema::TxEventLog::FirstStoredSeqNo>(1);
+    header.StartSeqNo = row.GetValueOrDefault<Schema::TxEventLog::StartSeqNo>(1);
+    header.EndSeqNo = row.GetValueOrDefault<Schema::TxEventLog::EndSeqNo>(1);
+    header.StartBytes = row.GetValueOrDefault<Schema::TxEventLog::StartBytes>(0);
+    header.EndBytes = row.GetValueOrDefault<Schema::TxEventLog::EndBytes>(0);
+    header.Generation = row.GetValueOrDefault<Schema::TxEventLog::Generation>(0);
+    header.Overflowed = row.GetValueOrDefault<Schema::TxEventLog::Overflowed>(false);
+    header.ResyncRequired = row.GetValueOrDefault<Schema::TxEventLog::ResyncRequired>(false);
+    return {true, TTxEventLog(header)};
 }
 
 TLoadConfirmedBytesResult TTxEventLogRepository::LoadConfirmedBytes(
@@ -83,13 +82,11 @@ TReadEventBatchResult TTxEventLogRepository::ReadEventBatch(
 }
 
 void TTxEventLogRepository::SaveLogChanges(NIceDb::TNiceDb& db, TTxEventLog& log) const {
-    auto& changes = log.PendingChanges;
+    const auto changes = log.TakeChanges();
     for (const auto& [event, endBytes] : changes.InsertedEvents) {
-        if (event.GetSeqNo() >= log.StartSeqNo) {
-            db.Table<Schema::TxEventLog>().Key(event.GetSeqNo()).Update(
-                NIceDb::TUpdate<Schema::TxEventLog::Record>(event.SerializeAsString()),
-                NIceDb::TUpdate<Schema::TxEventLog::EndBytes>(endBytes));
-        }
+        db.Table<Schema::TxEventLog>().Key(event.GetSeqNo()).Update(
+            NIceDb::TUpdate<Schema::TxEventLog::Record>(event.SerializeAsString()),
+            NIceDb::TUpdate<Schema::TxEventLog::EndBytes>(endBytes));
     }
 
     if (changes.DeleteFromSeqNo > 0) {
@@ -98,18 +95,17 @@ void TTxEventLogRepository::SaveLogChanges(NIceDb::TNiceDb& db, TTxEventLog& log
         }
     }
 
-    if (changes.HeaderDirty) {
+    if (const auto& header = changes.Header) {
         db.Table<Schema::TxEventLog>().Key(HeaderRowKey).Update(
-            NIceDb::TUpdate<Schema::TxEventLog::FirstStoredSeqNo>(log.FirstStoredSeqNo),
-            NIceDb::TUpdate<Schema::TxEventLog::StartSeqNo>(log.StartSeqNo),
-            NIceDb::TUpdate<Schema::TxEventLog::EndSeqNo>(log.EndSeqNo),
-            NIceDb::TUpdate<Schema::TxEventLog::StartBytes>(log.StartBytes),
-            NIceDb::TUpdate<Schema::TxEventLog::EndBytes>(log.EndBytes),
-            NIceDb::TUpdate<Schema::TxEventLog::Overflowed>(log.Overflowed),
-            NIceDb::TUpdate<Schema::TxEventLog::ResyncRequired>(log.ResyncRequired));
+            NIceDb::TUpdate<Schema::TxEventLog::FirstStoredSeqNo>(header->FirstStoredSeqNo),
+            NIceDb::TUpdate<Schema::TxEventLog::StartSeqNo>(header->StartSeqNo),
+            NIceDb::TUpdate<Schema::TxEventLog::EndSeqNo>(header->EndSeqNo),
+            NIceDb::TUpdate<Schema::TxEventLog::StartBytes>(header->StartBytes),
+            NIceDb::TUpdate<Schema::TxEventLog::EndBytes>(header->EndBytes),
+            NIceDb::TUpdate<Schema::TxEventLog::Generation>(header->Generation),
+            NIceDb::TUpdate<Schema::TxEventLog::Overflowed>(header->Overflowed),
+            NIceDb::TUpdate<Schema::TxEventLog::ResyncRequired>(header->ResyncRequired));
     }
-
-    changes = {};
 }
 
 }

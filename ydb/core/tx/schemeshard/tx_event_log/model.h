@@ -10,8 +10,6 @@
 
 namespace NKikimr::NSchemeShard {
 
-class TTxEventLogRepository;
-
 struct TTxEventLogSettings {
     ui64 MaxEntries = 100000;
     ui64 MaxBytes = 512ull << 20;
@@ -22,18 +20,35 @@ struct TTxEventLogSettings {
     TDuration ReadIntervalDelay = TDuration::Zero();
 };
 
+struct TTxEventLogHeader {
+    ui64 FirstStoredSeqNo = 1;
+    ui64 StartSeqNo = 1;
+    ui64 EndSeqNo = 1;
+    ui64 StartBytes = 0;
+    ui64 EndBytes = 0;
+    ui64 Generation = 0;
+    bool Overflowed = false;
+    bool ResyncRequired = false;
+};
+
+struct TTxEventLogChanges {
+    struct TInsertedEvent {
+        NKikimrScheme::TTxEvent Event;
+        ui64 EndBytes = 0;
+    };
+
+    TVector<TInsertedEvent> InsertedEvents;
+    ui64 DeleteFromSeqNo = 0;
+    ui64 DeleteToSeqNo = 0;
+    std::optional<TTxEventLogHeader> Header;
+};
+
 class TTxEventLog {
 public:
     TTxEventLog() = default;
-    TTxEventLog(
-        ui64 firstStoredSeqNo,
-        ui64 startSeqNo,
-        ui64 endSeqNo,
-        ui64 startBytes,
-        ui64 endBytes,
-        bool overflowed,
-        bool resyncRequired);
+    explicit TTxEventLog(const TTxEventLogHeader& header);
 
+    void StartGeneration(ui64 generation);
     std::optional<NKikimrScheme::TTxEvent> RegisterTxEvent(
         NKikimrScheme::TTxEvent event,
         const TTxEventLogSettings& settings);
@@ -45,6 +60,7 @@ public:
     void RequireResync();
     void ReportResyncPosition();
     void CompleteResync();
+    TTxEventLogChanges TakeChanges();
 
     ui64 GetStartSeqNo() const;
     ui64 GetEndSeqNo() const;
@@ -53,33 +69,14 @@ public:
     bool HasStaleEvents() const;
 
 private:
-    friend class TTxEventLogRepository;
-
-    struct TInsertedEvent {
-        NKikimrScheme::TTxEvent Event;
-        ui64 EndBytes = 0;
-    };
-
-    struct TPendingChanges {
-        TVector<TInsertedEvent> InsertedEvents;
-        ui64 DeleteFromSeqNo = 0;
-        ui64 DeleteToSeqNo = 0;
-        bool HeaderDirty = false;
-    };
-
     bool HasSpaceFor(ui64 eventBytes, const TTxEventLogSettings& settings) const;
     void ForgetUnconfirmedEvents();
 
-    ui64 FirstStoredSeqNo = 1;
-    ui64 StartSeqNo = 1;
-    ui64 EndSeqNo = 1;
-    ui64 StartBytes = 0;
-    ui64 EndBytes = 0;
-    bool Overflowed = false;
-    bool ResyncRequired = false;
+    TTxEventLogHeader Header;
     bool ResyncPositionReported = true;
     bool Activated = false;
-    TPendingChanges PendingChanges;
+    bool HeaderDirty = false;
+    TTxEventLogChanges PendingChanges;
 };
 
 }

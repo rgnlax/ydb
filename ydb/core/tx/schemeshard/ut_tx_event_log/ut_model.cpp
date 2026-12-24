@@ -122,6 +122,68 @@ Y_UNIT_TEST_SUITE(TTxEventLogTest) {
         UNIT_ASSERT(!log.RegisterTxEvent(MakeSampleTxEvent(104), settings).has_value());
     }
 
+    Y_UNIT_TEST(ShouldRequireResyncWhenPreviousGenerationDidNotKeepLog) {
+        // given
+        TTxEventLogHeader header;
+        header.EndSeqNo = 3;
+        header.Generation = 5;
+        TTxEventLog log(header);
+
+        // when
+        log.StartGeneration(7);
+
+        // then
+        UNIT_ASSERT(log.IsResyncRequired());
+        UNIT_ASSERT_VALUES_EQUAL(log.GetStartSeqNo(), 4u);
+        UNIT_ASSERT_VALUES_EQUAL(log.TakeChanges().Header->Generation, 7u);
+    }
+
+    Y_UNIT_TEST(ShouldContinueWhenPreviousGenerationKeptLog) {
+        // given
+        TTxEventLogHeader header;
+        header.EndSeqNo = 3;
+        header.Generation = 5;
+        TTxEventLog log(header);
+
+        // when
+        log.StartGeneration(6);
+
+        // then
+        UNIT_ASSERT(!log.IsResyncRequired());
+        UNIT_ASSERT_VALUES_EQUAL(log.GetStartSeqNo(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(log.TakeChanges().Header->Generation, 6u);
+    }
+
+    Y_UNIT_TEST(ShouldHaveNothingToSaveWhenLogHasNeverBeenUsed) {
+        // given
+        TTxEventLog log;
+
+        // when
+        log.StartGeneration(6);
+
+        // then
+        UNIT_ASSERT(!log.IsResyncRequired());
+        UNIT_ASSERT(!log.TakeChanges().Header.has_value());
+    }
+
+    Y_UNIT_TEST(ShouldReturnChangesOnceWhenTheyAreTaken) {
+        // given
+        TTxEventLogSettings settings;
+        TTxEventLog log;
+        UNIT_ASSERT(log.RegisterTxEvent(MakeSampleTxEvent(101), settings).has_value());
+
+        // when
+        const auto changes = log.TakeChanges();
+        const auto repeated = log.TakeChanges();
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(changes.InsertedEvents.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(changes.InsertedEvents[0].Event.GetSeqNo(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(changes.Header->EndSeqNo, 2u);
+        UNIT_ASSERT(repeated.InsertedEvents.empty());
+        UNIT_ASSERT(!repeated.Header.has_value());
+    }
+
     Y_UNIT_TEST(ShouldDeleteStaleEventsInBatchesUntilNoneIsLeft) {
         // given
         TTxEventLogSettings settings;

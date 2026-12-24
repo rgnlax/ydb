@@ -40,7 +40,7 @@ public:
     }
 
     TActorId StartReplicationSource() {
-        return Runtime.Register(CreateReplicationSource(SchemeShardId, {
+        return Runtime.Register(CreateReplicationSource(SchemeShardId, DatabasePath, {
             .SchemeShard = SchemeShard,
             .TopicWriter = TopicWriter,
         }));
@@ -172,6 +172,22 @@ Y_UNIT_TEST_SUITE_F(TReplicationSourceTest, TReplicationSourceFixture) {
     Y_UNIT_TEST(ShouldCountAndConfirmWhenOperationIsNotSupported) {
         // given
         SchemeShard->Batches.Push(MakeBatch({MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpCreateView)}));
+
+        // when
+        StartReplicationSource();
+        WaitForReads(2);
+
+        // then
+        UNIT_ASSERT(TopicWriter->Writes.empty());
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[1], 7u);
+        UNIT_ASSERT_VALUES_EQUAL(GetNotSupportedChanges(), 1);
+    }
+
+    Y_UNIT_TEST(ShouldCountAndConfirmWhenTxEventBelongsToAnotherDatabase) {
+        // given
+        auto foreign = MakeDropPoolTxEvent(7);
+        foreign.MutableDatabase()->SetPath("/Root/another");
+        SchemeShard->Batches.Push(MakeBatch({foreign}));
 
         // when
         StartReplicationSource();
