@@ -377,6 +377,10 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
         GetDomainKey(subDomainPathId), sysViewProcessorId ? sysViewProcessorId.GetValue() : 0);
     Send(SysPartitionStatsCollector, evInit.Release());
 
+    if (!TxEventLogService) {
+        TxEventLogService.emplace(*this, TTxEventLog(), TxEventLogRepository, TxEventLogControls);
+    }
+
     Execute(CreateTxInitPopulator(std::move(opts.DelayPublications)), ctx);
 
     DatabaseSpaceSubscriptionsActive = true;
