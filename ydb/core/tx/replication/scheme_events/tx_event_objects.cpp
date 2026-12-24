@@ -25,6 +25,12 @@ bool IsMainTable(const NKikimrScheme::TTxEvent& txEvent, const NKikimrScheme::TT
         && !IsTemporaryPath(txEvent, object.GetPath());
 }
 
+const NKikimrScheme::TTxEventObject* FindMainTable(const NKikimrScheme::TTxEvent& txEvent) {
+    return FindIfPtr(txEvent.GetObjects(), [&](const auto& object) {
+        return IsMainTable(txEvent, object);
+    });
+}
+
 bool IsTemporaryPath(const NKikimrScheme::TTxEvent& txEvent, const TString& path) {
     return path.StartsWith(NKqp::GetSessionDirsBasePath(txEvent.GetDatabase().GetPath()) + "/");
 }

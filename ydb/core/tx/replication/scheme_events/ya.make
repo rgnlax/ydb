@@ -6,6 +6,7 @@ SRCS(
     controls.cpp
     dispatcher.cpp
     handlers/changefeed.cpp
+    handlers/column_constraints.cpp
     handlers/coordination_node.cpp
     handlers/directory.cpp
     handlers/external_data_source.cpp
@@ -17,6 +18,8 @@ SRCS(
     handlers/sequence.cpp
     handlers/streaming_query.cpp
     handlers/table.cpp
+    handlers/table_alter.cpp
+    handlers/table_settings.cpp
     handlers/topic.cpp
     handlers/view.cpp
     operation_rules.cpp
