@@ -138,7 +138,7 @@ NKikimrSchemeOp::TModifyScheme MakePublishedDdl(NKikimrSchemeOp::EOperationType 
 }
 
 Y_UNIT_TEST_SUITE(TDdlIntentTest) {
-    Y_UNIT_TEST(ShouldFindDirectoryOfEveryNamedObject) {
+    Y_UNIT_TEST(ShouldFindLocationOfEveryNamedObject) {
         // given
         auto moveTable = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpMoveTable);
         moveTable.ClearWorkingDir();
@@ -148,26 +148,28 @@ Y_UNIT_TEST_SUITE(TDdlIntentTest) {
         import.MutableCreateImport()->SetDatabaseName("/Root/shop");
 
         // when
-        const auto moveDirectories = GetDdlDirectories(MakeRequest({moveTable}));
-        const auto importDirectories = GetDdlDirectories(import);
+        const auto moveLocation = FindDdlLocation(MakeRequest({moveTable}));
+        const auto importLocation = FindDdlLocation(import);
 
         // then
-        const TVector<TString> expected = {"/Root/shop", "/Root/archive"};
-        UNIT_ASSERT_VALUES_EQUAL(moveDirectories, expected);
-        UNIT_ASSERT_VALUES_EQUAL(importDirectories, TVector<TString>{"/Root/shop"});
+        const TVector<TString> movedTables = {"/Root/shop/draft", "/Root/archive/orders"};
+        UNIT_ASSERT_VALUES_EQUAL(moveLocation.Objects, movedTables);
+        UNIT_ASSERT(moveLocation.Directories.empty());
+        UNIT_ASSERT_VALUES_EQUAL(importLocation.Directories, TVector<TString>{"/Root/shop"});
     }
 
-    Y_UNIT_TEST(ShouldNotFindDirectoryWhenObjectIsGivenById) {
+    Y_UNIT_TEST(ShouldNotFindLocationWhenObjectIsGivenById) {
         // given
         auto dropTable = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpDropTable);
         dropTable.ClearWorkingDir();
         dropTable.MutableDrop()->SetId(42);
 
         // when
-        const auto directories = GetDdlDirectories(MakeRequest({dropTable}));
+        const auto location = FindDdlLocation(MakeRequest({dropTable}));
 
         // then
-        UNIT_ASSERT(directories.empty());
+        UNIT_ASSERT(location.Directories.empty());
+        UNIT_ASSERT(location.Objects.empty());
     }
 
     Y_UNIT_TEST(ShouldFindPathWhenTableIsCreated) {
