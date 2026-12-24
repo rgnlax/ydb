@@ -250,9 +250,10 @@ private:
         }
         const ui64 lastPublishedSeqNo = GetTxEventSeqNo(lastEvent->SeqNo);
         if (IsLogBehindTopic(batch, *lastEvent)) {
-            YDB_LOG_WARN("The log is behind the topic, all objects are published again",
+            YDB_LOG_WARN("The log has returned to numbers already used in the topic, all objects are published again",
                 {"endSeqNo", batch.GetEndSeqNo()},
-                {"lastPublishedSeqNo", lastPublishedSeqNo});
+                {"lastPublishedSeqNo", lastPublishedSeqNo},
+                {"lastWrittenAt", lastEvent->WrittenAt});
             co_await Resync();
             co_return false;
         }
