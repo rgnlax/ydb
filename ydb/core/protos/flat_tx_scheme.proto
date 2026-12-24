@@ -486,7 +486,7 @@ message TTxEventRequest {
     repeated string ClearedFields = 3;
     repeated uint32 PartIds = 4;
     optional uint32 OperationType = 5;
-    repeated uint32 DroppedServiceTablePartIds = 6;
+    repeated uint32 DroppedServicePartIds = 6;
     repeated TDroppedIndex DroppedIndexes = 7;
 }
 

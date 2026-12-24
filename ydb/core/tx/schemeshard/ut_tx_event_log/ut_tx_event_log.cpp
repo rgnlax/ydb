@@ -405,6 +405,34 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         UNIT_ASSERT(!GetEventObject(dropped, "/MyRoot/Table").GetIsServiceTable());
     }
 
+    Y_UNIT_TEST(ShouldMarkServiceObjectWhenReplicatedTopicIsCreatedAndDropped) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+
+        // when
+        TestCreatePQGroup(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replica"
+            TotalGroupCount: 1
+            PartitionPerTablet: 1
+            PQTabletConfig {
+                PartitionConfig { LifetimeSeconds: 10 }
+                ReplicationSourceConsumer: "replication"
+            }
+        )");
+        const ui64 createTxId = txId;
+        env.TestWaitNotification(runtime, createTxId);
+        TestDropPQGroup(runtime, ++txId, "/MyRoot", "Replica");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto batch = ReadRecordedEvents(runtime);
+        UNIT_ASSERT(GetEventObject(GetSingleEvent(batch, createTxId), "/MyRoot/Replica").GetIsServiceObject());
+        UNIT_ASSERT(GetEventObject(GetSingleEvent(batch, txId), "/MyRoot/Replica").GetIsServiceObject());
+    }
+
     Y_UNIT_TEST(ShouldRecordTypeOfIndexWhenIndexIsDropped) {
         // given
         TTestBasicRuntime runtime;
