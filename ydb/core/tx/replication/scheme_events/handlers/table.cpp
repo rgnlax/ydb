@@ -106,7 +106,9 @@ void AddCreatedTable(const TTxEvent& txEvent, const TTxEventObject& object, THan
         handled.Events.push_back(std::move(*defaults));
     }
     for (const auto& index : table.GetTableIndexes()) {
-        handled.Events.push_back(MakeIndexCreated(txEvent, object, index));
+        if (!IsServiceIndex(index.GetName())) {
+            handled.Events.push_back(MakeIndexCreated(txEvent, object, index));
+        }
     }
 }
 
@@ -115,6 +117,9 @@ void AddCreatedTable(const TTxEvent& txEvent, const TTxEventObject& object, THan
 THandleResult HandleCreateTable(const TTxEvent& txEvent) {
     THandledTxEvent handled;
     for (const auto& object : txEvent.GetObjects()) {
+        if (object.GetPathType() == NKikimrSchemeOp::EPathTypeColumnTable) {
+            handled.NotSupportedChanges.push_back("column_table_created is not published yet");
+        }
         if (!IsCreatedTable(object) || !IsMainTable(txEvent, object)) {
             continue;
         }

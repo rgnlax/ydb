@@ -1,6 +1,5 @@
 #include "directory.h"
 
-#include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/replication/scheme_events/tx_event_objects.h>
@@ -20,14 +19,7 @@ bool IsServiceRequest(const NKikimrSchemeOp::TModifyScheme& modifyScheme) {
 }
 
 bool IsServiceDirectory(const TTxEvent& txEvent, const TTxEventObject& directory) {
-    const TString sessions = NKqp::GetSessionDirsBasePath(txEvent.GetDatabase().GetPath());
-    const TString systemViews = txEvent.GetDatabase().GetPath() + "/.sys";
-    const TString& path = directory.GetPath();
-    return IsServiceRequest(txEvent.GetModifyScheme())
-        || path == systemViews
-        || path == sessions
-        || sessions.StartsWith(path + "/")
-        || IsTemporaryPath(txEvent, path);
+    return IsServiceRequest(txEvent.GetModifyScheme()) || IsServicePath(txEvent, directory.GetPath());
 }
 
 TEvent MakeDirectoryEvent(const TTxEventObject& object, NKikimrReplicationSchemeEvents::EEventType type) {

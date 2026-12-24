@@ -1,11 +1,13 @@
 #include "column_constraints.h"
 
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/scheme/protos/pathid.pb.h>
 #include <ydb/core/tx/replication/scheme_events/tx_event_objects.h>
 #include <ydb/public/api/protos/ydb_value.pb.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/is_in.h>
 
 namespace NKikimr::NReplication::NSchemeEvents {
 
@@ -122,6 +124,10 @@ THandleResult HandleApplyColumnBuild(const TTxEvent& txEvent) {
         if (!described) {
             return MakeNoDescriptionError(txEvent, *object);
         }
+        if (built.GetColumnName() == NTableIndex::NFulltext::RowIdColumn) {
+            handled.NotSupportedChanges.push_back("the row id column of a fulltext index is not published");
+            continue;
+        }
         if (built.has_default_from_expression()) {
             handled.NotSupportedChanges.push_back("generated columns are not published yet");
             continue;
@@ -130,10 +136,13 @@ THandleResult HandleApplyColumnBuild(const TTxEvent& txEvent) {
         constraint.SetName(built.GetColumnName());
         constraint.SetType(described->GetType());
         constraint.SetNotNull(built.GetNotNull());
-        if (built.has_default_from_literal()) {
-            *constraint.MutableDefaultFromLiteral() = built.default_from_literal();
-        } else if (built.has_default_from_sequence()) {
+        if (built.has_default_from_sequence()) {
             *constraint.MutableDefaultFromSequence() = MakeSequenceRef(built.default_from_sequence(), table);
+        } else if (built.has_default_from_literal()) {
+            *constraint.MutableDefaultFromLiteral() = built.default_from_literal();
+        }
+        if (!IsIn({"", "default"}, built.GetFamily())) {
+            handled.NotSupportedChanges.push_back("the family of a new column with a default is not published yet");
         }
     }
     if (changes.ColumnsSize() > 0) {

@@ -95,11 +95,47 @@ Y_UNIT_TEST_SUITE(TTableObjectEventsTest) {
         UNIT_ASSERT(droppedHandled.Events.empty());
     }
 
-    Y_UNIT_TEST(ShouldReportNotSupportedWhenChangefeedIsCreatedOnIndexTable) {
+    Y_UNIT_TEST(ShouldReportNotSupportedWhenChangefeedOfIndexTableIsCreatedAndDropped) {
+        // given
+        auto created = MakeCreateChangefeedTxEvent();
+        created.MutableObjects(1)->SetParentPathType(NKikimrSchemeOp::EPathTypeTableIndex);
+        created.MutableObjects(1)->ClearDescription();
+        auto dropped = MakeTxEvent(8, NKikimrSchemeOp::ESchemeOpDropCdcStream);
+        AddTable(dropped, NSchemeShard::TxDropCdcStreamAtTable)
+            .SetParentPathType(NKikimrSchemeOp::EPathTypeTableIndex);
+        AddStream(dropped, NSchemeShard::TxDropCdcStream);
+
+        // when
+        const auto createdHandled = HandleSuccessfully(created);
+        const auto droppedHandled = HandleSuccessfully(dropped);
+
+        // then
+        UNIT_ASSERT(createdHandled.Events.empty());
+        UNIT_ASSERT_VALUES_EQUAL(createdHandled.NotSupportedChanges.size(), 1u);
+        UNIT_ASSERT(droppedHandled.Events.empty());
+        UNIT_ASSERT_VALUES_EQUAL(droppedHandled.NotSupportedChanges.size(), 1u);
+    }
+
+    Y_UNIT_TEST(ShouldPublishNothingWhenChangefeedIsCreatedOnReplica) {
         // given
         auto txEvent = MakeCreateChangefeedTxEvent();
-        txEvent.MutableObjects(1)->SetParentPathType(NKikimrSchemeOp::EPathTypeTableIndex);
+        txEvent.MutableObjects(1)->SetIsServiceTable(true);
         txEvent.MutableObjects(1)->ClearDescription();
+        AddObject(
+            txEvent, 51, StreamPath + "/streamImpl", NKikimrSchemeOp::EPathTypePersQueueGroup,
+            NSchemeShard::TxCreatePQGroup).SetParentPathType(NKikimrSchemeOp::EPathTypeCdcStream);
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+    }
+
+    Y_UNIT_TEST(ShouldReportNotSupportedWhenIndexOfColumnTableIsRenamed) {
+        // given
+        auto txEvent = MakeTxEvent(7, NKikimrSchemeOp::ESchemeOpMoveIndex);
+        AddObject(txEvent, 42, TablePath, NKikimrSchemeOp::EPathTypeColumnTable, NSchemeShard::TxAlterColumnTable);
 
         // when
         const auto handled = HandleSuccessfully(txEvent);
@@ -215,7 +251,24 @@ Y_UNIT_TEST_SUITE(TTableObjectEventsTest) {
         // given
         auto txEvent = MakeTopicTxEvent(NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup, NSchemeShard::TxCreatePQGroup);
         txEvent.MutableObjects(0)->MutableDescription()->MutablePersQueueGroup()
-            ->MutablePQTabletConfig()->MutablePartitionConfig()->MutableMirrorFrom();
+            ->MutablePQTabletConfig()->SetReplicationSourceConsumer("replication");
+        auto dropped = MakeTxEvent(8, NKikimrSchemeOp::ESchemeOpDropPersQueueGroup);
+        AddObject(dropped, 70, TopicPath, NKikimrSchemeOp::EPathTypePersQueueGroup, NSchemeShard::TxDropPQGroup)
+            .SetIsServiceObject(true);
+
+        // when
+        const auto handled = HandleSuccessfully(txEvent);
+        const auto droppedHandled = HandleSuccessfully(dropped);
+
+        // then
+        UNIT_ASSERT(handled.Events.empty());
+        UNIT_ASSERT(droppedHandled.Events.empty());
+    }
+
+    Y_UNIT_TEST(ShouldPublishNothingWhenTopicKeepsSchemeEvents) {
+        // given
+        auto txEvent = MakeTopicTxEvent(NKikimrSchemeOp::ESchemeOpCreatePersQueueGroup, NSchemeShard::TxCreatePQGroup);
+        txEvent.MutableObjects(0)->SetPath("/Root/scheme_events_outbox");
 
         // when
         const auto handled = HandleSuccessfully(txEvent);

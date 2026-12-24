@@ -5,6 +5,8 @@
 
 namespace NKikimr::NReplication::NSchemeEvents {
 
+bool IsServiceIndex(const TString& name);
+
 NKikimrReplicationSchemeEvents::TEvent MakeIndexCreated(
     const NKikimrScheme::TTxEvent& txEvent,
     const NKikimrScheme::TTxEventObject& table,
