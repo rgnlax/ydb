@@ -11,6 +11,13 @@ namespace NKikimr::NDdlGateway {
 
 ui64 GetDdlTxId(const NKikimrDdlGateway::TEvForwardDdl& request);
 
+struct TDdlLocation {
+    TVector<TString> Directories;
+    TVector<TString> Objects;
+};
+
+TDdlLocation FindDdlLocation(const NKikimrDdlGateway::TEvForwardDdl& request);
+
 NKikimrDdlGateway::TDdlIntent MakeDdlIntent(
     const NKikimrDdlGateway::TEvForwardDdl& request,
     const NKikimrScheme::TTxEventPath& database);

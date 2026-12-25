@@ -1,10 +1,13 @@
 #include "tablet_impl.h"
 
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/domain.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/tx/ddl_gateway/journal/ddl_intent.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 
 #include <utility>
@@ -19,6 +22,7 @@ using TNavigate = NSchemeCache::TSchemeCacheNavigate;
 namespace {
 
 constexpr TDuration SearchRetryDelay = TDuration::Seconds(1);
+constexpr TDuration SearchTimeout = TDuration::Seconds(10);
 constexpr TStringBuf TopicName = "/scheme_events_gateway";
 
 bool IsRunningDatabase(const TNavigate::TEntry& entry) {
@@ -42,39 +46,80 @@ TDdlGateway::EJournalState TDdlGateway::GetJournalState(ui64 schemeShardId) cons
     return journal ? journal->State : EJournalState::Closed;
 }
 
-void TDdlGateway::HandleFindDatabases() {
-    SearchScheduled = false;
-    FindDatabases();
+std::optional<ui64> TDdlGateway::FindOpenJournal(const TString& database) const {
+    const auto journal = FindIf(SchemeShardIdToJournal, [&](const auto& item) {
+        return item.second.State == EJournalState::Open && item.second.Database.GetPath() == database;
+    });
+    return journal != SchemeShardIdToJournal.end() ? std::make_optional(journal->first) : std::nullopt;
 }
 
-void TDdlGateway::FindDatabases() {
-    if (SearchInFlight || SearchScheduled || DatabaseToSearch.empty()) {
-        return;
+TVector<TString> TDdlGateway::FindSearchedDatabases(const NKikimrDdlGateway::TEvForwardDdl& ddl) const {
+    if (DatabaseToSearch.empty()) {
+        return {};
     }
-    auto navigate = MakeHolder<TNavigate>();
+    const auto location = FindDdlLocation(ddl);
+    const bool isUnknown = location.Directories.empty() && location.Objects.empty();
+    const bool isRootDdl = ddl.GetSchemeShardId() == AppData()->DomainsInfo->GetDomain()->SchemeRoot;
+    const auto mayContainDdl = [&](const TString& database) {
+        if (SplitPath(database).size() == 1) {
+            return isRootDdl;
+        }
+        const TString prefix = database + "/";
+        return isUnknown
+            || AnyOf(location.Directories, [&](const TString& directory) {
+                return directory == database || directory.StartsWith(prefix);
+            })
+            || AnyOf(location.Objects, [&](const TString& object) {
+                return object.StartsWith(prefix) || (object == database && !isRootDdl);
+            });
+    };
+
+    TVector<TString> databases;
     for (const auto& [database, _] : DatabaseToSearch) {
-        auto& entry = navigate->ResultSet.emplace_back();
-        entry.Path = SplitPath(database);
-        entry.Operation = TNavigate::OpPath;
-        entry.RedirectRequired = false;
-        entry.SyncVersion = true;
+        if (mayContainDdl(database)) {
+            databases.push_back(database);
+        }
     }
-    ++StartedSearches;
-    SearchInFlight = true;
+    return databases;
+}
+
+void TDdlGateway::Handle(TEvDdlJournal::TEvRetrySearch::TPtr& ev) {
+    const auto* search = DatabaseToSearch.FindPtr(ev->Get()->Database);
+    if (search && search->IsRunning && search->Number == ev->Get()->SearchNumber) {
+        StartSearch(ev->Get()->Database);
+    }
+}
+
+void TDdlGateway::StartSearch(const TString& database) {
+    auto& search = DatabaseToSearch.at(database);
+    search.IsRunning = true;
+    search.Number = ++LastSearchNumber;
+
+    auto navigate = MakeHolder<TNavigate>();
+    navigate->Cookie = search.Number;
+    auto& entry = navigate->ResultSet.emplace_back();
+    entry.Path = SplitPath(database);
+    entry.Operation = TNavigate::OpPath;
+    entry.RedirectRequired = false;
+    entry.SyncVersion = true;
     Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()));
+    Schedule(SearchTimeout, new TEvDdlJournal::TEvRetrySearch(database, search.Number));
 }
 
 void TDdlGateway::Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const TActorContext& ctx) {
-    SearchInFlight = false;
-    bool isComplete = true;
-    for (const auto& entry : ev->Get()->Request->ResultSet) {
-        isComplete = ApplyDatabaseState(entry, ctx) && isComplete;
+    const auto& request = *ev->Get()->Request;
+    const auto& entry = request.ResultSet.at(0);
+    const TString database = CanonizePath(entry.Path);
+    const auto* startedSearch = DatabaseToSearch.FindPtr(database);
+    if (!startedSearch || startedSearch->Number != request.Cookie) {
+        return;
     }
-    if (isComplete) {
-        CompletedSearches = StartedSearches;
-    } else {
-        SearchScheduled = true;
-        Schedule(SearchRetryDelay, new TEvDdlJournal::TEvFindDatabases());
+
+    if (!ApplyDatabaseState(entry, ctx)) {
+        Schedule(SearchRetryDelay, new TEvDdlJournal::TEvRetrySearch(database, request.Cookie));
+    } else if (auto* search = DatabaseToSearch.FindPtr(database)) {
+        search->IsRunning = false;
+        search->CompletedNumber = request.Cookie;
     }
     ExecuteDelayedDdls();
 }
@@ -188,6 +233,7 @@ void TDdlGateway::CloseJournal(ui64 schemeShardId, const TActorContext& ctx) {
         {"database", journal.Database.GetPath()});
     StopRecording(schemeShardId, EJournalState::Closing);
     journal.WaitingRead = {};
+    CancelResync(schemeShardId);
     ExecuteCloseJournal(schemeShardId, CancelDdls(schemeShardId), ctx);
 }
 

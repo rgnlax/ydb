@@ -1,6 +1,7 @@
 #include "ddl_journal_events.h"
 #include "ddl_outcome.h"
 #include "ddl_recorder.h"
+#include "scheme_reader.h"
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/scheme/scheme_pathid.h>
@@ -33,30 +34,18 @@ namespace {
 using namespace NActors;
 using namespace NSchemeShard;
 using NReplication::NSchemeEvents::CallTablet;
-using NReplication::NSchemeEvents::TCallResult;
-using NReplication::NSchemeEvents::TError;
-
-using TReadObjectResult = TCallResult<std::optional<TDdlObject>>;
 
 constexpr TDuration RetryInitialDelay = TDuration::MilliSeconds(50);
 constexpr TDuration RetryMaxDelay = TDuration::Seconds(5);
 constexpr size_t ReadBeforeAttempts = 5;
 
-NKikimrSchemeOp::TDescribePath MakeDescribeRequest(const TString& path) {
-    auto request = MakeTxEventDescribeRequest(TPathId());
-    request.ClearSchemeshardId();
-    request.ClearPathId();
-    request.SetPath(path);
-    return request;
-}
-
-NKikimrSchemeOp::TDescribePath MakeDescribeRequest(const NKikimrDdlGateway::TDdlTarget& target) {
+NKikimrSchemeOp::TDescribePath MakeTargetDescribeRequest(const NKikimrDdlGateway::TDdlTarget& target) {
     return target.HasPath()
         ? MakeDescribeRequest(target.GetPath())
         : MakeTxEventDescribeRequest(TPathId::FromProto(target.GetPathId()));
 }
 
-bool MayDdlBeApplied(IEventHandle& reply) {
+bool MayDdlBeApplied(IEventHandle& reply, ui64 txId) {
     switch (reply.GetTypeRewrite()) {
         case TEvSchemeShard::TEvModifySchemeTransactionResult::EventType: {
             const auto status = reply.Get<TEvSchemeShard::TEvModifySchemeTransactionResult>()->Record.GetStatus();
@@ -69,6 +58,10 @@ bool MayDdlBeApplied(IEventHandle& reply) {
         }
         case TEvSetColumnConstraint::TEvCreateResponse::EventType:
             return reply.Get<TEvSetColumnConstraint::TEvCreateResponse>()->Record.GetStatus() == Ydb::StatusIds::SUCCESS;
+        case TEvImport::TEvCreateImportResponse::EventType: {
+            const auto& import = reply.Get<TEvImport::TEvCreateImportResponse>()->Record.GetResponse().GetEntry();
+            return import.GetStatus() == Ydb::StatusIds::SUCCESS && import.GetId() == txId;
+        }
         default:
             return true;
     }
@@ -158,7 +151,8 @@ private:
             txEvents = co_await CollectTxEvents();
         }
 
-        Send(Gateway, new TEvDdlJournal::TEvDdlFinished(TxId, std::move(txEvents)));
+        const bool needsResync = mayBeApplied && Intent.GetNeedsResync();
+        Send(Gateway, new TEvDdlJournal::TEvDdlFinished(TxId, std::move(txEvents), needsResync));
         PassAway();
     }
 
@@ -178,7 +172,7 @@ private:
         Forwarder = {};
 
         IsReplied = true;
-        const bool mayBeApplied = MayDdlBeApplied(*Reply);
+        const bool mayBeApplied = MayDdlBeApplied(*Reply, TxId);
         Forward(Reply, sender);
         if (Intent.GetIsLongOperation()) {
             Send(Gateway, new TEvDdlJournal::TEvDdlAccepted(TxId));
@@ -189,7 +183,7 @@ private:
     async<bool> ReadObjectsBefore() {
         for (auto& change : *Intent.MutableChanges()) {
             for (auto& target : *change.MutableTargets()) {
-                auto result = co_await ReadObjectBefore(MakeDescribeRequest(target));
+                auto result = co_await ReadObjectBefore(MakeTargetDescribeRequest(target));
                 auto* object = std::get_if<std::optional<TDdlObject>>(&result);
                 if (!object) {
                     LogReadFailure(result);
@@ -202,6 +196,7 @@ private:
                         co_return false;
                     }
                     *target.MutableObjectBefore() = std::move((*object)->Object);
+                    target.SetCreateTxIdBefore((*object)->CreateTxId);
                     for (auto& child : (*object)->Children) {
                         *target.AddChildrenBefore() = std::move(child);
                     }
@@ -234,7 +229,7 @@ private:
     async<TReadObjectResult> ReadObjectBefore(NKikimrSchemeOp::TDescribePath request) {
         TBackoff backoff(RetryInitialDelay, RetryMaxDelay);
         for (size_t attempt = 1;; ++attempt) {
-            auto result = co_await ReadObject(request);
+            auto result = co_await ReadDdlObject(Intent.GetSchemeShardId(), request);
             if (std::holds_alternative<std::optional<TDdlObject>>(result) || attempt == ReadBeforeAttempts) {
                 co_return result;
             }
@@ -261,7 +256,7 @@ private:
         for (auto& change : *Intent.MutableChanges()) {
             TVector<std::optional<TDdlObject>> objectsAfter;
             for (const auto& target : change.GetTargets()) {
-                objectsAfter.push_back(co_await ReadObjectAfter(MakeDescribeRequest(target)));
+                objectsAfter.push_back(co_await ReadObjectAfter(MakeTargetDescribeRequest(target)));
             }
             co_await CorrectDatabase(change, objectsAfter);
             auto createdDirectories = co_await ReadCreatedDirectories(
@@ -344,7 +339,7 @@ private:
     async<std::optional<TDdlObject>> ReadObjectAfter(NKikimrSchemeOp::TDescribePath request) {
         TBackoff backoff(RetryInitialDelay, RetryMaxDelay);
         for (;;) {
-            auto result = co_await ReadObject(request);
+            auto result = co_await ReadDdlObject(Intent.GetSchemeShardId(), request);
             if (auto* object = std::get_if<std::optional<TDdlObject>>(&result)) {
                 co_return std::move(*object);
             }
@@ -353,50 +348,11 @@ private:
         }
     }
 
-    async<TReadObjectResult> ReadObject(NKikimrSchemeOp::TDescribePath request) {
-        auto result = co_await DescribeObject(std::move(request));
-        auto* object = std::get_if<std::optional<TDdlObject>>(&result);
-        if (!object || !*object || !(*object)->Object.HasSourcePath()) {
-            co_return result;
-        }
-
-        auto sourceResult = co_await DescribeObject(MakeDescribeRequest((*object)->Object.GetSourcePath()));
-        const auto* source = std::get_if<std::optional<TDdlObject>>(&sourceResult);
-        if (!source) {
-            co_return sourceResult;
-        }
-        if (*source) {
-            *(*object)->Object.MutableSourcePathId() = (*source)->Object.GetPathId();
-        }
-        co_return result;
-    }
-
-    async<TReadObjectResult> DescribeObject(NKikimrSchemeOp::TDescribePath request) {
-        auto result = co_await CallTablet<TEvSchemeShard::TEvDescribeSchemeResult>(
-            Intent.GetSchemeShardId(),
-            MakeHolder<TEvSchemeShard::TEvDescribeScheme>(request));
-        auto* reply = std::get_if<TEvSchemeShard::TEvDescribeSchemeResult::TPtr>(&result);
-        if (!reply) {
-            co_return TError{Ydb::StatusIds::UNAVAILABLE, "SchemeShard is unavailable"};
-        }
-
-        const auto& record = (*reply)->Get()->GetRecord();
-        switch (record.GetStatus()) {
-            case NKikimrScheme::StatusSuccess:
-                co_return std::optional<TDdlObject>(ParseDdlObject(record));
-            case NKikimrScheme::StatusPathDoesNotExist:
-                co_return std::optional<TDdlObject>();
-            default:
-                co_return TError{Ydb::StatusIds::UNAVAILABLE, record.GetReason()};
-        }
-    }
-
     void LogReadFailure(const TReadObjectResult& result) const {
-        const auto* error = std::get_if<TError>(&result);
         YDB_LOG_WARN("DdlGateway cannot read an object of a DDL",
             {"txId", TxId},
             {"schemeShardId", Intent.GetSchemeShardId()},
-            {"reason", error ? error->Message : TString()});
+            {"reason", GetErrorMessage(result)});
     }
 
     void PassAway() override {

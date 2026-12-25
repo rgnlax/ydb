@@ -1,4 +1,5 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/import.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/ddl_gateway/journal/ddl_intent.h>
 #include <ydb/core/tx/replication/scheme_events/operation_rules.h>
@@ -138,6 +139,40 @@ NKikimrSchemeOp::TModifyScheme MakePublishedDdl(NKikimrSchemeOp::EOperationType 
 }
 
 Y_UNIT_TEST_SUITE(TDdlIntentTest) {
+    Y_UNIT_TEST(ShouldFindLocationOfEveryNamedObject) {
+        // given
+        auto moveTable = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpMoveTable);
+        moveTable.ClearWorkingDir();
+        moveTable.MutableMoveTable()->SetSrcPath("/Root/shop/draft");
+        moveTable.MutableMoveTable()->SetDstPath("/Root/archive/orders");
+        NKikimrDdlGateway::TEvForwardDdl import;
+        import.MutableCreateImport()->SetDatabaseName("/Root/shop");
+
+        // when
+        const auto moveLocation = FindDdlLocation(MakeRequest({moveTable}));
+        const auto importLocation = FindDdlLocation(import);
+
+        // then
+        const TVector<TString> movedTables = {"/Root/shop/draft", "/Root/archive/orders"};
+        UNIT_ASSERT_VALUES_EQUAL(moveLocation.Objects, movedTables);
+        UNIT_ASSERT(moveLocation.Directories.empty());
+        UNIT_ASSERT_VALUES_EQUAL(importLocation.Directories, TVector<TString>{"/Root/shop"});
+    }
+
+    Y_UNIT_TEST(ShouldNotFindLocationWhenObjectIsGivenById) {
+        // given
+        auto dropTable = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpDropTable);
+        dropTable.ClearWorkingDir();
+        dropTable.MutableDrop()->SetId(42);
+
+        // when
+        const auto location = FindDdlLocation(MakeRequest({dropTable}));
+
+        // then
+        UNIT_ASSERT(location.Directories.empty());
+        UNIT_ASSERT(location.Objects.empty());
+    }
+
     Y_UNIT_TEST(ShouldFindPathWhenTableIsCreated) {
         // given
         auto modifyScheme = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpCreateIndexedTable);
@@ -246,6 +281,36 @@ Y_UNIT_TEST_SUITE(TDdlIntentTest) {
         UNIT_ASSERT_VALUES_EQUAL(modifyScheme.GetMoveIndex().GetSrcPath(), "__ydb_rebuild_560");
         UNIT_ASSERT_VALUES_EQUAL(modifyScheme.GetMoveIndex().GetDstPath(), "by_name");
         UNIT_ASSERT_VALUES_EQUAL(GetExclusivePaths(intent), TVector<TString>{"/Root/orders"});
+    }
+
+    Y_UNIT_TEST(ShouldNeedResyncWhenBackupCollectionIsRestored) {
+        // given
+        auto restore = MakeModifyScheme(NKikimrSchemeOp::ESchemeOpRestoreBackupCollection);
+        restore.MutableRestoreBackupCollection()->SetName("nightly");
+
+        // when
+        const auto restoreIntent = MakeDdlIntent(MakeRequest({restore}), MakeDatabase());
+        const auto tableIntent = MakeDdlIntent(
+            MakeRequest({MakePublishedDdl(NKikimrSchemeOp::ESchemeOpCreateTable)}), MakeDatabase());
+
+        // then
+        UNIT_ASSERT(restoreIntent.GetNeedsResync());
+        UNIT_ASSERT(!tableIntent.GetNeedsResync());
+    }
+
+    Y_UNIT_TEST(ShouldNeedResyncWhenTablesAreImported) {
+        // given
+        NKikimrDdlGateway::TEvForwardDdl request;
+        request.SetSchemeShardId(SchemeShardId);
+        request.MutableCreateImport()->SetTxId(TxId);
+
+        // when
+        const auto intent = MakeDdlIntent(request, MakeDatabase());
+
+        // then
+        UNIT_ASSERT(intent.GetNeedsResync());
+        UNIT_ASSERT(intent.GetIsLongOperation());
+        UNIT_ASSERT_VALUES_EQUAL(intent.ChangesSize(), 0u);
     }
 
     Y_UNIT_TEST(ShouldKeepColumnWhenItIsAddedWithDefault) {

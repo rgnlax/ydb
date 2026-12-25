@@ -15,6 +15,7 @@ PEERDIR(
     ydb/core/tx/replication/controller
     ydb/core/tx/replication/ut_helpers
     ydb/core/tx/schemeshard/ut_helpers
+    ydb/core/wrappers/ut_helpers
     ydb/library/aws_init
     ydb/public/sdk/cpp/src/client/import
     ydb/public/sdk/cpp/src/client/query

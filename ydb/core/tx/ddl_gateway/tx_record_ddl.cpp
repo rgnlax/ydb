@@ -58,7 +58,14 @@ public:
                 txEventLog.RegisterTxEvent(txEvent, settings);
             }
         }
+        if (Event->Get()->NeedsResync) {
+            txEventLog.Activate();
+            txEventLog.SkipTxEvent();
+        }
         Self->JournalRepository.SaveLogChanges(db, SchemeShardId, txEventLog);
+        if (auto* recorder = Self->TxIdToRecorder.FindPtr(Event->Get()->TxId)) {
+            recorder->IsRecorded = true;
+        }
         return true;
     }
 
@@ -75,7 +82,12 @@ private:
 };
 
 void TDdlGateway::Handle(TEvDdlJournal::TEvSaveIntent::TPtr& ev, const TActorContext& ctx) {
-    if (TxIdToRecorder.contains(ev->Get()->TxId)) {
+    if (auto* recorder = TxIdToRecorder.FindPtr(ev->Get()->TxId)) {
+        recorder->SavedIntent = ev->Get()->Intent;
+        auto& journal = SchemeShardIdToJournal[recorder->SchemeShardId];
+        if (journal.Resync && !journal.Resync->List) {
+            journal.Resync->OverlappingDdls.push_back(recorder->SavedIntent);
+        }
         Execute(new TTxSaveIntent(this, std::move(ev)), ctx);
     }
 }

@@ -7,6 +7,7 @@
 #include <ydb/core/tx/ddl_gateway/journal/ddl_queue.h>
 #include <ydb/core/tx/ddl_gateway/journal/journal_controls.h>
 #include <ydb/core/tx/ddl_gateway/journal/journal_repository.h>
+#include <ydb/core/tx/ddl_gateway/journal/resync_list.h>
 #include <ydb/core/tx/ddl_gateway/journal/schema.h>
 #include <ydb/core/tx/ddl_gateway/public/events.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
@@ -16,6 +17,9 @@
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
+
+#include <memory>
+#include <optional>
 
 namespace NKikimr::NDdlGateway {
 
@@ -30,6 +34,8 @@ public:
 
 private:
     using TEvReadTxEvents = NSchemeShard::TEvSchemeShard::TEvReadTxEvents;
+    using TEvStartTxEventResync = NSchemeShard::TEvSchemeShard::TEvStartTxEventResync;
+    using TEvReadResyncTxEvents = NSchemeShard::TEvSchemeShard::TEvReadResyncTxEvents;
 
     class TTxInitSchema;
     class TTxInit;
@@ -39,6 +45,7 @@ private:
     class TTxFinishDdl;
     class TTxReadTxEvents;
     class TTxDeleteStaleTxEvents;
+    class TTxStartResync;
 
     enum class EJournalState {
         Closed,
@@ -48,6 +55,15 @@ private:
         Cleaning,
     };
 
+    struct TResync {
+        ui64 SeqNo = 0;
+        ui64 NextSeqNo = 0;
+        TEvStartTxEventResync::TPtr Request;
+        NActors::TActorId Lister;
+        TVector<NKikimrDdlGateway::TDdlIntent> OverlappingDdls;
+        std::shared_ptr<const TResyncList> List;
+    };
+
     struct TJournal {
         NKikimrScheme::TTxEventPath Database;
         NSchemeShard::TTxEventLog TxEventLog;
@@ -55,20 +71,26 @@ private:
         bool CleanupInFlight = false;
         NActors::TActorId SchemeEventsSender;
         TEvReadTxEvents::TPtr WaitingRead;
+        std::optional<TResync> Resync;
     };
 
     struct TDatabaseSearch {
+        ui64 Number = 0;
+        ui64 CompletedNumber = 0;
+        bool IsRunning = false;
         bool IsFailureLogged = false;
     };
 
     struct TDelayedDdl {
         TEvDdlGateway::TEvForwardDdl::TPtr Request;
-        ui64 SearchNumber = 0;
+        ui64 PreviousSearchNumber = 0;
     };
 
     struct TRecorder {
         ui64 SchemeShardId = 0;
         NActors::TActorId ActorId;
+        NKikimrDdlGateway::TDdlIntent SavedIntent;
+        bool IsRecorded = false;
     };
 
     struct TWaitingDdl {
@@ -89,19 +111,24 @@ private:
     void Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev);
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(TEvTxProxySchemeCache::TEvWatchNotifyDeleted::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvDdlJournal::TEvRetrySearch::TPtr& ev);
     void Handle(TEvDdlJournal::TEvSaveIntent::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(TEvDdlJournal::TEvDdlAccepted::TPtr& ev);
     void Handle(TEvDdlJournal::TEvDdlFinished::TPtr& ev, const NActors::TActorContext& ctx);
     void Handle(TEvDdlJournal::TEvWaitingDdlExpired::TPtr& ev);
     void Handle(TEvDdlJournal::TEvDelayedDdlExpired::TPtr& ev);
     void Handle(TEvReadTxEvents::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvStartTxEventResync::TPtr& ev, const NActors::TActorContext& ctx);
+    void Handle(TEvReadResyncTxEvents::TPtr& ev);
+    void Handle(TEvDdlJournal::TEvResyncListed::TPtr& ev);
 
     void StartWork(THashMap<ui64, NKikimrDdlGateway::TDdlIntent> interruptedIntents, const NActors::TActorContext& ctx);
     void StopWork();
 
     EJournalState GetJournalState(ui64 schemeShardId) const;
-    void HandleFindDatabases();
-    void FindDatabases();
+    std::optional<ui64> FindOpenJournal(const TString& database) const;
+    void StartSearch(const TString& database);
+    TVector<TString> FindSearchedDatabases(const NKikimrDdlGateway::TEvForwardDdl& ddl) const;
     bool ApplyDatabaseState(
         const NSchemeCache::TSchemeCacheNavigate::TEntry& entry,
         const NActors::TActorContext& ctx);
@@ -121,8 +148,12 @@ private:
     void DeleteCleanJournal(NIceDb::TNiceDb& db, ui64 schemeShardId);
     TVector<ui64> CancelDdls(ui64 schemeShardId);
 
-    bool TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 searchNumber);
+    bool TryExecuteDdl(TEvDdlGateway::TEvForwardDdl::TPtr& ev, ui64 previousSearchNumber);
     void ExecuteDelayedDdls();
+
+    void CancelResync(ui64 schemeShardId);
+    TVector<NKikimrDdlGateway::TDdlIntent> GetRunningDdls(ui64 schemeShardId) const;
+
     void ForwardDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev);
     void RecordDdl(TEvDdlGateway::TEvForwardDdl::TPtr ev);
     void StartRecorder(ui64 txId);
@@ -143,10 +174,7 @@ private:
 
     THashMap<ui64, TJournal> SchemeShardIdToJournal;
     TMap<TString, TDatabaseSearch> DatabaseToSearch;
-    ui64 StartedSearches = 0;
-    ui64 CompletedSearches = 0;
-    bool SearchInFlight = false;
-    bool SearchScheduled = false;
+    ui64 LastSearchNumber = 0;
     TMap<ui64, TDelayedDdl> DelayedDdls;
     ui64 LastDelayedDdlId = 0;
 

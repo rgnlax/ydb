@@ -33,6 +33,10 @@ bool IsInternalOperation(const TModifyScheme& modifyScheme) {
     }
 }
 
+bool CreatesUnnamedObjects(const TModifyScheme& modifyScheme) {
+    return modifyScheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpRestoreBackupCollection;
+}
+
 bool HasRelativeAuditPath(NKikimrSchemeOp::EOperationType operationType) {
     switch (operationType) {
         case NKikimrSchemeOp::ESchemeOpCreateResourcePool:
@@ -209,13 +213,35 @@ ui64 GetDdlTxId(const TEvForwardDdl& request) {
     }
 }
 
+TDdlLocation FindDdlLocation(const TEvForwardDdl& request) {
+    TDdlLocation location;
+    if (request.HasCreateImport()) {
+        location.Directories.push_back(CanonizePath(request.GetCreateImport().GetDatabaseName()));
+    }
+    for (const auto& modifyScheme : GetModifySchemes(request)) {
+        if (!modifyScheme.GetWorkingDir().empty()) {
+            location.Directories.push_back(CanonizePath(modifyScheme.GetWorkingDir()));
+        }
+        for (const auto& target : FindTargets(request.GetSchemeShardId(), modifyScheme)) {
+            if (target.HasPath()) {
+                location.Objects.push_back(target.GetPath());
+            }
+        }
+    }
+    return location;
+}
+
 TDdlIntent MakeDdlIntent(const TEvForwardDdl& request, const NKikimrScheme::TTxEventPath& database) {
     TDdlIntent intent;
     intent.SetSchemeShardId(request.GetSchemeShardId());
     intent.SetIsLongOperation(!request.HasModifyScheme());
+    intent.SetNeedsResync(request.HasCreateImport());
     for (auto& modifyScheme : GetModifySchemes(request)) {
         if (IsInternalOperation(modifyScheme)) {
             continue;
+        }
+        if (CreatesUnnamedObjects(modifyScheme)) {
+            intent.SetNeedsResync(true);
         }
         auto& change = *intent.AddChanges();
         for (auto& target : FindTargets(request.GetSchemeShardId(), modifyScheme)) {
