@@ -7,6 +7,8 @@
 #include <util/generic/hash.h>
 #include <util/string/builder.h>
 
+#include <optional>
+
 namespace NKikimr::NReplication::NSchemeEvents {
 
 namespace {
@@ -26,12 +28,25 @@ THashMap<TString, size_t> IndexObjects(const TTxEvent& txEvent) {
     return objectIndexes;
 }
 
+std::optional<size_t> FindObjectIndex(const THashMap<TString, size_t>& objectIndexes, const TEvent& event) {
+    switch (event.GetEntity().GetType()) {
+        case NKikimrReplicationSchemeEvents::ENTITY_TYPE_DATABASE:
+        case NKikimrReplicationSchemeEvents::ENTITY_TYPE_USER:
+        case NKikimrReplicationSchemeEvents::ENTITY_TYPE_GROUP:
+            return 0;
+        default: {
+            const auto* objectIndex = objectIndexes.FindPtr(event.GetEntity().GetId());
+            return objectIndex ? std::make_optional(*objectIndex) : std::nullopt;
+        }
+    }
+}
+
 TError MakeNumberingError(const TTxEvent& txEvent, const TEvent& event, TStringBuf reason) {
     return {
         Ydb::StatusIds::INTERNAL_ERROR,
         TStringBuilder() << "Tx event " << txEvent.GetSeqNo() << " " << reason << " "
                          << NKikimrReplicationSchemeEvents::EEventType_Name(event.GetEventType())
-                         << " of " << event.GetEntity().GetPath(),
+                         << " of " << event.GetEntity().GetId() << " " << event.GetEntity().GetPath(),
     };
 }
 
@@ -45,6 +60,10 @@ ui64 MakeEventSeqNo(
     return (txEventSeqNo * NSchemeShard::MaxObjectsPerSeqNo + objectIndex) * MaxEventTypes + static_cast<ui64>(eventType);
 }
 
+ui64 GetTxEventSeqNo(ui64 eventSeqNo) {
+    return eventSeqNo / MaxEventTypes / NSchemeShard::MaxObjectsPerSeqNo;
+}
+
 TNumberEventsResult NumberEvents(
     const TTxEvent& txEvent,
     TVector<TEvent> events,
@@ -53,7 +72,7 @@ TNumberEventsResult NumberEvents(
     const auto objectIndexes = IndexObjects(txEvent);
     TVector<TNumberedEvent> numbered;
     for (auto& event : events) {
-        const auto* objectIndex = objectIndexes.FindPtr(event.GetEntity().GetId());
+        const auto objectIndex = FindObjectIndex(objectIndexes, event);
         if (!objectIndex || *objectIndex >= NSchemeShard::MaxObjectsPerSeqNo) {
             return MakeNumberingError(txEvent, event, "has no object for");
         }

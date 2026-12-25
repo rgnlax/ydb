@@ -50,7 +50,8 @@ public:
         co_return co_await Batches.WaitForNext();
     }
 
-    NActors::async<TStartResyncResult> StartResync() const override {
+    NActors::async<TStartResyncResult> StartResync(ui64 minSeqNo) const override {
+        MinSeqNos.push_back(minSeqNo);
         co_return co_await StartedResyncs.WaitForNext();
     }
 
@@ -61,6 +62,7 @@ public:
 
     mutable TVector<ui64> ConfirmedSeqNos;
     mutable TVector<bool> ResyncCompletedFlags;
+    mutable TVector<ui64> MinSeqNos;
     mutable TVector<std::pair<ui64, ui64>> ResyncReads;
     mutable TResultQueue<TReadTxEventsResult> Batches;
     mutable TResultQueue<TStartResyncResult> StartedResyncs;
@@ -81,6 +83,12 @@ public:
         co_return co_await Results.WaitForNext();
     }
 
+    NActors::async<TLastEventResult> FindLastEvent(TDuration) const override {
+        co_return TLastTopicEvent{LastSeqNo, LastWrittenAt};
+    }
+
+    ui64 LastSeqNo = 0;
+    TInstant LastWrittenAt = TInstant::Seconds(60);
     mutable TVector<TWrite> Writes;
     mutable TResultQueue<TWriteResult> Results;
 };

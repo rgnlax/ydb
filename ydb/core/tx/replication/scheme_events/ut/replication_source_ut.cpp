@@ -301,6 +301,84 @@ Y_UNIT_TEST_SUITE_F(TReplicationSourceTest, TReplicationSourceFixture) {
         UNIT_ASSERT(SchemeShard->ResyncCompletedFlags[1]);
     }
 
+    Y_UNIT_TEST(ShouldPublishAllObjectsWithGreaterSeqNosWhenLogIsBehindTopic) {
+        // given
+        TopicWriter->LastSeqNo = MakeEventSeqNo(56, 3, NKikimrReplicationSchemeEvents::TABLE_DROPPED);
+        auto stale = MakeBatch({MakeDropPoolTxEvent(7)});
+        stale.SetEndSeqNo(8);
+        SchemeShard->Batches.Push(stale);
+        SchemeShard->StartedResyncs.Push(MakeResyncStarted(57));
+        auto batch = MakeResyncBatch({MakeCreatePoolTxEvent(0)}, 1);
+        batch.SetFinished(true);
+        SchemeShard->ResyncBatches.Push(batch);
+        PushSuccessfulWrites(3);
+
+        // when
+        StartReplicationSource();
+        WaitForReads(2);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->MinSeqNos.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->MinSeqNos[0], 57u);
+        UNIT_ASSERT_VALUES_EQUAL(TopicWriter->Writes.size(), 3u);
+        UNIT_ASSERT(TopicWriter->Writes[0].Event.HasResyncStarted());
+        UNIT_ASSERT_GT(TopicWriter->Writes[0].SeqNo, TopicWriter->LastSeqNo);
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[1], 57u);
+    }
+
+    Y_UNIT_TEST(ShouldPublishAllObjectsWhenNewRecordsReuseSeqNosOfTopic) {
+        // given
+        TopicWriter->LastSeqNo = MakeEventSeqNo(100, 0, NKikimrReplicationSchemeEvents::RESOURCE_POOL_DROPPED);
+        auto repeated = MakeBatch({MakeDropPoolTxEvent(89)});
+        repeated.SetEndSeqNo(102);
+        auto reused = MakeDropPoolTxEvent(100);
+        reused.SetCreatedAtUs((TopicWriter->LastWrittenAt + TDuration::Minutes(5)).MicroSeconds());
+        auto next = MakeDropPoolTxEvent(101);
+        next.SetCreatedAtUs(reused.GetCreatedAtUs());
+        auto changed = MakeBatch({reused, next});
+        changed.SetEndSeqNo(102);
+        SchemeShard->Batches.Push(repeated);
+        SchemeShard->Batches.Push(changed);
+        SchemeShard->StartedResyncs.Push(MakeResyncStarted(102));
+        auto objects = MakeResyncBatch({MakeCreatePoolTxEvent(0)}, 1);
+        objects.SetFinished(true);
+        SchemeShard->ResyncBatches.Push(objects);
+        PushSuccessfulWrites(4);
+
+        // when
+        StartReplicationSource();
+        WaitForReads(3);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->MinSeqNos.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->MinSeqNos[0], 101u);
+        UNIT_ASSERT_VALUES_EQUAL(TopicWriter->Writes.size(), 4u);
+        UNIT_ASSERT(TopicWriter->Writes[0].Event.HasResourcePoolDropped());
+        UNIT_ASSERT(TopicWriter->Writes[1].Event.HasResyncStarted());
+        UNIT_ASSERT(TopicWriter->Writes[2].Event.HasResourcePoolUpserted());
+        UNIT_ASSERT(TopicWriter->Writes[3].Event.HasResyncFinished());
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[2], 102u);
+    }
+
+    Y_UNIT_TEST(ShouldContinueWhenTopicHasEventsOfUnconfirmedRecords) {
+        // given
+        TopicWriter->LastSeqNo = MakeEventSeqNo(7, 0, NKikimrReplicationSchemeEvents::RESOURCE_POOL_DROPPED);
+        auto txEvent = MakeDropPoolTxEvent(7);
+        txEvent.SetCreatedAtUs((TopicWriter->LastWrittenAt + TDuration::MilliSeconds(500)).MicroSeconds());
+        auto batch = MakeBatch({txEvent});
+        batch.SetEndSeqNo(8);
+        SchemeShard->Batches.Push(batch);
+        PushSuccessfulWrites(1);
+
+        // when
+        StartReplicationSource();
+        WaitForReads(2);
+
+        // then
+        UNIT_ASSERT(SchemeShard->MinSeqNos.empty());
+        UNIT_ASSERT_VALUES_EQUAL(SchemeShard->ConfirmedSeqNos[1], 7u);
+    }
+
     Y_UNIT_TEST(ShouldPublishTableBeforeItsDefaultsWhenResyncIsRequired) {
         // given
         SchemeShard->Batches.Push(MakeResyncRequired());

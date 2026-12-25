@@ -4,6 +4,7 @@
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/directory.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/permissions.h>
 
 #include <util/generic/algorithm.h>
 #include <util/string/builder.h>
@@ -71,6 +72,7 @@ THandleResult HandleTxEvent(const NKikimrScheme::TTxEvent& txEvent) {
         for (auto& event : MakeCreatedDirectories(txEvent)) {
             handled->Events.push_back(std::move(event));
         }
+        AddPermissionsOfCreatedObjects(txEvent, *handled);
     }
     return result;
 }

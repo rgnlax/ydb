@@ -12,6 +12,8 @@ SRCS(
     handlers/external_data_source.cpp
     handlers/external_table.cpp
     handlers/index.cpp
+    handlers/login.cpp
+    handlers/permissions.cpp
     handlers/replication.cpp
     handlers/resource_pool.cpp
     handlers/secret.cpp
@@ -46,6 +48,7 @@ PEERDIR(
     ydb/core/tx/schemeshard
     ydb/core/tx/schemeshard/generated
     ydb/core/util
+    ydb/library/aclib/protos/acl
     ydb/library/actors/async
     ydb/library/actors/core
     ydb/library/services

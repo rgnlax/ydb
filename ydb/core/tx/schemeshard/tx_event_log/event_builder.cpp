@@ -5,17 +5,21 @@
 
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
+#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path.h>
 #include <ydb/core/tx/schemeshard/schemeshard_path_describer.h>
 #include <ydb/core/tx/schemeshard/schemeshard_tx_infly.h>
+#include <ydb/library/login/login.h>
+#include <ydb/library/login/protos/login.pb.h>
 
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/ylimits.h>
 
 #include <algorithm>
+#include <iterator>
 #include <optional>
 #include <utility>
 
@@ -94,6 +98,8 @@ NKikimrScheme::TTxEventObject BuildObject(
     object.SetPathType(path.Base()->PathType);
     if (path.Base()->DropTxId == InvalidTxId) {
         object.SetVersion(schemeShard.GetPathVersion(path).GetGeneralVersion());
+        object.SetOwner(path.Base()->Owner);
+        object.SetACL(path.Base()->ACL);
     }
     if (const auto* parent = schemeShard.PathsById.FindPtr(path.Base()->ParentPathId); parent && !path.Base()->IsRoot()) {
         object.SetParentPathType((*parent)->PathType);
@@ -119,6 +125,20 @@ NKikimrScheme::TTxEventObject BuildObject(
         object.SetIndexType(*indexType);
     }
     return object;
+}
+
+TPathId FindTargetDoneAtPropose(const NKikimrSchemeOp::TModifyScheme& modifyScheme, TSchemeShard& schemeShard) {
+    switch (modifyScheme.GetOperationType()) {
+        case NKikimrSchemeOp::ESchemeOpModifyACL: {
+            const auto path = TPath::Resolve(modifyScheme.GetWorkingDir(), &schemeShard)
+                .Dive(modifyScheme.GetModifyACL().GetName());
+            return path.IsResolved() ? path.Base()->PathId : InvalidPathId;
+        }
+        case NKikimrSchemeOp::ESchemeOpAlterLogin:
+            return schemeShard.GetCurrentSubDomainPathId();
+        default:
+            return InvalidPathId;
+    }
 }
 
 bool DependsOnOtherObjects(NKikimrSchemeOp::EPathType pathType) {
@@ -150,7 +170,9 @@ TVector<TPathId> ListCreatedPaths(const TSchemeShard& schemeShard) {
         if (!isRoot && (path->IsDomainRoot() || path->Dropped() || !path->IsCreateFinished())) {
             continue;
         }
-        if (!isRoot && FindCreateOperation(path->PathType) && !schemeShard.Operations.contains(path->CreateTxId)) {
+        const bool isCreated = FindCreateOperation(path->PathType)
+            && !schemeShard.Operations.contains(path->CreateTxId);
+        if (isRoot || isCreated) {
             listed.push_back(pathId);
         }
         if (!isRoot && !HasListedChildren(*path)) {
@@ -242,6 +264,7 @@ bool AddDescriptions(
     for (auto& object : *event.MutableObjects()) {
         const auto pathId = TPathId::FromProto(object.GetPathId());
         if (object.GetIsServiceTable()
+            || object.GetTxType() == static_cast<ui32>(TxInvalid)
             || schemeShard.PathsById.at(pathId)->DropTxId != InvalidTxId
             || IsInsideAnyOf(pathId, containers, schemeShard)
             || !describedPathIds.insert(pathId).second)
@@ -264,6 +287,20 @@ bool AddDescriptions(
     return true;
 }
 
+NKikimrScheme::TTxEvent MakeResyncTxEvent(
+    NKikimrSchemeOp::EOperationType operationType,
+    TPathId pathId,
+    TSchemeShard& schemeShard,
+    const TActorContext& ctx)
+{
+    NKikimrScheme::TTxEvent event;
+    event.SetCreatedAtUs(ctx.Now().MicroSeconds());
+    event.SetOperationType(static_cast<ui32>(operationType));
+    event.MutableModifyScheme()->SetOperationType(operationType);
+    *event.MutableDatabase() = BuildDatabase(pathId, schemeShard);
+    return event;
+}
+
 }
 
 NKikimrScheme::TTxEventRequest BuildTxEventRequest(
@@ -279,6 +316,9 @@ NKikimrScheme::TTxEventRequest BuildTxEventRequest(
     *request.MutableModifyScheme() = modifyScheme;
     for (const auto& field : ClearTxEventSecrets(*request.MutableModifyScheme())) {
         request.AddClearedFields(field);
+    }
+    if (const auto pathId = FindTargetDoneAtPropose(modifyScheme, schemeShard); pathId != InvalidPathId) {
+        pathId.ToProto(request.MutableTargetPathId());
     }
     for (const auto partId : partIds) {
         request.AddPartIds(partId);
@@ -347,12 +387,19 @@ std::optional<NKikimrScheme::TTxEvent> BuildTxEvent(
             object.SetIndexType(*droppedType);
         }
     }
+    if (request.HasTargetPathId()) {
+        const auto pathId = TPathId::FromProto(request.GetTargetPathId());
+        const auto* path = schemeShard.PathsById.FindPtr(pathId);
+        if (path && !(*path)->Dropped()) {
+            *event.AddObjects() = BuildObject(TxInvalid, pathId, InvalidPathId, schemeShard);
+        }
+    }
 
     if (event.ObjectsSize() > 0) {
         *event.MutableDatabase() = BuildDatabase(
             TPathId::FromProto(event.GetObjects(0).GetPathId()), schemeShard);
     }
-    if (IsOperationAborted(operation, schemeShard)) {
+    if (!request.HasTargetPathId() && IsOperationAborted(operation, schemeShard)) {
         event.SetAborted(true);
         return event;
     }
@@ -362,6 +409,27 @@ std::optional<NKikimrScheme::TTxEvent> BuildTxEvent(
     return event;
 }
 
+TVector<NKikimrSchemeOp::TAlterLogin> ListResyncLogins(const TSchemeShard& schemeShard) {
+    TVector<NKikimrSchemeOp::TAlterLogin> logins;
+    TVector<NKikimrSchemeOp::TAlterLogin> memberships;
+    for (const auto& [name, sid] : schemeShard.LoginProvider.Sids) {
+        if (sid.Type == NLoginProto::ESidType::USER) {
+            auto& user = *logins.emplace_back().MutableCreateUser();
+            user.SetUser(name);
+            user.SetCanLogin(sid.IsEnabled);
+        } else if (sid.Type == NLoginProto::ESidType::GROUP) {
+            logins.emplace_back().MutableCreateGroup()->SetGroup(name);
+            for (const auto& member : sid.Members) {
+                auto& membership = *memberships.emplace_back().MutableAddGroupMembership();
+                membership.SetGroup(name);
+                membership.SetMember(member);
+            }
+        }
+    }
+    std::move(memberships.begin(), memberships.end(), std::back_inserter(logins));
+    return logins;
+}
+
 TVector<TPathId> ListResyncPaths(const TSchemeShard& schemeShard) {
     auto listed = ListCreatedPaths(schemeShard);
     AddPathsDroppedByRunningOperations(schemeShard, listed);
@@ -369,6 +437,18 @@ TVector<TPathId> ListResyncPaths(const TSchemeShard& schemeShard) {
         return !DependsOnOtherObjects(schemeShard.PathsById.at(pathId)->PathType);
     });
     return listed;
+}
+
+NKikimrScheme::TTxEvent BuildResyncLoginTxEvent(
+    const NKikimrSchemeOp::TAlterLogin& login,
+    TSchemeShard& schemeShard,
+    const TActorContext& ctx)
+{
+    const auto databasePathId = schemeShard.GetCurrentSubDomainPathId();
+    auto event = MakeResyncTxEvent(NKikimrSchemeOp::ESchemeOpAlterLogin, databasePathId, schemeShard, ctx);
+    *event.MutableModifyScheme()->MutableAlterLogin() = login;
+    *event.AddObjects() = BuildObject(TxInvalid, databasePathId, InvalidPathId, schemeShard);
+    return event;
 }
 
 std::optional<NKikimrScheme::TTxEvent> BuildResyncTxEvent(
@@ -381,14 +461,16 @@ std::optional<NKikimrScheme::TTxEvent> BuildResyncTxEvent(
         return std::nullopt;
     }
 
+    if (pathId == schemeShard.GetCurrentSubDomainPathId()) {
+        auto event = MakeResyncTxEvent(NKikimrSchemeOp::ESchemeOpModifyACL, pathId, schemeShard, ctx);
+        *event.AddObjects() = BuildObject(TxInvalid, pathId, InvalidPathId, schemeShard);
+        return event;
+    }
+
     const auto operation = FindCreateOperation((*path)->PathType);
     Y_ENSURE(operation, "Path " << pathId << " cannot be a part of a resync");
 
-    NKikimrScheme::TTxEvent event;
-    event.SetCreatedAtUs(ctx.Now().MicroSeconds());
-    event.SetOperationType(static_cast<ui32>(operation->OperationType));
-    event.MutableModifyScheme()->SetOperationType(operation->OperationType);
-    *event.MutableDatabase() = BuildDatabase(pathId, schemeShard);
+    auto event = MakeResyncTxEvent(operation->OperationType, pathId, schemeShard, ctx);
     *event.AddObjects() = BuildObject(
         operation->TxType, pathId, FindResyncSource(pathId, schemeShard), schemeShard);
     if ((*path)->IsCdcStream()) {

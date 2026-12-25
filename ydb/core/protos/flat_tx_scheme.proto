@@ -488,6 +488,7 @@ message TTxEventRequest {
     optional uint32 OperationType = 5;
     repeated uint32 DroppedServicePartIds = 6;
     repeated TDroppedIndex DroppedIndexes = 7;
+    optional NKikimrProto.TPathID TargetPathId = 8;
 }
 
 message TTxEventPath {
@@ -509,6 +510,8 @@ message TTxEventObject {
     optional bool IsServiceStream = 11;
     optional NKikimrSchemeOp.EIndexType IndexType = 12;
     optional bool IsServiceObject = 13;
+    optional string Owner = 14;
+    optional bytes ACL = 15;
 }
 
 message TTxEvent {
@@ -549,6 +552,7 @@ message TEvTxEventsBatch {
 
 message TEvStartTxEventResync {
     optional string Database = 1;
+    optional uint64 MinSeqNo = 2;
 }
 
 message TEvTxEventResyncStarted {

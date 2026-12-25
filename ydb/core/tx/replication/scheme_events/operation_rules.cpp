@@ -6,6 +6,8 @@
 #include <ydb/core/tx/replication/scheme_events/handlers/external_data_source.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/external_table.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/index.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/login.h>
+#include <ydb/core/tx/replication/scheme_events/handlers/permissions.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/replication.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/resource_pool.h>
 #include <ydb/core/tx/replication/scheme_events/handlers/secret.h>
@@ -85,11 +87,11 @@ constexpr TOperationRule OperationRules[] = {
     Publish(NKikimrSchemeOp::ESchemeOpCreateStreamingQuery, &HandleStreamingQuery),
     Publish(NKikimrSchemeOp::ESchemeOpAlterStreamingQuery, &HandleStreamingQuery),
     Publish(NKikimrSchemeOp::ESchemeOpDropStreamingQuery, &HandleStreamingQuery),
+    Publish(NKikimrSchemeOp::ESchemeOpModifyACL, &HandleModifyPermissions),
+    Publish(NKikimrSchemeOp::ESchemeOpAlterLogin, &HandleAlterLogin),
 
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpRestoreBackupCollection,
         "table_created is not published yet for restored tables"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpModifyACL, "grants_altered, owner_altered are not published yet"),
-    ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterLogin, "events of users and groups are not published yet"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpAlterUserAttributes, "user_attributes_altered is not published yet"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpForceDropUnsafe, "a dropped subtree is not published yet"),
     ReportNotSupported(NKikimrSchemeOp::ESchemeOpCreateSubDomain, "database_created is not published yet"),
