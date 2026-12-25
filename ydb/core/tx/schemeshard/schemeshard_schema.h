@@ -2799,6 +2799,43 @@ struct Schema : NIceDb::Schema {
         using TColumns = TableColumns<Id, Level, ShardOwnerId, ShardLocalId, Part, Data, LastPart>;
     };
 
+    struct TxEventLog : Table<143> {
+        struct SeqNo : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct Record : Column<2, NScheme::NTypeIds::String> {};
+        struct StartSeqNo : Column<3, NScheme::NTypeIds::Uint64> {};
+        struct EndSeqNo : Column<4, NScheme::NTypeIds::Uint64> {};
+        struct Overflowed : Column<5, NScheme::NTypeIds::Bool> {};
+        struct ResyncRequired : Column<6, NScheme::NTypeIds::Bool> {};
+        struct FirstStoredSeqNo : Column<7, NScheme::NTypeIds::Uint64> {};
+        struct StartBytes : Column<8, NScheme::NTypeIds::Uint64> {};
+        struct EndBytes : Column<9, NScheme::NTypeIds::Uint64> {};
+        struct Generation : Column<10, NScheme::NTypeIds::Uint64> {};
+
+        using Precharge = NoAutoPrecharge;
+        using TKey = TableKey<SeqNo>;
+        using TColumns = TableColumns<
+            SeqNo,
+            Record,
+            StartSeqNo,
+            EndSeqNo,
+            Overflowed,
+            ResyncRequired,
+            FirstStoredSeqNo,
+            StartBytes,
+            EndBytes,
+            Generation
+        >;
+    };
+
+    struct TxEventRequests : Table<144> {
+        struct TxId : Column<1, NScheme::NTypeIds::Uint64> { using Type = TTxId; };
+        struct RequestIndex : Column<2, NScheme::NTypeIds::Uint32> {};
+        struct Request : Column<3, NScheme::NTypeIds::String> {};
+
+        using TKey = TableKey<TxId, RequestIndex>;
+        using TColumns = TableColumns<TxId, RequestIndex, Request>;
+    };
+
     using TTables = SchemaTables<
         Paths,
         TxInFlight,
@@ -2938,7 +2975,9 @@ struct Schema : NIceDb::Schema {
         FullBackupItems,
         SetColumnConstraint,
         SetColumnConstraintShardStatus,
-        TestShardSet
+        TestShardSet,
+        TxEventLog,
+        TxEventRequests
     >;
 
     static constexpr ui64 SysParam_NextPathId = 1;

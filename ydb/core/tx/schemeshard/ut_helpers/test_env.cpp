@@ -3,7 +3,9 @@
 #include "helpers.h"
 
 #include <ydb/core/base/backtrace.h>
+#include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/tablet_resolver.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/blockstore/core/blockstore.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/filestore/core/filestore.h>
@@ -17,6 +19,7 @@
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/ddl_gateway/tablet.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
 #include <ydb/core/tx/sequenceproxy/sequenceproxy.h>
@@ -28,6 +31,7 @@
 
 #include <ydb/library/actors/core/log.h>
 
+#include <library/cpp/testing/common/env.h>
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/system/env.h>
@@ -628,6 +632,20 @@ void SetupKqpProxy(TTestActorRuntime& runtime, ui32 nodeIdx) {
     runtime.RegisterService(NKqp::MakeKqpProxyID(runtime.GetNodeId(nodeIdx)), kqpProxyServiceId, nodeIdx);
 }
 
+static void BootDdlGateway(TTestActorRuntime& runtime) {
+    const auto bootstrapper = CreateTestBootstrapper(
+        runtime,
+        CreateTestTabletInfo(MakeDdlGatewayID(), TTabletTypes::DdlGateway),
+        &NDdlGateway::CreateDdlGateway);
+    runtime.EnableScheduleForActor(bootstrapper);
+
+    const auto client = runtime.AllocateEdgeActor();
+    NTabletPipe::TClientConfig config;
+    config.RetryPolicy = NTabletPipe::TClientRetryPolicy::WithRetries();
+    runtime.ConnectToPipe(MakeDdlGatewayID(), client, 0, config);
+    runtime.GrabEdgeEvent<TEvTabletPipe::TEvClientConnected>(client);
+}
+
 NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTestEnvOptions& opts, TSchemeShardFactory ssFactory, std::shared_ptr<NKikimr::NDataShard::IExportFactory> dsExportFactory)
     : SchemeShardFactory(ssFactory)
     , HiveState(new TFakeHiveState)
@@ -646,6 +664,7 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
 
     TAppPrepare app(dsExportFactory ? dsExportFactory : static_cast<std::shared_ptr<NKikimr::NDataShard::IExportFactory>>(std::make_shared<TDataShardExportFactory>()));
 
+    app.FeatureFlags.SetEnableDdlGateway(opts.EnableDdlGateway_ || GetTestParam("DDL_GATEWAY") == "1");
     app.SetEnableDataColumnForIndexTable(true);
     app.SetEnablePersistentQueryStats(opts.EnablePersistentQueryStats_);
     app.SetEnablePersistentPartitionStats(opts.EnablePersistentPartitionStats_);
@@ -821,6 +840,9 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     //CreateTestBootstrapper(runtime, CreateTestTabletInfo(MakeBSControllerID(TTestTxConfig::DomainUid), TTabletTypes::BSController), &CreateFlatBsController);
     BootSchemeShard(runtime, schemeRoot);
     BootTxAllocator(runtime, txAllocator);
+    if (app.FeatureFlags.GetEnableDdlGateway()) {
+        BootDdlGateway(runtime);
+    }
     BootFakeCoordinator(runtime, coordinator, CoordinatorState);
     BootFakeHive(runtime, hive, HiveState, &GetTabletCreationFunc);
 

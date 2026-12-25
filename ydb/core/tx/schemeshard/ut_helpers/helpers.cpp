@@ -12,6 +12,7 @@
 #include <ydb/library/formats/arrow/simple_builder/filler.h>
 
 #include <ydb/core/blockstore/core/blockstore.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/kqp/provider/yql_kikimr_results.h>
@@ -21,6 +22,7 @@
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/data_events/payload_helper.h>
+#include <ydb/core/tx/ddl_gateway/public/events.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/sequenceproxy/sequenceproxy.h>
@@ -95,6 +97,53 @@ namespace NSchemeShardUT_Private {
             }
         );
         return result;
+    }
+
+    template <typename TEvRequest>
+    static IEventBase* MakeForwardDdl(ui64 schemeShardId, IEventBase* request) {
+        const THolder<TEvRequest> ddl(static_cast<TEvRequest*>(request));
+        return new NDdlGateway::TEvDdlGateway::TEvForwardDdl(schemeShardId, std::move(ddl->Record));
+    }
+
+    static IEventBase* TryMakeForwardDdl(ui64 schemeShardId, IEventBase* request) {
+        switch (request->Type()) {
+        case TEvSchemeShard::EvModifySchemeTransaction:
+            return MakeForwardDdl<TEvSchemeShard::TEvModifySchemeTransaction>(schemeShardId, request);
+        case TEvIndexBuilder::EvCreateRequest:
+            return MakeForwardDdl<TEvIndexBuilder::TEvCreateRequest>(schemeShardId, request);
+        case TEvSetColumnConstraint::EvCreateRequest:
+            return MakeForwardDdl<TEvSetColumnConstraint::TEvCreateRequest>(schemeShardId, request);
+        case TEvImport::EvCreateImportRequest:
+            return MakeForwardDdl<TEvImport::TEvCreateImportRequest>(schemeShardId, request);
+        default:
+            return nullptr;
+        }
+    }
+
+    static void SendToSchemeShard(
+        TTestActorRuntime& runtime,
+        ui64 schemeShardId,
+        const TActorId& sender,
+        IEventBase* request,
+        ui32 nodeIndex = 0)
+    {
+        if (runtime.GetAppData(nodeIndex).FeatureFlags.GetEnableDdlGateway()) {
+            const ui32 ddlType = request->Type();
+            if (auto* forwardDdl = TryMakeForwardDdl(schemeShardId, request)) {
+                bool isDelivered = false;
+                const auto observer = runtime.AddObserver([&](IEventHandle::TPtr& event) {
+                    isDelivered = isDelivered || event->GetTypeRewrite() == ddlType;
+                });
+                ForwardToTablet(runtime, MakeDdlGatewayID(), sender, forwardDdl, nodeIndex);
+                TDispatchOptions options;
+                options.CustomFinalCondition = [&] { return isDelivered; };
+                options.FinalEvents.emplace_back([](IEventHandle&) { return false; });
+                runtime.DispatchEvents(options, TDuration::Seconds(10));
+                UNIT_ASSERT_C(isDelivered, "The DDL has not reached SchemeShard " << schemeShardId);
+                return;
+            }
+        }
+        ForwardToTablet(runtime, schemeShardId, sender, request, nodeIndex);
     }
 
     static void ConfigureRuntimeForS3Request(TTestActorRuntime& runtime, const IEventBase& request) {
@@ -365,7 +414,7 @@ namespace NSchemeShardUT_Private {
         TActorId sender = runtime.AllocateEdgeActor();
         auto evLs = new TEvSchemeShard::TEvDescribeScheme(path);
         evLs->Record.MutableOptions()->CopyFrom(opts);
-        ForwardToTablet(runtime, schemeShard, sender, evLs);
+        SendToSchemeShard(runtime, schemeShard, sender, evLs);
         TAutoPtr<IEventHandle> handle;
         auto event = runtime.GrabEdgeEvent<TEvSchemeShard::TEvDescribeSchemeResult>(handle);
         UNIT_ASSERT(event);
@@ -377,7 +426,7 @@ namespace NSchemeShardUT_Private {
         TActorId sender = runtime.AllocateEdgeActor();
         auto evLs = new TEvSchemeShard::TEvDescribeScheme(schemeShard, pathId);
         evLs->Record.MutableOptions()->CopyFrom(opts);
-        ForwardToTablet(runtime, schemeShard, sender, evLs);
+        SendToSchemeShard(runtime, schemeShard, sender, evLs);
         TAutoPtr<IEventHandle> handle;
         auto event = runtime.GrabEdgeEvent<TEvSchemeShard::TEvDescribeSchemeResult>(handle);
         UNIT_ASSERT(event);
@@ -505,7 +554,7 @@ namespace NSchemeShardUT_Private {
     void AsyncCopyTable(TTestActorRuntime& runtime, ui64 schemeShardId, ui64 txId,
                         const TString& dstPath, const TString& dstName, const TString& srcFullName) {
         TActorId sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, schemeShardId, sender, CopyTableRequest(txId, dstPath, dstName, srcFullName));
+        SendToSchemeShard(runtime, schemeShardId, sender, CopyTableRequest(txId, dstPath, dstName, srcFullName));
     }
 
     void AsyncCopyTable(TTestActorRuntime& runtime, ui64 txId,
@@ -544,7 +593,7 @@ namespace NSchemeShardUT_Private {
     void AsyncCopyColumnTable(TTestActorRuntime& runtime, ui64 schemeShardId, ui64 txId,
                         const TString& dstPath, const TString& dstName, const TString& srcFullName) {
         TActorId sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, schemeShardId, sender, CopyColumnTableRequest(txId, dstPath, dstName, srcFullName));
+        SendToSchemeShard(runtime, schemeShardId, sender, CopyColumnTableRequest(txId, dstPath, dstName, srcFullName));
     }
 
     void AsyncCopyColumnTable(TTestActorRuntime& runtime, ui64 txId,
@@ -585,7 +634,7 @@ namespace NSchemeShardUT_Private {
 
     void AsyncMoveTable(TTestActorRuntime& runtime, ui64 txId, const TString& srcPath, const TString& dstPath, ui64 schemeShard) {
         TActorId sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, schemeShard, sender, MoveTableRequest(txId, srcPath, dstPath, schemeShard));
+        SendToSchemeShard(runtime, schemeShard, sender, MoveTableRequest(txId, srcPath, dstPath, schemeShard));
     }
 
     void TestMoveTable(TTestActorRuntime& runtime, ui64 txId, const TString& src, const TString& dst, const TVector<TExpectedResult>& expectedResults) {
@@ -614,7 +663,7 @@ namespace NSchemeShardUT_Private {
 
     void AsyncMoveIndex(TTestActorRuntime& runtime, ui64 txId, const TString& tablePath, const TString& srcPath, const TString& dstPath, bool allowOverwrite, ui64 schemeShard) {
         TActorId sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, schemeShard, sender, MoveIndexRequest(txId, tablePath, srcPath, dstPath, allowOverwrite, schemeShard));
+        SendToSchemeShard(runtime, schemeShard, sender, MoveIndexRequest(txId, tablePath, srcPath, dstPath, allowOverwrite, schemeShard));
     }
 
     void TestMoveIndex(TTestActorRuntime& runtime, ui64 txId, const TString& tablePath, const TString& src, const TString& dst, bool allowOverwrite, const TVector<TExpectedResult>& expectedResults) {
@@ -692,7 +741,7 @@ namespace NSchemeShardUT_Private {
 
     void AsyncLock(TTestActorRuntime& runtime, ui64 schemeShard, ui64 txId, const TString& parentPath, const TString& name) {
         TActorId sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, schemeShard, sender, LockRequest(txId, parentPath, name));
+        SendToSchemeShard(runtime, schemeShard, sender, LockRequest(txId, parentPath, name));
     }
 
     void AsyncLock(TTestActorRuntime& runtime, ui64 txId, const TString& parentPath, const TString& name) {
@@ -724,7 +773,7 @@ namespace NSchemeShardUT_Private {
 
     void AsyncUnlock(TTestActorRuntime& runtime, ui64 schemeShard, ui64 txId, ui64 lockId, const TString& parentPath, const TString& name) {
         TActorId sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, schemeShard, sender, UnlockRequest(txId, lockId, parentPath, name));
+        SendToSchemeShard(runtime, schemeShard, sender, UnlockRequest(txId, lockId, parentPath, name));
     }
 
     void AsyncUnlock(TTestActorRuntime& runtime, ui64 txId, ui64 lockId,const TString& parentPath, const TString& name) {
@@ -1309,7 +1358,7 @@ namespace NSchemeShardUT_Private {
 
     void AsyncCancelTxTable(TTestActorRuntime& runtime, ui64 txId, ui64 targetTxId) {
         TActorId sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, CancelTxRequest(txId, targetTxId));
+        SendToSchemeShard(runtime, TTestTxConfig::SchemeShard, sender, CancelTxRequest(txId, targetTxId));
     }
 
     void TestCancelTxTable(TTestActorRuntime& runtime, ui64 txId, ui64 targetTxId,
@@ -1406,7 +1455,7 @@ namespace NSchemeShardUT_Private {
 
     NKikimrExport::TEvGetExportResponse TestGetExport(TTestActorRuntime& runtime, ui64 schemeshardId, ui64 id, const TString& dbName,
             const TVector<Ydb::StatusIds::StatusCode>& expectedStatuses) {
-        ForwardToTablet(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvExport::TEvGetExportRequest(dbName, id));
+        SendToSchemeShard(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvExport::TEvGetExportRequest(dbName, id));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvExport::TEvGetExportResponse>(handle);
@@ -1457,7 +1506,7 @@ namespace NSchemeShardUT_Private {
 
     NKikimrExport::TEvCancelExportResponse TestCancelExport(TTestActorRuntime& runtime, ui64 schemeshardId, ui64 txId, const TString& dbName, ui64 exportId,
             Ydb::StatusIds::StatusCode expectedStatus) {
-        ForwardToTablet(runtime, schemeshardId, runtime.AllocateEdgeActor(), CancelExportRequest(txId, dbName, exportId));
+        SendToSchemeShard(runtime, schemeshardId, runtime.AllocateEdgeActor(), CancelExportRequest(txId, dbName, exportId));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvExport::TEvCancelExportResponse>(handle);
@@ -1535,7 +1584,7 @@ namespace NSchemeShardUT_Private {
 
     NKikimrImport::TEvGetImportResponse TestGetImport(TTestActorRuntime& runtime, ui64 schemeshardId, ui64 id, const TString& dbName,
             const TVector<Ydb::StatusIds::StatusCode>& expectedStatuses) {
-        ForwardToTablet(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvImport::TEvGetImportRequest(dbName, id));
+        SendToSchemeShard(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvImport::TEvGetImportRequest(dbName, id));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvImport::TEvGetImportResponse>(handle);
@@ -1586,7 +1635,7 @@ namespace NSchemeShardUT_Private {
 
     NKikimrImport::TEvCancelImportResponse TestCancelImport(TTestActorRuntime& runtime, ui64 schemeshardId, ui64 txId, const TString& dbName, ui64 importId,
             Ydb::StatusIds::StatusCode expectedStatus) {
-        ForwardToTablet(runtime, schemeshardId, runtime.AllocateEdgeActor(), CancelImportRequest(txId, dbName, importId));
+        SendToSchemeShard(runtime, schemeshardId, runtime.AllocateEdgeActor(), CancelImportRequest(txId, dbName, importId));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvImport::TEvCancelImportResponse>(handle);
@@ -1630,7 +1679,7 @@ namespace NSchemeShardUT_Private {
 
     NKikimrBackup::TEvGetIncrementalBackupResponse TestGetIncrementalBackup(TTestActorRuntime& runtime, ui64 id, const TString& dbName,
             Ydb::StatusIds::StatusCode expectedStatus) {
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), new TEvBackup::TEvGetIncrementalBackupRequest(dbName, id));
+        SendToSchemeShard(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), new TEvBackup::TEvGetIncrementalBackupRequest(dbName, id));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvBackup::TEvGetIncrementalBackupResponse>(handle);
@@ -1641,7 +1690,7 @@ namespace NSchemeShardUT_Private {
 
     NKikimrBackup::TEvForgetIncrementalBackupResponse TestForgetIncrementalBackup(TTestActorRuntime& runtime, ui64 txId, const TString& dbName, ui64 backupId,
             Ydb::StatusIds::StatusCode expectedStatus) {
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), new TEvBackup::TEvForgetIncrementalBackupRequest(txId, dbName, backupId));
+        SendToSchemeShard(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), new TEvBackup::TEvForgetIncrementalBackupRequest(txId, dbName, backupId));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvBackup::TEvForgetIncrementalBackupResponse>(handle);
@@ -1681,7 +1730,7 @@ namespace NSchemeShardUT_Private {
         auto *mkql = evTx->Record.MutableProgram();
         mkql->MutableProgram()->SetText(query);
 
-        ForwardToTablet(runtime, tabletId, sender, evTx);
+        SendToSchemeShard(runtime, tabletId, sender, evTx);
 
         TAutoPtr<IEventHandle> handle;
         auto event = runtime.GrabEdgeEvent<TEvTablet::TEvLocalMKQLResponse>(handle);
@@ -2272,21 +2321,21 @@ namespace NSchemeShardUT_Private {
         auto sender = runtime.AllocateEdgeActor();
         auto request = CreateBuildIndexRequest(id, dbName, src, index);
 
-        ForwardToTablet(runtime, schemeShard, sender, request);
+        SendToSchemeShard(runtime, schemeShard, sender, request);
     }
 
     void AsyncBuildIndex(TTestActorRuntime& runtime, ui64 id, ui64 schemeShard, const TString &dbName, const TString &src, const TBuildIndexConfig &cfg) {
         auto sender = runtime.AllocateEdgeActor();
         auto request = CreateBuildIndexRequest(id, dbName, src, cfg);
 
-        ForwardToTablet(runtime, schemeShard, sender, request);
+        SendToSchemeShard(runtime, schemeShard, sender, request);
     }
 
     void AsyncBuildColumn(TTestActorRuntime& runtime, ui64 id, ui64 schemeShard, const TString &dbName, const TString &src, const TString& columnName, const Ydb::TypedValue& literal) {
         auto sender = runtime.AllocateEdgeActor();
         auto request = CreateBuildColumnRequest(id, dbName, src, columnName, literal);
 
-        ForwardToTablet(runtime, schemeShard, sender, request.release());
+        SendToSchemeShard(runtime, schemeShard, sender, request.release());
     }
 
     void AsyncBuildIndex(TTestActorRuntime& runtime, ui64 id, ui64 schemeShard, const TString &dbName,
@@ -2409,7 +2458,7 @@ namespace NSchemeShardUT_Private {
 
         auto sender = runtime.AllocateEdgeActor();
         auto request = new TEvIndexBuilder::TEvCreateRequest(id, dbName, std::move(settings));
-        ForwardToTablet(runtime, schemeShard, sender, request);
+        SendToSchemeShard(runtime, schemeShard, sender, request);
 
         TAutoPtr<IEventHandle> handle;
         TEvIndexBuilder::TEvCreateResponse* event = runtime.GrabEdgeEvent<TEvIndexBuilder::TEvCreateResponse>(handle);
@@ -2450,7 +2499,7 @@ namespace NSchemeShardUT_Private {
         auto sender = runtime.AllocateEdgeActor();
         auto request = CreateCancelBuildIndexRequest(id, dbName, buildIndexId);
 
-        ForwardToTablet(runtime, schemeShard, sender, request);
+        SendToSchemeShard(runtime, schemeShard, sender, request);
 
         TAutoPtr<IEventHandle> handle;
         TEvIndexBuilder::TEvCancelResponse* event = runtime.GrabEdgeEvent<TEvIndexBuilder::TEvCancelResponse>(handle);
@@ -2471,7 +2520,7 @@ namespace NSchemeShardUT_Private {
         auto sender = runtime.AllocateEdgeActor();
         auto request = ListBuildIndexRequest(dbName);
 
-        ForwardToTablet(runtime, schemeShard, sender, request);
+        SendToSchemeShard(runtime, schemeShard, sender, request);
 
         TAutoPtr<IEventHandle> handle;
         TEvIndexBuilder::TEvListResponse* event = runtime.GrabEdgeEvent<TEvIndexBuilder::TEvListResponse>(handle);
@@ -2490,7 +2539,7 @@ namespace NSchemeShardUT_Private {
         auto sender = runtime.AllocateEdgeActor();
         auto request = GetBuildIndexRequest(dbName, id);
 
-        ForwardToTablet(runtime, schemeShard, sender, request);
+        SendToSchemeShard(runtime, schemeShard, sender, request);
 
         TAutoPtr<IEventHandle> handle;
         TEvIndexBuilder::TEvGetResponse* event = runtime.GrabEdgeEvent<TEvIndexBuilder::TEvGetResponse>(handle);
@@ -2524,7 +2573,7 @@ namespace NSchemeShardUT_Private {
         auto sender = runtime.AllocateEdgeActor();
         auto request = ForgetBuildIndexRequest(id, dbName, buildIndexId);
 
-        ForwardToTablet(runtime, schemeShard, sender, request);
+        SendToSchemeShard(runtime, schemeShard, sender, request);
 
         TAutoPtr<IEventHandle> handle;
         TEvIndexBuilder::TEvForgetResponse* event = runtime.GrabEdgeEvent<TEvIndexBuilder::TEvForgetResponse>(handle);
@@ -2577,7 +2626,7 @@ namespace NSchemeShardUT_Private {
         const TString& dbName,
         Ydb::StatusIds::StatusCode expectedStatus)
     {
-        ForwardToTablet(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvForcedCompaction::TEvGetRequest(dbName, id));
+        SendToSchemeShard(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvForcedCompaction::TEvGetRequest(dbName, id));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvForcedCompaction::TEvGetResponse>(handle);
@@ -2604,7 +2653,7 @@ namespace NSchemeShardUT_Private {
         ui64 id,
         Ydb::StatusIds::StatusCode expectedStatus)
     {
-        ForwardToTablet(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvForcedCompaction::TEvCancelRequest(txId, dbName, id));
+        SendToSchemeShard(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvForcedCompaction::TEvCancelRequest(txId, dbName, id));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvForcedCompaction::TEvCancelResponse>(handle);
@@ -2632,7 +2681,7 @@ namespace NSchemeShardUT_Private {
         ui64 id,
         Ydb::StatusIds::StatusCode expectedStatus)
     {
-        ForwardToTablet(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvForcedCompaction::TEvForgetRequest(txId, dbName, id));
+        SendToSchemeShard(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvForcedCompaction::TEvForgetRequest(txId, dbName, id));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvForcedCompaction::TEvForgetResponse>(handle);
@@ -2660,7 +2709,7 @@ namespace NSchemeShardUT_Private {
         const TString& pageToken,
         Ydb::StatusIds::StatusCode expectedStatus)
     {
-        ForwardToTablet(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvForcedCompaction::TEvListRequest(dbName, pageSize, pageToken));
+        SendToSchemeShard(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvForcedCompaction::TEvListRequest(dbName, pageSize, pageToken));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvForcedCompaction::TEvListResponse>(handle);
@@ -2692,7 +2741,7 @@ namespace NSchemeShardUT_Private {
             NKikimrScheme::TEvFindTabletSubDomainPathIdResult::EStatus expected)
     {
         auto sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, schemeShard, sender, new TEvSchemeShard::TEvFindTabletSubDomainPathId(tabletId));
+        SendToSchemeShard(runtime, schemeShard, sender, new TEvSchemeShard::TEvFindTabletSubDomainPathId(tabletId));
 
         auto ev = runtime.GrabEdgeEvent<TEvSchemeShard::TEvFindTabletSubDomainPathIdResult>(sender);
         UNIT_ASSERT(ev);
@@ -2836,7 +2885,7 @@ namespace NSchemeShardUT_Private {
         hashesToValidate.SetHash(hash);
         hashesToValidate.SetAuthMessage(authMessage);
 
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, evLogin);
+        SendToSchemeShard(runtime, TTestTxConfig::SchemeShard, sender, evLogin);
         TAutoPtr<IEventHandle> handle;
         auto event = runtime.GrabEdgeEvent<TEvSchemeShard::TEvLoginResult>(handle);
         UNIT_ASSERT(event);
@@ -2851,7 +2900,7 @@ namespace NSchemeShardUT_Private {
         auto evLogin = new TEvSchemeShard::TEvLogin();
         evLogin->Record.SetUser(user);
         evLogin->Record.SetExternalAuth(ldapDomain);
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, evLogin);
+        SendToSchemeShard(runtime, TTestTxConfig::SchemeShard, sender, evLogin);
         TAutoPtr<IEventHandle> handle;
         auto event = runtime.GrabEdgeEvent<TEvSchemeShard::TEvLoginResult>(handle);
         UNIT_ASSERT(event);
@@ -3165,9 +3214,9 @@ namespace NSchemeShardUT_Private {
         ConfigureRuntimeForS3Request(runtime, *ev);
 
         if (sender == TActorId()) {
-            ForwardToTablet(runtime, targetTabletId, runtime.AllocateEdgeActor(nodeIndex), ev);
+            SendToSchemeShard(runtime, targetTabletId, runtime.AllocateEdgeActor(nodeIndex), ev);
         } else {
-            ForwardToTablet(runtime, targetTabletId, sender, ev, nodeIndex);
+            SendToSchemeShard(runtime, targetTabletId, sender, ev, nodeIndex);
         }
     }
 
@@ -3227,7 +3276,7 @@ namespace NSchemeShardUT_Private {
         rec.SetDataSize(dataSize);
         rec.SetUsedReserveSize(usedReserveSize);
 
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender, ev);
+        SendToSchemeShard(runtime, TTestTxConfig::SchemeShard, sender, ev);
     }
 
     void WriteToTopic(TTestActorRuntime& runtime, const TString& path, ui32& msgSeqNo, const TString& message) {
@@ -3300,7 +3349,7 @@ namespace NSchemeShardUT_Private {
         row.SetValueColumns(TSerializedCellVec::Serialize(values));
 
         const auto& sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, datashardTabletId, sender, ev.Release());
+        SendToSchemeShard(runtime, datashardTabletId, sender, ev.Release());
         auto evResponse = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvUploadRowsResponse>(sender);
         UNIT_ASSERT_C(evResponse->Get()->Record.GetStatus() == NKikimrTxDataShard::TError::OK, "Status: " << evResponse->Get()->Record.GetStatus() << " Issues: " << evResponse->Get()->Record.GetErrorDescription());
     }
@@ -3330,7 +3379,7 @@ namespace NSchemeShardUT_Private {
         ui64 payloadIndex = NKikimr::NEvWrite::TPayloadWriter<NKikimr::NEvents::TDataEvents::TEvWrite>(*evWrite).AddDataToPayload(std::move(data.ReleaseBuffer()));
         evWrite->AddOperation(operationType, tableId, columnIds, payloadIndex, NKikimrDataEvents::FORMAT_CELLVEC);
 
-        ForwardToTablet(runtime, datashardTabletId, sender, evWrite.release());
+        SendToSchemeShard(runtime, datashardTabletId, sender, evWrite.release());
 
         auto ev = runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(sender);
         auto status = ev->Get()->Record.GetStatus();
@@ -3509,7 +3558,7 @@ namespace NSchemeShardUT_Private {
             write->AddOperation(NKikimrDataEvents::TEvWrite::TOperation::OPERATION_REPLACE,
                 {ownerId, pathId, schemaVersion}, {1, 2}, payload, NKikimrDataEvents::FORMAT_ARROW);
             const auto sender = runtime.AllocateEdgeActor();
-            ForwardToTablet(runtime, tabletId, sender, write.release());
+            SendToSchemeShard(runtime, tabletId, sender, write.release());
             auto result = runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(sender);
             UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(),
                 NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED, result->Get()->Record.GetIssues());
@@ -3697,7 +3746,7 @@ namespace NSchemeShardUT_Private {
     }
 
     NKikimrBackup::TEvGetBackupCollectionRestoreResponse TestGetBackupCollectionRestore(TTestActorRuntime& runtime, ui64 id, const TString& dbName, Ydb::StatusIds::StatusCode expectedStatus) {
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), new TEvBackup::TEvGetBackupCollectionRestoreRequest(dbName, id));
+        SendToSchemeShard(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), new TEvBackup::TEvGetBackupCollectionRestoreRequest(dbName, id));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvBackup::TEvGetBackupCollectionRestoreResponse>(handle);
@@ -3707,7 +3756,7 @@ namespace NSchemeShardUT_Private {
     }
 
     NKikimrBackup::TEvForgetBackupCollectionRestoreResponse TestForgetBackupCollectionRestore(TTestActorRuntime& runtime, ui64 txId, const TString& dbName, ui64 restoreId, Ydb::StatusIds::StatusCode expectedStatus) {
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), new TEvBackup::TEvForgetBackupCollectionRestoreRequest(txId, dbName, restoreId));
+        SendToSchemeShard(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), new TEvBackup::TEvForgetBackupCollectionRestoreRequest(txId, dbName, restoreId));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvBackup::TEvForgetBackupCollectionRestoreResponse>(handle);
@@ -3717,7 +3766,7 @@ namespace NSchemeShardUT_Private {
     }
 
     NKikimrBackup::TEvListBackupCollectionRestoresResponse TestListBackupCollectionRestores(TTestActorRuntime& runtime, const TString& dbName, ui64 pageSize, const TString& pageToken, Ydb::StatusIds::StatusCode expectedStatus) {
-        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), new TEvBackup::TEvListBackupCollectionRestoresRequest(dbName, pageSize, pageToken));
+        SendToSchemeShard(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(), new TEvBackup::TEvListBackupCollectionRestoresRequest(dbName, pageSize, pageToken));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvBackup::TEvListBackupCollectionRestoresResponse>(handle);
@@ -3756,7 +3805,7 @@ namespace NSchemeShardUT_Private {
         }
 
         auto sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, schemeShard, sender, request.Release());
+        SendToSchemeShard(runtime, schemeShard, sender, request.Release());
 
         TAutoPtr<IEventHandle> handle;
         auto* event = runtime.GrabEdgeEvent<TEvSetColumnConstraint::TEvCreateResponse>(handle);
@@ -3814,7 +3863,7 @@ namespace NSchemeShardUT_Private {
 
         auto sender = runtime.AllocateEdgeActor();
         auto request = MakeHolder<TEvSetColumnConstraint::TEvCreateRequest>(txId, dbName, std::move(settings));
-        ForwardToTablet(runtime, schemeShard, sender, request.Release());
+        SendToSchemeShard(runtime, schemeShard, sender, request.Release());
     }
 
     TEvSetColumnConstraint::TEvListRequest* ListSetColumnConstraintRequest(const TString& dbName, ui64 pageSize, const TString& pageToken) {
@@ -3832,7 +3881,7 @@ namespace NSchemeShardUT_Private {
         auto sender = runtime.AllocateEdgeActor();
         auto request = ListSetColumnConstraintRequest(dbName, pageSize, pageToken);
 
-        ForwardToTablet(runtime, schemeShard, sender, request);
+        SendToSchemeShard(runtime, schemeShard, sender, request);
 
         TAutoPtr<IEventHandle> handle;
         TEvSetColumnConstraint::TEvListResponse* event = runtime.GrabEdgeEvent<TEvSetColumnConstraint::TEvListResponse>(handle);
@@ -3851,7 +3900,7 @@ namespace NSchemeShardUT_Private {
         ui64 operationId,
         Ydb::StatusIds::StatusCode expectedStatus)
     {
-        ForwardToTablet(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvSetColumnConstraint::TEvForgetRequest(txId, dbName, operationId));
+        SendToSchemeShard(runtime, schemeshardId, runtime.AllocateEdgeActor(), new TEvSetColumnConstraint::TEvForgetRequest(txId, dbName, operationId));
 
         TAutoPtr<IEventHandle> handle;
         auto ev = runtime.GrabEdgeEvent<TEvSetColumnConstraint::TEvForgetResponse>(handle);
@@ -3881,7 +3930,7 @@ namespace NSchemeShardUT_Private {
         auto request = MakeHolder<TEvSetColumnConstraint::TEvCancelRequest>(txId, dbName, operationId);
 
         auto sender = runtime.AllocateEdgeActor();
-        ForwardToTablet(runtime, schemeShard, sender, request.Release());
+        SendToSchemeShard(runtime, schemeShard, sender, request.Release());
 
         TAutoPtr<IEventHandle> handle;
         auto* event = runtime.GrabEdgeEvent<TEvSetColumnConstraint::TEvCancelResponse>(handle);

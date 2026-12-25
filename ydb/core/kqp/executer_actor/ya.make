@@ -47,6 +47,7 @@ PEERDIR(
     ydb/core/protos
     ydb/core/scheme/mkql
     ydb/core/sys_view/common
+    ydb/core/tx/ddl_gateway/public
     ydb/core/tx/long_tx_service/public
     ydb/core/tx/replication/checksum
     ydb/core/ydb_convert

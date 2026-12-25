@@ -41,6 +41,7 @@ const inline std::array DEFAULT_TABLETS{
     TDefaultTabletConfig{.Type = TString{"TenantSlotBroker"}, .Count = 1},
     TDefaultTabletConfig{.Type = TString{"Console"}, .Count = 1},
     TDefaultTabletConfig{.Type = TString{"DbsController"}, .Count = 1, .IsOptional = true},
+    TDefaultTabletConfig{.Type = TString{"DdlGateway"}, .Count = 1, .IsOptional = true},
 };
 
 const inline std::map<TString, ui64> GetTablets(ui64 idx) {
@@ -53,6 +54,7 @@ const inline std::map<TString, ui64> GetTablets(ui64 idx) {
         {TString{"TenantSlotBroker"}, 72057594037936130},
         {TString{"Console"}, 72057594037936131},
         {TString{"DbsController"}, 72057594037936132},
+        {TString{"DdlGateway"}, 72057594037936133},
         {TString{"TxAllocator"}, TDomainsInfo::MakeTxAllocatorIDFixed(idx)},
         {TString{"FlatTxCoordinator"}, TDomainsInfo::MakeTxCoordinatorIDFixed(idx)},
         {TString{"TxMediator"}, TDomainsInfo::MakeTxMediatorIDFixed(idx)},

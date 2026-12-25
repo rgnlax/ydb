@@ -24,6 +24,7 @@ PEERDIR(
     ydb/core/protos
     ydb/core/protos/schemeshard
     ydb/core/resource_pools
+    ydb/core/tx/ddl_gateway/public
     ydb/core/tx/scheme_cache
     ydb/core/tx/schemeshard
     ydb/core/tx/tx_proxy

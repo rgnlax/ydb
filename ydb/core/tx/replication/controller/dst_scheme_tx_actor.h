@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ddl_proposal.h"
 #include "logging.h"
 
 #include <ydb/core/base/tablet_pipecache.h>
@@ -49,7 +50,7 @@ protected:
             ev->Record.SetOwner(owner);
         }
 
-        this->Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), Self().SchemeShardId, true));
+        ProposeDdl(this->SelfId(), PipeCache, Self().SchemeShardId, std::move(ev));
         this->Become(&TDstSchemeTxActor::StateExecuteSchemeTx);
     }
 

@@ -114,10 +114,47 @@ namespace TEvSchemeShard {
         EvShredInfoResponse,
         EvShredManualStartupRequest,
 
+        EvReadTxEvents,
+        EvTxEventsBatch,
+        EvStartTxEventResync,
+        EvTxEventResyncStarted,
+        EvReadResyncTxEvents,
+        EvResyncTxEventsBatch,
+
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_FLAT_TX_SCHEMESHARD), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_FLAT_TX_SCHEMESHARD)");
+
+    struct TEvReadTxEvents : public TEventPB<TEvReadTxEvents,
+        NKikimrScheme::TEvReadTxEvents, EvReadTxEvents> {
+        TEvReadTxEvents() = default;
+
+        explicit TEvReadTxEvents(ui64 fromSeqNo, ui64 confirmedSeqNo = 0, ui64 maxBatchSize = 0) {
+            Record.SetFromSeqNo(fromSeqNo);
+            if (confirmedSeqNo > 0) {
+                Record.SetConfirmedSeqNo(confirmedSeqNo);
+            }
+            if (maxBatchSize > 0) {
+                Record.SetMaxBatchSize(maxBatchSize);
+            }
+        }
+    };
+
+    struct TEvTxEventsBatch : public TEventPB<TEvTxEventsBatch,
+        NKikimrScheme::TEvTxEventsBatch, EvTxEventsBatch> {};
+
+    struct TEvStartTxEventResync : public TEventPB<TEvStartTxEventResync,
+        NKikimrScheme::TEvStartTxEventResync, EvStartTxEventResync> {};
+
+    struct TEvTxEventResyncStarted : public TEventPB<TEvTxEventResyncStarted,
+        NKikimrScheme::TEvTxEventResyncStarted, EvTxEventResyncStarted> {};
+
+    struct TEvReadResyncTxEvents : public TEventPB<TEvReadResyncTxEvents,
+        NKikimrScheme::TEvReadResyncTxEvents, EvReadResyncTxEvents> {};
+
+    struct TEvResyncTxEventsBatch : public TEventPB<TEvResyncTxEventsBatch,
+        NKikimrScheme::TEvResyncTxEventsBatch, EvResyncTxEventsBatch> {};
 
     struct TEvProcessingResponse: public TEventPB<TEvProcessingResponse,
         NKikimrScheme::TEvProcessingResponse, EvProcessingResponse> {

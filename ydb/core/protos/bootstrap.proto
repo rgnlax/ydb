@@ -41,6 +41,7 @@ message TBootstrap {
         CONSOLE = 54;
 
         DBS_CONTROLLER = 60;
+        DDL_GATEWAY = 61;
 
         FAKE_DATASHARD = 700;
     }

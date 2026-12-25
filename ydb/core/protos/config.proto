@@ -1839,6 +1839,41 @@ message TImmediateControlsConfig {
             MinValue: 1,
             MaxValue: 100000,
             DefaultValue: 500 }];
+        optional uint64 TxEventLogMaxEntries = 24 [(ControlOptions) = {
+            Description: "Max entries retained in SchemeShard tx event log before overflow",
+            MinValue: 1,
+            MaxValue: 1000000,
+            DefaultValue: 100000 }];
+        optional uint64 TxEventLogMaxBatchSize = 25 [(ControlOptions) = {
+            Description: "Max tx events read or purged per transaction",
+            MinValue: 1,
+            MaxValue: 10000,
+            DefaultValue: 1000 }];
+        optional uint64 TxEventLogReadEnabled = 26 [(ControlOptions) = {
+            Description: "Enables reading and background purging of SchemeShard tx event log",
+            MinValue: 0,
+            MaxValue: 1,
+            DefaultValue: 1 }];
+        optional uint64 TxEventLogReadIntervalDelayMs = 27 [(ControlOptions) = {
+            Description: "Minimum delay in milliseconds between consecutive tx event log reads",
+            MinValue: 0,
+            MaxValue: 60000,
+            DefaultValue: 0 }];
+        optional uint64 TxEventLogMaxBatchBytes = 28 [(ControlOptions) = {
+            Description: "Max bytes of tx events returned by one read; at least one event is always returned",
+            MinValue: 1,
+            MaxValue: 134217728,
+            DefaultValue: 16777216 }];
+        optional uint64 TxEventLogMaxEventBytes = 29 [(ControlOptions) = {
+            Description: "Max bytes of one tx event; a larger event is not stored and the reader is told to resync",
+            MinValue: 1,
+            MaxValue: 134217728,
+            DefaultValue: 33554432 }];
+        optional uint64 TxEventLogMaxBytes = 30 [(ControlOptions) = {
+            Description: "Max bytes of unconfirmed tx events retained in SchemeShard before overflow",
+            MinValue: 1,
+            MaxValue: 1099511627776,
+            DefaultValue: 536870912 }];
     }
 
     message TTCMallocControls {
@@ -2795,8 +2830,66 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 86400,
             DefaultValue: 30 }];
+
+        message TSchemeEventsControls {
+            optional uint64 Enabled = 1 [(ControlOptions) = {
+                Description: "Enables processing of scheme events; when disabled, events stay in the SchemeShard tx event log",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 1 }];
+            optional uint64 ReadBatchSize = 2 [(ControlOptions) = {
+                Description: "Max tx events requested from SchemeShard at once",
+                MinValue: 1,
+                MaxValue: 10000,
+                DefaultValue: 1000 }];
+            optional uint64 PublishTimeoutMs = 3 [(ControlOptions) = {
+                Description: "Time given to one attempt to write a scheme event to the topic",
+                MinValue: 1,
+                MaxValue: 600000,
+                DefaultValue: 30000 }];
+            optional uint64 RetryInitialDelayMs = 4 [(ControlOptions) = {
+                Description: "Delay before the first retry of a failed step",
+                MinValue: 1,
+                MaxValue: 60000,
+                DefaultValue: 100 }];
+            optional uint64 RetryMaxDelayMs = 5 [(ControlOptions) = {
+                Description: "Longest delay between retries while a step keeps failing, plus up to 25% of jitter",
+                MinValue: 1,
+                MaxValue: 600000,
+                DefaultValue: 30000 }];
+        }
+        optional TSchemeEventsControls SchemeEvents = 2;
     }
     optional TReplicationControls ReplicationControls = 25;
+
+    message TDdlGatewayControls {
+        optional uint64 JournalMaxEntries = 1 [(ControlOptions) = {
+            Description: "Max unconfirmed tx events of one database kept in the DDL Gateway before overflow",
+            MinValue: 1,
+            MaxValue: 1000000,
+            DefaultValue: 100000 }];
+        optional uint64 JournalMaxBytes = 2 [(ControlOptions) = {
+            Description: "Max bytes of unconfirmed tx events of one database kept in the DDL Gateway before overflow",
+            MinValue: 1,
+            MaxValue: 1099511627776,
+            DefaultValue: 536870912 }];
+        optional uint64 JournalMaxBatchSize = 3 [(ControlOptions) = {
+            Description: "Max tx events read or deleted per transaction of the DDL Gateway",
+            MinValue: 1,
+            MaxValue: 10000,
+            DefaultValue: 1000 }];
+        optional uint64 JournalMaxBatchBytes = 4 [(ControlOptions) = {
+            Description: "Max bytes of tx events returned by one read; at least one event is always returned",
+            MinValue: 1,
+            MaxValue: 134217728,
+            DefaultValue: 16777216 }];
+        optional uint64 JournalMaxEventBytes = 5 [(ControlOptions) = {
+            Description: "Max bytes of one tx event; a larger event is not stored and the reader is told to resync",
+            MinValue: 1,
+            MaxValue: 134217728,
+            DefaultValue: 33554432 }];
+    }
+    optional TDdlGatewayControls DdlGatewayControls = 26;
 };
 
 message TMeteringConfig {
@@ -3879,6 +3972,10 @@ message TPathRewriteConfig {
     repeated TRule Rules = 1;
 }
 
+message TDdlGatewayConfig {
+    repeated string JournalDatabases = 1;
+}
+
 message TAppConfig {
     option (NMarkers.Root) = true;
     optional TActorSystemConfig ActorSystemConfig = 1;
@@ -4003,6 +4100,7 @@ message TAppConfig {
     optional TLongTxServiceConfig LongTxServiceConfig = 121;
     optional TSmallBlobsQuotaConfig SmallBlobsQuotaConfig = 122;
     optional TPathRewriteConfig ResourcePathPrefixMapping = 124;
+    optional TDdlGatewayConfig DdlGatewayConfig = 130;
 }
 
 message TYdbVersion {

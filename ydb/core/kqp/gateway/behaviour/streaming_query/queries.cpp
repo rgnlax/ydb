@@ -16,6 +16,7 @@
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/resource_pools/resource_pool_settings.h>
+#include <ydb/core/tx/ddl_gateway/public/client.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -783,10 +784,24 @@ private:
             proposal->Record.SetUserToken(UserToken->SerializeAsString());
         }
         *proposal->Record.AddTransaction() = SchemeTx;
+
+        if (NDdlGateway::IsDdlGatewayEnabled()) {
+            auto forwardDdl = MakeHolder<NDdlGateway::TEvDdlGateway::TEvForwardDdl>(SchemeShardId, std::move(proposal->Record));
+            forwardDdl->Record.SetSchemeShardGeneration(Generation);
+            DdlGatewayClient = RegisterWithSameMailbox(NDdlGateway::CreateDdlGatewayClient(
+                SelfId(), NDdlGateway::ESchemeShardConnection::Pipe, std::move(forwardDdl)));
+            return;
+        }
+
         NTabletPipe::SendData(SelfId(), Pipe, proposal.Release());
     }
 
     void Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev) {
+        if (DdlGatewayClient && ev->Get()->ClientId == DdlGatewayClient) {
+            WaitForLostTransaction();
+            return;
+        }
+
         if (ev->Get()->ClientId != Pipe) {
             return;
         }
@@ -814,6 +829,24 @@ private:
     void Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev) {
         Send(Request->Sender, ev->Release().Release(), 0, Request->Cookie);
         PassAway();
+    }
+
+    void WaitForLostTransaction() {
+        DdlGatewayClient = {};
+        ProposalResultLost = true;
+        Response = static_cast<TEventHandle<TEvSchemeShard::TEvModifySchemeTransactionResult>*>(new IEventHandle(
+            SelfId(),
+            SelfId(),
+            new TEvSchemeShard::TEvModifySchemeTransactionResult(NKikimrScheme::StatusAccepted, TxId, SchemeShardId)));
+        NTabletPipe::SendData(SelfId(), Pipe, new TEvSchemeShard::TEvNotifyTxCompletion(TxId));
+    }
+
+    void FinishNotTracked() {
+        if (ProposalResultLost) {
+            Unavailable("DdlGateway disconnected during transaction execution");
+        } else {
+            Finish();
+        }
     }
 
     void Handle(TEvSchemeShard::TEvModifySchemeTransactionResult::TPtr& ev) {
@@ -979,7 +1012,7 @@ private:
 
         if (entry.Status == EStatus::PathErrorUnknown || entry.Status == EStatus::RootUnknown) {
             // The transaction committed, but the object or database was subsequently dropped.
-            Finish();
+            FinishNotTracked();
             return;
         }
 
@@ -1018,7 +1051,7 @@ private:
         const auto owner = ActorIdFromProto(SchemeTx.GetCreateStreamingQuery().GetOperationOwnerActorId());
         if (ActorIdFromProto(entry.StreamingQueryInfo->Description.GetOperationOwnerActorId()) != owner) {
             // The operation was completed/superseded, or an older SchemeShard ignored the owner field.
-            Finish();
+            FinishNotTracked();
             return;
         }
 
@@ -1072,6 +1105,9 @@ private:
         if (Pipe) {
             NTabletPipe::CloseClient(SelfId(), Pipe);
         }
+        if (DdlGatewayClient) {
+            NTabletPipe::CloseClient(SelfId(), DdlGatewayClient);
+        }
         if (ForwardedNode) {
             Send(TActivationContext::InterconnectProxy(ForwardedNode), new TEvents::TEvUnsubscribe);
         }
@@ -1086,6 +1122,7 @@ private:
     THolder<NMetadata::NProvider::TEvTrackOperationCompletion> Tracking;
     TIntrusivePtr<NSchemeCache::TDomainInfo> DomainInfo;
     TActorId Pipe;
+    TActorId DdlGatewayClient;
     ui64 SchemeShardId = 0;
     ui64 TxId = 0;
     ui64 Generation = 0;
@@ -1094,6 +1131,7 @@ private:
     bool Connected = false;
     bool AllocationRequested = false;
     bool Submitted = false;
+    bool ProposalResultLost = false;
     bool Completed = false;
     bool NavigationInFlight = false;
 };

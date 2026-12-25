@@ -1163,6 +1163,10 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> ApplyPropose(
         }
     }
 
+    if (buildInfo.IsBuildColumns()) {
+        buildInfo.SerializeToProto(ss, modifyScheme.MutableInitiateColumnBuild());
+    }
+
     YDB_LOG_NOTICE("ApplyPropose",
         {"buildId", buildInfo.Id},
         {"state", buildInfo.State},

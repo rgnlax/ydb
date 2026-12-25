@@ -13,6 +13,7 @@ PEERDIR(
     ydb/core/tx
     ydb/core/tx/schemeshard/ut_helpers
     ydb/public/api/protos
+    ydb/public/lib/value
     yql/essentials/public/udf/service/exception_policy
 )
 
@@ -24,6 +25,7 @@ SRCS(
     ut_counters.cpp
     ut_info_types.cpp
     ut_move_tablet_to_storage_pool.cpp
+    ut_plan_step.cpp
     ut_table_decimal_types.cpp
     ut_table_info.cpp
     ut_table_pg_types.cpp

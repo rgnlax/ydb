@@ -366,6 +366,20 @@ void TSchemeShard::CollectLocalIndexMigrations(const TActorContext& ctx) {
     LocalIndexMigratorId = ctx.RegisterWithSameMailbox(CreateLocalIndexMigrator(static_cast<TTabletId>(TabletID()), SelfId(), this, std::move(items)).Release());
 }
 
+void TSchemeShard::StartSchemeEventsSender(const TActorContext& ctx) {
+    const auto* appData = AppData(ctx);
+    if (SchemeEventsSender
+        || !appData->SchemeEventsSenderFactory
+        || !appData->FeatureFlags.GetEnableSchemeShardTxEventLog())
+    {
+        return;
+    }
+
+    const TString database = TPath::Init(GetCurrentSubDomainPathId(), this).PathString();
+    SchemeEventsSender = ctx.Register(appData->SchemeEventsSenderFactory(
+        TabletID(), TabletID(), database, database + "/scheme_events_outbox"));
+}
+
 void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActivationOpts&& opts) {
     TPathId subDomainPathId = GetCurrentSubDomainPathId();
     TSubDomainInfo::TPtr domainPtr = ResolveDomainInfo(subDomainPathId);
@@ -376,6 +390,13 @@ void TSchemeShard::ActivateAfterInitialization(const TActorContext& ctx, TActiva
     auto evInit = MakeHolder<NSysView::TEvSysView::TEvInitPartitionStatsCollector>(
         GetDomainKey(subDomainPathId), sysViewProcessorId ? sysViewProcessorId.GetValue() : 0);
     Send(SysPartitionStatsCollector, evInit.Release());
+
+    if (!TxEventLogService) {
+        TTxEventLog log;
+        log.StartGeneration(Generation());
+        TxEventLogService.emplace(*this, std::move(log), TxEventLogRepository, TxEventLogControls);
+    }
+    StartSchemeEventsSender(ctx);
 
     Execute(CreateTxInitPopulator(std::move(opts.DelayPublications)), ctx);
 
@@ -813,6 +834,7 @@ void TSchemeShard::Clear() {
 
     ShardsWithBorrowed.clear();
     ShardsWithLoaned.clear();
+    TxEventLogService.reset();
 
     for(ui32 idx = 0; idx < TabletCounters->Simple().Size(); ++idx) {
         TabletCounters->Simple()[idx].Set(0);
@@ -5938,6 +5960,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
 
     ctx.Send(StatsParserActorId, new TEvents::TEvPoisonPill());
 
+    if (SchemeEventsSender) {
+        ctx.Send(SchemeEventsSender, new TEvents::TEvPoisonPill());
+    }
     if (TabletMigrator) {
         ctx.Send(TabletMigrator, new TEvents::TEvPoisonPill());
     }
@@ -6095,6 +6120,8 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     BackupSettings.Register(appData->Icb);
 
     IncrementalRestoreSettings.Register(appData->Icb);
+
+    TxEventLogControls.Register(appData->Icb);
 
     Executor()->RegisterExternalTabletCounters(TabletCountersPtr);
     Execute(CreateTxInitSchema(), ctx);
@@ -6271,6 +6298,9 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvSchemeShard::TEvProcessingRequest, Handle);
 
         HFuncTraced(TEvSchemeShard::TEvUpdateTenantSchemeShard, Handle);
+        HFuncTraced(TEvSchemeShard::TEvReadTxEvents, Handle);
+        HFuncTraced(TEvSchemeShard::TEvStartTxEventResync, Handle);
+        HFuncTraced(TEvSchemeShard::TEvReadResyncTxEvents, Handle);
 
         HFuncTraced(NSchemeBoard::NSchemeshardEvents::TEvUpdateAck, Handle);
 
@@ -7286,6 +7316,27 @@ void TSchemeShard::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr &ev, const 
         {"tablet", ev->Get()->TabletId},
         {"schemeshard", TabletID()},
     );
+    if (TxEventLogService) {
+        TxEventLogService->DisconnectPipe(ev->Get()->ServerId);
+    }
+}
+
+void TSchemeShard::Handle(TEvSchemeShard::TEvStartTxEventResync::TPtr& ev, const TActorContext& ctx) {
+    if (TxEventLogService) {
+        TxEventLogService->StartResync(ev, ctx);
+    }
+}
+
+void TSchemeShard::Handle(TEvSchemeShard::TEvReadResyncTxEvents::TPtr& ev, const TActorContext& ctx) {
+    if (TxEventLogService) {
+        TxEventLogService->ReadResyncTxEvents(ev, ctx);
+    }
+}
+
+void TSchemeShard::Handle(TEvSchemeShard::TEvReadTxEvents::TPtr& ev, const TActorContext& ctx) {
+    if (TxEventLogService) {
+        TxEventLogService->ReadEventBatch(ev, ctx);
+    }
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvSyncTenantSchemeShard::TPtr& ev, const TActorContext& ctx) {

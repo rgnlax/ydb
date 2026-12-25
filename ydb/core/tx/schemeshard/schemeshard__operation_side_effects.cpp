@@ -251,6 +251,7 @@ void TSideEffects::ApplyOnComplete(TSchemeShard* ss, const TActorContext& ctx) {
     DoTriggerDeleteSystemShards(ss, ctx);
 
     DoFireFullBackupItemDone(ss, ctx);
+    DoPublishTxEvents(ss, ctx);
 
     ResumeLongOps(ss, ctx);
 }
@@ -1080,6 +1081,16 @@ void TSideEffects::DoFireFullBackupItemDone(TSchemeShard* ss, const TActorContex
     PendingFullBackupItemDone.clear();
 }
 
+void TSideEffects::DoPublishTxEvents(TSchemeShard* ss, const TActorContext& ctx) {
+    if (!ss->TxEventLogService) {
+        PendingTxEvents.clear();
+        return;
+    }
+    ss->TxEventLogService->PublishTxEvents(PendingTxEvents, ctx);
+    PendingTxEvents.clear();
+    ss->TxEventLogService->StartStaleEventsCleanup(ctx);
+}
+
 void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTransactionContext &txc, const TActorContext &ctx) {
     for (auto& txId: DoneTransactions) {
 
@@ -1138,6 +1149,11 @@ void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTr
             ui64 pipeCookie = item.first;
             auto tabletId = TTabletId(item.second);
             DetachOperationFromPipe(TOperationId(txId, pipeCookie), tabletId);
+        }
+
+        if (ss->TxEventLogService) {
+            auto events = ss->TxEventLogService->RegisterOperation(db, *operation, ctx);
+            std::move(events.begin(), events.end(), std::back_inserter(PendingTxEvents));
         }
 
         for (ui32 partId = 0; partId < operation->Parts.size(); ++partId) {
