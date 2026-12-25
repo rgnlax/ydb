@@ -138,6 +138,7 @@ PEERDIR(
     ydb/core/tx/priorities/service
     ydb/core/tx/priorities/usage
     ydb/core/tx/replication/controller
+    ydb/core/tx/replication/scheme_events
     ydb/core/tx/replication/service
     ydb/core/tx/scheme_board
     ydb/core/tx/schemeshard

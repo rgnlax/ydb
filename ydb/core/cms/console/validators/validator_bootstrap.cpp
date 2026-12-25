@@ -3,6 +3,7 @@
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/protos/bootstrap.pb.h>
 #include <ydb/core/protos/console_config.pb.h>
+#include <ydb/core/protos/feature_flags.pb.h>
 #include <ydb/core/tablet/resource_broker.h>
 
 #include <util/string/builder.h>
@@ -72,6 +73,9 @@ bool TBootstrapConfigValidator::CheckTablets(const NKikimrConfig::TAppConfig &co
 
     if (config.HasNbsConfig() && config.GetNbsConfig().GetEnabled()) {
         importantTablets.insert(NKikimrConfig::TBootstrap::DBS_CONTROLLER);
+    }
+    if (config.GetFeatureFlags().GetEnableDdlGateway()) {
+        importantTablets.insert(NKikimrConfig::TBootstrap::DDL_GATEWAY);
     }
 
     auto &cfg = config.GetBootstrapConfig();

@@ -1,0 +1,21 @@
+import "ydb/core/protos/flat_tx_scheme.proto";
+import "ydb/core/protos/import.proto";
+import "ydb/core/protos/index_builder.proto";
+import "ydb/core/protos/set_column_constraint.proto";
+
+package NKikimrDdlGateway;
+
+message TEvForwardDdl {
+    optional uint64 SchemeShardId = 1;
+    oneof Ddl {
+        NKikimrScheme.TEvModifySchemeTransaction ModifyScheme = 2;
+        NKikimrIndexBuilder.TEvCreateRequest CreateIndexBuild = 3;
+        NKikimrSetColumnConstraint.TEvCreateRequest SetColumnConstraint = 4;
+        NKikimrImport.TEvCreateImportRequest CreateImport = 5;
+    }
+    optional uint64 SchemeShardGeneration = 6;
+}
+
+message TEvSchemeShardUnavailable {
+    optional uint64 SchemeShardId = 1;
+}

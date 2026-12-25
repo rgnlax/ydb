@@ -91,6 +91,7 @@ namespace NKikimrConfig {
     class TFeatureFlags;
     class THealthCheckConfig;
     class TWorkloadManagerConfig;
+    class TDdlGatewayConfig;
     class TQueryServiceConfig;
     class TBridgeConfig;
     class TStatisticsConfig;
@@ -256,6 +257,8 @@ struct TAppData {
     const NMsgBusProxy::IPersQueueGetReadSessionsInfoWorkerFactory* PersQueueGetReadSessionsInfoWorkerFactory = nullptr;
     const NPQ::IPersQueueMirrorReaderFactory* PersQueueMirrorReaderFactory = nullptr;
     std::shared_ptr<NReplication::NService::ITransferWriterFactory> TransferWriterFactory = nullptr;
+    NActors::IActor*(*SchemeEventsSenderFactory)(
+        ui64 journalTabletId, ui64 schemeShardId, const TString& database, const TString& topicPath) = nullptr;
     NYdb::TDriver* YdbDriver = nullptr;
     const NPDisk::IIoContextFactory* IoContextFactory = nullptr;
 
@@ -319,6 +322,7 @@ struct TAppData {
     NKikimrConfig::TDataErasureConfig& ShredConfig;
     NKikimrConfig::THealthCheckConfig& HealthCheckConfig;
     NKikimrConfig::TWorkloadManagerConfig& WorkloadManagerConfig;
+    NKikimrConfig::TDdlGatewayConfig& DdlGatewayConfig;
     NWorkloadManager::IGatewayPtr WorkloadManagerGateway;
     NKikimrConfig::TQueryServiceConfig& QueryServiceConfig;
     NKikimrConfig::TBridgeConfig& BridgeConfig;

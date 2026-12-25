@@ -1,4 +1,5 @@
 #include "dst_remover.h"
+#include "ddl_proposal.h"
 #include "logging.h"
 #include "private_events.h"
 
@@ -98,7 +99,7 @@ class TDstRemover: public TActorBootstrapped<TDstRemover> {
             Y_ABORT("unreachable");
         }
 
-        Send(PipeCache, new TEvPipeCache::TEvForward(ev.Release(), SchemeShardId, true));
+        ProposeDdl(SelfId(), PipeCache, SchemeShardId, std::move(ev));
         Become(&TThis::StateDropDst);
     }
 

@@ -1,3 +1,4 @@
+#include "ddl_proposal.h"
 #include "logging.h"
 #include "schema_sync_reporter.h"
 
@@ -82,7 +83,7 @@ class TSchemaSyncFallbackReporter: public TActorBootstrapped<TSchemaSyncFallback
         condition.SetPathId(PathId.LocalPathId);
         condition.SetPathVersion(desc.GetSelf().GetPathVersion());
 
-        Send(PipeCache, new TEvPipeCache::TEvForward(request.Release(), SchemeShardId, true));
+        ProposeDdl(SelfId(), PipeCache, SchemeShardId, std::move(request));
         Become(&TThis::StateAlter);
     }
 
